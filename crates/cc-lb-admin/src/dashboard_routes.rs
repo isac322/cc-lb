@@ -12,7 +12,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cc_lb_storage_api::{
-    Storage, StorageError, UsageRollup, UsageRollupResolution, UsageRollupStore,
+    PrincipalUsageScope, PrincipalUsageTotal, Storage, StorageError, UsageRollup,
+    UsageRollupResolution, UsageRollupStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,8 +25,8 @@ use crate::dashboard::{
     DashboardRange, DashboardUsageResponse, ProviderFamily, ProviderScope, UsageFilter,
     UsageGroupBy, UsageProjection, auto_step, build_window_for_step, parse_group_by,
     parse_provider_families, parse_range, parse_step, parse_usage_projection,
-    project_dashboard_summary, project_dashboard_usage, resolve_provider_scope,
-    validate_step_for_range,
+    project_dashboard_summary, project_dashboard_usage, project_principal_usage_totals,
+    resolve_provider_scope, validate_step_for_range,
 };
 use crate::response_cache::{
     PRINCIPAL_TOTALS_CACHE_TTL, SharedBuildResult, ShortTtlSingleFlightCache,
@@ -418,22 +419,38 @@ async fn principal_totals(
             }
             if let Some((batch, family)) = batch.filter(|(batch, _)| batch.read != read) {
                 match batch.rows(&owner).await {
-                    Ok(rows) => {
-                        return Ok(project_dashboard_usage(
-                            range,
-                            read.step,
-                            read.window,
-                            &filter,
-                            rows.for_provider(family),
-                        ));
-                    }
+                    Ok(rows) => return Ok(rows.project(family, range, &read, &filter)),
                     // A malformed row is scope-local. Other database failures
                     // also affect the individual reads; avoid a retry storm.
                     Err(error) if matches!(error.as_ref(), StorageError::Corrupted { .. }) => {}
                     Err(_) => return Err("storage_error"),
                 }
             }
-            read_usage(&owner, range, read, &filter).await
+            let scope = read
+                .upstream_ids
+                .as_deref()
+                .map_or(PrincipalUsageScope::All, PrincipalUsageScope::Upstreams);
+            match owner
+                .query_principal_usage_totals(
+                    read.step,
+                    read.window,
+                    scope,
+                    read.principal_id.as_deref(),
+                )
+                .await
+            {
+                Ok(Some(totals)) => Ok(project_principal_usage_totals(
+                    range,
+                    read.step,
+                    read.window,
+                    &totals,
+                )),
+                Ok(None) => read_usage(&owner, range, read, &filter).await,
+                Err(error) => {
+                    tracing::error!(%error, "dashboard principal totals failed");
+                    Err("storage_error")
+                }
+            }
         })
         .await
 }
@@ -441,44 +458,136 @@ async fn principal_totals(
 struct ProviderBatch {
     read: Arc<RollupRead>,
     family_by_upstream: HashMap<Uuid, ProviderFamily>,
-    rows: OnceCell<Result<ProviderBatchRows, Arc<StorageError>>>,
+    rows: OnceCell<SharedBuildResult<ProviderBatchRows, StorageError>>,
 }
 
-struct ProviderBatchRows {
-    rows: Arc<Vec<UsageRollup>>,
-    indices: HashMap<ProviderFamily, Vec<usize>>,
+#[derive(PartialEq, Eq, Hash)]
+struct ProviderBatchRead {
+    read: Arc<RollupRead>,
+    partitions: Vec<(Uuid, i16)>,
+}
+
+type ProviderBatchFlights = ShortTtlSingleFlightCache<
+    Arc<ProviderBatchRead>,
+    ProviderBatchRows,
+    Arc<StorageError>,
+    dyn UsageRollupStore,
+>;
+
+// Distinct requests can lead different per-family response builds for the same union.
+static PROVIDER_BATCH_FLIGHTS: LazyLock<ProviderBatchFlights> =
+    LazyLock::new(|| ShortTtlSingleFlightCache::new(Duration::ZERO));
+
+enum ProviderBatchRows {
+    Totals(HashMap<i16, Vec<PrincipalUsageTotal>>),
+    Rollups {
+        rows: Arc<Vec<UsageRollup>>,
+        indices: HashMap<i16, Vec<usize>>,
+    },
 }
 
 impl ProviderBatchRows {
-    fn for_provider(&self, family: ProviderFamily) -> impl Iterator<Item = &UsageRollup> {
-        self.indices
-            .get(&family)
-            .into_iter()
-            .flatten()
-            .filter_map(|&index| self.rows.get(index))
+    fn project(
+        &self,
+        family: ProviderFamily,
+        range: DashboardRange,
+        read: &RollupRead,
+        filter: &UsageFilter,
+    ) -> DashboardUsageResponse {
+        match self {
+            Self::Totals(totals) => project_principal_usage_totals(
+                range,
+                read.step,
+                read.window,
+                totals.get(&(family as i16)).into_iter().flatten(),
+            ),
+            Self::Rollups { rows, indices } => project_dashboard_usage(
+                range,
+                read.step,
+                read.window,
+                filter,
+                indices
+                    .get(&(family as i16))
+                    .into_iter()
+                    .flatten()
+                    .map(|&index| &rows[index]),
+            ),
+        }
     }
 }
 
 impl ProviderBatch {
-    async fn rows(&self, storage: &RollupStore) -> &Result<ProviderBatchRows, Arc<StorageError>> {
+    async fn rows(
+        &self,
+        storage: &RollupStore,
+    ) -> &SharedBuildResult<ProviderBatchRows, StorageError> {
         self.rows
             .get_or_init(|| async {
-                let rows = read_rollups(storage, Arc::clone(&self.read))
+                // RollupRead normalizes upstream order. Include the assignments
+                // as well as the IDs so a provider inventory change cannot reuse a flight.
+                let read = Arc::new(ProviderBatchRead {
+                    read: Arc::clone(&self.read),
+                    partitions: self
+                        .read
+                        .upstream_ids
+                        .iter()
+                        .flatten()
+                        .map(|id| (*id, self.family_by_upstream[id] as i16))
+                        .collect(),
+                });
+                let owner = Arc::clone(storage);
+                PROVIDER_BATCH_FLIGHTS
+                    .get_or_build(storage, Arc::clone(&read), async move {
+                        build_provider_batch(&owner, &read).await
+                    })
                     .await
-                    .map_err(|error| {
-                        tracing::warn!(%error, "dashboard provider rollup batch failed");
-                        error
-                    })?;
-                let mut indices = HashMap::<_, Vec<_>>::new();
-                for (index, row) in rows.iter().enumerate() {
-                    if let Some(&family) = self.family_by_upstream.get(&row.upstream_id) {
-                        indices.entry(family).or_default().push(index);
-                    }
-                }
-                Ok(ProviderBatchRows { rows, indices })
+                    .map_err(|error| Arc::clone(error.as_ref()))
             })
             .await
     }
+}
+
+async fn build_provider_batch(
+    storage: &RollupStore,
+    batch: &ProviderBatchRead,
+) -> Result<ProviderBatchRows, Arc<StorageError>> {
+    let read = &batch.read;
+    if let Some(totals) = storage
+        .query_principal_usage_totals(
+            read.step,
+            read.window,
+            PrincipalUsageScope::Partitioned(&batch.partitions),
+            read.principal_id.as_deref(),
+        )
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "dashboard provider totals batch failed");
+            Arc::new(error)
+        })?
+    {
+        let mut partition_totals = HashMap::<_, Vec<_>>::new();
+        for total in totals {
+            let partition = total.partition.ok_or_else(|| {
+                Arc::new(StorageError::Corrupted {
+                    message: "missing partition in provider usage totals".to_owned(),
+                })
+            })?;
+            partition_totals.entry(partition).or_default().push(total);
+        }
+        return Ok(ProviderBatchRows::Totals(partition_totals));
+    }
+
+    let rows = read_rollups(storage, Arc::clone(read))
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "dashboard provider rollup batch failed"))?;
+    let partition_by_upstream = batch.partitions.iter().copied().collect::<HashMap<_, _>>();
+    let mut indices = HashMap::<_, Vec<_>>::new();
+    for (index, row) in rows.iter().enumerate() {
+        if let Some(&partition) = partition_by_upstream.get(&row.upstream_id) {
+            indices.entry(partition).or_default().push(index);
+        }
+    }
+    Ok(ProviderBatchRows::Rollups { rows, indices })
 }
 
 #[derive(Serialize)]
@@ -597,12 +706,28 @@ fn internal_error(error: &str) -> Response {
 mod tests {
     use super::*;
     use cc_lb_storage_api::{StorageResult, UsageRollupRun};
-    use std::sync::Mutex;
+    use std::{
+        future::{Future, poll_fn},
+        pin::pin,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::Poll,
+    };
+    use tokio::sync::{Notify, Semaphore};
 
     #[derive(Default)]
     struct CountingRollups {
         seen: Mutex<Vec<Vec<Uuid>>>,
         bad_upstream: Option<Uuid>,
+        partitioned: Option<PartitionReadGate>,
+    }
+
+    struct PartitionReadGate {
+        started: Notify,
+        release: Semaphore,
+        reads: AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -639,6 +764,23 @@ mod tests {
                 });
             }
             Ok(Vec::new())
+        }
+
+        async fn query_principal_usage_totals(
+            &self,
+            _: UsageRollupResolution,
+            _: (u64, u64),
+            scope: PrincipalUsageScope<'_>,
+            _: Option<&str>,
+        ) -> StorageResult<Option<Vec<PrincipalUsageTotal>>> {
+            let Some(gate) = &self.partitioned else {
+                return Ok(None);
+            };
+            assert!(matches!(scope, PrincipalUsageScope::Partitioned(_)));
+            gate.reads.fetch_add(1, Ordering::Relaxed);
+            gate.started.notify_one();
+            gate.release.acquire().await.unwrap().forget();
+            Ok(Some(Vec::new()))
         }
 
         async fn usage_rollup_revision(&self) -> StorageResult<Option<String>> {
@@ -729,6 +871,71 @@ mod tests {
         let seen = recording.seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen.last().map(Vec::as_slice), Some(replacement.as_slice()));
+    }
+
+    #[tokio::test]
+    async fn dashboard_partitioned_reads_share_only_identical_overlapping_batches() {
+        let recording = Arc::new(CountingRollups {
+            partitioned: Some(PartitionReadGate {
+                started: Notify::new(),
+                release: Semaphore::new(0),
+                reads: AtomicUsize::new(0),
+            }),
+            ..CountingRollups::default()
+        });
+        let gate = recording.partitioned.as_ref().unwrap();
+        let storage: RollupStore = recording.clone();
+        let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let make_batch = |ids: &[Uuid], families: [ProviderFamily; 2]| ProviderBatch {
+            read: RollupRead::new(
+                UsageRollupResolution::Hour,
+                (0, 3600),
+                Some(ids),
+                None,
+                None,
+            ),
+            family_by_upstream: ids.iter().copied().zip(families).collect(),
+            rows: OnceCell::new(),
+        };
+        let [a, b] = [ProviderFamily::Anthropic, ProviderFamily::Openai];
+        let first = make_batch(&ids, [a, b]);
+        let reversed = [ids[1], ids[0]];
+        let same = make_batch(&reversed, [b, a]);
+        let changed = make_batch(&ids, [b, a]);
+        let mut first_read = pin!(first.rows(&storage));
+        let mut same_read = pin!(same.rows(&storage));
+        let mut changed_read = pin!(changed.rows(&storage));
+
+        assert!(
+            poll_fn(|cx| Poll::Ready(first_read.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        gate.started.notified().await;
+        // Both batches enter while the first load is still blocked. Separate batches
+        // model two requests leading different entries in the per-family response cache.
+        assert!(
+            poll_fn(|cx| Poll::Ready(same_read.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(
+            poll_fn(|cx| Poll::Ready(changed_read.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        gate.release.add_permits(3);
+        let (first, same, changed) = tokio::join!(first_read, same_read, changed_read);
+        assert!(first.is_ok() && same.is_ok() && changed.is_ok());
+        assert_eq!(gate.reads.load(Ordering::Relaxed), 2);
+
+        let later = make_batch(&ids, [a, b]);
+        assert!(later.rows(&storage).await.is_ok());
+        assert_eq!(
+            gate.reads.load(Ordering::Relaxed),
+            3,
+            "completed reads are not retained"
+        );
     }
 
     #[tokio::test]

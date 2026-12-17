@@ -264,6 +264,19 @@ pub trait UsageRollupStore: Send + Sync {
         Ok(rows)
     }
 
+    /// Optional optimized projection of the same rows selected by the filtered read.
+    /// `None` uses that raw read instead. `Some(vec![])` means no rows matched.
+    /// Results are not ranked; costs must still be sanitized against virtual cost.
+    async fn query_principal_usage_totals(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _scope: crate::PrincipalUsageScope<'_>,
+        _principal_id: Option<&str>,
+    ) -> StorageResult<Option<Vec<crate::PrincipalUsageTotal>>> {
+        Ok(None)
+    }
+
     async fn query_overview_excluded_error_buckets_in_range(
         &self,
         resolution: UsageRollupResolution,

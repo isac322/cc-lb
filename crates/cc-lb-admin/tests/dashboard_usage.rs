@@ -2129,6 +2129,196 @@ async fn dashboard_scoped_usage_rollups_postgres() {
 }
 
 #[tokio::test]
+async fn dashboard_principal_totals_postgres_matches_raw_projection() {
+    use cc_lb_storage_api::{MetaStore, PrincipalUsageScope};
+
+    let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
+        eprintln!("skip: CI_POSTGRES_URL not set");
+        return;
+    };
+    let isolated = crate::pg_template_helper::IsolatedPg::create_templated(&url)
+        .await
+        .expect("create dashboard test database");
+    let clock = test_clock();
+    let storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+        isolated.pool(4).await.expect("postgres pool"),
+        clock.clone(),
+    ));
+    storage.initialize().await.expect("dashboard migrations");
+    crate::admin_test_common::seed_default_admin_policy(storage.as_ref(), TEST_NOW_UNIX_SECS).await;
+    let (a, b, c) = (
+        Uuid::from_u128(0x101),
+        Uuid::from_u128(0x102),
+        Uuid::from_u128(0x103),
+    );
+    let start = TEST_NOW_UNIX_SECS / 3600 * 3600;
+    let end = start + 3600;
+    sqlx::query(
+        "INSERT INTO upstream_spec_v1
+         (id,name,kind,enabled,warmup_enabled,spec_revision,created_at,updated_at)
+         VALUES ($1,'gemini-a','gemini_oauth',TRUE,FALSE,1,NOW(),NOW()),
+                ($2,'gemini-b','gemini_oauth',TRUE,FALSE,1,NOW(),NOW()),
+                ($3,'openai','openai_oauth',TRUE,FALSE,1,NOW(),NOW())",
+    )
+    .bind(a)
+    .bind(b)
+    .bind(c)
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO usage_rollups_v2
+         (resolution,bucket_start_unix_secs,principal_id,upstream_id,upstream_name,model,
+          request_count,input_tokens,cache_write_input_tokens,cache_write_input_tokens_30m,
+          latency_count,latency_ms_sum,latency_ms_min,latency_ms_max,
+          virtual_cost_micros,cost_input_micros,cost_components_event_count,
+          priced_event_count,unpriced_event_count,updated_at)
+         VALUES ('hour',$1,'Case',$3,'gemini-a','models_gemini',1,3,NULL,0,1,20,20,20,10,7,1,1,0,NOW()),
+                ('hour',$1,'Case',$4,'gemini-b','gemini',1,7,0,NULL,1,50,50,50,0,100,0,0,1,NOW()),
+                ('hour',$1,'case',$3,'gemini-a','gemini',1,8,NULL,NULL,0,0,NULL,NULL,0,0,1,1,0,NOW()),
+                ('hour',$1,'case',$4,'gemini-b','gemini',1,2,NULL,NULL,0,0,NULL,NULL,0,0,0,1,0,NOW()),
+                ('hour',$1,'éclair',$5,'openai','old',0,1,NULL,NULL,0,0,NULL,NULL,3,4,1,0,0,NOW()),
+                ('hour',$2,'Case',$3,'gemini-a','gemini',99,99,NULL,NULL,0,0,NULL,NULL,0,0,0,0,0,NOW())",
+    )
+    .bind(start as i64)
+    .bind(end as i64)
+    .bind(a)
+    .bind(b)
+    .bind(c)
+    .execute(storage.pool())
+    .await
+    .unwrap();
+
+    let compact = storage
+        .query_principal_usage_totals(
+            UsageRollupResolution::Hour,
+            (start, end),
+            PrincipalUsageScope::Partitioned(&[(a, 0), (b, 0), (c, 1)]),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("PostgreSQL must return one total per principal and partition");
+    assert_eq!(compact.len(), 3);
+
+    let pg_app = |storage: Arc<cc_lb_storage_postgres::PostgresStorage>| {
+        let mut state = test_state_with_clock(Config::default(), None, clock.clone());
+        state.storage = Some(storage);
+        app(state)
+    };
+    let admin_app = pg_app(storage.clone());
+    let base = "/admin/v1/dashboard/usage?range=1h&step=hour&group_by=principal";
+    for suffix in [
+        "",
+        "&providers=gemini",
+        "&providers=xai",
+        "&principal_id=missing",
+    ] {
+        let raw = format!("{base}{suffix}&projection=full");
+        let total = format!("{base}{suffix}&projection=totals");
+        let (raw_status, _, raw, _) = authed_json(admin_app.clone(), "GET", &raw, None).await;
+        let (status, headers, total, _) = authed_json(admin_app.clone(), "GET", &total, None).await;
+        assert_eq!(
+            (raw_status, status),
+            (StatusCode::OK, StatusCode::OK),
+            "{suffix}: raw={raw}, totals={total}"
+        );
+        assert!(!headers.contains_key(header::ETAG));
+        assert_eq!(total, raw, "{suffix}");
+        if suffix.is_empty() {
+            assert_eq!(total["window_start_unix_secs"], start);
+            assert_eq!(total["window_end_unix_secs"], end);
+            let series = total["series"].as_array().unwrap();
+            assert_eq!(series.len(), 3);
+            assert_eq!(series[0]["key"], "Case");
+            assert_eq!(series[1]["key"], "case");
+            assert_eq!(series[2]["key"], "éclair");
+            let mixed = &series[0]["buckets"][0];
+            assert_eq!(mixed["request_count"], 2);
+            assert_eq!(mixed["pricing_completeness"], "partial");
+            assert_eq!(mixed["cost_input_micros"], 7);
+            assert_eq!(mixed["cache_write_input_tokens"], 0);
+            assert_eq!(mixed["cache_write_input_tokens_30m"], 0);
+            let zero_cost = &series[1]["buckets"][0];
+            assert_eq!(zero_cost["pricing_completeness"], "known_zero");
+            assert_eq!(zero_cost["cost_input_micros"], 0);
+            assert!(zero_cost.get("cache_write_input_tokens").is_none());
+            let zero_requests = &series[2]["buckets"][0];
+            assert_eq!(zero_requests["request_count"], 0);
+            assert!(zero_requests.get("pricing_completeness").is_none());
+            assert!(zero_requests.get("cost_input_micros").is_none());
+        }
+    }
+    // Use a fresh owner so provider cache entries from the single-family reads cannot
+    // satisfy the union request.
+    let union_storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+        storage.pool().clone(),
+        test_clock(),
+    ));
+    let union_app = pg_app(union_storage);
+    let union = format!("{base}&projection=totals&by_provider=true&providers=xai,gemini,openai");
+    for filter in [String::new(), format!("&upstream_id={b}")] {
+        let (status, _, data, _) =
+            authed_json(union_app.clone(), "GET", &format!("{union}{filter}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{filter}: {data}");
+        for family in ["gemini", "openai", "xai"] {
+            let raw = format!("{base}&projection=full&providers={family}{filter}");
+            let (status, _, raw, _) = authed_json(admin_app.clone(), "GET", &raw, None).await;
+            assert_eq!(status, StatusCode::OK, "{family}{filter}: {raw}");
+            assert_eq!(data["providers"][family]["data"], raw, "{family}{filter}");
+        }
+    }
+
+    sqlx::query(
+        "INSERT INTO usage_rollups_v2
+         (resolution,bucket_start_unix_secs,principal_id,upstream_id,upstream_name,model,
+          request_count,input_tokens,priced_event_count,updated_at)
+         SELECT 'hour',$1,'wide',$2,'gemini-a','wide-' || i,
+                1,CASE WHEN i<3 THEN 9223372036854775807 ELSE 0 END,9223372036854775807,NOW()
+         FROM generate_series(1,3) AS i",
+    )
+    .bind(end as i64)
+    .bind(a)
+    .execute(storage.pool())
+    .await
+    .unwrap();
+    let read_wide = || {
+        storage.query_principal_usage_totals(
+            UsageRollupResolution::Hour,
+            (end, end + 3600),
+            PrincipalUsageScope::All,
+            Some("wide"),
+        )
+    };
+    let wide = read_wide().await.unwrap().unwrap();
+    assert_eq!(wide[0].input_tokens, u64::MAX - 1);
+    assert_eq!(wide[0].pricing.priced_event_count, u64::MAX);
+    sqlx::query("UPDATE usage_rollups_v2 SET request_count = 0 WHERE principal_id = 'wide' AND model = 'wide-3'")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    assert!(
+        read_wide().await.unwrap().is_none(),
+        "anomalous classification uses the raw fold"
+    );
+
+    sqlx::query("UPDATE usage_rollups_v2 SET effective_cache_write_input_tokens = -1 WHERE upstream_id = $1")
+        .bind(c)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    let fresh = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+        storage.pool().clone(),
+        test_clock(),
+    ));
+    let (status, _, data, _) = authed_json(pg_app(fresh), "GET", &union, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(data["providers"]["openai"]["status"], 500);
+    assert_eq!(data["providers"]["gemini"]["data"]["observed"], true);
+    assert_eq!(data["providers"]["xai"]["data"]["observed"], false);
+}
+
+#[tokio::test]
 async fn dashboard_usage_suite_part_1() {
     usage_returns_200_grouped_by_model().await;
     usage_principal_filter_precedes_every_grouping_and_intersects_provider_scope().await;

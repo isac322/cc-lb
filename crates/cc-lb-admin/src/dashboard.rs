@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cc_lb_request_log::RequestEventKind;
 use cc_lb_storage_api::{
-    PricingCompleteness, PricingCompletenessInput, Provider, Storage, StorageError, UpstreamStore,
-    UsageRollup, UsageRollupResolution, derive_pricing_completeness,
+    PricingCompleteness, PricingCompletenessInput, PrincipalUsageTotal, Provider, Storage,
+    StorageError, UpstreamStore, UsageRollup, UsageRollupResolution, derive_pricing_completeness,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -536,6 +536,81 @@ pub(crate) fn project_dashboard_usage<'a>(
         series,
         truncated_series_count,
         observed,
+    }
+}
+
+pub(crate) fn project_principal_usage_totals<'a>(
+    range: DashboardRange,
+    step: UsageRollupResolution,
+    window: (u64, u64),
+    totals: impl IntoIterator<Item = &'a PrincipalUsageTotal>,
+) -> DashboardUsageResponse {
+    let mut series = totals
+        .into_iter()
+        .map(|total| {
+            let pricing = total.pricing;
+            let classified = pricing.request_count > 0;
+            let mut bucket = UsageBucket {
+                bucket_start_unix_secs: window.0,
+                request_count: pricing.request_count,
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                cache_creation_input_tokens: total.cache_creation_input_tokens,
+                cache_read_input_tokens: total.cache_read_input_tokens,
+                cache_write_input_tokens: total.cache_write_input_tokens,
+                cache_write_input_tokens_30m: total.cache_write_input_tokens_30m,
+                cache_write_input_tokens_12h: total.cache_write_input_tokens_12h,
+                error_count: total.error_count,
+                virtual_cost_micros: pricing.virtual_cost_micros,
+                cost_input_micros: total.cost_input_micros,
+                cost_output_micros: total.cost_output_micros,
+                cost_cache_creation_5m_micros: total.cost_cache_creation_5m_micros,
+                cost_cache_creation_1h_micros: total.cost_cache_creation_1h_micros,
+                cost_cache_read_micros: total.cost_cache_read_micros,
+                cost_cache_write_30m_micros: total.cost_cache_write_30m_micros,
+                cost_cache_write_12h_micros: total.cost_cache_write_12h_micros,
+                latency_count: total.latency_count,
+                latency_ms_sum: total.latency_ms_sum,
+                latency_ms_min: total.latency_ms_min,
+                latency_ms_max: total.latency_ms_max,
+                proxy_setup_ms_count: total.proxy_setup_ms_count,
+                proxy_setup_ms_sum: total.proxy_setup_ms_sum,
+                shape_ms_count: total.shape_ms_count,
+                shape_ms_sum: total.shape_ms_sum,
+                sign_ms_count: total.sign_ms_count,
+                sign_ms_sum: total.sign_ms_sum,
+                upstream_ttfb_ms_count: total.upstream_ttfb_ms_count,
+                upstream_ttfb_ms_sum: total.upstream_ttfb_ms_sum,
+                upstream_body_ms_count: total.upstream_body_ms_count,
+                upstream_body_ms_sum: total.upstream_body_ms_sum,
+                pricing_completeness: derive_pricing_completeness(pricing),
+                priced_request_count: classified.then_some(pricing.priced_event_count),
+                unpriced_request_count: classified.then_some(pricing.unpriced_event_count),
+                unmetered_request_count: classified.then_some(pricing.unmetered_event_count),
+            };
+            sanitize_bucket_cost_components(&mut bucket);
+            UsageSeries {
+                key: total.principal_id.clone(),
+                upstream_name: None,
+                buckets: vec![bucket],
+            }
+        })
+        .collect::<Vec<_>>();
+    series.sort_unstable_by(|left, right| {
+        right.buckets[0]
+            .request_count
+            .cmp(&left.buckets[0].request_count)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    DashboardUsageResponse {
+        range: range.as_str(),
+        step: step.as_str(),
+        group_by: UsageGroupBy::Principal.as_str(),
+        window_start_unix_secs: window.0,
+        window_end_unix_secs: window.1,
+        observed: !series.is_empty(),
+        series,
+        truncated_series_count: None,
     }
 }
 
