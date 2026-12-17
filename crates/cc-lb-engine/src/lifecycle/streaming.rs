@@ -1034,9 +1034,13 @@ async fn collect_error_classified<T>(
     }
     // The first non-whitespace byte, not the HTTP content type or packet
     // boundaries, distinguishes a JSON object from an event stream.
-    let mut sniff = !response
-        .headers()
-        .contains_key(http::header::CONTENT_ENCODING);
+    let mut decoder = UsageDecoder::from_headers(response.headers(), ERROR_BODY_COLLECT_CAP_BYTES);
+    if !decoder.is_active() {
+        return ErrorInspection::Incomplete;
+    }
+    let encoded = !matches!(decoder, UsageDecoder::Identity);
+    let mut decoded = Vec::new();
+    let mut sniff = true;
     let mut deferred = false;
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
     let mut frames = Vec::new();
@@ -1068,7 +1072,27 @@ async fn collect_error_classified<T>(
                     continue;
                 }
                 len = len.saturating_add(data.len());
-                if sniff && let Some(first) = data.iter().find(|b| !b.is_ascii_whitespace()) {
+                if len > ERROR_BODY_COLLECT_CAP_BYTES {
+                    frames.push(Ok(frame));
+                    return false;
+                }
+                // Inspect plaintext while retaining the exact compressed frames for relay.
+                let plaintext = if encoded {
+                    let Ok(chunk) = decoder.push(data) else {
+                        frames.push(Ok(frame));
+                        return false;
+                    };
+                    let offset = decoded.len();
+                    if offset == 0 {
+                        decoded = chunk;
+                    } else {
+                        decoded.extend_from_slice(&chunk);
+                    }
+                    &decoded[offset..]
+                } else {
+                    data.as_ref()
+                };
+                if sniff && let Some(first) = plaintext.iter().find(|b| !b.is_ascii_whitespace()) {
                     if *first != b'{' {
                         frames.push(Ok(frame));
                         return false;
@@ -1077,9 +1101,6 @@ async fn collect_error_classified<T>(
                 }
             }
             frames.push(Ok(frame));
-            if len > ERROR_BODY_COLLECT_CAP_BYTES {
-                return false;
-            }
         }
     })
     .await;
@@ -1122,15 +1143,14 @@ async fn collect_error_classified<T>(
         joined.freeze()
     };
     strip_hop_by_hop(response.headers_mut());
-    let matched = crate::usage_decoder::decode_full_body(
-        response.headers(),
-        &bytes,
-        ERROR_BODY_COLLECT_CAP_BYTES,
-    )
-    .ok()
-    .flatten()
-    .as_deref()
-    .and_then(classify);
+    let matched = if encoded {
+        decoder.finish().ok().and_then(|tail| {
+            decoded.extend_from_slice(&tail);
+            classify(&decoded)
+        })
+    } else {
+        classify(&bytes)
+    };
     let Some(matched) = matched else {
         *response.body_mut() = Body::from(bytes);
         return ErrorInspection::Unmatched;
@@ -1411,6 +1431,69 @@ mod xai_bad_request_tests {
         assert_eq!(start.elapsed(), Duration::ZERO);
         let frame = response.body_mut().frame().await.unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), chunk);
+    }
+
+    #[tokio::test]
+    async fn compressed_billing_error_classifies_across_packets_and_preserves_wire_bytes() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(br#"{"type":"error","error":{"type":"billing_error"}}"#)
+            .unwrap();
+        let compressed = Bytes::from(encoder.finish().unwrap());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            for part in chunk.chunks(7) {
+                yield Ok::<_, Infallible>(Bytes::copy_from_slice(part));
+            }
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::PAYMENT_REQUIRED)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let ErrorInspection::Matched(cc_lb_storage_api::ApiKeyStopReason::Billing, result) =
+            collect_api_key_stop(&mut response, &Default::default(), false).await
+        else {
+            panic!("compressed billing rejection not recognized")
+        };
+        assert_eq!(result.body.unwrap(), compressed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gzip_sse_error_replays_compressed_bytes_without_waiting_for_eof() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"event: error\ndata: {}\n\n").unwrap();
+        encoder.flush().unwrap();
+        let compressed = Bytes::copy_from_slice(encoder.get_ref());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            yield Ok::<_, Infallible>(chunk);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            response
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            compressed
+        );
     }
 
     #[tokio::test]
