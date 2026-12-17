@@ -1,3 +1,5 @@
+import type { AuditCategory } from '../../lib/api';
+
 export interface AuditEntryLike {
   request_id: string;
   ts?: number | null;
@@ -13,10 +15,8 @@ export interface AuditEntryLike {
   actor_email?: string | null;
   admin_action?: string | null;
   payload?: Record<string, unknown> | null;
-  [k: string]: unknown;
 }
 
-export type AuditCategory = 'write' | 'read' | 'auth';
 export type AuditTypeFilter = AuditCategory | 'all';
 
 export const AUDIT_TYPE_FILTERS = ['write', 'read', 'auth', 'all'] as const;
@@ -28,14 +28,6 @@ export const AUDIT_TYPE_NOUN: Record<AuditTypeFilter, [string, string]> = {
   auth: ['auth event', 'auth events'],
   all: ['entry', 'entries'],
 };
-
-// Audit action names come from the server (`crates/cc-lb-admin/src`,
-// `cc-lb-control/src/audit_payload.rs`, `cc-lb-server/src/federation.rs`).
-// The API has no read/write flag, so the category is derived from naming:
-// auth rejections, denials, and federated token exchanges classify as `auth`,
-// and reads end in a read-style verb.
-const AUTH_ACTION = /^(?:authz?_|federation_token_exchange)/;
-const READ_ACTION = /_(read|list|query|export|download|validate|poll)$/;
 
 export interface ParsedAction {
   name: string;
@@ -54,12 +46,6 @@ export function parseAuditAction(entry: AuditEntryLike): ParsedAction {
     params.push([part.slice(0, eq), part.slice(eq + 1)]);
   }
   return { name: match[1] ?? raw, params };
-}
-
-export function auditCategory(name: string): AuditCategory {
-  if (AUTH_ACTION.test(name)) return 'auth';
-  if (READ_ACTION.test(name)) return 'read';
-  return 'write';
 }
 
 export const AUDIT_CATEGORY_LABEL: Record<AuditCategory, string> = {

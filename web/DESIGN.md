@@ -268,6 +268,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/audit` (`src/routes/audit.tsx`)**:
   - `sr-only` `PageHeader title="Audit"`, 1-row 32px toolbar with `Custom range` toggle expanding `From`/`To` on row 2, `RelativeTime compact` + `Hint`, no 7th chevron column, keyboard-accessible rows opening `AuditEntryDrawer`. Container-responsive column narrowing and edge-to-edge phone cards.
+  - Filter history by type (Writes by default), principal and time. Scroll or use `Load older entries`. Keep rows visible during loading and retry. Filter changes and `Refresh` restart at the newest match.
 
 - **`/plugins` (`src/routes/plugins.tsx`, `src/components/plugins/`)**:
   - Top-level `Tabs` (`Library` | `Default chains`, `?tab=defaults`) with `<Badge tone="neutral">` counts and `Principals` link in `trailing`. `Library` uses a single `Upload plugin` modal trigger (`size="md"`, header leading on phones; no desktop inline dropzone box), clickable keyboard-accessible rows without `Inspect` button, and compact `w-12` `Actions` cell. `Default chains` renders a 2-column `.glass` card layout (`Router` ordered filter steps + header `Add filter` popover, `Shape` single-select radio list) copied onto newly created principals (manual and Federation JIT). Detail page puts `Use this plugin` (including `Configure new principal defaults`) in sticky right sidebar, resolves `default_principal_plugin_chain` entries in `Used by`, moves slot descriptions into focusable `<HelpIcon>` / `<Hint>`, and omits empty `Manage` section on Built-in plugins.

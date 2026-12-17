@@ -425,7 +425,8 @@ mod tests {
     use axum::http::StatusCode;
     use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore, KeyStoreError};
     use cc_lb_storage_api::{
-        AuditEntry, AuditQueryScope, AuditStore, KeyStatus, MetaStore, StorageError, StorageResult,
+        AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, AuditStore, KeyStatus, MetaStore,
+        StorageError, StorageResult,
     };
 
     use super::{issue_key_error_response, record_issue_audit_or_revoke, secret};
@@ -453,6 +454,10 @@ mod tests {
             self.inner
                 .query_recent_audit(scope, since, until, limit, admin_only)
                 .await
+        }
+
+        async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage> {
+            self.inner.query_audit_page(query).await
         }
 
         async fn query_audit_by_actor(

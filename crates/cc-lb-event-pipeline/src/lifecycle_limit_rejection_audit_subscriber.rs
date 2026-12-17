@@ -155,7 +155,8 @@ mod tests {
     use cc_lb_control::audit_writer::spawn_audit_writer;
     use cc_lb_lifecycle::{LimitRequestSummary, LimitSubject, RouteSummary};
     use cc_lb_storage_api::{
-        AuditEntry as StoredAuditEntry, AuditQueryScope, AuditStore, StorageError, StorageResult,
+        AuditEntry as StoredAuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, AuditStore,
+        StorageError, StorageResult,
     };
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::sync::Mutex as StdMutex;
@@ -182,6 +183,12 @@ mod tests {
         ) -> StorageResult<Vec<StoredAuditEntry>> {
             Err(StorageError::Fatal {
                 message: "query_recent_audit is not used by subscriber tests".to_owned(),
+            })
+        }
+
+        async fn query_audit_page(&self, _query: AuditPageQuery<'_>) -> StorageResult<AuditPage> {
+            Err(StorageError::Fatal {
+                message: "query_audit_page is not used by subscriber tests".to_owned(),
             })
         }
 

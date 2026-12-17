@@ -17,5 +17,6 @@ expression: "serde_json::to_string_pretty(&json).unwrap()"
       "ts": 1000,
       "upstream": "test"
     }
-  ]
+  ],
+  "next_cursor": null
 }

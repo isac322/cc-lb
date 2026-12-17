@@ -1,6 +1,5 @@
 import { expect, test } from 'vitest';
 import {
-  auditCategory,
   auditTarget,
   humanizeAuditAction,
   type NameMaps,
@@ -26,11 +25,7 @@ test.each([
   expect(humanizeAuditAction(raw)).toBe(label);
 });
 
-test('classifies federation token exchange audit events under auth and omits placeholder federation upstream target', () => {
-  expect(auditCategory('federation_token_exchange')).toBe('auth');
-  expect(auditCategory('federation_token_exchange_prepared')).toBe('auth');
-  expect(auditCategory('federation_token_exchange_denied')).toBe('auth');
-
+test('omits the placeholder upstream target for a federation token exchange', () => {
   const denied = {
     request_id: 'req-fed-denied',
     status: 403,
