@@ -133,9 +133,6 @@ function ReplaceKeyDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
-  if (upstream.credential_mode === 'wif') {
-    return <WifReplaceDialogBody upstream={upstream} onClose={onClose} />;
-  }
   if (
     upstream.kind === 'vertex_api_key' ||
     upstream.kind === 'vertex_credential'
@@ -536,17 +533,15 @@ function ConnectDialogBody({
   const description =
     step === 'provider' || step === 'kind'
       ? undefined
-      : step === 'apikey'
+      : step === 'apikey' || step === 'vertex' || step === 'wif'
         ? 'Nothing is saved until you add the upstream.'
-        : step === 'vertex'
-          ? 'Nothing is saved until you add the upstream.'
-          : isCreate
-            ? 'Nothing is saved until you confirm the account.'
-            : firstConnect
-              ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
-              : !usesPaste
-                ? 'The current connection keeps working until you finish signing in.'
-                : 'The current connection keeps working until you paste the new code.';
+        : isCreate
+          ? 'Nothing is saved until you confirm the account.'
+          : firstConnect
+            ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
+            : !usesPaste
+              ? 'The current connection keeps working until you finish signing in.'
+              : 'The current connection keeps working until you paste the new code.';
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (

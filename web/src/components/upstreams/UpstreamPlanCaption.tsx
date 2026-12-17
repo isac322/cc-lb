@@ -24,11 +24,16 @@ export function UpstreamPlanCaption({
     mayReadAccount && subscription
       ? providerPlanLabel(providerOf(upstream.kind), upstream.subscription_plan)
       : null;
+  const credential = subscription
+    ? 'subscription'
+    : upstream.credential_mode === 'wif'
+      ? 'wif'
+      : 'api_key';
   return (
     <span className="inline-flex min-w-0 max-w-full items-center gap-1">
       {showCredentialIcon ? (
         <CredentialIcon
-          credential={subscription ? 'subscription' : 'api_key'}
+          credential={credential}
           className="shrink-0 text-text-muted"
         />
       ) : null}

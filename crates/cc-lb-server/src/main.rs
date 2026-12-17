@@ -227,7 +227,10 @@ async fn import_upstream_credential(
         if spec.is_empty() {
             (upstream, false)
         } else {
-            if matches!(credential.subresource, "api-key" | "google-credential") {
+            if matches!(
+                credential.subresource,
+                "api-key" | "google-credential" | "wif-credential"
+            ) {
                 // The install checks the new credential against the saved spec
                 // and intended destination. Don't probe the previous pairing.
                 spec.insert("skip_preflight".to_owned(), Value::Bool(true));
@@ -341,14 +344,17 @@ fn split_credential(
     let google = spec
         .remove("google_credential")
         .filter(|value| !value.is_null());
+    let wif = spec
+        .remove("wif_config")
+        .filter(|value| !value.is_null());
     let mut body = Map::new();
-    let subresource = match (tokens, key, google) {
-        (Some(tokens), None, None) => {
+    let subresource = match (tokens, key, google, wif) {
+        (Some(tokens), None, None, None) => {
             body.insert("oauth_tokens".to_owned(), tokens);
             move_field(spec, &mut body, "project_id");
             "oauth-credential"
         }
-        (None, Some(key), None) => {
+        (None, Some(key), None, None) => {
             body.insert("api_key_value".to_owned(), key);
             move_field(spec, &mut body, "workspace_id");
             if !create {
@@ -357,7 +363,7 @@ fn split_credential(
             move_field(spec, &mut body, "skip_preflight");
             "api-key"
         }
-        (None, None, Some(google)) => {
+        (None, None, Some(google), None) => {
             let raw = google.as_str().ok_or(AdminCliError::InvalidInput(
                 "google_credential must contain a JSON string",
             ))?;
@@ -380,8 +386,39 @@ fn split_credential(
             move_field(spec, &mut body, "skip_preflight");
             "google-credential"
         }
-        (None, None, None) if base_url.is_some() || clear_base_url => "destination",
-        (None, None, None) => return Ok(None),
+        (None, None, None, Some(wif)) => {
+            if create {
+                match spec.get("credential_mode") {
+                    None | Some(Value::Null) => {
+                        spec.insert(
+                            "credential_mode".to_owned(),
+                            Value::String("wif".to_owned()),
+                        );
+                    }
+                    Some(Value::String(mode)) if mode == "wif" => {}
+                    Some(_) => {
+                        return Err(AdminCliError::InvalidInput(
+                            "wif_config requires credential_mode 'wif'",
+                        ));
+                    }
+                }
+                if clear_base_url {
+                    return Err(AdminCliError::InvalidInput(
+                        "clear_base_url cannot be set when creating a WIF upstream",
+                    ));
+                }
+                spec.insert("wif_config".to_owned(), wif);
+                if let Some(base_url) = base_url {
+                    spec.insert("base_url".to_owned(), base_url);
+                }
+                return Ok(None);
+            }
+            body.insert("wif_config".to_owned(), wif);
+            move_field(spec, &mut body, "skip_preflight");
+            "wif-credential"
+        }
+        (None, None, None, None) if base_url.is_some() || clear_base_url => "destination",
+        (None, None, None, None) => return Ok(None),
         _ => {
             return Err(AdminCliError::InvalidInput(
                 "provide only one upstream credential family",
@@ -509,5 +546,61 @@ fn run() -> Result<(), RunError> {
             println!();
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod wif_cli_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn split_credential_handles_wif_create_update_and_rejects_mixed_families() {
+        let mut create_spec = json!({
+            "name": "cli-wif",
+            "kind": "anthropic_api_key",
+            "base_url": "https://proxy.example.com",
+            "wif_config": { "version": 1 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let write = split_credential(&mut create_spec, true).unwrap();
+        assert!(write.is_none());
+        assert_eq!(create_spec["credential_mode"], "wif");
+        assert_eq!(create_spec["base_url"], "https://proxy.example.com");
+        assert!(create_spec.contains_key("wif_config"));
+
+        let mut update_spec = json!({
+            "name": "cli-wif-updated",
+            "base_url": "https://proxy2.example.com",
+            "skip_preflight": true,
+            "wif_config": { "version": 1 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let update_write = split_credential(&mut update_spec, false)
+            .unwrap()
+            .expect("update should produce wif-credential subresource");
+        assert_eq!(update_write.subresource, "wif-credential");
+        assert_eq!(update_write.body["skip_preflight"], true);
+        assert_eq!(update_write.body["base_url"], "https://proxy2.example.com");
+        assert!(!update_spec.contains_key("wif_config"));
+        assert!(!update_spec.contains_key("base_url"));
+
+        let mut mixed_spec = json!({
+            "api_key_value": "sk-test",
+            "wif_config": { "version": 1 }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(matches!(
+            split_credential(&mut mixed_spec, true),
+            Err(AdminCliError::InvalidInput(_))
+        ));
     }
 }

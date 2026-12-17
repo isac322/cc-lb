@@ -8,7 +8,9 @@ use cc_lb_config::{Config, UpstreamWifConfig};
 use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_scheduler::admin::SchedulerAdminHandle;
 use cc_lb_scheduler::worker::{SchedulerBackend, SqliteSchedulerBackend};
-use cc_lb_storage_api::{CredentialMode, UpstreamStore};
+use cc_lb_storage_api::{
+    AuditQueryScope, AuditStore, CredentialMode, UpstreamApiKeyStore, UpstreamStore,
+};
 use serde_json::{Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::str::FromStr as _;
@@ -517,4 +519,450 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
         "authorized_user"
     );
     assert!(reverted.body.get("wif_config").is_none());
+}
+
+fn spawn_wif_state_for_storage(
+    storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+    clock: Arc<TestClock>,
+    scheduler: SchedulerAdminHandle,
+    wif_config: UpstreamWifConfig,
+) -> axum::Router {
+    let config = Config {
+        upstream_wif: wif_config,
+        ..Config::default()
+    };
+    let config = admin_test_common::with_default_admin_profile(config);
+    let state = AdminState {
+        config_path: None,
+        build: admin_test_common::test_build_info(),
+        startup_config_overrides: Default::default(),
+        storage: Some(storage.clone()),
+        key_store: Some(admin_test_common::key_store(storage)),
+        aead: Arc::new(cc_lb_aead::AeadService::from_master_key([9; 32])),
+        lifecycle: None,
+        dynamic_view: admin_test_common::dynamic_view_holder(&config),
+        dynamic_view_rebinder: None,
+        config: Arc::new(config),
+        scheduler: Some(scheduler),
+        admin_auth: admin_test_common::static_token_auth(ADMIN_TOKEN),
+        lazy_refresher: None,
+        runtime: None,
+        data_dir: None,
+        warmup_dialect_dispatcher: None,
+        warmup_window_verifier: None,
+        limit_reset_usage_refresh: None,
+        start_time: std::time::Instant::now(),
+        event_bus: None,
+        storage_tail: tokio::sync::broadcast::channel(16).0,
+        clock,
+        anthropic_org_api: AnthropicOrgApi::with_origin(
+            url::Url::parse("http://127.0.0.1:1").unwrap(),
+        ),
+        post_commit_tracker: Default::default(),
+    };
+    router(state)
+}
+
+#[tokio::test]
+async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("token.jwt");
+    std::fs::write(&token_path, "eyJ.test.sig").unwrap();
+
+    let wif_cfg = UpstreamWifConfig {
+        enabled: true,
+        allowed_file_roots: vec![temp.path().to_path_buf()],
+        allowed_upstream_hosts: vec!["vertex.internal.example".to_owned()],
+        allow_cloud_metadata: true,
+        ..UpstreamWifConfig::default()
+    };
+    let (app, storage, _dir) = spawn_wif_harness(wif_cfg).await;
+
+    // 1. Stored-secret Anthropic upstream has an api_key_details row; switching to WIF
+    //    must delete the stale details row and serve estimated usage + 400 /workspaces.
+    let secret_created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "secret-then-wif",
+            "kind": "anthropic_api_key",
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        secret_created.status,
+        StatusCode::CREATED,
+        "{}",
+        secret_created.body
+    );
+    let anth_id: uuid::Uuid = secret_created.body["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let installed_secret = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{anth_id}/api-key"),
+        Some(json!({
+            "api_key_value": "sk-ant-api03-secret-test-key",
+            "skip_preflight": true,
+        })),
+        Some(&secret_created.etag()),
+    )
+    .await;
+    assert_eq!(
+        installed_secret.status,
+        StatusCode::OK,
+        "{}",
+        installed_secret.body
+    );
+    assert!(
+        UpstreamApiKeyStore::get_api_key_details(storage.as_ref(), anth_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "stored_secret api-key install should write initial details row"
+    );
+
+    let switched = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{anth_id}/wif-credential"),
+        Some(json!({
+            "wif_config": sample_anthropic_wif(&token_path),
+            "skip_preflight": true,
+        })),
+        Some(&installed_secret.etag()),
+    )
+    .await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+    assert_eq!(switched.body["credential_mode"], "wif");
+    assert!(
+        UpstreamApiKeyStore::get_api_key_details(storage.as_ref(), anth_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "converting stored_secret -> wif must purge stale api_key_details row"
+    );
+
+    // /usage works for Anthropic WIF and forces estimated provenance.
+    let anth_usage = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{anth_id}/usage?range=24h"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(anth_usage.status, StatusCode::OK, "{}", anth_usage.body);
+    assert_eq!(anth_usage.body["source"], "estimated");
+
+    // /workspaces rejects Anthropic WIF instead of trying stored_api_key decrypt.
+    let anth_workspaces = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{anth_id}/workspaces"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        anth_workspaces.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        anth_workspaces.body
+    );
+    assert_eq!(anth_workspaces.body["error"], "not_api_key_upstream");
+
+    // Non-Vertex WIF PUT supports workspace_id and rejects project_id.
+    let bad_proj = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{anth_id}"),
+        Some(json!({ "project_id": "gcp-proj" })),
+        Some(&switched.etag()),
+    )
+    .await;
+    assert_eq!(bad_proj.status, StatusCode::BAD_REQUEST, "{}", bad_proj.body);
+    assert_eq!(bad_proj.body["error"], "unexpected_project_id");
+
+    let with_ws = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{anth_id}"),
+        Some(json!({ "workspace_id": "wrkspc_01WifWs" })),
+        Some(&switched.etag()),
+    )
+    .await;
+    assert_eq!(with_ws.status, StatusCode::OK, "{}", with_ws.body);
+    assert_eq!(with_ws.body["workspace_id"], "wrkspc_01WifWs");
+
+    // 2. OpenAI, Gemini direct, and Vertex WIF all support /usage?range=24h, and Vertex
+    //    normalizes base_url on create.
+    let openai_wif = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "openai-wif-usage",
+            "kind": "openai_api_key",
+            "credential_mode": "wif",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": { "kind": "file", "path": token_path.display().to_string() },
+                "exchange": {
+                    "kind": "openai_rfc8693",
+                    "identity_provider_id": "idp_123",
+                    "service_account_id": "sa_123",
+                    "subject_token_type": "jwt",
+                    "expected_audience": "https://api.openai.com/v1"
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(openai_wif.status, StatusCode::CREATED, "{}", openai_wif.body);
+    let openai_usage = send(
+        &app,
+        "GET",
+        &format!(
+            "/admin/v1/upstreams/{}/usage?range=24h",
+            openai_wif.body["id"].as_str().unwrap()
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(openai_usage.status, StatusCode::OK, "{}", openai_usage.body);
+    assert_eq!(openai_usage.body["source"], "estimated");
+
+    let gemini_wif = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "gemini-wif-usage",
+            "kind": "gemini_api_key",
+            "credential_mode": "wif",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": { "kind": "file", "path": token_path.display().to_string() },
+                "exchange": {
+                    "kind": "google_sts",
+                    "workload_identity_provider": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                    "scopes": []
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(gemini_wif.status, StatusCode::CREATED, "{}", gemini_wif.body);
+    let gemini_usage = send(
+        &app,
+        "GET",
+        &format!(
+            "/admin/v1/upstreams/{}/usage?range=24h",
+            gemini_wif.body["id"].as_str().unwrap()
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(gemini_usage.status, StatusCode::OK, "{}", gemini_usage.body);
+    assert_eq!(gemini_usage.body["source"], "estimated");
+
+    let vertex_wif = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-wif-usage",
+            "kind": "vertex_credential",
+            "credential_mode": "wif",
+            "project_id": "vertex-usage-proj",
+            "location": "us-central1",
+            "base_url": "https://vertex.internal.example/proxy",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": {
+                    "kind": "gcp_metadata",
+                    "service_account": "default",
+                    "audience": ""
+                },
+                "exchange": {
+                    "kind": "google_direct_metadata",
+                    "scopes": []
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(vertex_wif.status, StatusCode::CREATED, "{}", vertex_wif.body);
+    let vertex_id = vertex_wif.body["id"].as_str().unwrap();
+    let vertex_usage = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{vertex_id}/usage?range=24h"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(vertex_usage.status, StatusCode::OK, "{}", vertex_usage.body);
+    assert_eq!(vertex_usage.body["source"], "estimated");
+
+    // 3. Export preserves credential_mode & wif_config.
+    let exported = send(&app, "GET", "/admin/v1/export", None, None).await;
+    assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
+    let exported_anth = exported.body["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "secret-then-wif")
+        .unwrap();
+    assert_eq!(exported_anth["credential_mode"], "wif");
+    assert_eq!(
+        exported_anth["wif_config"]["exchange"]["kind"],
+        "anthropic_rfc7523"
+    );
+
+    // 4. Candidate and per-upstream preflight fail closed in split mode for WIF.
+    let cand_preflight = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/preflight",
+        Some(json!({
+            "kind": "anthropic_api_key",
+            "credential_mode": "wif",
+            "wif_config": sample_anthropic_wif(&token_path),
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        cand_preflight.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        cand_preflight.body
+    );
+    assert_eq!(
+        cand_preflight.body["error"],
+        "wif_preflight_unavailable_in_split_mode"
+    );
+
+    let recheck = send(
+        &app,
+        "POST",
+        &format!("/admin/v1/upstreams/{anth_id}/preflight"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(recheck.status, StatusCode::BAD_REQUEST, "{}", recheck.body);
+    assert_eq!(
+        recheck.body["error"],
+        "wif_preflight_unavailable_in_split_mode"
+    );
+
+    // 5. Split-mode GET /status validates WIF policy against running config.
+    let status_ok = send(&app, "GET", "/admin/v1/status", None, None).await;
+    assert_eq!(status_ok.status, StatusCode::OK, "{}", status_ok.body);
+    let anth_status = status_ok.body["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "secret-then-wif")
+        .unwrap();
+    assert_eq!(anth_status["status"], "active");
+
+    let clock2 = Arc::new(TestClock::new_at_secs(HARNESS_NOW_UNIX_SECS));
+    let sched_dir = tempfile::tempdir().unwrap();
+    let sched_pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::from_str(&format!(
+                "sqlite://{}",
+                sched_dir.path().join("s.sqlite").display()
+            ))
+            .unwrap()
+            .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+    apalis_sqlite::SqliteStorage::setup(&sched_pool)
+        .await
+        .unwrap();
+    cc_lb_scheduler::migrations::apply_post_setup_migrations(&sched_pool)
+        .await
+        .unwrap();
+    let disabled_app = spawn_wif_state_for_storage(
+        storage.clone(),
+        clock2.clone(),
+        SchedulerAdminHandle::new(SchedulerBackend::Sqlite(
+            SqliteSchedulerBackend::new(sched_pool, clock2),
+        )),
+        UpstreamWifConfig::default(),
+    );
+    let status_disabled = send(&disabled_app, "GET", "/admin/v1/status", None, None).await;
+    assert_eq!(
+        status_disabled.status,
+        StatusCode::OK,
+        "{}",
+        status_disabled.body
+    );
+    let failed_u = status_disabled.body["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "secret-then-wif")
+        .unwrap();
+    assert_eq!(failed_u["status"], "error");
+    assert!(failed_u["last_apply_error"].as_str().is_some());
+
+    // 6. Reverse Wif -> StoredSecret transition records credential_mode in audit log.
+    let reverted = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{vertex_id}/google-credential"),
+        Some(json!({
+            "google_credential": json!({
+                "type": "authorized_user",
+                "client_id": "fixture-client",
+                "client_secret": "fixture-secret",
+                "refresh_token": "fixture-refresh",
+                "quota_project_id": "vertex-usage-proj"
+            }).to_string(),
+            "vertex_credential_type": "authorized_user",
+            "skip_preflight": true
+        })),
+        Some(&vertex_wif.etag()),
+    )
+    .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+    let audits = storage
+        .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 20, false)
+        .await
+        .unwrap();
+    assert!(
+        audits.iter().any(|entry| {
+            entry.route.contains(vertex_id)
+                && entry.route.ends_with("/google-credential")
+                && entry
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("UpstreamUpdate"))
+                    .and_then(|u| u.get("fields_changed"))
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| arr.iter().any(|f| f == "credential_mode"))
+        }),
+        "revert audit should include credential_mode change: {audits:?}"
+    );
 }

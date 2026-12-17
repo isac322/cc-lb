@@ -1665,7 +1665,7 @@ async fn apply_upstreams(
             None
         };
         if !upstream.enabled {
-            if !is_oauth && !is_wif && upstream.last_apply_error.is_some() {
+            if !is_oauth && upstream.last_apply_error.is_some() {
                 stores
                     .upstreams
                     .set_last_apply_error(upstream.id, None)
@@ -2210,15 +2210,19 @@ fn build_wif_signer_for_record(
                 .ok_or_else(|| SignerError::MissingCredentials {
                     reason: "vertex WIF upstream missing Vertex configuration".to_owned(),
                 })?;
-            let quota_project = record.wif_config.as_ref().and_then(|w| match &w.exchange {
-                cc_lb_domain::WifExchangeConfig::GoogleSts {
-                    quota_project_id, ..
-                }
-                | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
-                    quota_project_id, ..
-                } => quota_project_id.clone(),
-                _ => None,
-            });
+            let quota_project = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| match &w.exchange {
+                    cc_lb_domain::WifExchangeConfig::GoogleSts {
+                        quota_project_id, ..
+                    }
+                    | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        quota_project_id, ..
+                    } => quota_project_id.clone(),
+                    _ => None,
+                })
+                .or_else(|| record.vertex_quota_project_id.clone());
             Ok(Arc::new(VertexSigner::new(
                 &record.id.to_string(),
                 record.kind,

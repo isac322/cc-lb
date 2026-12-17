@@ -1392,35 +1392,37 @@ export interface KeyUsageProvenance {
 /** The response's own workspace, named when access still describes it. */
 function attributedWorkspace(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): string | null {
   const id = usage.attribution_workspace_id;
   if (id === null) return null;
-  return access.workspace.id === id ? (access.workspace.name ?? id) : id;
+  return access && access.workspace.id === id
+    ? (access.workspace.name ?? id)
+    : id;
 }
 
 export function keyUsageProvenance(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): KeyUsageProvenance {
   const source: ProviderReportState =
     usage.source === 'real' ? 'reported' : usage.source;
   const reported = source === 'reported' || source === 'stale';
-  const provider = usage.provider ?? access.provider ?? undefined;
+  const provider = usage.provider ?? access?.provider ?? undefined;
   const reportState =
     usage.provider_report_state ??
     (usage.source !== 'real' &&
     usage.source !== 'reported' &&
     usage.source !== 'estimated'
       ? usage.source
-      : (access.provider_report_state ?? undefined));
+      : (access?.provider_report_state ?? undefined));
   const fix = usage.fix?.code ?? null;
   return {
     source,
     ...(provider ? { provider } : {}),
     ...(reportState ? { provider_report_state: reportState } : {}),
-    ...((usage.project_id ?? access.project_id)
-      ? { project_id: usage.project_id ?? access.project_id ?? undefined }
+    ...((usage.project_id ?? access?.project_id)
+      ? { project_id: usage.project_id ?? access?.project_id ?? undefined }
       : {}),
     stale: reported && (usage.stale || reportState === 'stale'),
     // R2-2: only Anthropic's refusal stops reports; a 5xx streak is stale.
@@ -1429,12 +1431,12 @@ export function keyUsageProvenance(
     pending_first_report:
       !reported &&
       fix === null &&
-      access.usage_report === 'ok' &&
+      access?.usage_report === 'ok' &&
       (provider === undefined || provider === 'anthropic'),
     attribution: usage.attribution,
     workspace: attributedWorkspace(usage, access),
-    verified: access.verified,
-    key_class: access.key_class,
+    verified: access ? access.verified : true,
+    key_class: access?.key_class ?? 'unknown',
     fix,
   };
 }
@@ -1620,6 +1622,8 @@ export const UpstreamSchema = z.object({
   base_url: z.string().nullable(),
 
   vertex: VertexResponseSchema.nullable().optional(),
+
+  workspace_id: z.string().nullable().optional(),
 
   wif_config: WifConfigSchema.nullable().optional(),
 

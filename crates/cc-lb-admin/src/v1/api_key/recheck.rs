@@ -8,7 +8,7 @@ use axum::{
     Extension,
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse as _, Response},
+    response::Response,
 };
 use cc_lb_control::AuditPayload;
 use cc_lb_control::anthropic_api_key::{
@@ -28,8 +28,8 @@ use uuid::Uuid;
 use super::poll_enqueue::enqueue_usage_poll;
 use super::preflight::{
     PreflightRequest, is_provider_native_kind, no_store, operator_message_for_kind,
-    preflight_wire_response, preserve_provider_metadata, provider_native_preflight, verdict_label,
-    vertex_preflight,
+    preflight_wire_response, preflight_wire_response_with_detail, preserve_provider_metadata,
+    provider_native_preflight, verdict_label, vertex_preflight, wif_provider_preflight,
 };
 use crate::v1::post_commit::complete_after_commit;
 use crate::v1::upstreams::{UpstreamError, audit_upstream_action, storage, upstream_base_url};
@@ -43,7 +43,9 @@ pub(super) async fn load_api_key_upstream(
     id: &str,
 ) -> Result<UpstreamRecord, UpstreamError> {
     let record = load_api_key_or_provider_upstream(storage, id).await?;
-    if record.kind != UpstreamKind::AnthropicApiKey {
+    if record.kind != UpstreamKind::AnthropicApiKey
+        || record.credential_mode == cc_lb_domain::CredentialMode::Wif
+    {
         return Err(UpstreamError::NotApiKeyUpstream);
     }
     Ok(record)
@@ -117,39 +119,47 @@ pub(crate) async fn recheck_upstream_api_key(
         let wif_config = record
             .wif_config
             .as_ref()
-            .ok_or(UpstreamError::ApiKeyCredentialDecrypt)?;
-        crate::v1::wif::validate_and_preflight_wif(
+            .ok_or_else(|| UpstreamError::Internal {
+                detail: "WIF upstream missing wif_config".to_owned(),
+            })?;
+        let outcome = wif_provider_preflight(
             &state,
             record.kind,
             wif_config,
             record.base_url.as_ref(),
-            false,
+            record.workspace_id.as_deref(),
+            record.vertex.as_ref(),
         )
         .await?;
-        let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
-        let payload = AuditPayload::UpstreamRecheck {
-            upstream_id: record.id.to_string(),
-            key_hint: None,
-            verdict: "ok".to_owned(),
-            remediation: Vec::new(),
-        };
-        audit_upstream_action(
-            &state,
-            &identity,
-            &payload,
-            &route,
-            Some(&record.name),
-            StatusCode::OK,
-        )
+        let post_commit_tracker = state.post_commit_tracker.clone();
+        return complete_after_commit(&post_commit_tracker, async move {
+            let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
+            let payload = AuditPayload::UpstreamRecheck {
+                upstream_id: record.id.to_string(),
+                key_hint: outcome.wire.key_hint.clone(),
+                verdict: verdict_label(outcome.wire.verdict).to_owned(),
+                remediation: outcome
+                    .wire
+                    .remediation
+                    .iter()
+                    .map(|remediation| remediation.code.as_str())
+                    .collect(),
+            };
+            audit_upstream_action(
+                &state,
+                &identity,
+                &payload,
+                &route,
+                Some(&record.name),
+                StatusCode::OK,
+            )
+            .await?;
+            Ok(no_store(preflight_wire_response_with_detail(
+                outcome.wire,
+                outcome.access.last_error.as_deref(),
+            )))
+        })
         .await?;
-        return Ok(no_store(
-            axum::Json(serde_json::json!({
-                "verdict": "ok",
-                "credential_mode": "wif",
-                "checked_at_unix_secs": cc_lb_clock::unix_secs(state.clock.now()),
-            }))
-            .into_response(),
-        ));
     }
     let key = if record.kind == UpstreamKind::VertexCredential {
         normalize_api_key("vertex-credential")
@@ -224,6 +234,8 @@ pub(crate) async fn recheck_upstream_api_key(
                 express,
                 google_credential: credential,
                 api_version,
+                credential_mode: None,
+                wif_config: None,
             },
             record.kind,
         )

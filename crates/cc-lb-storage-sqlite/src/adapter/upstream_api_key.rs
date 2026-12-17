@@ -256,6 +256,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
                           FROM upstream_spec_v1 spec
                          WHERE spec.id = upstream_api_key_details_v1.upstream_id
                            AND spec.kind = 'openai_api_key'
+                           AND spec.credential_mode = 'stored_secret'
                     )",
             )
             .bind(u64_to_i64(

@@ -24,7 +24,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::add_dynamic_rebind_headers;
-use super::api_key::preflight::{no_store, validate_base_url_input};
+use super::api_key::preflight::no_store;
 use super::post_commit::{complete_after_commit, rebuild_after_audit_failure};
 use super::upstreams::{
     UpstreamError, api_key_details_after_commit, audit_upstream_action, destination_update,
@@ -253,11 +253,11 @@ pub(super) async fn validate_and_preflight_wif(
     Ok(())
 }
 
-pub(super) async fn run_wif_live_preflight(
+pub(super) async fn mint_wif_for_preflight(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
-) -> Result<(), UpstreamError> {
+) -> Result<cc_lb_wif::MintedCredential, UpstreamError> {
     // Split admin-server deployments run without runtime proxy lifecycle ports
     // and must fail closed instead of attempting token acquisition/exchanges.
     if state.lifecycle.is_none() {
@@ -295,20 +295,26 @@ pub(super) async fn run_wif_live_preflight(
         .map_err(|error| UpstreamError::BadRequest {
             error: "wif_preflight_failed",
             detail: error.to_string(),
-        })?;
+        })
+}
+
+pub(super) async fn run_wif_live_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+) -> Result<(), UpstreamError> {
+    let _minted = mint_wif_for_preflight(state, kind, wif_config).await?;
     Ok(())
 }
 
-fn parse_optional_create_base_url(raw: Option<&str>) -> Result<Option<Url>, UpstreamError> {
+fn parse_optional_create_base_url(
+    kind: UpstreamKind,
+    raw: Option<&str>,
+) -> Result<Option<Url>, UpstreamError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let url = Url::parse(trimmed).map_err(|_| UpstreamError::InvalidInput {
-        field: "base_url".to_owned(),
-        reason: "base_url must be an absolute http or https URL".to_owned(),
-    })?;
-    validate_base_url_input(&url)?;
-    Ok(Some(url))
+    destination_update(kind, Some(trimmed), false).map(|opt| opt.flatten())
 }
 
 pub(super) async fn create_wif_upstream(
@@ -317,7 +323,7 @@ pub(super) async fn create_wif_upstream(
     params: CreateWifParams,
 ) -> Result<Response, UpstreamError> {
     let storage = storage_arc(&state)?;
-    let base_url = parse_optional_create_base_url(params.base_url.as_deref())?;
+    let base_url = parse_optional_create_base_url(params.kind, params.base_url.as_deref())?;
     validate_and_preflight_wif(
         &state,
         params.kind,

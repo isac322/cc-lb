@@ -16,11 +16,13 @@ use cc_lb_control::AuditPayload;
 use cc_lb_control::anthropic_api_key::{
     KeyInputError, NormalizedApiKey, PreflightCapabilities, PreflightClassification,
     PreflightInput, PreflightMode, PreflightOutcome, PreflightVerdict, PreflightWireResponse,
-    PreflightWorkspaces, ProbeTransport, WireInference, endpoint_operator_message, http_status,
-    key_hint, normalize_api_key, operator_message, prefix_gate, run_preflight, validate_base_url,
-    validate_workspace_id,
+    PreflightWorkspaces, ProbeTransport, WARMUP_MODEL, WireInference, endpoint_operator_message,
+    http_status, key_hint, normalize_api_key, operator_message, prefix_gate, run_preflight,
+    validate_base_url, validate_workspace_id,
 };
-use cc_lb_domain::{VertexApiVersion, VertexTarget, VertexUpstreamConfig};
+use cc_lb_domain::{
+    CredentialMode, VertexApiVersion, VertexTarget, VertexUpstreamConfig, WifConfig,
+};
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability,
     ApiKeyResolution, ApiKeyWorkspace, ApiKeyWorkspaceMode, Provider, ProviderProjectSource,
@@ -39,13 +41,19 @@ use url::Url;
 use super::recheck::stored_api_key;
 use crate::AdminState;
 use crate::auth::AdminIdentity;
-use crate::v1::upstreams::{UpstreamError, audit_upstream_action, effective_base_url};
+use crate::v1::upstreams::{
+    UpstreamError, audit_upstream_action, destination_update, effective_base_url,
+};
 
 pub(crate) const PREFLIGHT_ROUTE: &str = "/admin/v1/upstreams/preflight";
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct PreflightRequest {
     #[serde(default)]
     pub(crate) api_key_value: Option<String>,
+    #[serde(default)]
+    pub(crate) credential_mode: Option<CredentialMode>,
+    #[serde(default)]
+    pub(crate) wif_config: Option<WifConfig>,
     #[serde(default)]
     pub(crate) workspace_id: Option<String>,
     #[serde(default)]
@@ -71,6 +79,8 @@ impl std::fmt::Debug for PreflightRequest {
                 "api_key_value",
                 &self.api_key_value.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("credential_mode", &self.credential_mode)
+            .field("wif_config", &self.wif_config)
             .field("workspace_id", &self.workspace_id)
             .field("base_url", &self.base_url)
             .field("kind", &self.kind)
@@ -125,6 +135,85 @@ async fn preflight(
     body: PreflightRequest,
 ) -> Result<Response, UpstreamError> {
     let kind = body.kind.unwrap_or(UpstreamKind::AnthropicApiKey);
+    let is_wif = body.credential_mode == Some(CredentialMode::Wif) || body.wif_config.is_some();
+    if is_wif {
+        if body.credential_mode.is_some_and(|mode| mode != CredentialMode::Wif) {
+            return Err(UpstreamError::InvalidInput {
+                field: "credential_mode".to_owned(),
+                reason: "wif_config requires credential_mode 'wif'".to_owned(),
+            });
+        }
+        if body.api_key_value.is_some() {
+            return Err(UpstreamError::InvalidInput {
+                field: "api_key_value".to_owned(),
+                reason: "api_key_value is not valid for WIF preflight".to_owned(),
+            });
+        }
+        if body.google_credential.is_some() {
+            return Err(UpstreamError::InvalidInput {
+                field: "google_credential".to_owned(),
+                reason: "google_credential is not valid for WIF preflight".to_owned(),
+            });
+        }
+        let wif_config = body.wif_config.as_ref().ok_or_else(|| UpstreamError::InvalidInput {
+            field: "wif_config".to_owned(),
+            reason: "WIF preflight requires wif_config".to_owned(),
+        })?;
+        let base_url = destination_update(
+            kind,
+            body.base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|raw| !raw.is_empty()),
+            false,
+        )?
+        .flatten();
+        let vertex = if kind == UpstreamKind::VertexCredential {
+            Some(vertex_config(
+                kind,
+                body.project_id.as_deref(),
+                body.location.as_deref(),
+                body.express,
+                body.api_version,
+            )?)
+        } else {
+            if body.location.is_some()
+                || body.express.is_some()
+                || body.api_version.is_some()
+                || body.project_id.is_some()
+            {
+                return Err(UpstreamError::InvalidInput {
+                    field: "vertex".to_owned(),
+                    reason: "Vertex fields are supported only for Vertex upstreams".to_owned(),
+                });
+            }
+            None
+        };
+        let workspace_id = body.workspace_id.as_deref().filter(|id| !id.is_empty());
+        let outcome = wif_provider_preflight(
+            state,
+            kind,
+            wif_config,
+            base_url.as_ref(),
+            workspace_id,
+            vertex.as_ref(),
+        )
+        .await?;
+        return finish_preflight_audit_with_detail(state, identity, outcome, true).await;
+    }
+    if body
+        .credential_mode
+        .is_some_and(|mode| mode != kind.default_credential_mode())
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "credential_mode".to_owned(),
+            reason: format!(
+                "credential_mode `{}` is incompatible with `{}`",
+                body.credential_mode.unwrap().as_str(),
+                kind.as_str()
+            ),
+        });
+    }
     if matches!(
         kind,
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
@@ -186,6 +275,15 @@ async fn finish_preflight_audit(
     identity: &AdminIdentity,
     outcome: PreflightOutcome,
 ) -> Result<Response, UpstreamError> {
+    finish_preflight_audit_with_detail(state, identity, outcome, false).await
+}
+
+async fn finish_preflight_audit_with_detail(
+    state: &AdminState,
+    identity: &AdminIdentity,
+    outcome: PreflightOutcome,
+    include_detail: bool,
+) -> Result<Response, UpstreamError> {
     let wire = outcome.wire;
     let payload = AuditPayload::UpstreamPreflight {
         key_hint: wire.key_hint.clone(),
@@ -205,12 +303,28 @@ async fn finish_preflight_audit(
         StatusCode::OK,
     )
     .await?;
-    Ok(preflight_wire_response(wire, &outcome.access))
+    Ok(if include_detail {
+        preflight_wire_response_with_detail(wire, outcome.access.last_error.as_deref())
+    } else {
+        preflight_wire_response(wire, &outcome.access)
+    })
 }
 
 pub(super) fn preflight_wire_response(
     wire: PreflightWireResponse,
     access: &ApiKeyAccessWrite,
+) -> Response {
+    preflight_wire_response_with_detail(
+        wire,
+        (access.provider == Some(Provider::Xai))
+            .then_some(access.last_error.as_deref())
+            .flatten(),
+    )
+}
+
+pub(super) fn preflight_wire_response_with_detail(
+    wire: PreflightWireResponse,
+    detail: Option<&str>,
 ) -> Response {
     #[derive(Serialize)]
     struct WireWithDetail<'a> {
@@ -221,9 +335,7 @@ pub(super) fn preflight_wire_response(
     }
     Json(WireWithDetail {
         result: wire,
-        detail: (access.provider == Some(Provider::Xai))
-            .then_some(access.last_error.as_deref())
-            .flatten(),
+        detail,
     })
     .into_response()
 }
@@ -503,6 +615,216 @@ async fn vertex_probe(
     .unwrap_or_else(|error| error)
 }
 
+pub(crate) async fn wif_provider_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+) -> Result<PreflightOutcome, UpstreamError> {
+    if !kind.supports_wif() {
+        return Err(UpstreamError::InvalidInput {
+            field: "kind".to_owned(),
+            reason: format!("upstream kind `{}` does not support WIF", kind.as_str()),
+        });
+    }
+    wif_config
+        .validate_for_kind(kind)
+        .map_err(|error| UpstreamError::InvalidInput {
+            field: "wif_config".to_owned(),
+            reason: error.to_string(),
+        })?;
+    if let Err(error) = cc_lb_wif_runtime::ensure_source_allowed_by_config(
+        &state.config.upstream_wif,
+        &wif_config.subject_source,
+    ) {
+        return Err(UpstreamError::BadRequest {
+            error: "wif_policy_disabled",
+            detail: error.to_string(),
+        });
+    }
+    crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
+    if kind != UpstreamKind::AnthropicApiKey && workspace_id.is_some() {
+        return Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "workspace_id is supported only for Anthropic upstreams".to_owned(),
+        });
+    }
+    if let Some(id) = workspace_id
+        && !validate_workspace_id(id)
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "invalid Anthropic workspace_id".to_owned(),
+        });
+    }
+    let now = now_unix_secs(state);
+    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config).await {
+        Ok(minted) => minted,
+        Err(UpstreamError::BadRequest {
+            error: "wif_preflight_failed",
+            detail,
+        }) => {
+            let mut outcome = provider_outcome_with_hint(
+                None,
+                now,
+                kind,
+                vertex.and_then(vertex_project_id),
+                ProviderProbeResult::Rejected {
+                    code: RemediationCode::KeyInvalid,
+                },
+            );
+            outcome.access.last_error = Some(detail);
+            return Ok(outcome);
+        }
+        Err(other) => return Err(other),
+    };
+    let project_id = vertex.and_then(vertex_project_id);
+    let result = match kind {
+        UpstreamKind::VertexCredential => {
+            let config = vertex.ok_or_else(|| UpstreamError::InvalidInput {
+                field: "vertex".to_owned(),
+                reason: "Vertex WIF upstream requires Vertex target configuration".to_owned(),
+            })?;
+            let default_origin;
+            let origin = match base_url {
+                Some(url) => url,
+                None => {
+                    default_origin = vertex_default_origin(config);
+                    &default_origin
+                }
+            };
+            vertex_probe(
+                state,
+                origin,
+                config,
+                "authorization",
+                &format!("Bearer {}", minted.secret.as_str()),
+            )
+            .await
+        }
+        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
+            let origin = effective_base_url(base_url, kind)?;
+            return Ok(provider_native_preflight_inner(
+                state,
+                None,
+                minted.secret.as_str(),
+                true,
+                &origin,
+                kind,
+                None,
+                now,
+            )
+            .await);
+        }
+        UpstreamKind::AnthropicApiKey => {
+            let origin = effective_base_url(base_url, kind)?;
+            anthropic_wif_probe(state, &origin, minted.secret.as_str(), workspace_id).await
+        }
+        _ => unreachable!(),
+    };
+    Ok(provider_outcome_with_hint(
+        None,
+        now,
+        kind,
+        project_id,
+        result,
+    ))
+}
+
+pub(crate) async fn vertex_api_key_preflight_bearer(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+    bearer_token: &str,
+) -> PreflightOutcome {
+    let default_origin;
+    let origin = match base_url {
+        Some(url) => url,
+        None => {
+            default_origin = vertex_default_origin(config);
+            &default_origin
+        }
+    };
+    let result = vertex_probe(
+        state,
+        origin,
+        config,
+        "authorization",
+        &format!("Bearer {bearer_token}"),
+    )
+    .await;
+    provider_outcome_with_hint(
+        None,
+        now_unix_secs(state),
+        UpstreamKind::VertexCredential,
+        vertex_project_id(config),
+        result,
+    )
+}
+
+async fn anthropic_wif_probe(
+    state: &AdminState,
+    base_url: &Url,
+    bearer_token: &str,
+    workspace_id: Option<&str>,
+) -> ProviderProbeResult {
+    let Ok(auth_value) = HeaderValue::from_str(&format!("Bearer {bearer_token}")) else {
+        return ProviderProbeResult::Unreachable { timed_out: false };
+    };
+    let mut url = cc_lb_upstream::upstream_request_url(base_url, "/v1/messages/count_tokens", None);
+    url.set_fragment(None);
+    let mut builder = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(url.as_str())
+        .header("authorization", auth_value)
+        .header("anthropic-version", "2023-06-01")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(ws) = workspace_id {
+        let Ok(ws_value) = HeaderValue::from_str(ws) else {
+            return ProviderProbeResult::Rejected {
+                code: RemediationCode::WorkspaceNotFound,
+            };
+        };
+        builder = builder.header("anthropic-workspace-id", ws_value);
+    }
+    let body = serde_json::to_vec(&json!({
+        "model": WARMUP_MODEL,
+        "messages": [{"role": "user", "content": "ping"}]
+    }))
+    .map(|v| Full::new(Bytes::from(v)))
+    .unwrap_or_else(|_| Full::new(Bytes::new()));
+    let Ok(request) = builder.body(body) else {
+        return ProviderProbeResult::Unreachable { timed_out: false };
+    };
+    let exchange = async {
+        let response = state
+            .anthropic_org_api
+            .http()
+            .request(request)
+            .await
+            .map_err(|_| ProviderProbeResult::Unreachable { timed_out: false })?;
+        let status = response.status();
+        let _body = Limited::new(
+            response.into_body(),
+            state.anthropic_org_api.limits().max_body_bytes,
+        )
+        .collect()
+        .await
+        .map_err(|_| ProviderProbeResult::Unreachable { timed_out: false })?
+        .to_bytes();
+        Ok::<_, ProviderProbeResult>(status)
+    };
+    let status = match tokio::time::timeout(state.anthropic_org_api.limits().per_probe, exchange).await
+    {
+        Ok(Ok(status)) => status,
+        Ok(Err(err)) => return err,
+        Err(_) => return ProviderProbeResult::Unreachable { timed_out: true },
+    };
+    provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
+}
+
 pub(crate) async fn provider_native_preflight(
     state: &AdminState,
     key: &NormalizedApiKey,
@@ -511,14 +833,41 @@ pub(crate) async fn provider_native_preflight(
     project_id: Option<&str>,
     now_unix_secs: u64,
 ) -> PreflightOutcome {
+    provider_native_preflight_inner(
+        state,
+        key_hint(key.as_str()),
+        key.as_str(),
+        false,
+        base_url,
+        kind,
+        project_id,
+        now_unix_secs,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn provider_native_preflight_inner(
+    state: &AdminState,
+    hint: Option<String>,
+    header_secret: &str,
+    force_bearer: bool,
+    base_url: &Url,
+    kind: UpstreamKind,
+    project_id: Option<&str>,
+    now_unix_secs: u64,
+) -> PreflightOutcome {
     let (header_name, header_value) = match kind {
         UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
-            ("authorization", format!("Bearer {}", key.as_str()))
+            ("authorization", format!("Bearer {header_secret}"))
         }
-        UpstreamKind::GeminiApiKey => ("x-goog-api-key", key.as_str().to_owned()),
+        UpstreamKind::GeminiApiKey if force_bearer => {
+            ("authorization", format!("Bearer {header_secret}"))
+        }
+        UpstreamKind::GeminiApiKey => ("x-goog-api-key", header_secret.to_owned()),
         _ => {
-            return provider_outcome(
-                key,
+            return provider_outcome_with_hint(
+                hint,
                 now_unix_secs,
                 kind,
                 project_id,
@@ -531,8 +880,8 @@ pub(crate) async fn provider_native_preflight(
     let header_value = match HeaderValue::from_str(&header_value) {
         Ok(value) => value,
         Err(_) => {
-            return provider_outcome(
-                key,
+            return provider_outcome_with_hint(
+                hint,
                 now_unix_secs,
                 kind,
                 project_id,
@@ -556,10 +905,12 @@ pub(crate) async fn provider_native_preflight(
     .await
     {
         Ok(response) => response,
-        Err(result) => return provider_outcome(key, now_unix_secs, kind, project_id, result),
+        Err(result) => {
+            return provider_outcome_with_hint(hint, now_unix_secs, kind, project_id, result);
+        }
     };
     if let Some(result) = provider_probe_status(kind, status, zero_rpm, &body) {
-        return provider_outcome(key, now_unix_secs, kind, project_id, result);
+        return provider_outcome_with_hint(hint, now_unix_secs, kind, project_id, result);
     }
     let models = match provider_model_candidates(kind, &body) {
         ProviderModelDiscovery::Candidates(models) => models,
@@ -571,11 +922,17 @@ pub(crate) async fn provider_native_preflight(
             } else {
                 ProviderProbeResult::Unreachable { timed_out: false }
             };
-            return provider_outcome(key, now_unix_secs, kind, project_id, empty_probe_result);
+            return provider_outcome_with_hint(
+                hint,
+                now_unix_secs,
+                kind,
+                project_id,
+                empty_probe_result,
+            );
         }
         ProviderModelDiscovery::InvalidPayload => {
-            return provider_outcome(
-                key,
+            return provider_outcome_with_hint(
+                hint,
                 now_unix_secs,
                 kind,
                 project_id,
@@ -676,7 +1033,7 @@ pub(crate) async fn provider_native_preflight(
             break;
         }
     }
-    provider_outcome(key, now_unix_secs, kind, project_id, result)
+    provider_outcome_with_hint(hint, now_unix_secs, kind, project_id, result)
 }
 
 async fn provider_request(
@@ -1251,22 +1608,6 @@ pub(crate) fn operator_message_for_kind(
         None if timed_out => "API-key probe timed out".to_owned(),
         None => "could not reach the provider API".to_owned(),
     }
-}
-
-fn provider_outcome(
-    key: &NormalizedApiKey,
-    now_unix_secs: u64,
-    kind: UpstreamKind,
-    project_id: Option<&str>,
-    result: ProviderProbeResult,
-) -> PreflightOutcome {
-    provider_outcome_with_hint(
-        key_hint(key.as_str()),
-        now_unix_secs,
-        kind,
-        project_id,
-        result,
-    )
 }
 
 fn provider_outcome_with_hint(

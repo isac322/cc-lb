@@ -9,6 +9,7 @@ import {
 import {
   useCreateUpstream,
   useInstallUpstreamWifCredential,
+  useUpdateUpstream,
   useUpstreamCatalog,
 } from '../../../lib/queries';
 import { Button, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
@@ -67,6 +68,7 @@ export function useWifConnect({
   const catalogQ = useUpstreamCatalog(enabled);
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
+  const updateUpstream = useUpdateUpstream({ inlineError: true });
   const isReplace = replace !== null;
   const [geminiTargetKind, setGeminiTargetKind] = useState<
     'vertex_credential' | 'gemini_api_key'
@@ -99,7 +101,10 @@ export function useWifConnect({
     setError(null);
   }, [isReplace, effectiveKind, effectiveProvider]);
 
-  const busy = createUpstream.isPending || installWif.isPending;
+  const busy =
+    createUpstream.isPending ||
+    installWif.isPending ||
+    updateUpstream.isPending;
 
   const submit = async () => {
     if (busy) return;
@@ -109,7 +114,7 @@ export function useWifConnect({
       setError('Enter an upstream name.');
       return;
     }
-    if (!isReplace && effectiveKind === 'vertex_credential') {
+    if (effectiveKind === 'vertex_credential') {
       if (!projectId.trim()) {
         setError('Enter a Google Cloud project ID for Vertex WIF.');
         return;
@@ -129,19 +134,36 @@ export function useWifConnect({
     const trimmedBaseUrl = draft.baseUrl.trim();
     try {
       if (isReplace && replace) {
-        const updated = await installWif.mutateAsync({
+        let updated = await installWif.mutateAsync({
           id: replace.id,
           spec_revision: replace.spec_revision,
           body: {
             wif_config: built.config,
             ...(draft.baseUrlOpen && trimmedBaseUrl
               ? { base_url: trimmedBaseUrl }
-              : replace.base_url && !draft.baseUrlOpen
+              : replace.base_url && (!draft.baseUrlOpen || !trimmedBaseUrl)
                 ? { clear_base_url: true }
                 : {}),
             skip_preflight: draft.skipPreflight,
           },
         });
+        if (
+          effectiveKind === 'vertex_credential' &&
+          replace.vertex?.express === false &&
+          (projectId.trim() !== (replace.vertex.project_id ?? '') ||
+            (location.trim() || 'global') !==
+              (replace.vertex.location ?? 'global'))
+        ) {
+          updated = await updateUpstream.mutateAsync({
+            id: updated.id,
+            spec_revision: updated.spec_revision,
+            body: {
+              project_id: projectId.trim(),
+              location: location.trim() || 'global',
+              skip_preflight: draft.skipPreflight,
+            },
+          });
+        }
         toast.success(`${updated.name} WIF configuration saved`);
         onDone(updated);
         return;
@@ -239,7 +261,8 @@ export function useWifConnect({
         </Field>
       ) : null}
 
-      {!isReplace && effectiveKind === 'vertex_credential' ? (
+      {effectiveKind === 'vertex_credential' &&
+      (!isReplace || replace?.vertex?.express === false) ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Project ID">
             <input

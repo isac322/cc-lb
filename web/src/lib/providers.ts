@@ -92,7 +92,7 @@ export function upstreamAuthMode(kind: UpstreamKind): UpstreamAuthMode {
   return UPSTREAM_AUTH_MODES[kind];
 }
 
-export type UpstreamAuthFilter = 'oauth' | 'api_key' | 'credential';
+export type UpstreamAuthFilter = 'oauth' | 'api_key' | 'credential' | 'wif';
 
 export function upstreamMatchesAuthFilter(
   kind: UpstreamKind,
@@ -100,7 +100,7 @@ export function upstreamMatchesAuthFilter(
   credentialMode: CredentialMode = 'stored_secret',
 ): boolean {
   if (credentialMode === 'wif') {
-    return filter === 'credential';
+    return filter === 'wif';
   }
   const mode = upstreamAuthMode(kind);
   return (
@@ -150,10 +150,16 @@ export function upstreamTypeLabel(
   }
 }
 
-export function upstreamKindLabel(kind: UpstreamKind): string {
+export function upstreamKindLabel(
+  kind: UpstreamKind,
+  credentialMode: CredentialMode = 'stored_secret',
+): string {
+  if (kind === 'vertex_credential' && credentialMode === 'wif') {
+    return 'Vertex Workload identity (WIF)';
+  }
   if (kind === 'vertex_api_key') return 'Vertex API key';
   if (kind === 'vertex_credential') return 'Vertex credential';
-  return `${PROVIDER_LABELS[providerOf(kind)]} ${upstreamTypeLabel(kind)}`;
+  return `${PROVIDER_LABELS[providerOf(kind)]} ${upstreamTypeLabel(kind, credentialMode)}`;
 }
 
 /** Canonical order also makes URL parameters and query-cache identities stable. */
@@ -312,7 +318,7 @@ export function classifyVertexCredential(
 export function isMissingCredentialError(
   error: string | null | undefined,
 ): boolean {
-  return /\bmissing (?:api_key_ciphertext|oauth credentials|credential ciphertext)$/.test(
+  return /\bmissing (?:api_key_ciphertext|oauth credentials|credential ciphertext|wif_config)$/.test(
     error ?? '',
   );
 }

@@ -161,4 +161,19 @@ describe('keyUsageProvenance', () => {
     );
     expect(p.workspace).toBe('wrkspc_A');
   });
+
+  test('estimated WIF usage with null access does not crash or report pending poll', () => {
+    const p = keyUsageProvenance(
+      usage({
+        source: 'estimated',
+        attribution: 'api_key',
+        fix: null,
+      }),
+      null,
+    );
+    expect(p.source).toBe('estimated');
+    expect(p.last_reported_unix_secs).toBeNull();
+    expect(p.pending_first_report).toBe(false);
+    expect(p.stopped).toBe(false);
+  });
 });
