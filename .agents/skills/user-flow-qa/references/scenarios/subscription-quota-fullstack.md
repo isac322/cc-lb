@@ -141,9 +141,9 @@ Programmatic seed alt: `UpstreamSubscriptionQuotaStore::record_subscription_quot
 - Verify admin UI: detail page shows the "7d (Fable)" snapshot card with 28% utilization, pink color, and "live · API · Ns ago" observed-at.
 - Note: latest is cache-served and SQL mutation requires startup replay/writer path, reusing the document's existing caveat.
 
-### 3.6 Memory-allocation root-fix non-regression, point-in-time: series, aggregate provider lots, and token totals
+### 3.6 Point-in-time parity across series and aggregate readings
 - **Source and context:** documented for isolated execution; no operational evidence is retained here.
-- **Fixture state:** Seed the disposable DB with the documented quota checkpoint schema for `$QA_UPSTREAM_ID`: a fresh merged `5h` row, a valid UUID `sample_id`, `utilization=0.20`, and the fixture's deterministic capacity observations. Start or replay the isolated instance after seeding.
+- **Fixture state:** Seed the disposable DB with a fresh merged `5h` checkpoint for `$QA_UPSTREAM_ID`, a valid UUID `sample_id` and `utilization=0.20`. Start or replay the isolated instance after seeding.
 - **Live invocation:**
   ```bash
   NOW="$(date +%s)"; SINCE="$((NOW - 21600))"
@@ -161,15 +161,13 @@ Programmatic seed alt: `UpstreamSubscriptionQuotaStore::record_subscription_quot
   ' "$QA_ROOT/c1-series.json"
   jq -e --arg id "$QA_UPSTREAM_ID" '
     .windows[] | select(.window == "5h") |
-    (.used_tokens >= 0) and
+    (.utilization_percent == 20) and
     (.provider_lots | length == 1) and
     (.provider_lots[0].upstream_id == $id) and
-    (.provider_lots[0].capacity_estimate_tokens != null) and
-    (.provider_lots[0].capacity_to_now_tokens_estimate != null) and
-    (.capacity_to_now_tokens_estimate == .provider_lots[0].capacity_to_now_tokens_estimate)
+    (.provider_lots[0].utilization == 0.20)
   ' "$QA_ROOT/c1-aggregate.json"
   ```
-- **Expected observable result:** The read-only DB output contains the seeded `5h` checkpoint. `series[].buckets[-1].utilization_last` is exactly `0.20`. Aggregate `windows[].used_tokens`, `capacity_to_now_tokens_estimate`, and the sole `provider_lots[0]` token-capacity fields are present and internally equal as asserted. HTTP responses are `200`.
+- **Expected observable result:** Both requests return `200`. The last series bucket and the account report the seeded fraction `0.20`. The pool reports `20%` even with no matching request history.
 
 ## 4. Part B — State-transition QA
 

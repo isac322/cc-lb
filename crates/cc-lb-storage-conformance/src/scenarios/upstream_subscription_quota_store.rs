@@ -3,12 +3,11 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use cc_lb_domain::{CreditSource, SubscriptionQuotaCredits};
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventStore, SubscriptionQuotaCheckpointRangeQuery,
-    SubscriptionQuotaCheckpointRecord, SubscriptionQuotaProviderLotQuery, SubscriptionQuotaSample,
-    SubscriptionQuotaSampleKind, SubscriptionQuotaSlimCheckpoint, SubscriptionQuotaSource,
-    SubscriptionQuotaSourceMerge, SubscriptionQuotaStatus, SubscriptionQuotaWindow,
-    UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore, UsageRollupStore,
-    UsageTokenInterval, UsageTokenIntervalStore, UsageTokenIntervalSum,
+    SubscriptionQuotaCheckpointRangeQuery, SubscriptionQuotaCheckpointRecord,
+    SubscriptionQuotaProviderLotQuery, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
+    SubscriptionQuotaSlimCheckpoint, SubscriptionQuotaSource, SubscriptionQuotaSourceMerge,
+    SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaAggregateStore,
+    UpstreamSubscriptionQuotaStore,
 };
 use uuid::Uuid;
 
@@ -19,11 +18,7 @@ use self::checkpoint_rows::{checkpoint_rows, sort_checkpoint_records};
 pub async fn run_all<B>(backend: Arc<B>) -> Result<()>
 where
     B: ConformanceBackend,
-    B::Storage: UpstreamSubscriptionQuotaStore
-        + UpstreamSubscriptionQuotaAggregateStore
-        + UsageTokenIntervalStore
-        + RequestEventStore
-        + UsageRollupStore,
+    B::Storage: UpstreamSubscriptionQuotaStore + UpstreamSubscriptionQuotaAggregateStore,
 {
     append_then_list_latest_roundtrip(Arc::clone(&backend)).await?;
     credit_only_changes_create_checkpoints(Arc::clone(&backend)).await?;
@@ -48,22 +43,6 @@ macro_rules! scenario {
         where
             B: ConformanceBackend,
             B::Storage: UpstreamSubscriptionQuotaStore + UpstreamSubscriptionQuotaAggregateStore,
-        {
-            with_conformance_fixture(backend, $body).await
-        }
-    };
-}
-
-macro_rules! aggregate_scenario {
-    ($name:ident, $body:expr) => {
-        pub async fn $name<B>(backend: Arc<B>) -> Result<()>
-        where
-            B: ConformanceBackend,
-            B::Storage: UpstreamSubscriptionQuotaStore
-                + UpstreamSubscriptionQuotaAggregateStore
-                + UsageTokenIntervalStore
-                + RequestEventStore
-                + UsageRollupStore,
         {
             with_conformance_fixture(backend, $body).await
         }
@@ -901,21 +880,16 @@ where
 pub async fn aggregate_store<B>(backend: Arc<B>) -> Result<()>
 where
     B: ConformanceBackend,
-    B::Storage: UpstreamSubscriptionQuotaStore
-        + UpstreamSubscriptionQuotaAggregateStore
-        + UsageTokenIntervalStore
-        + RequestEventStore
-        + UsageRollupStore,
+    B::Storage: UpstreamSubscriptionQuotaStore + UpstreamSubscriptionQuotaAggregateStore,
 {
     slim_checkpoints_preserve_left_anchor_sources_and_same_millis_ties(Arc::clone(&backend))
         .await?;
     provider_lots_keep_header_and_api_streams_separate(Arc::clone(&backend)).await?;
-    provider_lots_old_anchor_preserves_boundary_reset(Arc::clone(&backend)).await?;
-    interval_sums_match_legacy_inclusive_boundary_bytes(backend).await?;
+    provider_lots_old_anchor_preserves_boundary_reset(backend).await?;
     Ok(())
 }
 
-aggregate_scenario!(
+scenario!(
     slim_checkpoints_preserve_left_anchor_sources_and_same_millis_ties,
     |storage| async move {
         let upstream = upstream_id(30);
@@ -974,7 +948,7 @@ aggregate_scenario!(
     }
 );
 
-aggregate_scenario!(
+scenario!(
     provider_lots_keep_header_and_api_streams_separate,
     |storage| async move {
         let upstream = upstream_id(31);
@@ -1031,7 +1005,7 @@ aggregate_scenario!(
     }
 );
 
-aggregate_scenario!(
+scenario!(
     provider_lots_old_anchor_preserves_boundary_reset,
     |storage| async move {
         const DAY_SECS: u64 = 24 * 60 * 60;
@@ -1090,101 +1064,6 @@ aggregate_scenario!(
         Ok(())
     }
 );
-
-pub async fn interval_sums_match_legacy_inclusive_boundary_bytes<B>(backend: Arc<B>) -> Result<()>
-where
-    B: ConformanceBackend,
-    B::Storage: UpstreamSubscriptionQuotaStore
-        + UpstreamSubscriptionQuotaAggregateStore
-        + UsageTokenIntervalStore
-        + RequestEventStore
-        + UsageRollupStore,
-{
-    let wait_backend = Arc::clone(&backend);
-    with_conformance_fixture(backend, move |storage| async move {
-        let upstream = upstream_id(32);
-        let provider_start = 1_799_985_000;
-        let cc_start = 1_800_000_000;
-        let provider_sample_end = 1_800_003_000;
-        let now_unix_secs = 1_800_003_600;
-        let buckets = [
-            (provider_start, 11_u64),
-            (cc_start, 17_u64),
-            (provider_sample_end, 13_u64),
-            (now_unix_secs, 19_u64),
-        ];
-        for (timestamp, tokens) in buckets {
-            storage
-                .append_request_event(&usage_event(
-                    timestamp,
-                    &format!("quota-boundary-{timestamp}"),
-                    upstream,
-                    tokens,
-                ))
-                .await?;
-        }
-        wait_backend
-            .wait_for_events_visible_for_rollup(&storage)
-            .await?;
-        let first_rollup = storage.rollup_usage_once().await?;
-        if first_rollup.processed_events == 0 {
-            // A fresh PostgreSQL schema may spend the first rollup pass
-            // completing a pending model-reconciliation migration before the
-            // request-event cursor can process this scenario's rows.
-            storage.rollup_usage_once().await?;
-        }
-
-        let intervals = [
-            UsageTokenInterval {
-                interval_id: 1,
-                upstream_id: upstream,
-                start_unix_secs: provider_start,
-                end_unix_secs: provider_sample_end,
-            },
-            UsageTokenInterval {
-                interval_id: 2,
-                upstream_id: upstream,
-                start_unix_secs: provider_start,
-                end_unix_secs: cc_start,
-            },
-            UsageTokenInterval {
-                interval_id: 3,
-                upstream_id: upstream,
-                start_unix_secs: cc_start,
-                end_unix_secs: now_unix_secs,
-            },
-            UsageTokenInterval {
-                interval_id: 4,
-                upstream_id: upstream,
-                start_unix_secs: provider_sample_end,
-                end_unix_secs: now_unix_secs,
-            },
-        ];
-        let actual = storage.sum_usage_tokens_for_intervals(&intervals).await?;
-        let expected = intervals
-            .iter()
-            .map(|interval| UsageTokenIntervalSum {
-                interval_id: interval.interval_id,
-                tokens: legacy_inclusive_tokens(
-                    &buckets,
-                    interval.start_unix_secs,
-                    interval.end_unix_secs,
-                ),
-            })
-            .collect::<Vec<_>>();
-
-        ensure!(
-            actual == expected,
-            "interval sums must include provider-start, provider-sample-end, cc-start, and now buckets"
-        );
-        ensure!(
-            serde_json::to_vec(&actual)? == serde_json::to_vec(&expected)?,
-            "interval-sum JSON must be byte-identical to the legacy inclusive admin token result"
-        );
-        Ok(())
-    })
-    .await
-}
 
 scenario!(
     sample_writer_persists_seven_day_fable_window,
@@ -1435,46 +1314,6 @@ fn slim_checkpoint(record: SubscriptionQuotaCheckpointRecord) -> SubscriptionQuo
         resets_at_unix_secs: record.resets_at_unix_secs,
         sample_kind: record.sample_kind,
         credits: record.credits,
-    }
-}
-
-fn legacy_inclusive_tokens(
-    buckets: &[(u64, u64)],
-    start_unix_secs: u64,
-    end_unix_secs: u64,
-) -> u64 {
-    buckets
-        .iter()
-        .filter(|(bucket_start_unix_secs, _)| {
-            *bucket_start_unix_secs >= start_unix_secs && *bucket_start_unix_secs <= end_unix_secs
-        })
-        .map(|(_, tokens)| *tokens)
-        .sum()
-}
-
-fn usage_event(
-    timestamp: u64,
-    request_id: &str,
-    upstream_id: Uuid,
-    input_tokens: u64,
-) -> RequestEvent {
-    RequestEvent {
-        ts_ms: Some(timestamp.saturating_mul(1_000)),
-        request_id: request_id.to_owned(),
-        event_id: Some(request_id.to_owned()),
-        principal_id: Some("quota-boundary-principal".to_owned()),
-        key_id: Some("quota-boundary-key".to_owned()),
-        upstream_id: Some(upstream_id),
-        upstream_name: Some("quota-boundary-upstream".to_owned()),
-        model: Some("quota-boundary-model".to_owned()),
-        status: 200,
-        input_tokens: Some(input_tokens),
-        output_tokens: Some(0),
-        cache_creation_input_tokens: Some(0),
-        cache_read_input_tokens: Some(0),
-        cost_usd_micros: Some(0),
-        duration_ms: 1,
-        ..Default::default()
     }
 }
 

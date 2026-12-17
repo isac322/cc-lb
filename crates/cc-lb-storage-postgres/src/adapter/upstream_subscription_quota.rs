@@ -126,6 +126,44 @@ impl UpstreamSubscriptionQuotaAggregateStore for PostgresStorage {
         aggregate::list_slim_checkpoints(self, &query).await
     }
 
+    async fn list_latest_subscription_quota_checkpoints(
+        &self,
+        upstream_ids: &[Uuid],
+        windows: &[SubscriptionQuotaWindow],
+        at_unix_millis: u64,
+    ) -> StorageResult<Vec<SubscriptionQuotaSlimCheckpoint>> {
+        if upstream_ids.is_empty() || windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let windows = windows
+            .iter()
+            .map(|window| window.as_str())
+            .collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "SELECT checkpoint.* \
+             FROM unnest($1::uuid[]) AS upstream(id) \
+             CROSS JOIN unnest($2::text[]) AS windows(name) \
+             CROSS JOIN (VALUES ('header'), ('api')) AS sources(name) \
+             CROSS JOIN LATERAL ( \
+                 SELECT upstream_id, \"window\", source, changed_at_unix_millis, sample_id, \
+                        utilization, status, resets_at_unix_secs, sample_kind, credits_json \
+                 FROM upstream_subscription_quota_checkpoints_v1 \
+                 WHERE upstream_id = upstream.id AND \"window\" = windows.name AND source = sources.name \
+                   AND changed_at_unix_millis <= $3 \
+                 ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1 \
+             ) checkpoint",
+        )
+        .bind(upstream_ids)
+        .bind(&windows)
+        .bind(u64_to_i64(at_unix_millis, "quota checkpoint cutoff")?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter()
+            .map(aggregate::row_to_slim_checkpoint)
+            .collect()
+    }
+
     async fn list_subscription_quota_provider_lots(
         &self,
         query: SubscriptionQuotaProviderLotQuery,

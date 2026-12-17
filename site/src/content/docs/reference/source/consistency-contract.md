@@ -117,6 +117,12 @@ Admin authorization reads the primary for each request. It does not use a cache,
 
 Apply replaces a built-in role's adopted permissions for every live binding in one commit. Bindings resolve the adopted list, never the proposal. A bind committed before Apply starts with the old list and resolves the new list after Apply. A bind serialized after Apply checks the current adopted list and the reviewed role etag; stale intent returns `409`.
 
+`GET /admin/v1/upstreams` includes OAuth reconnect information for callers
+allowed to read the account. In enforce mode, inventory access alone does
+not grant that permission. The list omits account identity and scopes. Open
+the account detail to see those fields. Reconnect warnings follow the
+credential deadlines even when consecutive list responses are identical.
+
 ## Dynamic routing view
 
 Code: `crates/cc-lb-admin/src/v1/mod.rs`, `crates/cc-lb-control/src/dynamic_view.rs`, `crates/cc-lb-server/src/notify_listener.rs`, `crates/cc-lb-server/src/reconcile.rs`.
@@ -138,6 +144,14 @@ Generation numbers are counted per process, so they cannot be compared across re
 
 - Postgres: upstream, principal, plugin registry, plugin chain, and federation writes (`issuers`, `rules`, `identities`, and `signing_keys`) call `pg_notify` inside the same transaction, so the notification is sent on commit, and a failed `pg_notify` rolls the write back (`cclb_federation_changed` and `cclb_federation_signing_key_changed` for federation). Managed-key writes (`issue`, `update`, `revoke_zero_secrets`) instead notify the dedicated `cclb_managed_key_changed` channel in-transaction, which invalidates each replica's bounded `KeyStore` positive lookup cache immediately without rebuilding the routing view; while disconnected from `LISTEN` or if notifications lag, `KeyStore` clears and bypasses its positive cache directly to storage. For routing-view rebind channels (`upstream`, `principal`, `plugin`, `plugin_chain`, `federation`, `federation_signing_key`), each replica's `NotifyListener` waits 250 ms to batch pending events, then rebuilds and installs the result under the same rebuild lock and compare-and-swap. If the database listener connection drops, the notifier reconnects with exponential backoff that starts at 50 ms, doubles, and is capped at 5 s. The delay is not reset after a successful reconnect, so repeated drops in one process keep using the larger delay. Notifications sent while it was disconnected are lost, but after every successful `LISTEN` the notifier publishes a synthetic principal change event, which makes the `NotifyListener` invalidate caches and rebuild the view from storage. If that rebuild is installed, it includes upstream, principal, and plugin changes committed during the gap. If the in-process broadcast lags, the listener also invalidates caches and rebuilds from storage. The only fixed 1 s delay is a single retry when the `NotifyListener` first subscribes to the notifier's in-process channel; if that retry also fails, the listener stops and only the reconcile loop remains.
 - Both backends: every replica runs a `Reconciler`. Its interval is 60 s plus a random 0-10 s offset, and each tick waits another random 0-10 s before running. On each pass it hashes storage revisions. When the hash differs from the hash stored in the resident view, it takes the rebuild lock, rereads the resident view and the hash, and rebuilds if they still differ. This is the fallback for missed notifications. The hash covers only upstream revisions, API-key ciphertexts, OAuth token generations, whether an OAuth upstream's stored apply error requires an operator reconnect, principal revisions, plugin registry entries, plugin chain revisions, and (when federation is enabled) `federation.token_issuer` plus `federation_revision_fingerprint`. A runtime refresh failure that requires a reconnect is a status write that bumps no revision and sends no `NOTIFY`, so a view picks it up on its next rebuild, which the changed hash makes the next successful reconcile pass perform when nothing else rebuilds first. An OAuth reconnect or refresh also bumps no spec revision, but it always advances the token generation, so a reconnect that clears the marker cannot return the hash to a value sampled before the failure. Because every view's hash is collected before its contents, a view built from older versions of those inputs never carries a newer hash, so a later successful pass detects that drift. A failed pass is logged and leaves the view unchanged, and the interval is a schedule, not a repair deadline. It is the only cross-process path for SQLite, whose change notifier never publishes across processes.
+
+### Codex model catalogs
+
+A successful catalog refresh updates the writer's cache only if the account
+and endpoint still match. PostgreSQL notifies peers at commit. Each replica
+also checks stored revisions during reconciliation, so a missed notification
+or an older writer cannot leave the replica permanently behind. A replica
+discards entries when the upstream disappears or changes identity.
 
 ## Configuration draft and save
 
@@ -250,6 +264,18 @@ Once the insert commits, the assembler publishes `RequestEventUpdate::Final` on 
 **Dashboards: materialized.** `GET /admin/v1/dashboard/summary` reads only usage rollups. These are updated by the `usage_rollup` job, which runs every 30 s with 3 s jitter by default. On Postgres the rollup only takes events whose transactions are below the current snapshot `xmin`, so a long-open transaction elsewhere delays it.
 
 `GET /admin/v1/dashboard/usage` reads the same rollups. Per-principal category costs come directly from `usage_rollups_v2`; principal totals use a 2 s in-process coalescing cache (`PRINCIPAL_TOTALS_CACHE_TTL`).
+
+Overview loads the newest 50 requests and fetches earlier pages as the
+operator scrolls, retaining up to 500. The history cursor also seeds the live
+stream. A page boundary uses both the timestamp and event ID, so requests
+with the same timestamp stay in order.
+
+For principal totals across providers, request `GET /admin/v1/dashboard/usage`
+with `group_by=principal`, `projection=totals`, `by_provider=true` and the
+comma-separated `providers` filter. The `providers` object contains either
+`data` or an error and status for each provider. A failed provider must not
+appear as a zero-cost result. Summary error counts still exclude the
+configured overview error categories.
 
 ### Rollup pricing completeness
 
@@ -398,6 +424,19 @@ before checking persisted display metadata, as the test-scoped
 `scheduler_dispatch::oauth::tests::provider_metadata` cases do.
 
 ### Pool quota history
+
+Pool utilization comes from provider observations. Anthropic weights readings
+by plan, using the Pro ratio when plan metadata is missing. OpenAI, Gemini
+and xAI use the mean of available readings. The aggregate API no longer
+returns local token totals or token-based capacity estimates. Use dashboard
+usage for recorded tokens. The client OAuth usage response keeps its
+provider-specific fields.
+
+With `series_projection=overview`, the pool history endpoint returns
+`current` usage, pace and reset times alongside recorded changes for up
+to seven days. A minute on the chart uses the latest reading at or before
+that time. A missing window or a collection gap ends the step. The hourly
+heartbeat distinguishes steady usage from interrupted collection.
 
 `GET /admin/v1/subscription-quotas/pool-history` keeps the existing quota
 snapshot contract and, for OpenAI, may include a `credits` object. Credit

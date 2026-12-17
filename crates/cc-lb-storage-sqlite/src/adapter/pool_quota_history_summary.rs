@@ -112,6 +112,42 @@ pub(super) async fn list_range(
     Ok(out)
 }
 
+pub(super) async fn list_exact_range(
+    storage: &SqliteStorage,
+    provider: Provider,
+    windows: &[SubscriptionQuotaWindow],
+    since_unix_secs: i64,
+    until_unix_secs: i64,
+) -> StorageResult<Vec<PoolQuotaChartPointRecord>> {
+    if since_unix_secs > until_unix_secs {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for window in windows {
+        let rows = sqlx::query(
+            r#"SELECT snapshot_at_unix_secs, quota_window, utilization
+               FROM pool_subscription_quota_history_v1
+               WHERE provider = ?4 AND quota_window = ?1
+                 AND snapshot_at_unix_secs BETWEEN COALESCE((
+                     SELECT MAX(snapshot_at_unix_secs) FROM pool_subscription_quota_history_v1
+                     WHERE provider = ?4 AND quota_window = ?1 AND snapshot_at_unix_secs <= ?2
+                 ), ?2) AND ?3
+               ORDER BY snapshot_at_unix_secs ASC"#,
+        )
+        .bind(window.as_str())
+        .bind(since_unix_secs)
+        .bind(until_unix_secs)
+        .bind(provider_key(provider))
+        .fetch_all(storage.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        for row in rows {
+            out.push(row_to_chart_point(row, provider)?);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) async fn list_chart_range(
     storage: &SqliteStorage,
     provider: Provider,
