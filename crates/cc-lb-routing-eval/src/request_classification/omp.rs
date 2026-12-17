@@ -30,13 +30,6 @@ pub(crate) fn main_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
         .then_some(ClientRequestKind::Main)
 }
 
-pub(crate) fn is_thread_sticky_subagent_marker(view: &RequestView<'_>) -> bool {
-    *view.markers.omp_sticky.get_or_init(|| {
-        view.any_user_starts_with(OMP_SUBAGENT_PROMPT_PREFIX)
-            || view.any_user_starts_with("Complete assignment thoroughly:")
-    })
-}
-
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if !view.has_provenance() {
         return None;
@@ -92,7 +85,9 @@ fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     {
         return Some(ClientRequestKind::Compaction);
     }
-    if is_thread_sticky_subagent_marker(view) {
+    if view.any_user_starts_with(OMP_SUBAGENT_PROMPT_PREFIX)
+        || view.any_user_starts_with("Complete assignment thoroughly:")
+    {
         return Some(ClientRequestKind::Subagent);
     }
     if view.last_user_starts_with("<btw>") {

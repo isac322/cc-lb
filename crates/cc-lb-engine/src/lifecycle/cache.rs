@@ -1646,10 +1646,22 @@ pub(super) fn plugin_cache_breakpoint_from_v3(
     }
 }
 
+/// Cache ownership is fixed before ParseCompleted moves the display metadata
+/// into the event bus. Routing always uses the original request thread.
+#[derive(Clone, Default)]
+pub(crate) enum KeepaliveScope {
+    #[default]
+    Shared,
+    Hermes,
+    Independent,
+    CodexThread(String),
+    Unresolved,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RequestCacheMetadata {
     pub(super) harness_identity: Option<Box<cc_lb_request_log::HarnessIdentity>>,
-    pub(super) sticky_seed: bool,
+    pub(crate) keepalive_scope: KeepaliveScope,
     pub(crate) thread_id: Option<String>,
     pub(crate) observed_session_id: Option<String>,
     pub(crate) request_kind: Option<String>,
@@ -2028,7 +2040,7 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     let identity = request_identity_metadata(headers, value, capability);
     let super::identity::RequestIdentityMetadata {
         harness_identity,
-        sticky_seed,
+        keepalive_scope,
         thread_id,
         observed_session_id,
         request_kind,
@@ -2044,7 +2056,7 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     let Some(value) = value else {
         return RequestCacheMetadata {
             harness_identity,
-            sticky_seed,
+            keepalive_scope,
             thread_id,
             observed_session_id,
             request_kind,
@@ -2211,7 +2223,7 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         .flatten();
     RequestCacheMetadata {
         harness_identity,
-        sticky_seed,
+        keepalive_scope,
         thread_id,
         observed_session_id,
         request_kind,

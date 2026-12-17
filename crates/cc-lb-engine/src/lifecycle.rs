@@ -22,7 +22,7 @@ mod tests;
 mod types;
 
 pub(crate) use self::cache::{
-    PromptCacheBundle, PromptCacheBundles, PromptCacheUsage, RequestCacheMetadata,
+    KeepaliveScope, PromptCacheBundle, PromptCacheBundles, PromptCacheUsage, RequestCacheMetadata,
     SelectedCacheMatch, build_candidates_with_matches_for_bundles,
     build_candidates_with_native_cache_for_bundles, decode_prompt_cache_observations_pure,
     prompt_cache_observation_context, prompt_cache_policy_for_upstream,
@@ -35,12 +35,8 @@ use self::cache::{
     prompt_cache_token_scope, publish_provider_cache_observation,
     request_cache_metadata_from_value_with_analysis_for_capability,
 };
-pub use self::identity::ThreadStickySubagentLatch;
-#[cfg(test)]
-use self::identity::apply_thread_sticky_subagent_latch;
 use self::identity::{
-    OpenaiSessionHintCache, apply_thread_sticky_subagent_latch_async, is_openai_prewarm_request,
-    request_identity_metadata,
+    OpenaiSessionHintCache, is_openai_prewarm_request, request_identity_metadata,
 };
 use self::limits::{
     ActiveLimit, LimitRequest, admission_fanout_multiplier, admission_model_for_request,
@@ -147,8 +143,8 @@ use cc_lb_routing_trace::{RoutingTrace, StageDecision, TerminalDecision};
 use cc_lb_storage_api::{
     KeyStatus as StoredKeyStatus, PrincipalKind as DbPrincipalKind, PrincipalKindLite,
     PromptCacheObservationRecord, ProviderPromptCacheObservationRecord, StoredApiKeyRecord,
-    ThreadStickySubagentStore, UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind,
-    UpstreamAffinityStore, UpstreamRateLimitObservationRecord, UpstreamRecord,
+    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
+    UpstreamRateLimitObservationRecord, UpstreamRecord,
     upstream::UpstreamKind as StorageUpstreamKind,
 };
 #[cfg(test)]
@@ -210,8 +206,6 @@ use crate::provider_capability::{
 };
 use crate::provider_input_estimate::estimate_provider_input;
 use crate::request_classification::codex::CodexRequestSignals;
-#[cfg(test)]
-use crate::request_classification::is_thread_sticky_subagent_seed;
 use crate::request_context::{CodexBackendSurface, ProviderScope, RequestContext};
 use crate::request_timing::{REQUEST_STAGE_TIMINGS, RequestStageTimings};
 use crate::response_transform::{
@@ -294,10 +288,8 @@ pub struct Lifecycle {
     subscription_metadata_hook: Option<MetadataHookHandle>,
     subscription_quota_cache: Option<Arc<dyn SubscriptionQuotaCacheLike>>,
     cache_keepalive: crate::cache_keepalive::LifecycleKeepalive,
-    thread_sticky_subagent_latch: ThreadStickySubagentLatch,
     openai_session_hint: OpenaiSessionHintCache,
     availability: Arc<crate::upstream_health::UpstreamAvailability>,
-    thread_sticky_subagent_store: Option<Arc<dyn ThreadStickySubagentStore>>,
     prompt_cache_analysis_executor: PromptCacheAnalysisExecutor,
     completion_observer: Arc<CompletionObserver>,
     clock: ClockHandle,
@@ -621,13 +613,11 @@ impl Lifecycle {
                 None,
                 Arc::clone(&dynamic_view),
             ),
-            thread_sticky_subagent_latch: ThreadStickySubagentLatch::default(),
             openai_session_hint: OpenaiSessionHintCache::default(),
             availability: Arc::new(crate::upstream_health::UpstreamAvailability::new(
                 crate::upstream_health::UpstreamHealthConfig::default(),
                 Arc::clone(&clock),
             )),
-            thread_sticky_subagent_store: None,
             prompt_cache_analysis_executor: PromptCacheAnalysisExecutor::default(),
             completion_observer: Arc::new(CompletionObserver::new()),
             clock,
@@ -645,22 +635,6 @@ impl Lifecycle {
 
     pub fn with_upstream_affinity_store(mut self, store: Arc<dyn UpstreamAffinityStore>) -> Self {
         self.upstream_affinity_store = Some(store);
-        self
-    }
-
-    pub fn with_thread_sticky_subagent_latch(
-        mut self,
-        latch: Arc<ThreadStickySubagentLatch>,
-    ) -> Self {
-        self.thread_sticky_subagent_latch = (*latch).clone();
-        self
-    }
-
-    pub fn with_thread_sticky_subagent_store(
-        mut self,
-        store: Arc<dyn ThreadStickySubagentStore>,
-    ) -> Self {
-        self.thread_sticky_subagent_store = Some(store);
         self
     }
 
@@ -1629,14 +1603,6 @@ impl Lifecycle {
                 Some(capability),
                 None,
             );
-            apply_thread_sticky_subagent_latch_async(
-                &self.thread_sticky_subagent_latch,
-                self.thread_sticky_subagent_store.as_deref(),
-                self.clock.as_ref(),
-                &principal.id,
-                &mut cache_metadata,
-            )
-            .await;
             if let Some(observer) = observer.as_ref() {
                 setup_timings.cache_structure_ms =
                     Some(cache_structure_started.elapsed().as_secs_f64() * 1_000.0);
@@ -5169,14 +5135,6 @@ impl Lifecycle {
             path_model.as_deref(),
         );
         complete_http_request_kind(request_capability, body_view.value(), &mut cache_metadata);
-        apply_thread_sticky_subagent_latch_async(
-            &self.thread_sticky_subagent_latch,
-            self.thread_sticky_subagent_store.as_deref(),
-            self.clock.as_ref(),
-            &principal.id,
-            &mut cache_metadata,
-        )
-        .await;
         if let Some(o) = observer.as_ref() {
             o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::ParseCompleted {
                 event_id: o.event_id().to_owned(),

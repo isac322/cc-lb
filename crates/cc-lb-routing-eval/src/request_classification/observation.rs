@@ -15,7 +15,6 @@ pub struct HarnessObservation {
     pub kind: Option<&'static str>,
     pub kind_source: Option<&'static str>,
     pub version: Option<String>,
-    pub sticky_seed: bool,
 }
 
 #[cfg(test)]
@@ -26,7 +25,7 @@ fn observe_harness(
     headers: &HeaderMap,
 ) -> HarnessObservation {
     let view = value.map(|value| RequestView::new(value, session_id, parent_session_id));
-    observe(view.as_ref(), headers, false, None)
+    observe(view.as_ref(), headers, false)
 }
 
 /// Return the unchanged policy classification and a separate harness observation.
@@ -51,7 +50,7 @@ pub fn classify_and_observe_harness(
         is_compact_endpoint,
         codex_signals,
     );
-    let observation = observe(view, headers, is_compact_endpoint, legacy);
+    let observation = observe(view, headers, is_compact_endpoint);
     (legacy, observation)
 }
 
@@ -133,7 +132,6 @@ fn observe(
     view: Option<&RequestView<'_>>,
     headers: &HeaderMap,
     is_compact_endpoint: bool,
-    legacy: Option<&str>,
 ) -> HarnessObservation {
     let explicit = explicit_products(view, headers);
     let mut signatures = Evidence::default();
@@ -160,13 +158,6 @@ fn observe(
     };
     let kind =
         harness.and_then(|harness| observe_kind(harness, view, headers, is_compact_endpoint));
-    let sticky_seed = legacy
-        .or_else(|| kind.map(|(kind, _)| kind.as_str()))
-        .is_some_and(|kind| kind == "subagent")
-        && view.is_some_and(|view| {
-            omp::is_thread_sticky_subagent_marker(view)
-                || senpi::is_thread_sticky_subagent_marker(view)
-        });
     HarnessObservation {
         harness: harness.map(Harness::name),
         detection,
@@ -174,7 +165,6 @@ fn observe(
         kind: kind.map(|(kind, _)| kind.as_str()),
         kind_source: kind.map(|(_, source)| source),
         version: version.flatten().map(str::to_owned),
-        sticky_seed,
     }
 }
 
@@ -623,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn combined_classification_preserves_policy_precedence_and_sticky_seed() {
+    fn combined_classification_preserves_policy_precedence() {
         let body = json!({
             "system": "You are omp's trusted coding assistant.",
             "messages": [{"role": "user", "content": "Complete assignment thoroughly:"}],
@@ -663,7 +653,67 @@ mod tests {
                 observed.kind,
                 Some(if compact { "compaction" } else { "subagent" })
             );
-            assert_eq!(observed.sticky_seed, !compact);
+        }
+    }
+
+    #[test]
+    fn classifies_omp_and_senpi_subagent_markers_only_when_present() {
+        let omp = "You are omp's trusted coding assistant.";
+        let senpi = "You are senpi, a coding agent.";
+        let headers = HeaderMap::new();
+        for (harness, main_system, subagent_system, subagent_user) in [
+            (
+                "omp",
+                omp,
+                omp,
+                "Complete the assignment below, thoroughly:\nReview the change",
+            ),
+            (
+                "omp",
+                omp,
+                omp,
+                "Complete assignment thoroughly:\nReview the change",
+            ),
+            ("senpi", senpi, senpi, "Task: Review the change"),
+            (
+                "senpi",
+                senpi,
+                senpi,
+                "Extract durable facts from this payload and record each accepted fact with record_fact.",
+            ),
+            (
+                "senpi",
+                senpi,
+                "You are running as an omo senpi-task child reviewer.",
+                "Review the change",
+            ),
+        ] {
+            for (system, user, expected) in [
+                (subagent_system, subagent_user, "subagent"),
+                (main_system, "What should I work on next?", "main"),
+            ] {
+                let body = json!({
+                    "system": system,
+                    "messages": [{"role": "user", "content": user}],
+                });
+                let (legacy, observed) = classify_and_observe_harness(
+                    Some(&body),
+                    Some("session"),
+                    None,
+                    false,
+                    None,
+                    false,
+                    None,
+                    &headers,
+                );
+                assert_eq!(legacy, Some(expected), "{harness}: {system} / {user}");
+                assert_eq!(observed.harness, Some(harness));
+                assert_eq!(
+                    observed.kind,
+                    Some(expected),
+                    "{harness}: {system} / {user}"
+                );
+            }
         }
     }
 
@@ -685,6 +735,5 @@ mod tests {
         assert_eq!(legacy, Some("subagent"));
         assert_eq!(observed.harness, Some("aside"));
         assert_eq!(observed.kind, None);
-        assert!(!observed.sticky_seed);
     }
 }

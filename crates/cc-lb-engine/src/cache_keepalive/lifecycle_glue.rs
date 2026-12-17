@@ -18,7 +18,7 @@ use uuid::Uuid;
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{CacheKeepaliveCompletionTicket, CacheKeepaliveConfigSnapshot, CacheTtl};
 
-use crate::lifecycle::RequestCacheMetadata;
+use crate::lifecycle::{KeepaliveScope, RequestCacheMetadata};
 use crate::sse_frame::ParsedSseFrame;
 
 use super::display_reason::CacheKeepaliveDisplayReason;
@@ -257,7 +257,10 @@ pub(crate) struct LifecycleKeepalive {
 }
 
 fn allows_sibling_backstop(cache_metadata: &RequestCacheMetadata) -> bool {
-    cache_metadata.claude_agent_id.is_none()
+    // A Hermes root and its child legitimately own separate schedules on
+    // the same wire session. Neither is an abandoned key of the other.
+    !matches!(cache_metadata.keepalive_scope, KeepaliveScope::Hermes)
+        && cache_metadata.claude_agent_id.is_none()
         && !cache_metadata.explicit_auxiliary
         && cache_metadata.explicit_request_class.is_none()
 }
@@ -1558,6 +1561,10 @@ pub(crate) fn follow_up_session_key_hash(
     if cache_metadata.explicit_auxiliary
         || !is_keepalive_eligible_request_kind(cache_metadata.request_kind.as_deref())
         || (cache_metadata.thread_id.is_none()
+            && !matches!(
+                cache_metadata.keepalive_scope,
+                KeepaliveScope::CodexThread(_)
+            )
             && !(cache_metadata.cache_keepalive_surface.as_deref() == Some("responses")
                 && cache_metadata.openai_replay_identity.is_some()))
     {
@@ -1572,6 +1579,19 @@ fn cache_keepalive_session_key(
 ) -> Option<SessionKey> {
     let principal_id = uuid::Uuid::parse_str(&principal.id)
         .unwrap_or_else(|_| cache_keepalive_principal_uuid(&principal.id));
+    match &cache_metadata.keepalive_scope {
+        KeepaliveScope::Unresolved => return None,
+        KeepaliveScope::CodexThread(thread) => {
+            return Some(SessionKey::from_thread_id(principal_id, thread));
+        }
+        KeepaliveScope::Independent => {
+            return Some(SessionKey::from_thread_id(
+                principal_id,
+                cache_metadata.thread_id.as_deref()?,
+            ));
+        }
+        KeepaliveScope::Shared | KeepaliveScope::Hermes => {}
+    }
     let agent_scope = match cache_metadata.claude_agent_id.as_deref() {
         Some(raw) => SessionKey::normalize_agent_id(Some(raw)).map(ToOwned::to_owned),
         None => (cache_metadata.request_kind.as_deref() == Some("subagent"))
@@ -2023,6 +2043,54 @@ mod tests {
             ]
         );
     }
+    #[tokio::test]
+    async fn renewal_identity_retires_old_independent_scope_but_keeps_hermes_child() {
+        let principal = Principal {
+            id: "principal-test".to_owned(),
+            kind: cc_lb_domain::PrincipalKind::InternalKey,
+        };
+        let principal_id = cache_keepalive_principal_uuid(&principal.id);
+        let main = SessionKey::from_thread_id(principal_id, "same");
+        let child = SessionKey::from_thread_and_agent(principal_id, "same", "subagent");
+        for (scope, retire) in [
+            (KeepaliveScope::Independent, true),
+            (KeepaliveScope::Hermes, false),
+        ] {
+            let state = Arc::new(BackstopState::default());
+            state
+                .generations
+                .lock()
+                .expect("generations")
+                .insert(child.to_string(), Some(completion_ticket(9)));
+            let keepalive = backstop_keepalive(Arc::clone(&state));
+            let mut metadata = RequestCacheMetadata::default();
+            metadata.thread_id = Some("same".to_owned());
+            metadata.keepalive_scope = scope;
+            let key = cache_keepalive_session_key(&principal, &metadata).expect("main key");
+            assert_eq!(key, main);
+            let captured = keepalive
+                .cancel_session(
+                    &key,
+                    &principal,
+                    CancelReason::NewRequest,
+                    Some(completion_ticket(3)),
+                    Duration::ZERO,
+                    allows_sibling_backstop(&metadata),
+                    None,
+                )
+                .await;
+            assert_eq!(captured, retire.then(|| completion_ticket(9)));
+            let mut expected = vec![(main.to_string(), Some(completion_ticket(3)))];
+            if retire {
+                expected.push((child.to_string(), Some(completion_ticket(9))));
+            }
+            assert_eq!(
+                *state.cancellations.lock().expect("cancellations"),
+                expected
+            );
+        }
+    }
+
     #[tokio::test]
     async fn claude_main_agent_id_does_not_cancel_subagent_sibling() {
         let state = Arc::new(BackstopState::default());

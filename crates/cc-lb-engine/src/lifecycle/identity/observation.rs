@@ -68,13 +68,77 @@ fn scoped_session(harness: &str, raw: &str) -> Option<(String, &'static str)> {
     Some((id(root)?, role))
 }
 
+/// Parse once, before either the cache policy or the event consumes these
+/// values. A wire session-id may be a cache-affinity override.
+#[derive(Default)]
+pub(super) struct CodexThread<'a> {
+    session: Option<&'a str>,
+    pub(super) thread: Option<&'a str>,
+    parent: Option<&'a str>,
+    pub(super) child: bool,
+    pub(super) compacting: bool,
+    pub(super) conflicting: bool,
+}
+
+impl<'a> CodexThread<'a> {
+    pub(super) fn from_request(
+        headers: &'a HeaderMap,
+        body: Option<&'a Value>,
+        metadata: &'a MetadataIdentity,
+    ) -> Self {
+        let client = body.and_then(|v| v.get("client_metadata"));
+        let turn = metadata.codex_turn.as_ref();
+        let valid = |v: &&str| {
+            !v.trim().is_empty()
+                && v.len() <= super::MAX_IDENTITY_VALUE_BYTES
+                && !v.chars().any(char::is_control)
+        };
+        let field =
+            |object: Option<&'a Value>, name: &str| object?.get(name)?.as_str().filter(valid);
+        let header = |name: &str| headers.get(name)?.to_str().ok().filter(valid);
+        let window_thread = header("x-codex-window-id")
+            .or_else(|| field(client, "x-codex-window-id"))
+            .and_then(|window| {
+                let (thread, generation) = window.rsplit_once(':')?;
+                generation.parse::<u64>().ok()?;
+                Some(thread).filter(valid)
+            });
+        let mut threads = [
+            field(turn, "thread_id"),
+            field(client, "thread_id"),
+            header("thread-id"),
+            window_thread,
+        ]
+        .into_iter()
+        .flatten();
+        let thread = threads.next();
+        let parent = header("x-codex-parent-thread-id")
+            .or_else(|| field(turn, "parent_thread_id"))
+            .or_else(|| field(client, "parent_thread_id"))
+            .or_else(|| field(turn, "x-codex-parent-thread-id"))
+            .or_else(|| field(client, "x-codex-parent-thread-id"));
+        Self {
+            session: field(turn, "session_id")
+                .or_else(|| field(client, "session_id"))
+                .or_else(|| field(turn, "session-id"))
+                .or_else(|| field(client, "session-id")),
+            thread,
+            parent: parent.filter(|p| Some(*p) != thread),
+            child: parent.is_some() || field(turn, "thread_source") == Some("subagent"),
+            compacting: field(turn, "request_kind") == Some("compaction"),
+            conflicting: (parent.is_some() && parent == thread)
+                || threads.any(|id| Some(id) != thread),
+        }
+    }
+}
+
 pub(super) fn resolve(
     evidence: HarnessObservation,
     headers: &HeaderMap,
     body: Option<&Value>,
     capability: Option<ProviderCapability>,
     raw: Option<(&str, &str)>,
-    metadata: &MetadataIdentity,
+    codex: &CodexThread<'_>,
     policy_kind: Option<&str>,
 ) -> HarnessIdentity {
     let kind = policy_kind
@@ -108,52 +172,22 @@ pub(super) fn resolve(
     let header = |name| header_identity(headers, name);
     match harness {
         "codex" => {
-            let client = body.and_then(|v| v.get("client_metadata"));
-            let field = |name: &str| {
-                [metadata.codex_turn.as_ref(), client]
-                    .into_iter()
-                    .flatten()
-                    .find_map(|obj| obj.get(name)?.as_str().and_then(id))
-            };
-            // The wire session-id may be a cache-affinity override.
-            result.session_id = field("session_id").or_else(|| field("session-id"));
-            result.thread_id = field("thread_id")
-                .or_else(|| header("thread-id"))
-                .or_else(|| {
-                    let window = headers
-                        .get("x-codex-window-id")
-                        .and_then(|v| v.to_str().ok())
-                        .or_else(|| client?.get("x-codex-window-id")?.as_str())?;
-                    let (thread, generation) = window.rsplit_once(':')?;
-                    generation.parse::<u64>().ok()?;
-                    id(thread)
-                });
-            result.parent_thread_id = header("x-codex-parent-thread-id")
-                .or_else(|| field("parent_thread_id"))
-                .or_else(|| field("x-codex-parent-thread-id"))
-                .filter(|parent| Some(parent) != result.thread_id.as_ref());
-            let turn = metadata.codex_turn.as_ref();
-            let from_child = result.parent_thread_id.is_some()
-                || turn
-                    .and_then(|v| v.get("thread_source"))
-                    .and_then(Value::as_str)
-                    == Some("subagent");
-            if from_child {
+            result.session_id = codex.session.map(str::to_owned);
+            result.thread_id = codex.thread.map(str::to_owned);
+            result.parent_thread_id = codex.parent.map(str::to_owned);
+            if codex.child {
                 result.session_role = Some("subagent".to_owned());
             }
             // Custom providers can compact over the ordinary Responses endpoint.
-            // This is an observation, never a change to eligibility or affinity.
+            // The cache policy reads the same wire flag before delegation
+            // metadata is handed to the event bus.
             if matches!(kind, None | Some("main" | "subagent"))
                 && !headers.contains_key("x-claude-code-request-class")
             {
-                if turn
-                    .and_then(|v| v.get("request_kind"))
-                    .and_then(Value::as_str)
-                    == Some("compaction")
-                {
+                if codex.compacting {
                     result.kind = Some("compaction".to_owned());
                     result.kind_source = Some("turn_metadata".to_owned());
-                } else if from_child && kind != Some("subagent") {
+                } else if codex.child && kind != Some("subagent") {
                     result.kind = Some("subagent".to_owned());
                     result.kind_source = Some("thread_metadata".to_owned());
                 }

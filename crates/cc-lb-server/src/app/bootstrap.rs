@@ -746,7 +746,6 @@ pub(super) async fn build_runtime_with_storage_core(
             )))
         }
     };
-    let thread_sticky_subagent_latch = Arc::new(cc_lb_engine::ThreadStickySubagentLatch::new());
     let price_catalog = cc_lb_pricing::global_catalog().clone();
     let (price_catalog_install_cancel, price_catalog_install_task) =
         spawn_price_catalog_local_installer(
@@ -968,7 +967,6 @@ pub(super) async fn build_runtime_with_storage_core(
                 .subscription_quota
                 .routing_max_staleness_secs,
             key_store: Some(Arc::clone(&key_store)),
-            thread_sticky_subagent_latch: Some(Arc::clone(&thread_sticky_subagent_latch)),
             clock: clock.clone(),
             gemini_config: config.oauth.gemini.clone(),
             antigravity_config: config.oauth.antigravity.clone(),
@@ -1266,11 +1264,6 @@ pub(super) async fn build_runtime_with_storage_core(
     lifecycle = lifecycle.with_upstream_affinity_store(
         storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamAffinityStore>
     );
-    lifecycle = lifecycle
-        .with_thread_sticky_subagent_latch(thread_sticky_subagent_latch)
-        .with_thread_sticky_subagent_store(
-            storage.clone() as Arc<dyn cc_lb_storage_api::ThreadStickySubagentStore>
-        );
     lifecycle = lifecycle.with_cache_keepalive_enqueuer(cache_keepalive_enqueuer);
     lifecycle = lifecycle.with_limit_engine(limit_engine.clone(), builtin_authn.clone());
     lifecycle = lifecycle.with_limit_cost_estimator(Arc::new(PricingLimitCostEstimator {

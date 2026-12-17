@@ -92,13 +92,11 @@ struct MarkerCache {
     hermes_curator: OnceCell<bool>,
     hermes_auxiliary: OnceCell<Option<ClientRequestKind>>,
     omp_main: OnceCell<bool>,
-    omp_sticky: OnceCell<bool>,
     omp_advisor: OnceCell<Option<ClientRequestKind>>,
     omp_auxiliary: OnceCell<Option<ClientRequestKind>>,
     opencode_main: OnceCell<bool>,
     opencode_auxiliary: OnceCell<Option<ClientRequestKind>>,
     senpi_main: OnceCell<bool>,
-    senpi_sticky: OnceCell<bool>,
     senpi_child: OnceCell<bool>,
     senpi_auxiliary: OnceCell<Option<ClientRequestKind>>,
 }
@@ -472,15 +470,6 @@ fn classify_legacy<'a, V: Borrow<RequestView<'a>>>(
     }
 
     (view.has_provenance() || explicit_class.is_some()).then(|| ClientRequestKind::Unknown.as_str())
-}
-
-pub fn is_thread_sticky_subagent_seed(
-    value: &Value,
-    observed_session_id: Option<&str>,
-    parent_session_id: Option<&str>,
-) -> bool {
-    let view = RequestView::new(value, observed_session_id, parent_session_id);
-    omp::is_thread_sticky_subagent_marker(&view) || senpi::is_thread_sticky_subagent_marker(&view)
 }
 
 fn billing_attribution(system: Option<&Value>) -> Option<BillingAttribution<'_>> {

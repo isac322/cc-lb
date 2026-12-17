@@ -665,10 +665,14 @@ Checks, in order:
    `x-opencode-session`, `x-session-id`, `session_id`, `session-id`, or
    `conversation_id` (or body session metadata) is present. If absent,
    cc-lb falls back to `cache_prefix_hash` and per-request affinity may
-   fail to stick. Subagent requests (`x-claude-code-agent-id` or
-   `request_kind = "subagent"`) are scoped under their own agent key so
-   they do not overwrite or cancel the parent session's schedule, and
-   one-shot auxiliary requests (`recap`, `compaction`, `session_title`,
+   fail to stick. Claude Code agents use the session plus their agent ID.
+   Codex uses the individual thread, even when a child shares its parent's
+   cache affinity. OMP, Senpi, OpenCode, and Aside use the full task session
+   ID, including any worker suffix. Hermes uses the current subagent marker
+   to separate child work from a shared root. A request with conflicting
+   product signals or a Codex child with no identifiable thread cannot
+   schedule a renewal. Each request is classified from its own signals.
+   One-shot auxiliary requests (`recap`, `compaction`, `session_title`,
    `auto_thinking`, `notification`, `side`, `look_at`, `prewarm`, `review`,
    `memory`, `guardian`) do not mutate
    keep-alive state.

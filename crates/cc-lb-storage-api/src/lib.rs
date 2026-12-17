@@ -23,7 +23,6 @@ pub mod runtime_change_notifier;
 pub mod sparse_order;
 mod storage_types_common;
 mod storage_types_keys;
-pub mod thread_sticky_subagent;
 pub mod traits;
 pub mod upstream;
 pub mod upstream_affinity;
@@ -63,7 +62,6 @@ pub use request_event_projections::*;
 pub use runtime_change_notifier::*;
 pub use storage_types_common::*;
 pub use storage_types_keys::*;
-pub use thread_sticky_subagent::*;
 pub use traits::UsageTokenIntervalStore;
 pub use traits::{
     ApiKeyConcurrencyHoldStore, ApiKeyUsageBucketStore, AuditStore, CacheKeepaliveProjectionStore,

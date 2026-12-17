@@ -41,16 +41,6 @@ pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind>
     is_main(view).then_some(ClientRequestKind::Main)
 }
 
-pub(crate) fn is_thread_sticky_subagent_marker(view: &RequestView<'_>) -> bool {
-    *view.markers.senpi_sticky.get_or_init(|| {
-        is_named_child(view)
-            || view.first_user_starts_with(
-                "Extract durable facts from this payload and record each accepted fact with record_fact.",
-            )
-            || (is_main(view) && view.first_user_starts_with(SENPI_SUBAGENT_USER_PREFIX))
-    })
-}
-
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view
         .session_id()
@@ -82,7 +72,12 @@ fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     // stable wire marker is the `Task: ` prefix rather than header absence.
     // This intentionally fails toward `subagent`: an interactive first prompt
     // beginning with `Task: ` is indistinguishable on the wire.
-    if is_thread_sticky_subagent_marker(view) {
+    if is_named_child(view)
+        || view.first_user_starts_with(
+            "Extract durable facts from this payload and record each accepted fact with record_fact.",
+        )
+        || (is_main(view) && view.first_user_starts_with(SENPI_SUBAGENT_USER_PREFIX))
+    {
         return Some(ClientRequestKind::Subagent);
     }
     if view.any_system_starts_with(SENPI_SESSION_TITLE_SYSTEM_PREFIX) {
