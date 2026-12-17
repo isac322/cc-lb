@@ -471,6 +471,15 @@ impl FailoverReason {
     pub(super) fn is_api_key_stop(self) -> bool {
         matches!(self, Self::ApiKeyBilling | Self::ApiKeyInvalid)
     }
+
+    /// The reason for a failure that may also have stopped the API key.
+    pub(super) fn or_api_key_stop(self, stop: Option<cc_lb_storage_api::ApiKeyStopReason>) -> Self {
+        match stop {
+            Some(cc_lb_storage_api::ApiKeyStopReason::Billing) => Self::ApiKeyBilling,
+            Some(cc_lb_storage_api::ApiKeyStopReason::Invalid) => Self::ApiKeyInvalid,
+            None => self,
+        }
+    }
 }
 
 /// One routing decision: the selected upstream and the trace data that

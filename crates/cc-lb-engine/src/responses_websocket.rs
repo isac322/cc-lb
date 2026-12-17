@@ -1107,6 +1107,15 @@ impl SignedWsConnection {
 }
 
 impl Lifecycle {
+    /// Whether `upstream_id`'s current credential carries an API-key stop.
+    pub(crate) fn websocket_api_key_stopped(&self, upstream_id: Uuid) -> bool {
+        let view = self.dynamic_view().load();
+        view.upstreams_snapshot()
+            .iter()
+            .find(|record| record.id == upstream_id)
+            .is_some_and(|record| view.api_key_stops.is_blocked(record))
+    }
+
     /// Revision of `upstream_id` in the serving view. Captured before signing
     /// a WebSocket connection so a later rejection is attributed only to the
     /// credential that connection actually used.
@@ -6266,13 +6275,23 @@ impl ResponsesWebSocketGateway {
         excluded.insert(owner_id);
         excluded.extend(relay_pool.excluded_upstreams.iter().copied());
 
+        // A key stop is not evidence that the owner's encrypted reasoning is
+        // disposable: only a peer that replays it verbatim may take the turn.
+        let key_stopped = self.lifecycle.websocket_api_key_stopped(failed_upstream_id)
+            || self.lifecycle.websocket_api_key_stopped(owner_id);
         let mut selection = None;
         let pools = fallback
             .mode
             .preserves_on_oauth()
             .then_some((OpenaiReasoningPool::Oauth, true))
             .into_iter()
-            .chain(fallback.mode.stripped_pool().map(|pool| (pool, false)));
+            .chain(
+                fallback
+                    .mode
+                    .stripped_pool()
+                    .filter(|_| !key_stopped)
+                    .map(|pool| (pool, false)),
+            );
         for (pool, preserve) in pools {
             if !fallback
                 .candidates
@@ -6464,6 +6483,13 @@ impl ResponsesWebSocketGateway {
                 turn.unknown_reasoning_retry,
                 Some(WsUnknownReasoningRetry::PortablePeer)
             );
+            // Owner-bound reasoning that its stopped owner could not hand to a
+            // preserving peer must not reach a generic candidate either.
+            if turn.owner_failover_fallback.is_some()
+                && self.lifecycle.websocket_api_key_stopped(failed_upstream_id)
+            {
+                return None;
+            }
             if turn.pinned.is_some()
                 || turn.prepared.has_explicit_affinity
                 || turn.previous_response_id.is_some()
@@ -7720,27 +7746,18 @@ pub(crate) mod tests {
         use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind};
 
         let fixture = DirectAccountingFixture::new().await;
-        let invalid_body =
+        let invalid_body: &[u8] =
             br#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
-        let billing_body =
+        let billing_body: &[u8] =
             br#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
-        let malformed_body =
+        let malformed_body: &[u8] =
             br#"{"error":{"message":"Unknown parameter","type":"invalid_request_error","code":"unknown_parameter"}}"#;
-        let generic_401_body =
+        let generic_401_body: &[u8] =
             br#"{"error":{"message":"Unauthorized","type":"invalid_request_error"}}"#;
-        let rate_body =
+        let rate_body: &[u8] =
             br#"{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}"#;
         // (case, kind, record revision, credential mode, signed revision, status, body, expected)
-        let cases: [(
-            &str,
-            UpstreamKind,
-            u64,
-            CredentialMode,
-            u64,
-            u16,
-            &[u8],
-            Option<ApiKeyStopReason>,
-        ); 9] = [
+        let cases = [
             (
                 "invalid key",
                 UpstreamKind::OpenaiApiKey,
@@ -7881,7 +7898,7 @@ pub(crate) mod tests {
             br#"{"type":"error","status":429,"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
         );
         // (case, frame, connection revision, expected stop, expect rate-limit cooldown)
-        let cases: [(&str, &Bytes, Option<u64>, Option<ApiKeyStopReason>, bool); 5] = [
+        let cases = [
             (
                 "billing error frame",
                 &billing_frame,
@@ -16451,6 +16468,195 @@ pub(crate) mod tests {
         gw.finish_turn(d.turn_id, None);
         gw.prune_empty_lanes();
         assert_eq!(gw.used_bytes, 0);
+        gw.close();
+    }
+
+    /// An API-key stop on the owner of account-bound encrypted reasoning must
+    /// never strip that state to reach a peer. With no peer that can replay it
+    /// verbatim, the turn fails instead: on a live pre-output stop, on a
+    /// handshake stop, and on the next turn that still references the state.
+    #[tokio::test]
+    async fn ws_key_stopped_reasoning_owner_never_strips_without_preserving_peer() {
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+
+        const CIPHER: &str = "gAAAAAB_ws_key_stopped_owner";
+        const BILLING_FRAME: &[u8] = br#"{"type":"error","status":429,"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#;
+        const INVALID_BODY: &[u8] = br#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+
+        async fn api_key_owner_fixture() -> (
+            Arc<Lifecycle>,
+            Authenticated,
+            HeaderMap,
+            Uuid,
+            Uuid,
+            UpstreamRecord,
+        ) {
+            let (lifecycle, auth, headers, owner, peer, _quota, store) =
+                setup_codex_ws_quota_fixture(
+                    cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover,
+                )
+                .await;
+            let api_key = |id: Uuid, name: &str| UpstreamRecord {
+                id,
+                name: name.to_owned(),
+                kind: StorageRecordKind::OpenaiApiKey,
+                base_url: Some(url::Url::parse(&format!("https://{name}.local/")).unwrap()),
+                enabled: true,
+                revision: 1,
+                ..Default::default()
+            };
+            let owner_record = api_key(owner, "api-owner");
+            install_api_key_stop_upstreams(
+                &lifecycle,
+                vec![owner_record.clone(), api_key(peer, "api-peer")],
+            );
+            let key = UpstreamAffinityKey {
+                principal_id: auth.principal_id().to_owned(),
+                provider: "openai".to_owned(),
+                kind: cc_lb_storage_api::UpstreamAffinityKind::OpenaiResponseId,
+                value_sha256: <sha2::Sha256 as sha2::Digest>::digest(CIPHER.as_bytes()).into(),
+            };
+            store.bindings.lock().unwrap().insert(
+                key.clone(),
+                cc_lb_storage_api::upstream_affinity::UpstreamAffinityBinding {
+                    key,
+                    upstream_id: owner,
+                    owner_epoch: 0,
+                    observed_at_unix_secs: 4_100_000_000,
+                    expires_at_unix_secs: None,
+                },
+            );
+            (lifecycle, auth, headers, owner, peer, owner_record)
+        }
+
+        fn owner_bound_turn() -> Bytes {
+            Bytes::from(
+                serde_json::json!({
+                    "type": "response.create",
+                    "model": "gpt-5.4",
+                    "store": false,
+                    "include": ["reasoning.encrypted_content"],
+                    "input": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_key_stopped",
+                            "summary": [],
+                            "encrypted_content": CIPHER
+                        },
+                        {"role": "user", "content": "continue"}
+                    ]
+                })
+                .to_string(),
+            )
+        }
+
+        fn assert_never_stripped(case: &str, dispatches: &[WebSocketDispatch]) {
+            let cipher = CIPHER.as_bytes();
+            for dispatch in dispatches {
+                assert!(
+                    dispatch
+                        .frame
+                        .windows(cipher.len())
+                        .any(|window| window == cipher),
+                    "{case}: owner-bound reasoning was stripped for {:?}",
+                    dispatch.candidates
+                );
+            }
+        }
+
+        // 1. Live: the owner key reports a billing stop before any output.
+        let (lifecycle, auth, headers, owner, peer, owner_record) = api_key_owner_fixture().await;
+        let mut gw = ResponsesWebSocketGateway::new(
+            lifecycle.clone(),
+            &auth,
+            headers.clone(),
+            1024 * 1024,
+            16,
+        );
+        let dispatch = gw
+            .client_message(auth.clone(), owner_bound_turn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch.candidates[0].upstream_id, owner);
+        gw.connections.insert(1, owner);
+        gw.assign_connection(dispatch.turn_id, 1, owner, "api-owner");
+        gw.connection_credential_revisions.insert(1, 1);
+        gw.commit_send_attempt(dispatch.turn_id);
+        gw.sent(dispatch.turn_id);
+        let live = gw
+            .provider_message(1, &Bytes::from_static(BILLING_FRAME))
+            .await
+            .unwrap();
+        assert!(
+            lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .is_blocked(&owner_record),
+            "live billing frame stops the owner key"
+        );
+        assert_never_stripped("live stop", &live.dispatches);
+        assert!(
+            live.dispatches
+                .iter()
+                .all(|next| next.candidates.iter().all(|c| c.upstream_id != peer)),
+            "live stop must not fail over to a peer that cannot replay the reasoning"
+        );
+        gw.close();
+
+        // 2. Handshake: the owner key is declared invalid before the turn is sent.
+        let (lifecycle, auth, headers, owner, _, owner_record) = api_key_owner_fixture().await;
+        let mut gw = ResponsesWebSocketGateway::new(
+            lifecycle.clone(),
+            &auth,
+            headers.clone(),
+            1024 * 1024,
+            16,
+        );
+        let dispatch = gw
+            .client_message(auth.clone(), owner_bound_turn())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch.candidates[0].upstream_id, owner);
+        assert!(lifecycle.record_websocket_api_key_stop(owner, 1, "gpt-5.4", 401, INVALID_BODY));
+        let (ready, emitted) = gw
+            .fail_dispatch_with_recovery(
+                dispatch.turn_id,
+                Some(owner),
+                &WebSocketError::new(
+                    401,
+                    "upstream_unavailable",
+                    "provider WebSocket handshake rejected",
+                ),
+            )
+            .await;
+        assert_never_stripped("handshake stop", &ready);
+        assert!(
+            ready.iter().all(|next| next.turn_id != dispatch.turn_id),
+            "handshake stop must not redispatch the owner-bound turn"
+        );
+        assert!(
+            emitted.is_some(),
+            "handshake stop surfaces the provider rejection"
+        );
+
+        // 3. Next turn: the stopped owner stays excluded, and the generic
+        // fallback must not strip the state the client still references.
+        assert!(
+            lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .is_blocked(&owner_record)
+        );
+        let error = gw
+            .client_message(auth, owner_bound_turn())
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 409);
+        assert_eq!(error.code, "upstream_affinity_unavailable");
         gw.close();
     }
 

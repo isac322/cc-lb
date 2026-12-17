@@ -4226,7 +4226,7 @@ mod tests {
         const MALFORMED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Unknown parameter\",\"type\":\"invalid_request_error\",\"code\":\"unknown_parameter\"}}";
         let (invalid, billing, malformed) = (INVALID, BILLING, MALFORMED);
         // (case, response, revision offset of the signed credential, expected stop, resign allowed)
-        let cases: [(&str, &'static [u8], u64, Option<ApiKeyStopReason>, bool); 4] = [
+        let cases = [
             (
                 "invalid key",
                 invalid,

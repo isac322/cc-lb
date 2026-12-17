@@ -344,6 +344,28 @@ fn recorded_openai_oauth(view: &DynamicView, id: Uuid) -> bool {
         .any(|record| record.id == id && record.kind == StorageUpstreamKind::OpenaiOauth)
 }
 
+/// An API-key stop on any reasoning owner never justifies stripping that
+/// owner's encrypted reasoning: only a verbatim OAuth replay may replace it,
+/// otherwise the owner-unavailable failure stands.
+fn without_strip_for_key_stopped_owners(
+    view: &DynamicView,
+    owners: impl IntoIterator<Item = Uuid>,
+    mode: Option<OpenaiReasoningFailover>,
+) -> Option<OpenaiReasoningFailover> {
+    let mode = mode?;
+    let snapshot = view.upstreams_snapshot();
+    let stopped = owners.into_iter().any(|id| {
+        snapshot
+            .iter()
+            .any(|record| record.id == id && view.api_key_stops.is_blocked(record))
+    });
+    if !stopped {
+        return Some(mode);
+    }
+    mode.preserves_on_oauth()
+        .then_some(OpenaiReasoningFailover::OauthOnly)
+}
+
 fn stripped_reasoning_context(
     ctx: &RequestContext,
     original: &Value,
@@ -1189,12 +1211,16 @@ impl Lifecycle {
         {
             return None;
         }
-        openai_reasoning_owner_failover_mode(
-            capability,
-            body,
-            matched
-                .iter()
-                .all(|(id, _, _, _)| recorded_openai_oauth(view, *id)),
+        without_strip_for_key_stopped_owners(
+            view,
+            matched.iter().map(|(id, _, _, _)| *id),
+            openai_reasoning_owner_failover_mode(
+                capability,
+                body,
+                matched
+                    .iter()
+                    .all(|(id, _, _, _)| recorded_openai_oauth(view, *id)),
+            ),
         )
     }
 
@@ -2916,10 +2942,14 @@ impl Lifecycle {
                     && (self.config.unknown_openai_reasoning
                         != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
                         || resolved.pending_keys.is_empty())
-                    && openai_reasoning_owner_failover_mode(
-                        capability,
-                        body,
-                        recorded_openai_oauth(view, resolved.target_upstream_id),
+                    && without_strip_for_key_stopped_owners(
+                        view,
+                        [resolved.target_upstream_id],
+                        openai_reasoning_owner_failover_mode(
+                            capability,
+                            body,
+                            recorded_openai_oauth(view, resolved.target_upstream_id),
+                        ),
                     )
                     .is_some_and(OpenaiReasoningFailover::preserves_on_oauth) =>
             {
@@ -2974,7 +3004,14 @@ impl Lifecycle {
                             body,
                             &multi.matched,
                         ))
-                    .then_some(OpenaiReasoningFailover::Strip)
+                    .then(|| {
+                        without_strip_for_key_stopped_owners(
+                            view,
+                            multi.matched.iter().map(|(id, _, _, _)| *id),
+                            Some(OpenaiReasoningFailover::Strip),
+                        )
+                    })
+                    .flatten()
                 }) {
                     multi_owner_reasoning = Some((multi, mode));
                     None
@@ -3793,10 +3830,14 @@ impl Lifecycle {
             && (self.config.unknown_openai_reasoning
                 != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
                 || resolved_affinity.pending_keys.is_empty())
-            && let Some(mode) = openai_reasoning_owner_failover_mode(
-                ProviderCapability::OpenaiResponses,
-                active_body,
-                recorded_openai_oauth(view, resolved_affinity.target_upstream_id),
+            && let Some(mode) = without_strip_for_key_stopped_owners(
+                view,
+                [resolved_affinity.target_upstream_id],
+                openai_reasoning_owner_failover_mode(
+                    ProviderCapability::OpenaiResponses,
+                    active_body,
+                    recorded_openai_oauth(view, resolved_affinity.target_upstream_id),
+                ),
             ) {
             let owner_is_api_key = explicit_store_true
                 && view
@@ -5938,10 +5979,14 @@ impl Lifecycle {
             {
                 return None;
             }
-            openai_reasoning_owner_failover_mode(
-                request_capability,
-                body_view.value()?,
-                recorded_openai_oauth(&view, affinity.target_upstream_id),
+            without_strip_for_key_stopped_owners(
+                &view,
+                [affinity.target_upstream_id],
+                openai_reasoning_owner_failover_mode(
+                    request_capability,
+                    body_view.value()?,
+                    recorded_openai_oauth(&view, affinity.target_upstream_id),
+                ),
             )
         });
         let ineligible_reasoning_fallback_pool = if let Some(affinity) = request_affinity.as_ref()
@@ -7266,7 +7311,7 @@ impl Lifecycle {
                     .instrument(tracing::info_span!("proxy.refresh_signer"))
                     .await
                 else {
-                    record_api_key_stop(
+                    let stop = record_api_key_stop(
                         &view,
                         routed.record,
                         &unauthorized,
@@ -7283,7 +7328,7 @@ impl Lifecycle {
                         &mut unknown_reasoning_recovery,
                         &mut single_unestablished_probe,
                         &mut reasoning_owner_failover,
-                        FailoverReason::Unauthorized,
+                        FailoverReason::Unauthorized.or_api_key_stop(stop),
                     ) {
                         continue;
                     }
@@ -7450,6 +7495,7 @@ impl Lifecycle {
                 // the signer that produced it.
                 signer = new_signer;
                 let mut xai_retry_unauthorized = false;
+                let mut retry_stop = None;
                 if let Some(collected) =
                     streaming::collect_xai_bad_request(&mut response, request_capability).await
                 {
@@ -7460,7 +7506,7 @@ impl Lifecycle {
                             body: None,
                         })
                         .await;
-                    record_api_key_stop(
+                    retry_stop = record_api_key_stop(
                         &view,
                         routed.record,
                         &collected,
@@ -7490,7 +7536,7 @@ impl Lifecycle {
                         &mut unknown_reasoning_recovery,
                         &mut single_unestablished_probe,
                         &mut reasoning_owner_failover,
-                        FailoverReason::Unauthorized,
+                        FailoverReason::Unauthorized.or_api_key_stop(retry_stop),
                     )
                 {
                     // Never read a discarded body: its size and pace are
@@ -7521,10 +7567,13 @@ impl Lifecycle {
                 }
             }
 
-            // Recorded before failover so concurrent and later requests stop
-            // selecting the key even when this request cannot move.
-            let api_key_stop_inspected =
-                streaming::is_api_key_stop_candidate(routed.record, response.status());
+            // Keep streaming errors on the relay path, including a 429
+            // with a text/event-stream body that may never terminate.
+            let may_have_error_envelope = response.status().is_client_error()
+                && (!response.headers().contains_key(CONTENT_TYPE)
+                    || has_json_content_type(response.headers()));
+            let api_key_stop_inspected = may_have_error_envelope
+                && streaming::is_api_key_stop_candidate(routed.record, response.status());
             if api_key_stop_inspected
                 && let Some((stop, collected)) = streaming::collect_api_key_stop(
                     &mut response,
@@ -7616,7 +7665,10 @@ impl Lifecycle {
                 None
             };
             let mut rate_limit_failover_tried = false;
-            if http_rate_limited && streaming::is_api_key_stop_429_candidate(routed.record) {
+            if http_rate_limited
+                && may_have_error_envelope
+                && streaming::is_api_key_stop_429_candidate(routed.record)
+            {
                 let failed_record = routed.record;
                 let model = request_model
                     .as_deref()
@@ -14465,10 +14517,10 @@ fn record_api_key_stop(
     record: &UpstreamRecord,
     collected: &types::CollectedResponse,
     model: &str,
-) {
-    if let Some(reason) = streaming::classify_collected_api_key_stop(record, collected) {
-        view.api_key_stops.record(record, reason, model);
-    }
+) -> Option<ApiKeyStopReason> {
+    let reason = streaming::classify_collected_api_key_stop(record, collected)?;
+    view.api_key_stops.record(record, reason, model);
+    Some(reason)
 }
 
 fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {
