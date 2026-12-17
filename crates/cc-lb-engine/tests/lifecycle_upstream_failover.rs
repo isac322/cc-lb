@@ -87,6 +87,7 @@ enum Reply {
         content_type: &'static str,
         body: Bytes,
     },
+    DelayedJson(StatusCode, &'static str, &'static [u8]),
     /// A JSON body sent with a `Content-Encoding`.
     EncodedBody {
         status: StatusCode,
@@ -587,6 +588,20 @@ impl UpstreamDispatch for ScriptedDispatch {
                     .headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
                 return Ok(response);
+            }
+            Reply::DelayedJson(status, content_type, bytes) => {
+                let stream = async_stream::stream! {
+                    tokio::task::yield_now().await;
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(&bytes[..10]));
+                    tokio::task::yield_now().await;
+                    yield Ok(Bytes::from_static(&bytes[10..]));
+                    tokio::task::yield_now().await;
+                };
+                return Ok(Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Body::from_stream(stream))
+                    .unwrap());
             }
             Reply::EncodedBody {
                 status,
@@ -5621,6 +5636,46 @@ async fn billing_400_stops_key_and_later_requests_skip_it() {
         fixture.hosts(),
         vec![host("key-a"), host("key-b"), host("key-b")]
     );
+}
+
+#[tokio::test]
+async fn delayed_event_stream_billing_error_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::DelayedJson(
+            StatusCode::BAD_REQUEST,
+            "text/event-stream",
+            CREDIT_BALANCE_BODY,
+        )]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
+async fn delayed_quota_without_a_peer_stops_the_key() {
+    let body = br#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#;
+    for content_type in ["application/json", "text/event-stream"] {
+        let fixture = Fixture::new(vec![openai_api_key(1, "key-a").replies(vec![
+            Reply::DelayedJson(StatusCode::TOO_MANY_REQUESTS, content_type, body),
+        ])]);
+        let (status, relayed) = fixture.send_request(openai_responses_request()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(relayed.as_ref(), body);
+        assert_eq!(
+            api_key_stop(&fixture, 1).unwrap().reason,
+            cc_lb_storage_api::ApiKeyStopReason::Billing
+        );
+        assert_eq!(
+            fixture.send_request(openai_responses_request()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    }
 }
 
 #[tokio::test]

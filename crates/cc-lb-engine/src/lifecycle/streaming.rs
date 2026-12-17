@@ -982,6 +982,8 @@ pub(super) fn is_api_key_stop_candidate(
 pub(super) enum ErrorInspection<T> {
     Matched(T, CollectedResponse),
     Unmatched,
+    /// Inspection yielded to a potential 429 failover. Resume if no peer exists.
+    Pending,
     Incomplete,
 }
 
@@ -1030,22 +1032,25 @@ async fn collect_error_classified<T>(
     if size.lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
         return ErrorInspection::Incomplete;
     }
-    // Even an SSE-labelled rejection can contain a JSON object. For an
-    // open stream, consume only frames already available to this task.
-    let streaming = nonblocking
-        || (size.exact().is_none()
-            && response.headers().contains_key(CONTENT_TYPE)
-            && !has_json_content_type(response.headers()));
+    // The first non-whitespace byte, not the HTTP content type or packet
+    // boundaries, distinguishes a JSON object from an event stream.
+    let mut sniff = !response
+        .headers()
+        .contains_key(http::header::CONTENT_ENCODING);
+    let mut deferred = false;
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
     let mut frames = Vec::new();
     let mut len = 0usize;
     let inspected = tokio::time::timeout(ERROR_BODY_COLLECT_DEADLINE, async {
         loop {
-            let frame = if streaming {
+            let frame = if nonblocking {
                 tokio::select! {
                     biased;
                     frame = body.frame() => frame,
-                    () = std::future::ready(()) => return false,
+                    () = std::future::ready(()) => {
+                        deferred = true;
+                        return false;
+                    },
                 }
             } else {
                 body.frame().await
@@ -1063,6 +1068,13 @@ async fn collect_error_classified<T>(
                     continue;
                 }
                 len = len.saturating_add(data.len());
+                if sniff && let Some(first) = data.iter().find(|b| !b.is_ascii_whitespace()) {
+                    if *first != b'{' {
+                        frames.push(Ok(frame));
+                        return false;
+                    }
+                    sniff = false;
+                }
             }
             frames.push(Ok(frame));
             if len > ERROR_BODY_COLLECT_CAP_BYTES {
@@ -1074,9 +1086,14 @@ async fn collect_error_classified<T>(
     if !matches!(inspected, Ok(true)) {
         // Replay the exact frames, including transport errors, to the normal
         // relay so streaming errors retain their original classification.
+        let outcome = if deferred {
+            ErrorInspection::Pending
+        } else {
+            ErrorInspection::Incomplete
+        };
         if frames.is_empty() {
             *response.body_mut() = body;
-            return ErrorInspection::Incomplete;
+            return outcome;
         }
         let stream = async_stream::stream! {
             for frame in frames {
@@ -1087,7 +1104,7 @@ async fn collect_error_classified<T>(
             }
         };
         *response.body_mut() = Body::new(http_body_util::StreamBody::new(stream));
-        return ErrorInspection::Incomplete;
+        return outcome;
     }
 
     let mut chunks = frames
@@ -1344,10 +1361,10 @@ mod xai_bad_request_tests {
                 .body(Body::from_stream(stream))
                 .unwrap();
             let start = tokio::time::Instant::now();
-            let result = collect_api_key_stop(&mut response, &record, false).await;
+            let result = collect_api_key_stop(&mut response, &record, true).await;
             assert_eq!(start.elapsed(), Duration::ZERO);
             if open {
-                assert!(matches!(result, ErrorInspection::Incomplete));
+                assert!(matches!(result, ErrorInspection::Pending));
                 let first = response
                     .body_mut()
                     .frame()
@@ -1372,6 +1389,28 @@ mod xai_bad_request_tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn genuine_sse_error_replays_the_first_frame_without_waiting_for_eof() {
+        let chunk = Bytes::from_static(b"event: error\ndata: {}\n\n");
+        let first = chunk.clone();
+        let stream = async_stream::stream! {
+            tokio::task::yield_now().await;
+            yield Ok::<_, Infallible>(first);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), chunk);
     }
 
     #[tokio::test]

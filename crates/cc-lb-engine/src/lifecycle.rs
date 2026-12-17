@@ -7577,6 +7577,7 @@ impl Lifecycle {
             } else {
                 streaming::ErrorInspection::Unmatched
             };
+            let deferred = matches!(inspection, streaming::ErrorInspection::Pending);
             let incomplete = matches!(inspection, streaming::ErrorInspection::Incomplete);
             if let streaming::ErrorInspection::Matched(stop, collected) = inspection {
                 view.api_key_stops.record(
@@ -7695,7 +7696,7 @@ impl Lifecycle {
                         }
                         .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
                     );
-                } else if incomplete && http_rate_limited {
+                } else if deferred {
                     let view = Arc::clone(&view);
                     let model = request_model
                         .as_deref()
@@ -7715,6 +7716,19 @@ impl Lifecycle {
                     drop(response);
                 }
                 continue;
+            }
+            if deferred
+                && let streaming::ErrorInspection::Matched(stop, collected) =
+                    streaming::collect_api_key_stop(&mut response, routed.record, false).await
+            {
+                // A 429 could have moved on headers, but no peer was available.
+                // Complete the bounded read before relaying the original error.
+                view.api_key_stops.record(
+                    routed.record,
+                    stop,
+                    request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
+                );
+                response = response_from_collected(collected, request_capability);
             }
             if matches!(response.status().as_u16(), 503 | 529) {
                 let retry_after = crate::error_envelope::parse_retry_after_from_headers(
