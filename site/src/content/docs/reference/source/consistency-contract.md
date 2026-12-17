@@ -123,11 +123,12 @@ Admin authorization reads the primary for each request. It does not use a cache,
 
 Apply replaces a built-in role's adopted permissions for every live binding in one commit. Bindings resolve the adopted list, never the proposal. A bind committed before Apply starts with the old list and resolves the new list after Apply. A bind serialized after Apply checks the current adopted list and the reviewed role etag; stale intent returns `409`.
 
-`GET /admin/v1/upstreams` includes OAuth reconnect information for callers
-allowed to read the account. In enforce mode, inventory access alone does
-not grant that permission. The list omits account identity and scopes. Open
-the account detail to see those fields. Reconnect warnings follow the
-credential deadlines even when consecutive list responses are identical.
+`GET /admin/v1/upstreams` includes OAuth reconnect information and the
+stored subscription plan for callers allowed to read the account. In enforce
+mode, inventory access alone does not grant that permission. The list omits
+account identity and scopes. Open the account detail to see those fields.
+Reconnect warnings follow the credential deadlines even when consecutive
+list responses are identical.
 
 ## Dynamic routing view
 

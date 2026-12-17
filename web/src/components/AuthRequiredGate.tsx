@@ -66,6 +66,7 @@ function oauthCacheScope({
 function evictOAuthQueries() {
   queryClient.removeQueries({ queryKey: qk.upstreams, exact: true });
   queryClient.removeQueries({ queryKey: qk.upstreamOauthStatuses });
+  queryClient.removeQueries({ queryKey: qk.upstreamSubscriptionMetadataAll });
 }
 
 export function AuthRequiredGate({ children }: { children: ReactNode }) {

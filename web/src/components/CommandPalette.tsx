@@ -25,6 +25,7 @@ export interface CommandPaletteProps {
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const can = useOrdinaryPermission();
+  const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
   const navigate = useNavigate();
   const upstreams = useUpstreams();
   const principals = usePrincipals();
@@ -170,6 +171,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                       <span className="min-w-0 truncate">{u.name}</span>
                       <span className="ml-auto shrink-0 text-caption text-text-faint">
                         <UpstreamPlanCaption
+                          mayReadAccount={mayReadAccount}
                           showCredentialIcon={false}
                           upstream={u}
                         />

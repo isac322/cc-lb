@@ -8,7 +8,9 @@ import {
   qk,
   useOAuthComplete,
   useOAuthStart,
+  useTriggerSubscriptionMetadataRefresh,
   useUpstreamOAuthStatus,
+  useUpstreamSubscriptionMetadata,
   useUpstreams,
 } from '../../queries';
 
@@ -175,6 +177,88 @@ describe('OAuth invalidation contract', () => {
     ).toHaveLength(2);
     unmount();
     client.clear();
+  });
+
+  test('manual metadata refresh updates the inventory plan and keeps selected account detail separate', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const inventoryUrl = '/admin/v1/upstreams';
+    const metadataUrl = `${inventoryUrl}/${UPSTREAM_ID}/subscription-metadata`;
+    let refreshed = false;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === inventoryUrl) {
+        return jsonResponse({
+          upstreams: [
+            {
+              id: UPSTREAM_ID,
+              kind: 'anthropic_oauth',
+              subscription_plan: {
+                organization_metadata: {
+                  organization_type: refreshed ? 'claude_max' : 'claude_pro',
+                  rate_limit_tier: null,
+                },
+              },
+            },
+          ],
+        });
+      }
+      if (url === `${metadataUrl}/refresh`) refreshed = true;
+      if (url === metadataUrl || url === `${metadataUrl}/refresh`) {
+        return jsonResponse({
+          upstream_id: UPSTREAM_ID,
+          subscription_metadata: null,
+          organization_metadata: null,
+          account_email: refreshed
+            ? 'after@example.test'
+            : 'before@example.test',
+        });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const { result, unmount } = renderHook(
+      () => ({
+        inventory: useUpstreams(),
+        selected: useUpstreamSubscriptionMetadata(UPSTREAM_ID),
+        refresh: useTriggerSubscriptionMetadataRefresh(),
+      }),
+      { wrapper: makeWrapper(client) },
+    );
+    try {
+      await waitFor(() => {
+        expect(
+          result.current.inventory.data?.upstreams[0]?.subscription_plan,
+        ).toMatchObject({
+          organization_metadata: { organization_type: 'claude_pro' },
+        });
+        expect(result.current.selected.data?.account_email).toBe(
+          'before@example.test',
+        );
+      });
+      await act(() => result.current.refresh.mutateAsync(UPSTREAM_ID));
+      await waitFor(() => {
+        expect(
+          result.current.inventory.data?.upstreams[0]?.subscription_plan,
+        ).toMatchObject({
+          organization_metadata: { organization_type: 'claude_max' },
+        });
+        expect(result.current.selected.data?.account_email).toBe(
+          'after@example.test',
+        );
+      });
+      expect(fetchMock.mock.calls.map(([url]) => url).sort()).toEqual([
+        inventoryUrl,
+        inventoryUrl,
+        metadataUrl,
+        metadataUrl,
+        `${metadataUrl}/refresh`,
+      ]);
+    } finally {
+      unmount();
+      client.clear();
+    }
   });
 
   test('useOAuthStart success invalidates nothing - reconnect alone must not flip OAuth Status', async () => {

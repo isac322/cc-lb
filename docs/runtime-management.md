@@ -1186,6 +1186,11 @@ distinguishable. The pool sum is exact before clients truncate it for display.
 
 #### Subscription account metadata
 
+`GET /admin/v1/upstreams` returns `subscription_plan` on subscription rows
+when the caller has `upstreams:read_account`. A `null` value means the plan
+is unavailable. The list reads stored data without contacting the provider.
+Use the account detail endpoint for identity, organization and billing data.
+
 `GET /admin/v1/upstreams/{id}/subscription-metadata` and OAuth status responses
 include nullable `account_email`, `account_name`, `account_id`, `plan`,
 `plan_name`, and `project_id` fields for OpenAI and Gemini subscriptions.

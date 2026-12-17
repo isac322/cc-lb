@@ -108,11 +108,20 @@ describe('AuthRequiredGate', () => {
     await screen.findByText('alice:external');
 
     const detail = qk.upstreamOauthStatus('oauth-1');
+    const metadata = qk.upstreamSubscriptionMetadata('oauth-1');
     const seedCache = () => {
       queryClient.setQueryData(qk.upstreams, {
-        upstreams: [{ oauth_reconnect: { status: 'active' } }],
+        upstreams: [
+          {
+            oauth_reconnect: { status: 'active' },
+            subscription_plan: { plan: 'pro' },
+          },
+        ],
       });
       queryClient.setQueryData(detail, { status: 'active' });
+      queryClient.setQueryData(metadata, {
+        account_email: 'alice@example.test',
+      });
       queryClient.setQueryData(qk.status, { version: 'unrelated' });
     };
     seedCache();
@@ -122,6 +131,7 @@ describe('AuthRequiredGate', () => {
       expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined(),
     );
     expect(queryClient.getQueryData(detail)).toBeUndefined();
+    expect(queryClient.getQueryData(metadata)).toBeUndefined();
     expect(queryClient.getQueryData(qk.status)).toEqual({
       version: 'unrelated',
     });
@@ -136,6 +146,7 @@ describe('AuthRequiredGate', () => {
     expect(screen.queryByText('alice:external')).toBeNull();
     expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined();
     expect(queryClient.getQueryData(detail)).toBeUndefined();
+    expect(queryClient.getQueryData(metadata)).toBeUndefined();
   });
 
   it('tells a disabled person their access is disabled instead of offering a retry', async () => {

@@ -16,6 +16,15 @@ pub struct UpstreamSubscriptionMetadataRecord {
     pub raw_bootstrap: Option<String>,
 }
 
+/// Inputs for deriving an inventory plan. Bootstrap is used for account
+/// binding and must not be serialized in the inventory response.
+pub struct UpstreamSubscriptionPlanInputs {
+    pub upstream_id: Uuid,
+    pub organization_type: Option<String>,
+    pub rate_limit_tier: Option<String>,
+    pub raw_bootstrap: Option<String>,
+}
+
 #[async_trait]
 pub trait UpstreamSubscriptionMetadataStore: Send + Sync {
     async fn put_upstream_subscription_metadata(
@@ -42,4 +51,12 @@ pub trait UpstreamSubscriptionMetadataStore: Send + Sync {
     async fn list_upstream_subscription_metadata(
         &self,
     ) -> StorageResult<Vec<UpstreamSubscriptionMetadataRecord>>;
+
+    /// Batch plan inputs for the requested inventory page. Anthropic IDs use
+    /// organization tiers; the other IDs use credential-bound bootstrap data.
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        anthropic_ids: &[Uuid],
+        identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>>;
 }

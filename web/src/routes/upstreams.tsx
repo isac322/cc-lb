@@ -1,5 +1,4 @@
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   createFileRoute,
   Link,
@@ -156,7 +155,6 @@ import {
   isPermissionDenied,
   keyUsageProvenance,
   type OrganizationMetadataInner,
-  type SubscriptionMetadataResponse,
   type UpstreamOAuthStatusResponse,
   windowLabel,
   XAI_QUOTA_WINDOWS,
@@ -194,11 +192,8 @@ import {
   vertexBillingUrl,
 } from '../lib/providers';
 import {
-  POLLING_INTERVALS,
-  qk,
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
-  upstreamSubscriptionMetadataQueryOptions,
   useCreditHistory,
   useDeleteUpstream,
   usePrincipalNameMap,
@@ -228,7 +223,6 @@ import {
   useSharedTimeRange,
 } from '../lib/timePresets';
 import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
-import { useVisibility } from '../lib/visibilityManager';
 
 const UPSTREAM_FILTERS = [
   'all',
@@ -821,6 +815,7 @@ function UpstreamSidebarToolbar({
 
 function UpstreamsPage() {
   const can = useOrdinaryPermission();
+  const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
   const mayCreate =
     can('upstreams:create') || can('upstream_credentials:update');
   const mayReconnect = can('upstream_credentials:update');
@@ -856,7 +851,6 @@ function UpstreamsPage() {
     sort: search.sort ?? 'attention',
   };
   const navigate = useNavigate({ from: Route.fullPath });
-  const queryClient = useQueryClient();
   // Upstreams, the 5s /latest poll, runtime status, reconnect nudges and
   // 7-day spend in one place; the DetailView polls /latest with the same
   // key, so TanStack dedups it into one request.
@@ -900,16 +894,13 @@ function UpstreamsPage() {
   >(
     () => ({
       searchText: ({ upstream }) => {
-        const oauth = upstreamAuthMode(upstream.kind) === 'subscription';
-        // Search and captions share the same provider metadata cache.
-        const plan = oauth
-          ? providerPlanLabel(
-              providerOf(upstream.kind),
-              queryClient.getQueryData<SubscriptionMetadataResponse>(
-                qk.upstreamSubscriptionMetadata(upstream.id),
-              ),
-            )
-          : null;
+        const plan =
+          mayReadAccount && upstreamAuthMode(upstream.kind) === 'subscription'
+            ? providerPlanLabel(
+                providerOf(upstream.kind),
+                upstream.subscription_plan,
+              )
+            : null;
         return [
           upstream.name,
           upstream.id,
@@ -950,7 +941,7 @@ function UpstreamsPage() {
         name: compareUpstreamNames,
       },
     }),
-    [queryClient, nowUnixSecs],
+    [mayReadAccount, nowUnixSecs],
   );
   const scopedRows = upstreamUsage.rows.filter(
     (row) =>
@@ -1013,45 +1004,6 @@ function UpstreamsPage() {
     ...flatListViewRaw,
     narrowed: flatListViewRaw.narrowed || hasActiveFacets,
   };
-  const visibility = useVisibility();
-  const isHidden = visibility.gracePeriodElapsed || !visibility.visible;
-  const wasHiddenRef = useRef(isHidden);
-  // Mounted captions and the selected detail already own this query's cadence.
-  const mountedMetadataIds = new Set(
-    flatListView.visible.map((row) => row.upstream.id),
-  );
-  if (selectedId) mountedMetadataIds.add(selectedId);
-  const searchedRows = view.q.trim()
-    ? scopedRows.filter(
-        (row) => upstreamAuthMode(row.upstream.kind) === 'subscription',
-      )
-    : [];
-  const pollingSearchRows = searchedRows.filter(
-    (row) => !mountedMetadataIds.has(row.upstream.id),
-  );
-  useQueries({
-    queries: searchedRows.map((row) => ({
-      ...upstreamSubscriptionMetadataQueryOptions(row.upstream.id),
-      refetchInterval: (query: { state: { error: unknown } }) =>
-        !isHidden &&
-        !mountedMetadataIds.has(row.upstream.id) &&
-        !isPermissionDenied(query.state.error)
-          ? POLLING_INTERVALS.UPSTREAM_SUB_META_MS
-          : (false as const),
-    })),
-    combine: (results) => results.map((query) => query.data),
-  });
-  useEffect(() => {
-    if (wasHiddenRef.current && !isHidden) {
-      for (const row of pollingSearchRows) {
-        void queryClient.refetchQueries({
-          queryKey: qk.upstreamSubscriptionMetadata(row.upstream.id),
-          exact: true,
-        });
-      }
-    }
-    wasHiddenRef.current = isHidden;
-  }, [isHidden, pollingSearchRows, queryClient]);
   const providerCount = new Set(
     scopedRows.map((row) => providerOf(row.upstream.kind)),
   ).size;
@@ -1326,7 +1278,10 @@ function UpstreamsPage() {
             ) : null,
             caption: (
               <>
-                <UpstreamPlanCaption upstream={upstream} />
+                <UpstreamPlanCaption
+                  mayReadAccount={mayReadAccount}
+                  upstream={upstream}
+                />
                 {problem ? (
                   <>
                     <span
@@ -2145,9 +2100,14 @@ export function DetailView({
     maxRetained: 500,
   });
 
+  const metadataDenied =
+    !can('upstreams:read_account') ||
+    isPermissionDenied(subscriptionMetadataQ.error);
+  const metadata = metadataDenied ? undefined : subscriptionMetadataQ.data;
   const metadataPending =
     isSubscription &&
-    subscriptionMetadataQ.data === undefined &&
+    !metadataDenied &&
+    metadata === undefined &&
     subscriptionMetadataQ.isPending;
   const quotaLatestPending =
     quotaLatest.data === undefined && quotaLatest.isPending;
@@ -2158,8 +2118,8 @@ export function DetailView({
     isSubscription &&
     upstreamOAuthQ.data === undefined &&
     upstreamOAuthQ.isPending;
-  const subMeta = subscriptionMetadataQ.data?.subscription_metadata;
-  const orgMeta = subscriptionMetadataQ.data?.organization_metadata;
+  const subMeta = metadata?.subscription_metadata;
+  const orgMeta = metadata?.organization_metadata;
   const principalEntry = upstreamOAuthQ.data?.has_credentials
     ? upstreamOAuthQ.data
     : null;
@@ -2219,8 +2179,7 @@ export function DetailView({
     upstream.kind === 'vertex_api_key' && upstream.vertex?.express
       ? 'Express: generate and count only'
       : isSubscription
-        ? (providerPlanLabel(upstreamProvider, subscriptionMetadataQ.data) ??
-          'Subscription')
+        ? (providerPlanLabel(upstreamProvider, metadata) ?? 'Subscription')
         : upstreamTypeLabel(upstream.kind, upstream.credential_mode);
   // The header carries plan, account and organization; the collapsed
 
@@ -2242,23 +2201,14 @@ export function DetailView({
     : vertexApplyError;
   // metadata section keeps only what the header does not say. API-key
   // endpoint and key status live in Access, where they are edited.
-  const accountEmail =
-    orgMeta?.account_email || subscriptionMetadataQ.data?.account_email;
-  const accountName =
-    orgMeta?.account_display_name || subscriptionMetadataQ.data?.account_name;
+  const accountEmail = orgMeta?.account_email || metadata?.account_email;
+  const accountName = orgMeta?.account_display_name || metadata?.account_name;
   const accountIdentity = accountEmail || accountName;
   const teamName =
-    upstreamProvider === 'xai'
-      ? subscriptionMetadataQ.data?.account_team_name
-      : null;
+    upstreamProvider === 'xai' ? metadata?.account_team_name : null;
   const workspaceId =
-    upstreamProvider === 'openai'
-      ? subscriptionMetadataQ.data?.account_id
-      : null;
-  const projectId =
-    upstreamProvider === 'gemini'
-      ? subscriptionMetadataQ.data?.project_id
-      : null;
+    upstreamProvider === 'openai' ? metadata?.account_id : null;
+  const projectId = upstreamProvider === 'gemini' ? metadata?.project_id : null;
   const headerValues = Array.from(
     new Set(
       [
@@ -2362,7 +2312,7 @@ export function DetailView({
       headerAction={identityRefreshButton}
     >
       <div data-testid="upstream-metadata-strip" className="min-h-9">
-        {isPermissionDenied(subscriptionMetadataQ.error) ? (
+        {metadataDenied ? (
           <PermissionState headingLevel={3} />
         ) : metadataPending ? (
           <IdentitySkeleton />
@@ -2487,11 +2437,8 @@ export function DetailView({
           ))}
         </QuotaWindowRows>
       )}
-      {upstreamProvider === 'xai' &&
-      subscriptionMetadataQ.data?.xai_credit_balances ? (
-        <XaiCreditStrip
-          balances={subscriptionMetadataQ.data.xai_credit_balances}
-        />
+      {upstreamProvider === 'xai' && metadata?.xai_credit_balances ? (
+        <XaiCreditStrip balances={metadata.xai_credit_balances} />
       ) : null}
     </DetailSection>
   );
@@ -3502,6 +3449,7 @@ export function DetailView({
                     </div>
                   </DetailSection>
                   {metadataFacts.length > 0 ||
+                  metadataDenied ||
                   metadataPending ||
                   subscriptionMetadataQ.isError
                     ? identity

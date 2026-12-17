@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -45,8 +46,9 @@ use cc_lb_storage_api::{
     OAuthTokensCreate, OrganizationMetadataRecord, Provider, RemediationCode, Storage,
     StorageError, SubscriptionQuotaSample, SubscriptionQuotaWindow, UpstreamApiKeyDetailsRecord,
     UpstreamApiKeyStore, UpstreamCreate, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
-    UpstreamSubscriptionMetadataRecord, UpstreamUpdate, WarmupAttemptOutcome, WarmupDispatchKind,
-    WarmupLane, WarmupPermanentFailureReason, WarmupSkipReason, WarmupTransientFailureReason,
+    UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionPlanInputs, UpstreamUpdate,
+    WarmupAttemptOutcome, WarmupDispatchKind, WarmupLane, WarmupPermanentFailureReason,
+    WarmupSkipReason, WarmupTransientFailureReason,
 };
 use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
 use http_body_util::Full;
@@ -63,7 +65,9 @@ use super::api_key::preflight::{
     gate_key, no_store, normalize_key_input, prepare_api_key_update, validate_base_url_input,
     validate_workspace_input, vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
 };
-use super::oauth::{OAuthReconnectProjection, oauth_reconnect_projection};
+use super::oauth::{
+    OAuthReconnectProjection, oauth_inventory_credential, provider_account_identity_from_bootstrap,
+};
 use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after_audit_failure};
 use super::upstream_warmup::WarmupDialectPluginResponse;
 use crate::ports::{WarmupAttemptInput, WarmupAttemptResult};
@@ -439,6 +443,9 @@ pub(super) struct UpstreamResponse {
     status: UpstreamStatusResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     oauth_reconnect: Option<OAuthReconnectProjection>,
+    /// Inventory only: absent without account access, null for an unknown plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subscription_plan: Option<Option<SubscriptionPlanProjection>>,
     /// API-key upstreams with a details row only.
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_access: Option<ApiKeyAccessResponse>,
@@ -456,6 +463,22 @@ struct UpstreamStatusResponse {
     last_apply_error: Option<String>,
     last_apply_at_unix_secs: Option<u64>,
     last_warmup_at_unix_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct SubscriptionPlanProjection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organization_metadata: Option<OrganizationPlanProjection>,
+}
+
+#[derive(Debug, Serialize)]
+struct OrganizationPlanProjection {
+    organization_type: Option<String>,
+    rate_limit_tier: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1196,6 +1219,10 @@ async fn list_upstreams(
     let projection_now = projection
         .filter(|Extension(GrantedProjection(permission))| *permission == UPSTREAM_ACCOUNT_READ)
         .map(|_| cc_lb_clock::unix_secs(state.clock.now()));
+    let mut plan_inputs = match projection_now {
+        Some(_) => subscription_plan_inputs(storage(&state)?, &page).await,
+        None => None,
+    };
     let page = page
         .iter()
         .map(|record| {
@@ -1203,8 +1230,14 @@ async fn list_upstreams(
                 .iter()
                 .find(|details| details.upstream_id == record.id);
             let mut response = upstream_response(record, details);
-            response.oauth_reconnect =
-                projection_now.and_then(|now| oauth_reconnect_projection(&state, record, now));
+            if let Some((reconnect, bundle)) =
+                projection_now.and_then(|now| oauth_inventory_credential(&state, record, now))
+            {
+                response.oauth_reconnect = Some(reconnect);
+                response.subscription_plan = Some(plan_inputs.as_mut().and_then(|rows| {
+                    subscription_plan_projection(record, bundle.as_ref(), rows.remove(&record.id))
+                }));
+            }
             response
         })
         .collect::<Vec<_>>();
@@ -1218,6 +1251,71 @@ async fn list_upstreams(
         })?,
     );
     Ok(no_store(response))
+}
+
+async fn subscription_plan_inputs(
+    storage: &dyn Storage,
+    page: &[UpstreamRecord],
+) -> Option<HashMap<Uuid, UpstreamSubscriptionPlanInputs>> {
+    let mut anthropic_ids = Vec::new();
+    let mut identity_ids = Vec::new();
+    for record in page {
+        match record.kind {
+            UpstreamKind::AnthropicOauth => anthropic_ids.push(record.id),
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
+                identity_ids.push(record.id);
+            }
+            _ => {}
+        }
+    }
+    if anthropic_ids.is_empty() && identity_ids.is_empty() {
+        return None;
+    }
+    match storage
+        .list_upstream_subscription_plan_inputs(&anthropic_ids, &identity_ids)
+        .await
+    {
+        Ok(rows) => Some(rows.into_iter().map(|row| (row.upstream_id, row)).collect()),
+        Err(error) => {
+            // The optional plan observation must not hide the upstream inventory.
+            tracing::warn!(%error, "upstream inventory plan inputs unavailable");
+            None
+        }
+    }
+}
+
+fn subscription_plan_projection(
+    upstream: &UpstreamRecord,
+    bundle: Option<&OAuthTokenBundle>,
+    inputs: Option<UpstreamSubscriptionPlanInputs>,
+) -> Option<SubscriptionPlanProjection> {
+    if upstream.kind == UpstreamKind::AnthropicOauth {
+        let inputs = inputs?;
+        if inputs.organization_type.is_none() && inputs.rate_limit_tier.is_none() {
+            return None;
+        }
+        return Some(SubscriptionPlanProjection {
+            plan: None,
+            plan_name: None,
+            organization_metadata: Some(OrganizationPlanProjection {
+                organization_type: inputs.organization_type,
+                rate_limit_tier: inputs.rate_limit_tier,
+            }),
+        });
+    }
+
+    let identity = provider_account_identity_from_bootstrap(
+        upstream,
+        bundle?,
+        inputs.as_ref().and_then(|row| row.raw_bootstrap.as_deref()),
+    );
+    (identity.plan.is_some() || identity.plan_name.is_some()).then_some(
+        SubscriptionPlanProjection {
+            plan: identity.plan,
+            plan_name: identity.plan_name,
+            organization_metadata: None,
+        },
+    )
 }
 
 async fn get_upstream(
@@ -3892,6 +3990,7 @@ pub(super) fn upstream_response(
             last_warmup_at_unix_secs: record.last_warmup_at_unix_secs,
         },
         oauth_reconnect: None,
+        subscription_plan: None,
         api_key_access,
         key_hint,
         vertex,
