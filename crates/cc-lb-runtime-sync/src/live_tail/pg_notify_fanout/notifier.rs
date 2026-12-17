@@ -93,12 +93,11 @@ impl PgNotifier {
         let mut outcomes = Vec::with_capacity(batch.len());
 
         for update in batch.drain(..) {
-            let RequestEventUpdate::Partial(partial) = update else {
+            if !matches!(update, RequestEventUpdate::Partial(_)) {
                 continue;
-            };
-            let full_update = RequestEventUpdate::Partial(partial.clone());
+            }
             let inline_payload = match serde_json::to_vec(&super::protocol::InlinePartialNotify {
-                update: &full_update,
+                update: &update,
                 producer_id: self.producer_id.as_str(),
             }) {
                 Ok(payload) => payload,
@@ -112,6 +111,9 @@ impl PgNotifier {
             let (notify_payload, outcome) = if notify_payload_fits_inline(inline_payload.len()) {
                 (inline_payload, NotifySentOutcome::Sent)
             } else {
+                let RequestEventUpdate::Partial(partial) = update else {
+                    continue;
+                };
                 match fit_inline_partial(partial, self.producer_id.as_str()) {
                     Ok(Some(fitted)) => fitted,
                     Ok(None) => {
@@ -170,8 +172,8 @@ fn fit_inline_partial(
     mut partial: RequestEventPartial,
     producer_id: &str,
 ) -> Result<Option<(Vec<u8>, NotifySentOutcome)>, serde_json::Error> {
-    // Pass 1: drop non-filter identity/classification metadata, preserving
-    // `thread_id` because `?thread_id=` is an active admin SSE stream filter.
+    // Pass 1: drop non-filter metadata. Keep harness identity, the raw thread,
+    // and the legacy request kind, which can all affect admin SSE filters.
     partial.observed_session_id = None;
     partial.parent_session_id = None;
     partial.claude_agent_id = None;
@@ -179,7 +181,6 @@ fn fit_inline_partial(
     partial.client_app = None;
     partial.session_id_source = None;
     partial.source_ref_id = None;
-    partial.request_kind = None;
     partial.service_tier = None;
     partial.reasoning_effort = None;
     partial.thinking_level = None;
@@ -237,12 +238,27 @@ fn fit_inline_partial(
         return Ok(Some((bytes, NotifySentOutcome::TrimmedSent)));
     }
 
-    // Pass 3 (last resort): an oversized `thread_id` itself is pushing the
-    // payload past Postgres's 8KB wire ceiling.
-    partial.thread_id = None;
-    let bytes = serialize(&partial)?;
-    if notify_payload_fits_inline(bytes.len()) {
-        return Ok(Some((bytes, NotifySentOutcome::TrimmedSent)));
+    // Strip nested IDs that do not participate in filters before dropping the
+    // raw thread ID. Never truncate a value used for an exact match.
+    if let Some(identity) = &mut partial.harness_identity {
+        let had_thread_id = identity.thread_id.take().is_some();
+        let had_parent_thread_id = identity.parent_thread_id.take().is_some();
+        let had_redundant_api_session_id =
+            identity.session_id.is_some() && identity.api_session_id.take().is_some();
+        if had_thread_id || had_parent_thread_id || had_redundant_api_session_id {
+            let bytes = serialize(&partial)?;
+            if notify_payload_fits_inline(bytes.len()) {
+                return Ok(Some((bytes, NotifySentOutcome::TrimmedSent)));
+            }
+        }
+    }
+
+    // Last resort: keep the existing fallback for oversized raw thread IDs.
+    if partial.thread_id.take().is_some() {
+        let bytes = serialize(&partial)?;
+        if notify_payload_fits_inline(bytes.len()) {
+            return Ok(Some((bytes, NotifySentOutcome::TrimmedSent)));
+        }
     }
 
     Ok(None)
@@ -342,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn oversize_nested_identity_retains_api_only_session() {
+        let mut partial = base_partial();
+        partial.thread_id = Some("raw-thread".to_owned());
+        partial.harness_identity = Some(cc_lb_request_log::HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: Some("codex".to_owned()),
+            thread_id: Some("x".repeat(8_192)),
+            api_session_id: Some("api-session".to_owned()),
+            kind: Some("main".to_owned()),
+            ..Default::default()
+        });
+
+        let (bytes, _) = fit_inline_partial(partial, "prod-1")
+            .expect("trim serializes")
+            .expect("trimmed partial fits inline");
+        let RequestEventUpdate::Partial(trimmed) =
+            serde_json::from_slice(&bytes).expect("valid update JSON")
+        else {
+            panic!("expected partial update");
+        };
+        assert_eq!(trimmed.thread_id.as_deref(), Some("raw-thread"));
+        let identity = trimmed.harness_identity.expect("harness identity");
+        assert_eq!(identity.harness.as_deref(), Some("codex"));
+        assert_eq!(identity.api_session_id.as_deref(), Some("api-session"));
+        assert_eq!(identity.kind.as_deref(), Some("main"));
+        assert!(identity.thread_id.is_none());
+    }
+
+    #[test]
     fn irreducible_oversize_partial_returns_none() {
         let mut partial = base_partial();
         partial.event_id = "e".repeat(8_000);
@@ -351,9 +396,18 @@ mod tests {
     }
 
     #[test]
-    fn oversize_metadata_partial_preserves_short_thread_id_for_sse_filter() {
+    fn oversize_metadata_partial_preserves_sse_filter_fields() {
         let mut partial = base_partial();
         partial.thread_id = Some("thread-123".to_owned());
+        partial.request_kind = Some("main".to_owned());
+        let identity = cc_lb_request_log::HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: Some("codex".to_owned()),
+            session_id: Some("logical-session".to_owned()),
+            thread_id: Some("internal-thread".to_owned()),
+            ..Default::default()
+        };
+        partial.harness_identity = Some(identity.clone());
         partial.observed_session_id = Some("y".repeat(4_000));
         partial.model = Some("m".repeat(4_000));
         partial.upstream_name = Some("u".repeat(4_000));
@@ -373,6 +427,8 @@ mod tests {
             panic!("expected partial update");
         };
         assert_eq!(trimmed.thread_id.as_deref(), Some("thread-123"));
+        assert_eq!(trimmed.request_kind.as_deref(), Some("main"));
+        assert_eq!(trimmed.harness_identity, Some(identity));
         assert!(trimmed.observed_session_id.is_none());
         assert_eq!(
             trimmed.model.as_deref().map(str::len),

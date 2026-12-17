@@ -7,8 +7,8 @@ use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::{
     AuditEntry, BackendKind, CacheKeepaliveConfig, CacheKeepaliveConfigSnapshot,
     CacheKeepaliveEnqueueState, CacheKeepaliveSessionRecord, CacheKeepaliveSessionStatus,
-    CacheKeepaliveTerminalReason, CacheTtl, ClassifierConfig, ConfigDraftState, HistoryEntry,
-    KeyStatus, OAuthCredentials, PrincipalCreate, PrincipalKind, PrincipalKindLite,
+    CacheKeepaliveTerminalReason, CacheTtl, ClassifierConfig, ConfigDraftState, HarnessIdentity,
+    HistoryEntry, KeyStatus, OAuthCredentials, PrincipalCreate, PrincipalKind, PrincipalKindLite,
     RequestCacheBreakpoint, RequestCacheBreakpointSource, RequestEvent, RequestEventKind,
     RequestProtocol, StorageError, UsageRollup, UsageRollupResolution, UsageRollupRun,
 };
@@ -374,6 +374,7 @@ fn batch_b_wire_snapshots_are_stable() {
         cache_write_input_tokens_12h: None,
         thread_id: Some("thread_batch_b".to_owned()),
         observed_session_id: Some("session_batch_b".to_owned()),
+        harness_identity: None,
         request_kind: Some("subagent".to_owned()),
         claude_agent_id: Some("agent_batch_b".to_owned()),
         claude_parent_agent_id: Some("agent_parent_batch_b".to_owned()),
@@ -759,6 +760,49 @@ fn batch_b_wire_snapshots_are_stable() {
             "cache_read_micros": 55
         }),
     );
+}
+
+#[test]
+fn harness_identity_wire_keeps_observations_separate_from_legacy_fields() {
+    assert_wire(
+        HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: Some("opencode".to_owned()),
+            session_id: Some("logical-session".to_owned()),
+            thread_id: Some("internal-thread".to_owned()),
+            kind: Some("main".to_owned()),
+            ..HarnessIdentity::default()
+        },
+        json!({
+            "detection": "identified",
+            "harness": "opencode",
+            "session_id": "logical-session",
+            "thread_id": "internal-thread",
+            "kind": "main"
+        }),
+    );
+
+    let legacy = RequestEvent {
+        thread_id: Some("raw-thread".to_owned()),
+        request_kind: Some("subagent".to_owned()),
+        ..RequestEvent::default()
+    };
+    let mut wire = serde_json::to_value(&legacy).expect("serialize legacy event");
+    assert!(wire.get("harness_identity").is_none());
+    let decoded: RequestEvent = serde_json::from_value(wire.clone()).expect("read legacy event");
+    assert_eq!(decoded, legacy);
+
+    wire.as_object_mut().expect("event object").insert(
+        "harness_identity".to_owned(),
+        json!({"session_id": "logical-session", "kind": "main"}),
+    );
+    let decoded: RequestEvent = serde_json::from_value(wire).expect("read observed identity");
+    assert_eq!(decoded.thread_id, legacy.thread_id);
+    assert_eq!(decoded.request_kind, legacy.request_kind);
+    let observed = decoded.harness_identity.expect("observed harness identity");
+    assert_eq!(observed.detection, "unknown");
+    assert_eq!(observed.session_id.as_deref(), Some("logical-session"));
+    assert_eq!(observed.kind.as_deref(), Some("main"));
 }
 
 #[test]

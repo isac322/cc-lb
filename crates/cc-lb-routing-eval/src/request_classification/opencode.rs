@@ -11,19 +11,31 @@ const OPENCODE_COMPACTION_SYSTEM_PREFIX: &str =
     "You are an anchored context summarization assistant for coding sessions.";
 const OPENCODE_COMPACTION_USER_PREFIX: &str = "Here is the conversation so far:\n\n<conversation>";
 
-fn is_main(view: &RequestView<'_>) -> bool {
-    OPENCODE_MAIN_SYSTEM_PREFIXES
-        .iter()
-        .any(|prefix| view.any_system_starts_with(prefix))
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    *view.markers.opencode_main.get_or_init(|| {
+        OPENCODE_MAIN_SYSTEM_PREFIXES
+            .iter()
+            .any(|prefix| view.any_system_starts_with(prefix))
+    })
 }
 
 fn is_opencode_agent(view: &RequestView<'_>) -> bool {
-    is_main(view) || view.any_system_starts_with("You are a file search specialist")
+    has_signature(view) || view.any_system_starts_with("You are a file search specialist")
 }
 
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     view.session_id()?;
+    auxiliary_kind(view)
+}
 
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .opencode_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view.parent_session_id().is_some() && is_opencode_agent(view) {
         return Some(ClientRequestKind::Subagent);
     }
@@ -45,7 +57,12 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
 }
 
 pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind> {
-    (view.session_id().is_some() && is_main(view)).then_some(ClientRequestKind::Main)
+    view.session_id()?;
+    main_kind(view)
+}
+
+pub(crate) fn main_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    has_signature(view).then_some(ClientRequestKind::Main)
 }
 
 #[cfg(test)]

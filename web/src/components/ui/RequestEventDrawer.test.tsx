@@ -536,6 +536,64 @@ describe('RequestEventDrawer', () => {
     expect(screen.queryByText('Upstream failure')).toBeNull();
   });
 
+  it('keeps observed harness identity separate from the raw IDs and policy kind', () => {
+    const event = {
+      event_id: 'evt_harness_identity',
+      request_id: 'req_harness_identity',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      principal_id: 'p1',
+      thread_id: 'api-raw',
+      observed_session_id: 'logical-session',
+      request_kind: 'review',
+      harness_identity: {
+        detection: 'identified',
+        harness: 'opencode',
+        version: '1.2.3',
+        source: 'user_agent',
+        session_id: 'logical-session',
+        session_role: 'child',
+        thread_id: 'child-thread',
+        parent_thread_id: 'parent-thread',
+        api_session_id: 'api-session',
+        kind: 'subagent',
+        kind_source: 'request_signature',
+      },
+      _phase: 'partial',
+    } satisfies RequestEventWithPhase;
+
+    render(
+      <RequestEventDrawer
+        event={event}
+        principalName={null}
+        onClose={() => {}}
+      />,
+    );
+
+    const valueFor = (label: string) =>
+      screen.getByText(label, { exact: true }).nextElementSibling;
+    expect(valueFor('Harness')?.textContent).toContain('OpenCode');
+    expect(valueFor('Harness')?.textContent).toContain('1.2.3');
+    expect(valueFor('Detection')?.textContent).toBe('Identified');
+    expect(valueFor('Harness source')?.textContent).toBe('user_agent');
+    expect(
+      valueFor('Logical session')?.querySelector('[title="logical-session"]'),
+    ).not.toBeNull();
+    expect(valueFor('Session role')?.textContent).toBe('Child');
+    expect(valueFor('Harness thread')?.textContent).toBe('child-thread');
+    expect(valueFor('Parent harness thread')?.textContent).toBe(
+      'parent-thread',
+    );
+    expect(valueFor('API session')?.textContent).toBe('api-session');
+    expect(valueFor('Raw thread')?.textContent).toBe('api-raw');
+    expect(valueFor('Observed request kind')?.textContent).toBe('sub');
+    expect(valueFor('Request kind source')?.textContent).toBe(
+      'request_signature',
+    );
+    expect(valueFor('Policy request kind')?.textContent).toBe('review');
+    expect(screen.queryByText('Observed session')).toBeNull();
+  });
+
   it('renders Claude session identity and explicit request kind', () => {
     const event = {
       event_id: 'evt_identity',

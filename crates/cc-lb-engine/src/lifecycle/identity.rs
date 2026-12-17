@@ -1,7 +1,10 @@
 use sha2::{Digest, Sha256};
 
 use super::*;
+
 use cc_lb_storage_api::{DEFAULT_THREAD_STICKY_SUBAGENT_TTL_SECS, ThreadStickySubagentStore};
+
+mod observation;
 
 pub(super) const THREAD_STICKY_SUBAGENT_SHARD_COUNT: usize = 16;
 pub(super) const MAX_THREAD_STICKY_SUBAGENTS_PER_SHARD: usize = 512;
@@ -252,7 +255,6 @@ pub(super) async fn apply_thread_sticky_subagent_latch_async(
     store: Option<&dyn ThreadStickySubagentStore>,
     clock: &dyn cc_lb_clock::Clock,
     principal_id: &str,
-    value: Option<&Value>,
     metadata: &mut RequestCacheMetadata,
 ) {
     if metadata.claude_agent_id.is_some() || metadata.explicit_request_class.is_some() {
@@ -265,16 +267,41 @@ pub(super) async fn apply_thread_sticky_subagent_latch_async(
     else {
         return;
     };
-    let now_unix_secs = unix_secs(clock.now());
-    if metadata.request_kind.as_deref() == Some("subagent")
-        && value.is_some_and(|value| {
-            is_thread_sticky_subagent_seed(
-                value,
-                Some(observed_session_id),
-                metadata.parent_session_id.as_deref(),
-            )
-        })
+    let seed = match metadata.request_kind.as_deref() {
+        Some("subagent") if metadata.sticky_seed => true,
+        Some("main" | "unknown") => false,
+        _ => return,
+    };
+    if resolve_subagent_scope(
+        latch,
+        store,
+        principal_id,
+        observed_session_id,
+        unix_secs(clock.now()),
+        seed,
+    )
+    .await
+        && !seed
     {
+        metadata.request_kind = Some("subagent".to_owned());
+        if let Some(identity) = metadata.harness_identity.as_deref_mut() {
+            identity.kind = Some("subagent".to_owned());
+            identity.kind_source = Some("session_history".to_owned());
+        }
+    }
+}
+
+// Only the proxy's original decision can read or seed cluster-wide history.
+// Observational matches must never change the session fenced before dispatch.
+async fn resolve_subagent_scope(
+    latch: &ThreadStickySubagentLatch,
+    store: Option<&dyn ThreadStickySubagentStore>,
+    principal_id: &str,
+    observed_session_id: &str,
+    now_unix_secs: u64,
+    seed: bool,
+) -> bool {
+    if seed {
         latch.seed_local(
             principal_id,
             observed_session_id,
@@ -297,48 +324,45 @@ pub(super) async fn apply_thread_sticky_subagent_latch_async(
                 "failed to persist thread sticky subagent seed"
             );
         }
-    } else if matches!(metadata.request_kind.as_deref(), Some("main" | "unknown")) {
-        let key = ThreadStickySubagentKey {
-            principal_id: principal_id.to_owned(),
-            observed_session_id: observed_session_id.to_owned(),
-        };
-        match latch.check_local(&key, now_unix_secs) {
-            Some(true) => {
-                metadata.request_kind = Some("subagent".to_owned());
+        return true;
+    }
+    let key = ThreadStickySubagentKey {
+        principal_id: principal_id.to_owned(),
+        observed_session_id: observed_session_id.to_owned(),
+    };
+    if let Some(known) = latch.check_local(&key, now_unix_secs) {
+        return known;
+    }
+    let Some(store) = store else {
+        return false;
+    };
+    let seed_epoch = latch.seed_epoch();
+    match store
+        .is_thread_sticky_subagent(principal_id, observed_session_id, now_unix_secs)
+        .await
+    {
+        Ok(Some(expires_at_unix_secs)) => {
+            latch.seed_local(principal_id, observed_session_id, expires_at_unix_secs);
+            true
+        }
+        Ok(None) => {
+            if latch.seed_epoch() == seed_epoch {
+                latch.record_negative_local(
+                    key,
+                    now_unix_secs.saturating_add(NEGATIVE_LATCH_TTL_SECS),
+                    now_unix_secs,
+                );
             }
-            Some(false) => {}
-            None => {
-                let Some(store) = store else {
-                    return;
-                };
-                let seed_epoch = latch.seed_epoch();
-                match store
-                    .is_thread_sticky_subagent(principal_id, observed_session_id, now_unix_secs)
-                    .await
-                {
-                    Ok(Some(expires_at_unix_secs)) => {
-                        latch.seed_local(principal_id, observed_session_id, expires_at_unix_secs);
-                        metadata.request_kind = Some("subagent".to_owned());
-                    }
-                    Ok(None) => {
-                        if latch.seed_epoch() == seed_epoch {
-                            latch.record_negative_local(
-                                key,
-                                now_unix_secs.saturating_add(NEGATIVE_LATCH_TTL_SECS),
-                                now_unix_secs,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            principal_id,
-                            observed_session_id,
-                            "failed to query thread sticky subagent store"
-                        );
-                    }
-                }
-            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                principal_id,
+                observed_session_id,
+                "failed to query thread sticky subagent store"
+            );
+            false
         }
     }
 }
@@ -348,12 +372,15 @@ pub(crate) const MAX_IDENTITY_VALUE_BYTES: usize = 512;
 
 #[derive(Default)]
 pub(crate) struct MetadataIdentity {
+    codex_turn: Option<Value>,
     pub(crate) session_id: Option<String>,
     pub(crate) parent_session_id: Option<String>,
 }
 
 #[derive(Default)]
 pub(super) struct RequestIdentityMetadata {
+    pub(super) harness_identity: Option<Box<cc_lb_request_log::HarnessIdentity>>,
+    pub(super) sticky_seed: bool,
     pub(super) thread_id: Option<String>,
     pub(super) observed_session_id: Option<String>,
     pub(super) request_kind: Option<String>,
@@ -379,6 +406,7 @@ pub(super) fn metadata_identity(value: &Value) -> MetadataIdentity {
         && parsed.is_object()
     {
         return MetadataIdentity {
+            codex_turn: None,
             session_id: parsed
                 .get("session_id")
                 .and_then(Value::as_str)
@@ -395,12 +423,14 @@ pub(super) fn metadata_identity(value: &Value) -> MetadataIdentity {
         return MetadataIdentity {
             session_id: Some(id),
             parent_session_id: None,
+            codex_turn: None,
         };
     }
     if uuid::Uuid::parse_str(user_id.trim()).is_ok() {
         return MetadataIdentity {
             session_id: bounded_identity(user_id.trim()),
             parent_session_id: None,
+            codex_turn: None,
         };
     }
     MetadataIdentity::default()
@@ -411,7 +441,7 @@ pub(crate) fn bounded_identity(value: &str) -> Option<String> {
 }
 
 pub(crate) fn header_identity(headers: &HeaderMap, name: &str) -> Option<String> {
-    header_to_string(headers, name).and_then(|value| bounded_identity(&value))
+    headers.get(name)?.to_str().ok().and_then(bounded_identity)
 }
 
 pub(super) fn client_metadata_session_identity(value: &Value) -> Option<(String, &'static str)> {
@@ -452,26 +482,22 @@ fn shared_body_session_fallbacks(
     metadata: &MetadataIdentity,
     value: Option<&Value>,
 ) -> Option<(String, &'static str)> {
-    let raw = header_to_string(headers, "x-codex-turn-metadata");
-    raw.and_then(|raw| {
-        (raw.len() <= 4096)
-            .then(|| sonic_rs::from_str::<Value>(&raw).ok())?
-            .and_then(|metadata| {
-                metadata
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .and_then(bounded_identity)
-                    .map(|session_id| (session_id, "x-codex-turn-metadata"))
-            })
-    })
-    .or_else(|| value.and_then(hermes_body_session_identity))
-    .or_else(|| value.and_then(client_metadata_session_identity))
-    .or_else(|| {
-        metadata
-            .session_id
-            .clone()
-            .map(|session_id| (session_id, "metadata.user_id"))
-    })
+    headers
+        .get("x-codex-turn-metadata")
+        .filter(|raw| raw.as_bytes().len() <= 4096)
+        .and(metadata.codex_turn.as_ref())
+        .and_then(|turn| turn.get("session_id"))
+        .and_then(Value::as_str)
+        .and_then(bounded_identity)
+        .map(|session_id| (session_id, "x-codex-turn-metadata"))
+        .or_else(|| value.and_then(hermes_body_session_identity))
+        .or_else(|| value.and_then(client_metadata_session_identity))
+        .or_else(|| {
+            metadata
+                .session_id
+                .clone()
+                .map(|session_id| (session_id, "metadata.user_id"))
+        })
 }
 
 pub(super) fn request_session_identity_for_capability(
@@ -556,12 +582,42 @@ pub(super) fn derived_parent_session_id(session_id: &str) -> Option<String> {
     None
 }
 
+fn session_metadata(headers: &HeaderMap, value: Option<&Value>) -> MetadataIdentity {
+    let mut metadata = value.map(metadata_identity).unwrap_or_default();
+    // Codex caps the turn envelope at 8096 bytes. Routing keeps its original
+    // 4096-byte admission limit even when the observer can read more.
+    let raw = match headers.get("x-codex-turn-metadata") {
+        Some(header) => header.to_str().ok(),
+        None => value
+            .and_then(|v| v.pointer("/client_metadata/x-codex-turn-metadata"))
+            .and_then(Value::as_str),
+    };
+    metadata.codex_turn = raw
+        .filter(|raw| raw.len() <= 8096)
+        .and_then(|raw| sonic_rs::from_str(raw).ok());
+    metadata
+}
+
+pub(super) fn routing_session_id(
+    headers: &HeaderMap,
+    body: &Value,
+    capability: ProviderCapability,
+) -> Option<String> {
+    request_session_identity_for_capability(
+        headers,
+        &session_metadata(headers, Some(body)),
+        Some(body),
+        Some(capability),
+    )
+    .map(|(id, _)| id)
+}
+
 pub(super) fn request_identity_metadata(
     headers: &HeaderMap,
     value: Option<&Value>,
     capability: Option<ProviderCapability>,
 ) -> RequestIdentityMetadata {
-    let metadata = value.map(metadata_identity).unwrap_or_default();
+    let metadata = session_metadata(headers, value);
     let (observed_session_id, session_id_source) =
         match request_session_identity_for_capability(headers, &metadata, value, capability) {
             Some((session_id, source)) => (Some(session_id), Some(source.to_owned())),
@@ -604,22 +660,38 @@ pub(super) fn request_identity_metadata(
         has_codex_turn_metadata: header_identity(headers, "x-codex-turn-metadata").is_some(),
     };
     let is_compact_endpoint = capability.is_some_and(ProviderCapability::is_compaction);
+    let (policy_kind, observation) = crate::request_classification::classify_and_observe_harness(
+        value,
+        observed_session_id.as_deref(),
+        parent_session_id.as_deref(),
+        claude_agent_id.is_some(),
+        claude_request_class.as_deref(),
+        is_compact_endpoint,
+        Some(&codex_signals),
+        headers,
+    );
     let request_kind = if capability == Some(ProviderCapability::GeminiCountTokens) {
         Some("count_tokens")
     } else {
-        crate::request_classification::classify_client_request_kind_with_endpoint_and_signals(
-            value,
-            observed_session_id.as_deref(),
-            parent_session_id.as_deref(),
-            claude_agent_id.is_some(),
-            claude_request_class.as_deref(),
-            is_compact_endpoint,
-            Some(&codex_signals),
-        )
+        policy_kind
     }
     .map(str::to_owned);
+    let sticky_seed = observation.sticky_seed;
+    let harness_identity = observation::resolve(
+        observation,
+        headers,
+        value,
+        capability,
+        observed_session_id
+            .as_deref()
+            .zip(session_id_source.as_deref()),
+        &metadata,
+        request_kind.as_deref(),
+    );
 
     RequestIdentityMetadata {
+        harness_identity: Some(Box::new(harness_identity)),
+        sticky_seed,
         thread_id: observed_session_id.clone(),
         observed_session_id,
         request_kind,

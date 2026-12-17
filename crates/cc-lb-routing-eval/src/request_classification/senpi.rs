@@ -19,9 +19,22 @@ const SENPI_SIDE_SYSTEM_SUFFIX: &str = concat!(
 );
 
 fn is_main(view: &RequestView<'_>) -> bool {
-    SENPI_MAIN_SYSTEM_PREFIXES
-        .iter()
-        .any(|prefix| view.any_system_starts_with(prefix))
+    *view.markers.senpi_main.get_or_init(|| {
+        SENPI_MAIN_SYSTEM_PREFIXES
+            .iter()
+            .any(|prefix| view.any_system_starts_with(prefix))
+    })
+}
+
+fn is_named_child(view: &RequestView<'_>) -> bool {
+    *view.markers.senpi_child.get_or_init(|| {
+        view.any_system_starts_with("You are running as an omo senpi-task child ")
+            || view.any_system_contains("\nYou are running as an omo senpi-task child ")
+    })
+}
+
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    is_main(view) || is_named_child(view)
 }
 
 pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind> {
@@ -29,20 +42,34 @@ pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind>
 }
 
 pub(crate) fn is_thread_sticky_subagent_marker(view: &RequestView<'_>) -> bool {
-    view.any_system_starts_with("You are running as an omo senpi-task child ")
-        || view.any_system_contains("\nYou are running as an omo senpi-task child ")
-        || view.first_user_starts_with(
-            "Extract durable facts from this payload and record each accepted fact with record_fact.",
-        )
-        || (is_main(view) && view.first_user_starts_with(SENPI_SUBAGENT_USER_PREFIX))
+    *view.markers.senpi_sticky.get_or_init(|| {
+        is_named_child(view)
+            || view.first_user_starts_with(
+                "Extract durable facts from this payload and record each accepted fact with record_fact.",
+            )
+            || (is_main(view) && view.first_user_starts_with(SENPI_SUBAGENT_USER_PREFIX))
+    })
 }
 
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view
         .session_id()
         .is_some_and(|session_id| session_id.contains(SENPI_SIDE_SESSION_MARKER))
-        || view.any_system_ends_with(SENPI_SIDE_SYSTEM_SUFFIX)
     {
+        return Some(ClientRequestKind::Side);
+    }
+    auxiliary_kind(view)
+}
+
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .senpi_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    if view.any_system_ends_with(SENPI_SIDE_SYSTEM_SUFFIX) {
         return Some(ClientRequestKind::Side);
     }
     if view.any_system_starts_with(SENPI_LOOK_AT_SYSTEM_PREFIX) {

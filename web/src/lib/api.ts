@@ -589,6 +589,22 @@ export type RequestProtocol = z.infer<typeof RequestProtocolSchema>;
 export const RequestCostSourceSchema = z.enum(['catalog', 'provider_total']);
 export type RequestCostSource = z.infer<typeof RequestCostSourceSchema>;
 
+const optionalIdentityString = z.string().nullable().optional();
+const HarnessIdentitySchema = z.looseObject({
+  detection: z.string(),
+  harness: optionalIdentityString,
+  version: optionalIdentityString,
+  source: optionalIdentityString,
+  session_id: optionalIdentityString,
+  thread_id: optionalIdentityString,
+  parent_thread_id: optionalIdentityString,
+  api_session_id: optionalIdentityString,
+  session_role: optionalIdentityString,
+  kind: optionalIdentityString,
+  kind_source: optionalIdentityString,
+});
+export type HarnessIdentity = z.infer<typeof HarnessIdentitySchema>;
+
 export const RequestEventPartialSchema = z.looseObject({
   event_id: z.string().min(1),
   request_id: z.string().min(1),
@@ -608,6 +624,7 @@ export const RequestEventPartialSchema = z.looseObject({
   thread_id: z.string().nullable().optional(),
   observed_session_id: z.string().nullable().optional(),
   request_kind: z.string().nullable().optional(),
+  harness_identity: HarnessIdentitySchema.nullable().optional(),
   claude_agent_id: z.string().nullable().optional(),
   claude_parent_agent_id: z.string().nullable().optional(),
   parent_session_id: z.string().nullable().optional(),
@@ -685,6 +702,7 @@ export const FinalRequestEventUpdateSchema = z.object({
       ...requestIoTimingFields,
       thinking_level: z.string().nullable().optional(),
       cost_source: RequestCostSourceSchema.nullable().optional(),
+      harness_identity: HarnessIdentitySchema.nullable().optional(),
       server_side_tool_usage: z
         .record(z.string(), z.number())
         .nullable()
@@ -738,6 +756,7 @@ export interface RequestEvent {
   thread_id?: string | null;
   observed_session_id?: string | null;
   request_kind?: string | null;
+  harness_identity?: HarnessIdentity | null;
   claude_agent_id?: string | null;
   claude_parent_agent_id?: string | null;
   parent_session_id?: string | null;

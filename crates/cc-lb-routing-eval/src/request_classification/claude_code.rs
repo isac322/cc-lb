@@ -15,6 +15,17 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
     if !view.has_provenance() {
         return None;
     }
+    auxiliary_kind(view)
+}
+
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .claude_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view.last_user_starts_with(CLAUDE_SIDE_QUESTION_PREFIX) {
         return Some(ClientRequestKind::Side);
     }
@@ -28,7 +39,7 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
     {
         return Some(ClientRequestKind::SessionTitle);
     }
-    if view.any_system_starts_with(CLAUDE_NOTIFICATION_SYSTEM_PREFIX) {
+    if is_notification(view) {
         return Some(ClientRequestKind::Notification);
     }
     if view.any_system_starts_with(
@@ -39,6 +50,25 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
     None
 }
 
+fn is_notification(view: &RequestView<'_>) -> bool {
+    *view
+        .markers
+        .claude_notification
+        .get_or_init(|| view.any_system_starts_with(CLAUDE_NOTIFICATION_SYSTEM_PREFIX))
+}
+
+fn is_named_subagent(view: &RequestView<'_>) -> bool {
+    *view.markers.claude_subagent.get_or_init(|| {
+        view.any_system_contains(
+            "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
+        )
+    })
+}
+
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    is_named_subagent(view) || is_notification(view)
+}
+
 pub(crate) fn classify(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view.billing().is_some_and(|billing| billing.is_subagent) {
         return Some(ClientRequestKind::Subagent);
@@ -47,13 +77,33 @@ pub(crate) fn classify(view: &RequestView<'_>) -> Option<ClientRequestKind> {
         return None;
     }
 
-    if let Some(kind) = classify_auxiliary(view) {
-        return Some(kind);
+    auxiliary_kind(view).or_else(|| main_or_subagent_kind(view, true))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MainEvidence {
+    Known(ClientRequestKind),
+    Helper,
+    Unmarked,
+}
+
+pub(crate) fn main_or_subagent_kind(
+    view: &RequestView<'_>,
+    allow_legacy_bare_fallback: bool,
+) -> Option<ClientRequestKind> {
+    match *view.markers.claude_main.get_or_init(|| main_evidence(view)) {
+        MainEvidence::Known(kind) => Some(kind),
+        // `--bare` and custom system prompts remove the stable main marker.
+        MainEvidence::Unmarked if allow_legacy_bare_fallback => {
+            (is_claude_code_client(view) && view.has_tools()).then_some(ClientRequestKind::Main)
+        }
+        _ => None,
     }
-    if view.any_system_contains(
-        "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
-    ) {
-        return Some(ClientRequestKind::Subagent);
+}
+
+fn main_evidence(view: &RequestView<'_>) -> MainEvidence {
+    if is_named_subagent(view) {
+        return MainEvidence::Known(ClientRequestKind::Subagent);
     }
     // These tool-bearing helper calls can retain billing and main context.
     // Do not let either main marker or the bare-mode tools fallback claim them.
@@ -62,22 +112,15 @@ pub(crate) fn classify(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     ) || view.any_system_contains("Reply with ONLY the suggestion, no quotes or explanation.")
         || (view.user_contains("<exchanges>") && view.user_contains("</exchanges>"))
     {
-        return None;
+        return MainEvidence::Helper;
     }
     if view.any_system_contains(CLAUDE_MAIN_SYSTEM_MARKER)
         || view
             .any_system_contains("You are a Claude agent, built on Anthropic's Claude Agent SDK.")
     {
-        return Some(ClientRequestKind::Main);
+        return MainEvidence::Known(ClientRequestKind::Main);
     }
-
-    // `--bare` and custom system prompts remove the stable main marker. Require
-    // an inbound Claude Code billing entrypoint before using request structure.
-    if is_claude_code_client(view) && view.has_tools() {
-        return Some(ClientRequestKind::Main);
-    }
-
-    None
+    MainEvidence::Unmarked
 }
 
 fn is_claude_code_client(view: &RequestView<'_>) -> bool {

@@ -376,6 +376,14 @@ fn request_event_latency_stage_round_trip_postgres() {
 }
 
 #[test]
+fn request_event_harness_identity_round_trip_postgres() {
+    run_postgres_scenario(
+        "request_event_harness_identity_round_trip",
+        request_event_list::request_event_harness_identity_round_trip,
+    );
+}
+
+#[test]
 fn request_event_list_projects_rows_and_preserves_detail_postgres() {
     run_postgres_scenario(
         "request_event_list_projects_rows_and_preserves_detail",

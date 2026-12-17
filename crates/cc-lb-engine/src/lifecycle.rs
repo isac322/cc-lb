@@ -209,7 +209,9 @@ use crate::provider_capability::{
     classify as classify_provider_capability,
 };
 use crate::provider_input_estimate::estimate_provider_input;
-use crate::request_classification::{codex::CodexRequestSignals, is_thread_sticky_subagent_seed};
+use crate::request_classification::codex::CodexRequestSignals;
+#[cfg(test)]
+use crate::request_classification::is_thread_sticky_subagent_seed;
 use crate::request_context::{CodexBackendSurface, ProviderScope, RequestContext};
 use crate::request_timing::{REQUEST_STAGE_TIMINGS, RequestStageTimings};
 use crate::response_transform::{
@@ -1632,7 +1634,6 @@ impl Lifecycle {
                 self.thread_sticky_subagent_store.as_deref(),
                 self.clock.as_ref(),
                 &principal.id,
-                Some(body.as_ref()),
                 &mut cache_metadata,
             )
             .await;
@@ -1661,6 +1662,7 @@ impl Lifecycle {
                         parent_session_id: cache_metadata.parent_session_id.clone(),
                         client_app: cache_metadata.client_app.clone(),
                         session_id_source: cache_metadata.session_id_source.clone(),
+                        harness_identity: cache_metadata.harness_identity.take().map(|id| *id),
                         message_id: None,
                         message_index: None,
                         message_count: None,
@@ -1935,16 +1937,13 @@ impl Lifecycle {
         body: &Value,
         upstream_id: Uuid,
     ) {
-        let identity = request_identity_metadata(
-            headers,
-            Some(body),
-            Some(ProviderCapability::OpenaiResponses),
-        );
+        let session =
+            identity::routing_session_id(headers, body, ProviderCapability::OpenaiResponses);
         for key in collect_provider_session_hint_keys(
             Provider::Openai,
             Some(body),
             headers,
-            identity.observed_session_id.as_deref(),
+            session.as_deref(),
         ) {
             self.openai_session_hint.clear_for_provider_if_matches(
                 Provider::Openai,
@@ -2006,11 +2005,7 @@ impl Lifecycle {
                 now_unix_secs,
             );
         }
-        let identity = request_identity_metadata(headers, Some(body), Some(capability));
-        if let Some(session_id) = identity
-            .observed_session_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
+        if let Some(session_id) = identity::routing_session_id(headers, body, capability).as_deref()
         {
             self.openai_session_hint.record_for_provider(
                 provider,
@@ -2192,8 +2187,8 @@ impl Lifecycle {
         strip_ingress_proxy_headers_with_extra(&mut downstream_headers, extra_proxy_headers);
         let canonical_model = canonical_model_id(capability.provider(), model).to_owned();
         let service_tier = body.get("service_tier").and_then(Value::as_str);
-        let identity = request_identity_metadata(&downstream_headers, Some(body), Some(capability));
-        let observed_session_id = identity.observed_session_id;
+        let observed_session_id =
+            identity::routing_session_id(&downstream_headers, body, capability);
         let pricing_context = if capability.provider() == Provider::Xai {
             cc_lb_pricing::PricingContext::Xai
         } else {
@@ -2215,7 +2210,7 @@ impl Lifecycle {
         );
         let ctx = RequestContext::builder()
             .request_id(request_id)
-            .thread_id(identity.thread_id)
+            .thread_id(observed_session_id.clone())
             .downstream_headers(downstream_headers)
             .method(http::Method::GET)
             .provider_scope(Some(capability.provider()))
@@ -5179,7 +5174,6 @@ impl Lifecycle {
             self.thread_sticky_subagent_store.as_deref(),
             self.clock.as_ref(),
             &principal.id,
-            body_view.value(),
             &mut cache_metadata,
         )
         .await;
@@ -5205,6 +5199,7 @@ impl Lifecycle {
                     parent_session_id: cache_metadata.parent_session_id.clone(),
                     client_app: cache_metadata.client_app.clone(),
                     session_id_source: cache_metadata.session_id_source.clone(),
+                    harness_identity: cache_metadata.harness_identity.take().map(|id| *id),
                     message_id: cache_metadata.message_id.clone(),
                     message_index: cache_metadata.message_index,
                     message_count: cache_metadata.message_count,

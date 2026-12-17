@@ -10,6 +10,13 @@ import {
   requestOutcomeTone,
   resolveRequestProtocol,
 } from '../../lib/format';
+import {
+  effectiveObservedKind,
+  harnessDetectionLabel,
+  harnessLabel,
+  identifiedHarness,
+  logicalSessionScope,
+} from '../../lib/harnessIdentity';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
 import type { ProviderFamily } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
@@ -51,8 +58,8 @@ const PRINCIPAL_KIND_LABEL: Record<string, string> = {
 };
 
 /** Sentence-case label for a server enum value; unknown values keep their words. */
-function enumLabel(labels: Record<string, string>, value: string): string {
-  const known = labels[value];
+function enumLabel(value: string, labels?: Record<string, string>): string {
+  const known = labels?.[value];
   if (known) return known;
   const words = value.replaceAll('_', ' ');
   return words.charAt(0).toUpperCase() + words.slice(1);
@@ -153,7 +160,42 @@ export function RequestEventIdentity({
     event.thinking_level,
   );
   const serviceTier = serviceTierBadgeText(event.service_tier);
-  const requestKind = event.request_kind?.trim() || null;
+  const identity = event.harness_identity;
+  const harness = identifiedHarness(event);
+  const requestKind = effectiveObservedKind(event);
+  const scope = logicalSessionScope(event);
+  const distinctObservedSession =
+    event.observed_session_id &&
+    event.observed_session_id !== event.thread_id &&
+    event.observed_session_id !== identity?.session_id &&
+    event.observed_session_id !== identity?.thread_id &&
+    event.observed_session_id !== identity?.api_session_id;
+  const idRow = (label: string, id: string, colorKey?: string) => (
+    <KvRow
+      label={label}
+      value={
+        <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
+          <SessionChip sessionId={id} colorKey={colorKey} />
+          <button
+            type="button"
+            aria-label={`Copy ${label.toLowerCase()} id`}
+            className={COPY_BUTTON_CLASS}
+            onClick={() => copy(id, `${label} ID`)}
+          >
+            <Copy className="w-3 h-3" />
+          </button>
+        </span>
+      }
+    />
+  );
+  const sourceRow = (label: string, source: string) => (
+    <KvRow
+      label={label}
+      value={
+        <span className="font-mono text-data break-all min-w-0">{source}</span>
+      }
+    />
+  );
 
   return (
     <DetailSection title="Identity">
@@ -174,7 +216,7 @@ export function RequestEventIdentity({
               </span>
               {event.principal_kind ? (
                 <Badge className="shrink-0">
-                  {enumLabel(PRINCIPAL_KIND_LABEL, event.principal_kind)}
+                  {enumLabel(event.principal_kind, PRINCIPAL_KIND_LABEL)}
                 </Badge>
               ) : isDetailPending ? (
                 <Skeleton className="h-5 w-14 shrink-0" />
@@ -221,76 +263,72 @@ export function RequestEventIdentity({
             </span>
           }
         />
-        <KvRow
-          label="Session"
-          value={
-            event.thread_id ? (
-              <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
-                <SessionChip sessionId={event.thread_id} />
-                <button
-                  type="button"
-                  aria-label="Copy session id"
-                  className={COPY_BUTTON_CLASS}
-                  onClick={() => copy(event.thread_id ?? '', 'Session ID')}
-                >
-                  <Copy className="w-3 h-3" />
-                </button>
-              </span>
-            ) : (
-              DASH
-            )
-          }
-        />
-        <KvRow
-          label="Request kind"
-          value={
-            requestKind ? (
-              <span className="flex min-h-5 items-center gap-2 justify-end flex-wrap min-w-0">
-                <RequestKindBadge requestKind={requestKind} />
-              </span>
-            ) : (
-              DASH
-            )
-          }
-        />
-        {event.observed_session_id &&
-        event.observed_session_id !== event.thread_id ? (
-          <KvRow
-            label="Observed session"
-            value={
-              event.observed_session_id ? (
-                <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
-                  <SessionChip sessionId={event.observed_session_id} />
-                  <button
-                    type="button"
-                    aria-label="Copy observed session id"
-                    className={COPY_BUTTON_CLASS}
-                    onClick={() =>
-                      copy(
-                        event.observed_session_id ?? '',
-                        'Observed session ID',
-                      )
-                    }
-                  >
-                    <Copy className="w-3 h-3" />
-                  </button>
+        {identity ? (
+          <>
+            <KvRow
+              label="Harness"
+              value={
+                <span className="flex min-w-0 flex-wrap justify-end gap-x-1.5 break-all">
+                  <span>{harness ? harnessLabel(harness) : DASH}</span>
+                  {identity.version ? <span>{identity.version}</span> : null}
                 </span>
-              ) : (
-                DASH
-              )
-            }
+              }
+            />
+            <KvRow
+              label="Detection"
+              value={harnessDetectionLabel(identity.detection)}
+            />
+            {identity.source
+              ? sourceRow('Harness source', identity.source)
+              : null}
+            {identity.session_id
+              ? idRow('Logical session', identity.session_id, scope?.key)
+              : null}
+            {identity.session_role ? (
+              <KvRow
+                label="Session role"
+                value={enumLabel(identity.session_role)}
+              />
+            ) : null}
+            {identity.thread_id
+              ? idRow('Harness thread', identity.thread_id)
+              : null}
+            {identity.parent_thread_id
+              ? idRow('Parent harness thread', identity.parent_thread_id)
+              : null}
+            {identity.api_session_id
+              ? idRow('API session', identity.api_session_id)
+              : null}
+            {event.thread_id ? idRow('Raw thread', event.thread_id) : null}
+          </>
+        ) : event.thread_id ? (
+          idRow('Session', event.thread_id)
+        ) : (
+          <KvRow label="Session" value={DASH} />
+        )}
+        <KvRow
+          label={
+            identity?.kind == null ? 'Request kind' : 'Observed request kind'
+          }
+          value={<RequestKindBadge requestKind={requestKind} />}
+        />
+        {identity?.kind_source
+          ? sourceRow('Request kind source', identity.kind_source)
+          : null}
+        {identity?.kind != null &&
+        event.request_kind &&
+        event.request_kind !== requestKind ? (
+          <KvRow
+            label="Policy request kind"
+            value={<RequestKindBadge requestKind={event.request_kind} />}
           />
         ) : null}
-        {event.session_id_source != null && (
-          <KvRow
-            label="Session source"
-            value={
-              <span className="font-mono text-data break-all min-w-0">
-                {event.session_id_source}
-              </span>
-            }
-          />
-        )}
+        {distinctObservedSession && event.observed_session_id
+          ? idRow('Observed session', event.observed_session_id)
+          : null}
+        {event.session_id_source != null
+          ? sourceRow('Session source', event.session_id_source)
+          : null}
         {event.parent_session_id != null && (
           <KvRow
             label="Parent session"

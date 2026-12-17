@@ -22,6 +22,15 @@ impl BackendKind {
 pub struct RequestEventStreamFilters {
     pub principal_id: Option<String>,
     pub thread_id: Option<String>,
+    pub harness: Option<String>,
+    /// Exact logical session ID, independent of the raw `thread_id`.
+    pub harness_session_id: Option<String>,
+    /// Exact observed kind, falling back to the raw request kind when absent.
+    pub request_kind: Option<String>,
+    /// `harness` matches rows without an identified harness. `session` matches
+    /// rows without a logical session, raw thread, or API session ID. `kind`
+    /// matches rows whose effective kind is absent or `unknown`.
+    pub missing_identity: Option<String>,
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,

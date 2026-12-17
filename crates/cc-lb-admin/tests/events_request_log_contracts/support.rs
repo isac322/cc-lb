@@ -151,11 +151,18 @@ pub async fn publish_source_kind_contracts(storage: &SqliteStorage) {
 }
 
 pub async fn stream_response(state: AdminState) -> axum::response::Response {
+    stream_response_with_query(state, &format!("model={MODEL}")).await
+}
+
+pub async fn stream_response_with_query(
+    state: AdminState,
+    query: &str,
+) -> axum::response::Response {
     let response = app(state)
         .oneshot(
             Request::builder()
                 .method("GET")
-                .uri(format!("/admin/v1/events/stream?model={MODEL}"))
+                .uri(format!("/admin/v1/events/stream?{query}"))
                 .header("Authorization", format!("Bearer {TOKEN}"))
                 .body(Body::empty())
                 .expect("stream request builds"),
@@ -297,7 +304,7 @@ async fn next_bounded_frame_text(body: &mut Body, final_received: bool) -> Optio
     Some(next_frame_text(body).await)
 }
 
-async fn next_frame_text(body: &mut Body) -> String {
+pub async fn next_frame_text(body: &mut Body) -> String {
     let frame = timeout(Duration::from_secs(2), body.frame())
         .await
         .expect("SSE frame timeout")

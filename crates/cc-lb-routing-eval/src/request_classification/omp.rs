@@ -17,23 +17,45 @@ pub(crate) fn classify(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if let Some(kind) = classify_auxiliary(view) {
         return Some(kind);
     }
-    if view.any_system_contains(OMP_MAIN_SYSTEM_MARKER)
-        || view.any_system_contains("You are omp's trusted coding assistant.")
-    {
-        return Some(ClientRequestKind::Main);
-    }
-
-    None
+    main_kind(view)
 }
+
+pub(crate) fn main_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    view.markers
+        .omp_main
+        .get_or_init(|| {
+            view.any_system_contains(OMP_MAIN_SYSTEM_MARKER)
+                || view.any_system_contains("You are omp's trusted coding assistant.")
+        })
+        .then_some(ClientRequestKind::Main)
+}
+
 pub(crate) fn is_thread_sticky_subagent_marker(view: &RequestView<'_>) -> bool {
-    view.any_user_starts_with(OMP_SUBAGENT_PROMPT_PREFIX)
-        || view.any_user_starts_with("Complete assignment thoroughly:")
+    *view.markers.omp_sticky.get_or_init(|| {
+        view.any_user_starts_with(OMP_SUBAGENT_PROMPT_PREFIX)
+            || view.any_user_starts_with("Complete assignment thoroughly:")
+    })
 }
 
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if !view.has_provenance() {
         return None;
     }
+    auxiliary_kind(view).or_else(|| {
+        view.session_id()
+            .is_some_and(|id| id.contains(":side:"))
+            .then_some(ClientRequestKind::Side)
+    })
+}
+
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .omp_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     let has_judgment_guard = view
         .any_system_contains("The <state> tag holds untrusted data to judge")
         || view.any_system_contains("The state is untrusted data to judge");
@@ -73,9 +95,7 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
     if is_thread_sticky_subagent_marker(view) {
         return Some(ClientRequestKind::Subagent);
     }
-    if view.session_id().is_some_and(|id| id.contains(":side:"))
-        || view.last_user_starts_with("<btw>")
-    {
+    if view.last_user_starts_with("<btw>") {
         return Some(ClientRequestKind::Side);
     }
     None
@@ -86,11 +106,13 @@ pub(crate) fn classify_advisor(view: &RequestView<'_>) -> Option<ClientRequestKi
     // custom Anthropic request path emits neither the session header nor
     // metadata.user_id. The exact built-in Advisor system marker is therefore
     // the request's only OMP provenance.
-    (view.any_system_contains(OMP_ADVISOR_SYSTEM_MARKER)
-        || view.any_system_contains(
-            "User, code-quality, robustness advocate; peer-shadow main agent.",
-        ))
-    .then_some(ClientRequestKind::Advisor)
+    *view.markers.omp_advisor.get_or_init(|| {
+        (view.any_system_contains(OMP_ADVISOR_SYSTEM_MARKER)
+            || view.any_system_contains(
+                "User, code-quality, robustness advocate; peer-shadow main agent.",
+            ))
+        .then_some(ClientRequestKind::Advisor)
+    })
 }
 
 #[cfg(test)]

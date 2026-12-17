@@ -135,6 +135,7 @@ impl Lifecycle {
                     parent_session_id: None,
                     client_app,
                     session_id_source,
+                    harness_identity: identity.harness_identity.map(|id| *id),
                     message_id: None,
                     message_index: None,
                     message_count: None,

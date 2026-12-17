@@ -6,6 +6,58 @@ use uuid::Uuid;
 
 use crate::{RequestCacheBreakpoint, RequestEventKind, RequestProtocol, cache::is_zero};
 
+/// Harness metadata observed for the admin request log, independent of routing policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessIdentity {
+    /// `identified`, `ambiguous`, or `unknown`.
+    #[serde(default = "unknown_harness_detection")]
+    pub detection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Logical session identifier used for grouping within a principal and harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Internal thread identifier reported by the harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_source: Option<String>,
+}
+
+fn unknown_harness_detection() -> String {
+    "unknown".to_owned()
+}
+
+impl Default for HarnessIdentity {
+    fn default() -> Self {
+        Self {
+            detection: unknown_harness_detection(),
+            harness: None,
+            version: None,
+            source: None,
+            session_id: None,
+            thread_id: None,
+            parent_thread_id: None,
+            api_session_id: None,
+            session_role: None,
+            kind: None,
+            kind_source: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RequestEvent {
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -61,6 +113,8 @@ pub struct RequestEvent {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_identity: Option<HarnessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

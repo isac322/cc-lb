@@ -35,6 +35,8 @@ pub struct ParseInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_identity: Option<cc_lb_request_log::HarnessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_id: Option<String>,

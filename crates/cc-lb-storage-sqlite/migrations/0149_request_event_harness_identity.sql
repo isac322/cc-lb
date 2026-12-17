@@ -1,0 +1,11 @@
+ALTER TABLE request_events_v1 ADD COLUMN harness_detection TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_version TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_source TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_session_id TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_thread_id TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_parent_thread_id TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_api_session_id TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_session_role TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_kind TEXT;
+ALTER TABLE request_events_v1 ADD COLUMN harness_kind_source TEXT;

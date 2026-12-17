@@ -53,6 +53,7 @@ pub(super) fn publish_renewal_lifecycle(
             native_cache: None,
             thread_id: input.thread_id,
             observed_session_id: None,
+            harness_identity: None,
             request_kind: None,
             claude_agent_id: None,
             claude_parent_agent_id: None,

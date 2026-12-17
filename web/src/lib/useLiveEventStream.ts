@@ -53,6 +53,10 @@ export interface LiveEventStreamFilters
   readonly principal_id?: string;
   readonly upstream_id?: string;
   readonly thread_id?: string;
+  readonly harness?: string;
+  readonly harness_session_id?: string;
+  readonly request_kind?: string;
+  readonly missing_identity?: string;
   readonly model?: string;
   readonly status_class?: string;
   readonly event_kind?: string;

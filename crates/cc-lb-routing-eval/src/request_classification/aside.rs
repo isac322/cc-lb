@@ -3,10 +3,26 @@ use super::{ClientRequestKind, RequestView};
 const ASIDE_MAIN_SYSTEM_PREFIX: &str = "You are Aside, a helpful, proactive, and smart AI browser.";
 
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
-    if view
-        .session_id()
-        .is_some_and(|id| id.starts_with("aside:worker:"))
-        || view.any_system_starts_with("You are a child subagent spawned by a parent agent.")
+    let session_id = view.session_id();
+    if session_id.is_some_and(|id| id.starts_with("aside:worker:")) {
+        return Some(ClientRequestKind::Subagent);
+    }
+    auxiliary_kind(view).or_else(|| {
+        session_id
+            .is_some_and(|id| id.starts_with("aside:aux:"))
+            .then_some(ClientRequestKind::Unknown)
+    })
+}
+
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .aside_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    if view.any_system_starts_with("You are a child subagent spawned by a parent agent.")
         || view.any_system_starts_with("You are a forked worker process")
         || view.any_system_ends_with("</subagent_directive>")
         || view.any_system_tail_contains("<subagent_directive>")
@@ -34,10 +50,7 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
     {
         return Some(ClientRequestKind::Compaction);
     }
-    if view
-        .session_id()
-        .is_some_and(|id| id.starts_with("aside:aux:"))
-        || view.any_system_starts_with("You are Aside's memory dreaming pass.")
+    if is_dreaming(view)
         || view.any_system_starts_with(
             "Read the distorted/styled text in this image from left to right.",
         )
@@ -48,8 +61,21 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
 }
 
 pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind> {
-    view.any_system_starts_with(ASIDE_MAIN_SYSTEM_PREFIX)
+    view.markers
+        .aside_main
+        .get_or_init(|| view.any_system_starts_with(ASIDE_MAIN_SYSTEM_PREFIX))
         .then_some(ClientRequestKind::Main)
+}
+
+fn is_dreaming(view: &RequestView<'_>) -> bool {
+    *view
+        .markers
+        .aside_dreaming
+        .get_or_init(|| view.any_system_starts_with("You are Aside's memory dreaming pass."))
+}
+
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    classify_main(view).is_some() || is_dreaming(view)
 }
 
 #[cfg(test)]

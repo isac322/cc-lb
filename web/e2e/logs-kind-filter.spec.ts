@@ -111,7 +111,7 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request history-message')).toBeVisible();
   await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);
   await page.getByRole('button', { name: /^Filters/ }).click();
-  await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Endpoint kind', exact: true }).click();
   await page.getByRole('option', { name: 'All kinds', exact: true }).click();
   await expect(page).toHaveURL(/event_kind=all/);
   await expect(page.getByLabel('View request history-renewal')).toBeVisible();
@@ -147,12 +147,12 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   const delta = requests.find((url) => url.pathname.endsWith('/delta'));
   expect(delta?.searchParams.get('since_cursor')).toBe('3');
 
-  await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Endpoint kind', exact: true }).click();
   await page.getByRole('option', { name: 'Renewals', exact: true }).click();
   await expect(page.getByLabel('View request history-renewal')).toBeVisible();
   await expect(page.getByLabel('View request history-message')).toHaveCount(0);
 
-  await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Endpoint kind', exact: true }).click();
   await page.getByRole('option', { name: 'Messages', exact: true }).click();
   await expect(page.getByLabel('View request history-message')).toBeVisible();
   await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);
@@ -160,7 +160,7 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request delta-renewal')).toHaveCount(0);
   await expect(page).toHaveURL(/event_kind=messages/);
 
-  await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
+  await page.getByRole('combobox', { name: 'Endpoint kind', exact: true }).click();
   await page.getByRole('option', { name: 'All requests', exact: true }).click();
   await expect(page.getByLabel('View request history-message')).toBeVisible();
   await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);

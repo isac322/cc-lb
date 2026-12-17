@@ -9708,7 +9708,6 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut pre_seed,
     )
     .await;
@@ -9722,7 +9721,6 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut pre_seed_2,
     )
     .await;
@@ -9733,30 +9731,41 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
     let seed = json!({
         "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
     });
-    let mut seed_meta = sticky_metadata("cross-replica-thread", "subagent", None);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-session-id",
+        HeaderValue::from_static("cross-replica-thread"),
+    );
+    let mut seed_meta = request_cache_metadata_from_value(&headers, Some(&seed));
+    assert!(seed_meta.sticky_seed);
     apply_thread_sticky_subagent_latch_async(
         &replica_a,
         Some(&shared_store),
         &clock,
         "principal-a",
-        Some(&seed),
         &mut seed_meta,
     )
     .await;
 
     // Even if notification was dropped (only clearing negatives), Replica B consults L2 and promotes to L1.
     replica_b.clear_negative_entries();
-    let mut follow_1 = sticky_metadata("cross-replica-thread", "main", None);
+    let follow_up = json!({"system":"You are omp's trusted coding assistant."});
+    let mut follow_1 = request_cache_metadata_from_value(&headers, Some(&follow_up));
     apply_thread_sticky_subagent_latch_async(
         &replica_b,
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut follow_1,
     )
     .await;
     assert_eq!(follow_1.request_kind.as_deref(), Some("subagent"));
+    let observed = follow_1
+        .harness_identity
+        .as_deref()
+        .expect("observed identity");
+    assert_eq!(observed.kind.as_deref(), Some("subagent"));
+    assert_eq!(observed.kind_source.as_deref(), Some("session_history"));
     assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 2);
 
     // Next turn on Replica B hits positive L1 with 0 DB queries.
@@ -9766,7 +9775,6 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut follow_2,
     )
     .await;
@@ -9785,7 +9793,6 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut before_expiry,
     )
     .await;
@@ -9798,7 +9805,6 @@ async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_with
         Some(&shared_store),
         &clock,
         "principal-a",
-        None,
         &mut after_expiry,
     )
     .await;

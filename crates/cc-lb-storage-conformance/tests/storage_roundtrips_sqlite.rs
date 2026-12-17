@@ -318,6 +318,14 @@ fn request_event_latency_stage_round_trip_sqlite() {
 }
 
 #[test]
+fn request_event_harness_identity_round_trip_sqlite() {
+    run_sqlite_scenario(
+        "request_event_harness_identity_round_trip",
+        request_event_list::request_event_harness_identity_round_trip,
+    );
+}
+
+#[test]
 fn request_event_list_projects_rows_and_preserves_detail_sqlite() {
     run_sqlite_scenario(
         "request_event_list_projects_rows_and_preserves_detail",

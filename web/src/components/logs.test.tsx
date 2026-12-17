@@ -499,6 +499,116 @@ describe('LogsPage', () => {
     );
   });
 
+  it('keeps raw and logical session namespaces separate across live and history', async () => {
+    const event = {
+      ...mockEvents[0],
+      request_id: 'history',
+      principal_id: 'p1',
+      thread_id: 'raw-thread',
+      request_kind: 'review',
+      harness_identity: {
+        detection: 'identified',
+        harness: 'omp',
+        session_id: 'logical-session',
+        kind: 'subagent',
+      },
+    };
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, [event]),
+    );
+    const { publishLiveEvent } = await renderLogs({
+      principal_id: 'p1',
+      harness: 'omp',
+      harness_session_id: 'logical-session',
+      thread_id: 'raw-thread',
+      request_kind: 'subagent',
+    });
+
+    publishLiveEvent({ ...event, request_id: 'live', ts_ms: 2_000 });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-principal',
+      principal_id: 'p2',
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-harness',
+      harness_identity: { ...event.harness_identity, harness: 'codex' },
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-raw-id',
+      thread_id: 'logical-session',
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-logical-id',
+      harness_identity: { ...event.harness_identity, session_id: 'raw-thread' },
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'policy-only-kind',
+      request_kind: 'subagent',
+      harness_identity: { ...event.harness_identity, kind: 'review' },
+    });
+
+    await waitFor(() =>
+      expect(rowIds(screen.getByRole('table'))).toEqual([
+        'View request live',
+        'View request history',
+      ]),
+    );
+    expect(queryMocks.fetchRecentEventsPage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        principal_id: 'p1',
+        harness: 'omp',
+        harness_session_id: 'logical-session',
+        thread_id: 'raw-thread',
+        request_kind: 'subagent',
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('counts ambiguous harnesses and legacy rows as missing without hiding known raw or API sessions', () => {
+    const legacy: RequestEventWithPhase = {
+      ...mockEvents[0],
+      request_id: 'legacy',
+      _phase: 'final',
+    };
+    const ambiguous: RequestEventWithPhase = {
+      ...legacy,
+      request_id: 'ambiguous',
+      thread_id: null,
+      request_kind: 'main',
+      harness_identity: { detection: 'ambiguous', api_session_id: 'api' },
+    };
+    const unknownKind: RequestEventWithPhase = {
+      ...legacy,
+      request_id: 'unknown-kind',
+      thread_id: null,
+      harness_identity: {
+        detection: 'identified',
+        harness: 'codex',
+        kind: 'unknown',
+      },
+    };
+    const rows = [legacy, ambiguous, unknownKind];
+
+    expect(filterLogRows(rows, { missing_identity: 'harness' })).toEqual([
+      legacy,
+      ambiguous,
+    ]);
+    expect(filterLogRows(rows, { missing_identity: 'session' })).toEqual([
+      unknownKind,
+    ]);
+    expect(filterLogRows(rows, { missing_identity: 'kind' })).toEqual([
+      legacy,
+      unknownKind,
+    ]);
+    expect(filterLogRows(rows, { request_kind: 'main' })).toEqual([ambiguous]);
+  });
+
   it('shows applied filters as removable chips behind a collapsed panel', async () => {
     const { router } = await renderLogs({ session: '123', status: '4xx' });
     const filtersButton = screen.getByRole('button', { name: /^Filters/ });
@@ -506,12 +616,12 @@ describe('LogsPage', () => {
     expect(filtersButton.textContent).toContain('2');
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove session filter' }),
+      screen.getByRole('button', { name: 'Remove raw thread filter' }),
     );
     await waitFor(() => {
       expect(router.state.location.search.session).toBeUndefined();
       expect(
-        screen.queryByRole('button', { name: 'Remove session filter' }),
+        screen.queryByRole('button', { name: 'Remove raw thread filter' }),
       ).toBeNull();
     });
     expect(router.state.location.search.status).toBe('4xx');
