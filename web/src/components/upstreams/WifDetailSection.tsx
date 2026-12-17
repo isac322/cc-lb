@@ -1,8 +1,8 @@
 import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { toast } from 'sonner';
-import type { Upstream, WifConfig } from '../../lib/api';
+import type { Upstream, WifConfig, WifDeploymentIdentity } from '../../lib/api';
 import { isMissingCredentialError } from '../../lib/providers';
-import { useRecheckApiKey } from '../../lib/queries';
+import { useRecheckApiKey, useUpstreamCatalog } from '../../lib/queries';
 import {
   DetailFact,
   DetailFacts,
@@ -13,66 +13,80 @@ import { HelpIcon } from '../ui/HelpIcon';
 import { Button, StatusBadge } from '../ui/primitives';
 import { EndpointRow } from './EndpointRow';
 
-function subjectSummary(wif: WifConfig): { source: string; target: string } {
+function legacySubjectSummary(wif: WifConfig): {
+  id: string;
+  detail: string;
+} | null {
   const src = wif.subject_source;
+  if (!src) return null;
   switch (src.kind) {
     case 'file':
-      return { source: 'Projected file', target: src.path };
+      return { id: 'legacy-file', detail: `Projected file · ${src.path}` };
     case 'k8s_token_request':
       return {
-        source: 'Kubernetes TokenRequest',
-        target: `${src.namespace}/${src.service_account} (${src.audience})`,
+        id: 'legacy-k8s',
+        detail: `K8s TokenRequest · ${src.namespace}/${src.service_account}`,
       };
     case 'gcp_metadata':
       return {
-        source: 'GCP metadata server',
-        target: `${src.service_account ?? 'default'}${src.audience ? ` · ${src.audience}` : ''}`,
+        id: 'legacy-gcp',
+        detail: `GCP Metadata · ${src.service_account ?? 'default'}`,
       };
     case 'aws_sts':
-      return {
-        source: 'AWS STS GetCallerIdentity',
-        target: `${src.audience}${src.region ? ` (${src.region})` : ''}`,
-      };
+      return { id: 'legacy-aws', detail: `AWS STS · ${src.region ?? 'auto'}` };
     case 'azure_imds':
-      return {
-        source: 'Azure IMDS',
-        target: src.resource,
-      };
+      return { id: 'legacy-azure', detail: `Azure IMDS · ${src.resource}` };
     case 'spiffe_socket':
       return {
-        source: 'SPIFFE Workload API',
-        target: src.audience.join(', '),
+        id: 'legacy-spiffe',
+        detail: `SPIFFE UDS · ${src.spiffe_id ?? 'default SVID'}`,
       };
   }
 }
 
 function exchangeSummary(wif: WifConfig): {
   protocol: string;
-  identity: string;
+  target: string;
+  audience: string;
 } {
   const ex = wif.exchange;
+  const override = wif.audience_override;
   switch (ex.kind) {
     case 'anthropic_rfc7523':
       return {
         protocol: 'Anthropic RFC 7523 JWT-bearer',
-        identity: `${ex.federation_rule_id} → ${ex.service_account_id}`,
+        target: `${ex.federation_rule_id} → ${ex.service_account_id}`,
+        audience: override
+          ? `Override · ${override}`
+          : `Auto · ${ex.expected_audience ?? 'https://api.anthropic.com'}`,
       };
     case 'openai_rfc8693':
       return {
         protocol: 'OpenAI RFC 8693 token exchange',
-        identity: `${ex.identity_provider_id} → ${ex.service_account_id}`,
+        target: `${ex.identity_provider_id} → ${ex.service_account_id}`,
+        audience: override
+          ? `Override · ${override}`
+          : `Auto · ${ex.expected_audience ?? 'https://api.openai.com/v1'}`,
       };
     case 'google_sts':
       return {
         protocol: 'Google Cloud STS',
-        identity: ex.service_account_email
+        target: ex.service_account_email
           ? `${ex.workload_identity_provider} → ${ex.service_account_email}`
           : ex.workload_identity_provider,
+        audience: override
+          ? `Override · ${override}`
+          : ex.expected_audience
+            ? `Custom · ${ex.expected_audience}`
+            : 'Auto · Workload Identity Provider',
       };
     case 'google_direct_metadata':
       return {
         protocol: 'GCP metadata access token',
-        identity: ex.service_account ?? 'default',
+        target: ex.quota_project_id
+          ? `quota ${ex.quota_project_id}`
+          : (ex.service_account ?? 'default metadata SA'),
+        audience: 'Direct access token (no JWT exchange)',
       };
   }
 }
@@ -98,6 +112,10 @@ export function WifDetailSection({
   onEditWif: () => void;
   onSwitchToStoredSecret?: () => void;
 }) {
+  const catalogQ = useUpstreamCatalog(true);
+  const identities: readonly WifDeploymentIdentity[] =
+    catalogQ?.data?.wif_runtime.identities ?? [];
+
   const wif = upstream.wif_config;
   const rawApplyError =
     applyErrorOverride ?? upstream.status.last_apply_error ?? null;
@@ -105,7 +123,10 @@ export function WifDetailSection({
   const applyError = isMissingCredentialError(rawApplyError)
     ? null
     : rawApplyError;
-  const stage1 = wif ? subjectSummary(wif) : null;
+  const matchedIdentity = wif?.identity_id
+    ? (identities.find((item) => item.id === wif.identity_id) ?? null)
+    : null;
+  const legacyStage1 = wif ? legacySubjectSummary(wif) : null;
   const stage2 = wif ? exchangeSummary(wif) : null;
   const recheck = useRecheckApiKey();
 
@@ -134,7 +155,7 @@ export function WifDetailSection({
             <HelpIcon
               tone="help"
               label="Two-stage Workload Identity Federation"
-              text="Short-lived Stage 1 assertions are exchanged at runtime for Stage 2 upstream tokens. No static upstream secrets are stored."
+              text="The upstream binds a deployment-level Stage 1 identity (configured in cc-lb.toml / Helm) to this Stage 2 provider exchange. Stage 1 tokens are minted dynamically with this upstream's required audience."
             />
           </span>
           <span role="status">
@@ -188,14 +209,24 @@ export function WifDetailSection({
       }
     >
       <DetailFacts>
-        <DetailFact label="Stage 1 source">
-          {stage1 ? stage1.source : '—'}
-        </DetailFact>
-        <DetailFact label="Stage 1 target">
-          {stage1 ? (
-            <span className="font-mono text-data break-all">
-              {stage1.target}
+        <DetailFact label="Workload identity">
+          {wif?.identity_id ? (
+            <span className="font-mono text-data">
+              {wif.identity_id}
+              {matchedIdentity ? (
+                <span className="font-sans text-text-muted">
+                  {' '}
+                  · {matchedIdentity.label} ({matchedIdentity.target_summary})
+                </span>
+              ) : (
+                <span className="font-sans text-warn-text">
+                  {' '}
+                  (not declared in current server config)
+                </span>
+              )}
             </span>
+          ) : legacyStage1 ? (
+            <span className="font-mono text-data">{legacyStage1.detail}</span>
           ) : (
             '—'
           )}
@@ -203,79 +234,34 @@ export function WifDetailSection({
         <DetailFact label="Stage 2 exchange">
           {stage2 ? stage2.protocol : '—'}
         </DetailFact>
-        <DetailFact label="Federated identity">
+        <DetailFact label="Federated target">
           {stage2 ? (
             <span className="font-mono text-data break-all">
-              {stage2.identity}
+              {stage2.target}
             </span>
           ) : (
             '—'
           )}
         </DetailFact>
-        {wif?.exchange.kind === 'anthropic_rfc7523' ? (
-          <>
-            <DetailFact label="Organization ID">
-              <span className="font-mono text-data break-all">
-                {wif.exchange.organization_id}
-              </span>
-            </DetailFact>
-            <DetailFact label="Workspace">
-              <span className="font-mono text-data break-all">
-                {wif.exchange.workspace_id ??
-                  upstream.workspace_id ??
-                  'Org default'}
-              </span>
-            </DetailFact>
-            <DetailFact label="Expected audience">
-              <span className="font-mono text-data break-all">
-                {wif.exchange.expected_audience}
-              </span>
-            </DetailFact>
-          </>
-        ) : null}
-        {wif?.exchange.kind === 'openai_rfc8693' ? (
-          <>
-            <DetailFact label="Token type">
-              <span className="font-mono text-data">
-                {wif.exchange.subject_token_type}
-              </span>
-            </DetailFact>
-            <DetailFact label="Expected audience">
-              <span className="font-mono text-data break-all">
-                {wif.exchange.expected_audience}
-              </span>
-            </DetailFact>
-          </>
-        ) : null}
-        {wif?.exchange.kind === 'google_sts' ||
-        wif?.exchange.kind === 'google_direct_metadata' ? (
-          <>
-            <DetailFact label="Quota project">
-              <span className="font-mono text-data break-all">
-                {wif.exchange.quota_project_id ??
-                  upstream.vertex?.quota_project_id ??
-                  'Not set'}
-              </span>
-            </DetailFact>
-            {wif.exchange.scopes.length > 0 ? (
-              <DetailFact label="Scopes">
-                <span className="font-mono text-data break-all">
-                  {wif.exchange.scopes.join(', ')}
-                </span>
-              </DetailFact>
-            ) : null}
-          </>
-        ) : null}
+        <DetailFact label="Token audience">
+          {stage2 ? (
+            <span className="font-mono text-data break-all">
+              {stage2.audience}
+            </span>
+          ) : (
+            '—'
+          )}
+        </DetailFact>
         {upstream.kind === 'vertex_credential' && upstream.vertex ? (
           <>
-            <DetailFact label="Project ID">
-              <span className="font-mono text-data break-all">
-                {upstream.vertex.project_id ?? 'Express'}
+            <DetailFact label="GCP project">
+              <span className="font-mono text-data">
+                {upstream.vertex.project_id ?? '—'}
               </span>
             </DetailFact>
-            <DetailFact label="Location">
+            <DetailFact label="Vertex location">
               <span className="font-mono text-data">
-                {upstream.vertex.location ?? 'global'}
+                {upstream.vertex.location ?? '—'}
               </span>
             </DetailFact>
           </>

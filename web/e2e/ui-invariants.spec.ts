@@ -292,6 +292,31 @@ async function installMockAdminApi(page: Page) {
         public_proxy_url: 'https://cc-lb.runbear.io',
       });
     }
+    if (p === '/admin/v1/upstreams' && route.request().method() === 'POST') {
+      const payload = (route.request().postDataJSON() ?? {}) as {
+        name?: string;
+        kind?: (typeof upstreams)[number]['kind'];
+        credential_mode?: 'wif' | 'oauth' | 'stored_secret';
+      };
+      const created: (typeof upstreams)[number] = {
+        id: `wif-upstream-${upstreams.length + 1}`,
+        name: payload.name ?? 'Anthropic WIF',
+        kind: payload.kind ?? 'anthropic_api_key',
+        enabled: true,
+        base_url: null,
+        spec_revision: 1,
+        warmup_enabled: false,
+        warmup_dialect_plugin: null,
+        credential_mode: payload.credential_mode ?? 'wif',
+        status: {
+          last_apply_error: null,
+          last_apply_at_unix_secs: null,
+          last_warmup_at_unix_secs: null,
+        },
+      };
+      upstreams.push(created);
+      return json(created);
+    }
     if (p === '/admin/v1/upstreams') return json({ upstreams });
     if (p === '/admin/v1/upstreams/catalog') {
       return json({
@@ -302,6 +327,55 @@ async function installMockAdminApi(page: Page) {
           cloud_metadata_enabled: true,
           spiffe_socket_enabled: true,
           preflight_supported: true,
+          identities: [
+            {
+              id: 'k8s-private',
+              label: 'Private K8s SA',
+              kind: 'k8s_token_request',
+              target_summary: 'ns: cc-lb · sa: proxy',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: false,
+              issuer_url: 'https://kubernetes.default.svc.cluster.local',
+              jwks_public_hint: false,
+              upstream_count: 0,
+            },
+            {
+              id: 'aws-sts',
+              label: 'AWS EC2 Role',
+              kind: 'aws_sts',
+              target_summary: 'AWS STS (us-east-1)',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['gemini', 'vertex'],
+              supports_google_direct: false,
+              upstream_count: 0,
+            },
+            {
+              id: 'azure-mi',
+              label: 'Azure Managed Identity',
+              kind: 'azure_imds',
+              target_summary: 'Managed Identity client_id cid-1',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: false,
+              issuer_url: 'https://login.microsoftonline.com/tenant-1/v2.0',
+              upstream_count: 0,
+            },
+            {
+              id: 'gke-main',
+              label: 'GKE Metadata SA',
+              kind: 'gcp_metadata',
+              target_summary: 'metadata default SA',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: true,
+              upstream_count: 0,
+            },
+          ],
         },
         kinds: [
           {
@@ -342,6 +416,102 @@ async function installMockAdminApi(page: Page) {
             wif_descriptors: [],
           },
         ],
+      });
+    }
+    if (p === '/admin/v1/upstreams/wif/inspect-stage1') {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        identity_id?: string;
+        provider?: string;
+        exchange_kind?: string;
+      };
+      const isPrivate = body.identity_id === 'k8s-private';
+      const isAzure = body.identity_id === 'azure-mi';
+      return json({
+        identity_id: body.identity_id ?? 'k8s-private',
+        provider: body.provider ?? 'anthropic',
+        exchange_kind: body.exchange_kind ?? 'anthropic_rfc7523',
+        compatible: true,
+        console_url:
+          body.provider === 'openai'
+            ? 'https://platform.openai.com/settings/organization/security/workload-identity-provider'
+            : body.provider === 'vertex'
+              ? 'https://console.cloud.google.com/iam-admin/workload-identity-pools'
+              : 'https://platform.claude.com/keys/workload-identity',
+        console_label:
+          body.provider === 'openai'
+            ? 'Open OpenAI Console'
+            : body.provider === 'vertex'
+              ? 'Open Google Cloud Console'
+              : 'Open Claude Console',
+        probe_ok: true,
+        issuer_reachability: isPrivate ? 'private' : 'public',
+        requires_custom_audience: isAzure,
+        warnings: isPrivate
+          ? ['Private cluster: inline JWKS upload required.']
+          : [],
+        registration_steps: [
+          {
+            title: isPrivate
+              ? 'Step 1 · Issuer (Custom OIDC · Inline keys)'
+              : isAzure
+                ? 'Step 1 · Microsoft Entra App Registration'
+                : 'Step 1 · Issuer',
+            action: 'Configure provider trust in the upstream console:',
+            fields: [
+              {
+                label: isAzure ? 'Allowed audiences' : 'Issuer URL',
+                value: isAzure
+                  ? 'api://00000000-0000-0000-0000-000000000001'
+                  : 'https://kubernetes.default.svc.cluster.local',
+                copyable: true,
+              },
+              {
+                label: 'Subject',
+                value: 'system:serviceaccount:cc-lb:proxy',
+                copyable: true,
+              },
+            ],
+            cli_label: isPrivate ? 'Fetch inline JWKS' : null,
+            cli_command: isPrivate
+              ? 'kubectl get --raw /openid/v1/jwks'
+              : null,
+            cli_expanded_by_default: isPrivate,
+          },
+          {
+            title: 'Step 2 · Federation rules',
+            action: 'Restrict subject & audience:',
+            fields: [
+              {
+                label: 'Audience',
+                value: 'https://api.anthropic.com',
+                copyable: true,
+              },
+            ],
+            cli_expanded_by_default: false,
+          },
+        ],
+      });
+    }
+    if (p === '/admin/v1/upstreams/wif/preflight') {
+      return json({
+        verdict: 'ok',
+        detail: 'All 3 WIF verification stages succeeded',
+        checked_at: 1700000000,
+        stages: {
+          stage1: {
+            status: 'passed',
+            detail: 'Acquired Stage 1 proof',
+            summary: 'sub: system:serviceaccount:cc-lb:proxy',
+          },
+          stage2: {
+            status: 'passed',
+            detail: 'Federated upstream token minted',
+          },
+          stage3: {
+            status: 'passed',
+            detail: 'Upstream probe accepted bearer credential',
+          },
+        },
       });
     }
     if (p === '/admin/v1/upstreams/limit-resets') return json({ upstreams: [] });
@@ -866,9 +1036,10 @@ for (const vp of VIEWPORTS) {
     assertContained(step1, 'kind');
     expect(step1.scrollTop, 'D4 step scrollTop reset on kind').toBe(0);
 
-    // Single-click Workload identity (WIF) -> Step 2: tall WIF form
+    // Single-click Workload identity (WIF) -> Step 2: tall WIF setup guide
     await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
-    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic via WIF' })).toBeVisible();
+    await expect(dlg.getByRole('heading', { name: 'Register trust in Anthropic' })).toBeVisible();
+    await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
     const step2 = await measureWizard();
     assertContained(step2, 'wif');
     expect(step2.scrollTop, 'D4 step scrollTop reset on wif').toBe(0);
@@ -936,3 +1107,55 @@ for (const vp of VIEWPORTS) {
     ).toBeLessThanOrEqual(2);
   });
 }
+
+test('Settings Workload identities handoff and 3-step WIF connect flow work end-to-end at 1440px', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installMockAdminApi(page);
+
+  await page.goto('/settings', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('Workload identities')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('aws-sts')).toBeVisible();
+  await expect(page.getByText('gemini, vertex only')).toBeVisible();
+
+  // Single compatible provider (aws-sts -> gemini) launches directly into the 3-step Google WIF wizard.
+  await page.getByTestId('wif-add-upstream-aws-sts').click();
+  await expect(page).toHaveURL(/\/upstreams/);
+  const googleDlg = page.locator('[role="dialog"]').last();
+  await expect(
+    googleDlg.getByRole('heading', { name: 'Register trust in Gemini' }),
+  ).toBeVisible();
+  await googleDlg.getByRole('button', { name: 'Cancel' }).click();
+
+  // Full 3-step Anthropic WIF create flow with private K8s inline JWKS + Quick-Paste + 3-stage preflight.
+  await page.getByRole('button', { name: 'Add upstream' }).first().click();
+  const dlg = page.locator('[role="dialog"]').last();
+  await dlg.getByRole('button', { name: /Anthropic/i }).click();
+  await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+  await expect(
+    dlg.getByRole('heading', { name: 'Register trust in Anthropic' }),
+  ).toBeVisible();
+  await expect(dlg.getByText('kubectl get --raw /openid/v1/jwks')).toBeVisible();
+
+  await dlg.getByTestId('wif-wizard-next').click();
+  await expect(
+    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & verify' }),
+  ).toBeVisible();
+
+  // Quick-Paste fills all 4 Anthropic IDs at once.
+  await dlg.getByLabel('Paste Anthropic Step 4 snippet').fill(
+    'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
+  );
+  await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
+  await expect(dlg.getByTestId('wif-wizard-next')).toBeDisabled();
+
+  await dlg.getByTestId('wif-verify-btn').click();
+  await expect(dlg.getByTestId('wif-preflight-stages')).toBeVisible();
+  await expect(dlg.getByTestId('wif-wizard-next')).toBeEnabled();
+
+  await dlg.getByTestId('wif-wizard-next').click();
+  await expect(dlg.getByText('WIF trust & exchange verified')).toBeVisible();
+  await dlg.getByTestId('wif-connect-submit').click();
+  await expect(dlg).toBeHidden();
+});

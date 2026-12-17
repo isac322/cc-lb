@@ -3,7 +3,7 @@
 // `invalid_input`), `meta.inlineError` and the shared Query/MutationCache toast
 // rules run for real. QA ids are named in each test.
 
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   act,
   cleanup,
@@ -2228,5 +2228,193 @@ test('bordered Back button is present on API-key guide, WIF, and Vertex mode/inp
   expect(inputBack.className).toContain('border-subtle-strong');
   fireEvent.click(inputBack);
   expect(within(dialog).getByText('Connect Google Cloud')).toBeDefined();
+  cleanup();
+});
+
+test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight passes and submits identity_id', async () => {
+  const fetchMock = vi.fn(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: true,
+              cloud_metadata_enabled: false,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'k8s-prod',
+                  label: 'Cluster SA',
+                  kind: 'k8s_token_request',
+                  target_summary: 'ns: cc-lb · sa: proxy',
+                  available: true,
+                  allowed_providers: ['anthropic'],
+                  compatible_providers: ['anthropic'],
+                  supports_google_direct: false,
+                  issuer_url:
+                    'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'k8s-prod',
+            provider: 'anthropic',
+            exchange_kind: 'anthropic_rfc7523',
+            compatible: true,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Claude Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1 · Issuer (Kubernetes)',
+                action: 'Click Connect workload → Kubernetes',
+                fields: [
+                  {
+                    label: 'Cluster issuer URL',
+                    value: 'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+                    copyable: true,
+                  },
+                ],
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        return new Response(
+          JSON.stringify({
+            verdict: 'ok',
+            detail: 'All 3 WIF verification stages succeeded',
+            checked_at: 1700000000,
+            stages: {
+              stage1: {
+                status: 'passed',
+                detail: 'Acquired Stage 1 proof',
+                summary: 'sub: system:serviceaccount:cc-lb:proxy',
+              },
+              stage2: {
+                status: 'passed',
+                detail: 'Federated upstream token minted',
+              },
+              stage3: {
+                status: 'passed',
+                detail:
+                  'Upstream inference probe accepted minted bearer credential',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'u-wif-1',
+            name: body.name ?? 'Anthropic WIF',
+            kind: 'anthropic_api_key',
+            credential_mode: 'wif',
+            enabled: true,
+            base_url: null,
+            wif_config: body.wif_config,
+            warmup_enabled: false,
+            warmup_dialect_plugin: null,
+            spec_revision: 1,
+            status: {
+              last_apply_error: null,
+              last_apply_at_unix_secs: null,
+              last_warmup_at_unix_secs: null,
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    },
+  );
+  vi.stubGlobal('fetch', fetchMock);
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'k8s-prod',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByRole('heading', {
+    name: 'Register trust in Anthropic',
+  });
+  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+
+  const nextToVerify = within(dialog).getByTestId('wif-wizard-next');
+  await vi.waitFor(() => {
+    expect((nextToVerify as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(nextToVerify);
+
+  await within(dialog).findByRole('heading', {
+    name: 'Bind Anthropic IDs & verify',
+  });
+  const nextToConfirm = within(dialog).getByTestId('wif-wizard-next');
+  expect((nextToConfirm as HTMLButtonElement).disabled).toBe(true);
+
+  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
+    target: { value: 'fdrl_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
+    target: { value: 'org_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
+    target: { value: 'svac_01' },
+  });
+
+  fireEvent.click(within(dialog).getByTestId('wif-verify-btn'));
+  await within(dialog).findByTestId('wif-preflight-stages');
+  await vi.waitFor(() => {
+    expect((nextToConfirm as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  fireEvent.click(nextToConfirm);
+  await within(dialog).findByText('WIF trust & exchange verified');
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(onCreated.mock.calls[0]?.[0]?.wif_config?.identity_id).toBe(
+    'k8s-prod',
+  );
   cleanup();
 });

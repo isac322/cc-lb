@@ -261,6 +261,8 @@ const UPSTREAM_VIEW_DEFAULTS = {
 const upstreamSearchSchema = z.object({
   selectedId: z.string().optional(),
   action: z.enum(['new', 'reconnect']).optional(),
+  wifIdentity: z.string().optional(),
+  wifProvider: z.enum(PROVIDER_FAMILIES).optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
   status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
@@ -827,7 +829,7 @@ function UpstreamsPage() {
   const mayReconnect = can('upstream_credentials:update');
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
-  const { selectedId, action } = search;
+  const { selectedId, action, wifIdentity, wifProvider } = search;
   const legacyFilter = search.filter ?? 'all';
   const searchStatus = search.status ?? 'all';
   const searchAuth = search.auth ?? 'all';
@@ -885,12 +887,23 @@ function UpstreamsPage() {
     }
     if (handledCreateAction.current) return;
     handledCreateAction.current = true;
-    if (mayCreate) openCreate();
+    if (mayCreate) {
+      setConnectTarget({
+        mode: 'create',
+        ...(wifIdentity ? { initialWifIdentityId: wifIdentity } : {}),
+        ...(wifProvider ? { initialProvider: wifProvider } : {}),
+      });
+    }
     navigate({
       replace: true,
-      search: (previous) => ({ ...previous, action: undefined }),
+      search: (previous) => ({
+        ...previous,
+        action: undefined,
+        wifIdentity: undefined,
+        wifProvider: undefined,
+      }),
     });
-  }, [action, mayCreate, navigate, openCreate]);
+  }, [action, mayCreate, navigate, wifIdentity, wifProvider]);
 
   // One clock for every quota judgment on this render: the row figures, the
   // attention filter and the attention sort.

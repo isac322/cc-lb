@@ -1,46 +1,40 @@
-import { useMemo } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import type {
   OpenaiSubjectTokenType,
   UpstreamCatalog,
   UpstreamKind,
   WifConfig,
+  WifDeploymentIdentity,
   WifExchangeConfig,
   WifSubjectSource,
+  WifTargetProvider,
 } from '../../lib/api';
-import { Field, INPUT_CLASS, Notice, ToggleSwitch } from '../ui/primitives';
+import { HelpIcon } from '../ui/HelpIcon';
+import {
+  Button,
+  Field,
+  INPUT_CLASS,
+  Notice,
+  ToggleSwitch,
+} from '../ui/primitives';
 import { Select, type SelectOption } from '../ui/Select';
 import { CustomEndpointDisclosure } from './connect/parts';
 
-export type WifSubjectSourceKind = WifSubjectSource['kind'];
 export type WifExchangeKind = WifExchangeConfig['kind'];
 
 export interface WifFormDraft {
-  subjectKind: WifSubjectSourceKind;
-  filePath: string;
-  k8sNamespace: string;
-  k8sServiceAccount: string;
-  k8sAudience: string;
-  k8sExpirationSeconds: string;
-  gcpServiceAccount: string;
-  gcpAudience: string;
-  awsAudience: string;
-  awsRegion: string;
-  azureResource: string;
-  azureClientId: string;
-  azureObjectId: string;
-  azureMsiResId: string;
-  spiffeAudience: string;
-  spiffeId: string;
+  identityId: string;
+  legacySubjectSource?: WifSubjectSource | null;
+  audienceOverride: string;
   exchangeKind: WifExchangeKind;
   anthropicFederationRuleId: string;
   anthropicOrganizationId: string;
   anthropicServiceAccountId: string;
   anthropicWorkspaceId: string;
-  anthropicExpectedAudience: string;
   openaiIdentityProviderId: string;
   openaiServiceAccountId: string;
   openaiSubjectTokenType: OpenaiSubjectTokenType;
-  openaiExpectedAudience: string;
   googleWorkloadIdentityProvider: string;
   googleServiceAccountEmail: string;
   googleQuotaProjectId: string;
@@ -57,61 +51,103 @@ const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
 const DEFAULT_CLOUD_PLATFORM_SCOPE =
   'https://www.googleapis.com/auth/cloud-platform';
 
-export function defaultExchangeKindFor(kind: UpstreamKind): WifExchangeKind {
+function providerKeyForKind(kind: UpstreamKind): WifTargetProvider {
+  switch (kind) {
+    case 'anthropic_api_key':
+      return 'anthropic';
+    case 'openai_api_key':
+      return 'openai';
+    case 'gemini_api_key':
+      return 'gemini';
+    default:
+      return 'vertex';
+  }
+}
+
+export function compatibleIdentitiesFor(
+  identities: readonly WifDeploymentIdentity[],
+  kind: UpstreamKind,
+  exchangeKind: WifExchangeKind,
+): WifDeploymentIdentity[] {
+  const target = providerKeyForKind(kind);
+  return identities.filter((identity) => {
+    if (identity.kind === 'aws_sts' && exchangeKind !== 'google_sts') {
+      return false;
+    }
+    if (
+      identity.compatible_providers.length > 0 &&
+      !identity.compatible_providers.includes(target)
+    ) {
+      return false;
+    }
+    if (
+      exchangeKind === 'google_direct_metadata' &&
+      !identity.supports_google_direct
+    ) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function defaultExchangeKindFor(
+  kind: UpstreamKind,
+  identities: readonly WifDeploymentIdentity[] = [],
+): WifExchangeKind {
   if (kind === 'anthropic_api_key') return 'anthropic_rfc7523';
   if (kind === 'openai_api_key') return 'openai_rfc8693';
-  return 'google_sts';
+  const hasDirect = identities.some((item) => item.supports_google_direct);
+  return hasDirect && identities.length === 1
+    ? 'google_direct_metadata'
+    : 'google_sts';
+}
+
+export function derivedAudienceFor(draft: WifFormDraft): string {
+  switch (draft.exchangeKind) {
+    case 'anthropic_rfc7523':
+      return DEFAULT_ANTHROPIC_AUDIENCE;
+    case 'openai_rfc8693':
+      return DEFAULT_OPENAI_AUDIENCE;
+    case 'google_sts':
+      return draft.googleWorkloadIdentityProvider.trim()
+        ? `https://iam.googleapis.com${draft.googleWorkloadIdentityProvider.trim().startsWith('//iam.googleapis.com') ? draft.googleWorkloadIdentityProvider.trim().slice('//iam.googleapis.com'.length) : draft.googleWorkloadIdentityProvider.trim()}`
+        : 'https://iam.googleapis.com/projects/.../providers/...';
+    case 'google_direct_metadata':
+      return 'Not used (direct GCP access token)';
+  }
 }
 
 export function initialWifDraft(
   kind: UpstreamKind,
   existing?: WifConfig | null,
   existingBaseUrl?: string | null,
+  identities: readonly WifDeploymentIdentity[] = [],
 ): WifFormDraft {
-  const src = existing?.subject_source;
   const ex = existing?.exchange;
-  const exchangeKind = ex ? ex.kind : defaultExchangeKindFor(kind);
+  const exchangeKind = ex ? ex.kind : defaultExchangeKindFor(kind, identities);
+  const compatible = compatibleIdentitiesFor(identities, kind, exchangeKind);
+  const existingCustomAudience =
+    ex?.kind === 'anthropic_rfc7523'
+      ? ex.expected_audience &&
+        ex.expected_audience !== DEFAULT_ANTHROPIC_AUDIENCE
+        ? ex.expected_audience
+        : ''
+      : ex?.kind === 'openai_rfc8693'
+        ? ex.expected_audience &&
+          ex.expected_audience !== DEFAULT_OPENAI_AUDIENCE
+          ? ex.expected_audience
+          : ''
+        : ex?.kind === 'google_sts'
+          ? (ex.expected_audience ?? '')
+          : '';
   return {
-    subjectKind: src ? src.kind : 'file',
-    filePath: src?.kind === 'file' ? src.path : '',
-    k8sNamespace: src?.kind === 'k8s_token_request' ? src.namespace : 'default',
-    k8sServiceAccount:
-      src?.kind === 'k8s_token_request' ? src.service_account : '',
-    k8sAudience:
-      src?.kind === 'k8s_token_request'
-        ? src.audience
-        : exchangeKind === 'anthropic_rfc7523'
-          ? DEFAULT_ANTHROPIC_AUDIENCE
-          : exchangeKind === 'openai_rfc8693'
-            ? DEFAULT_OPENAI_AUDIENCE
-            : '',
-    k8sExpirationSeconds:
-      src?.kind === 'k8s_token_request' && src.expiration_seconds != null
-        ? String(src.expiration_seconds)
-        : '',
-    gcpServiceAccount:
-      src?.kind === 'gcp_metadata'
-        ? (src.service_account ??
-          (ex?.kind === 'google_direct_metadata'
-            ? (ex.service_account ?? '')
-            : ''))
-        : '',
-    gcpAudience: src?.kind === 'gcp_metadata' ? (src.audience ?? '') : '',
-    awsAudience: src?.kind === 'aws_sts' ? src.audience : '',
-    awsRegion: src?.kind === 'aws_sts' ? (src.region ?? '') : '',
-    azureResource: src?.kind === 'azure_imds' ? src.resource : '',
-    azureClientId: src?.kind === 'azure_imds' ? (src.client_id ?? '') : '',
-    azureObjectId: src?.kind === 'azure_imds' ? (src.object_id ?? '') : '',
-    azureMsiResId: src?.kind === 'azure_imds' ? (src.msi_res_id ?? '') : '',
-    spiffeAudience:
-      src?.kind === 'spiffe_socket'
-        ? src.audience.join(', ')
-        : exchangeKind === 'anthropic_rfc7523'
-          ? DEFAULT_ANTHROPIC_AUDIENCE
-          : exchangeKind === 'openai_rfc8693'
-            ? DEFAULT_OPENAI_AUDIENCE
-            : '',
-    spiffeId: src?.kind === 'spiffe_socket' ? (src.spiffe_id ?? '') : '',
+    identityId:
+      existing?.identity_id ??
+      (existing?.subject_source ? '' : (compatible[0]?.id ?? '')),
+    legacySubjectSource: existing?.identity_id
+      ? null
+      : (existing?.subject_source ?? null),
+    audienceOverride: existing?.audience_override ?? existingCustomAudience,
     exchangeKind,
     anthropicFederationRuleId:
       ex?.kind === 'anthropic_rfc7523' ? ex.federation_rule_id : '',
@@ -121,20 +157,12 @@ export function initialWifDraft(
       ex?.kind === 'anthropic_rfc7523' ? ex.service_account_id : '',
     anthropicWorkspaceId:
       ex?.kind === 'anthropic_rfc7523' ? (ex.workspace_id ?? '') : '',
-    anthropicExpectedAudience:
-      ex?.kind === 'anthropic_rfc7523'
-        ? ex.expected_audience
-        : DEFAULT_ANTHROPIC_AUDIENCE,
     openaiIdentityProviderId:
       ex?.kind === 'openai_rfc8693' ? ex.identity_provider_id : '',
     openaiServiceAccountId:
       ex?.kind === 'openai_rfc8693' ? ex.service_account_id : '',
     openaiSubjectTokenType:
       ex?.kind === 'openai_rfc8693' ? ex.subject_token_type : 'jwt',
-    openaiExpectedAudience:
-      ex?.kind === 'openai_rfc8693'
-        ? ex.expected_audience
-        : DEFAULT_OPENAI_AUDIENCE,
     googleWorkloadIdentityProvider:
       ex?.kind === 'google_sts' ? ex.workload_identity_provider : '',
     googleServiceAccountEmail:
@@ -169,158 +197,111 @@ function optionalTrim(raw: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+export function normalizeGoogleWipResource(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('https://iam.googleapis.com/')) {
+    return `//iam.googleapis.com/${trimmed.slice('https://iam.googleapis.com/'.length)}`;
+  }
+  return raw;
+}
+
+export interface ParsedAnthropicWifSnippet {
+  federationRuleId?: string;
+  organizationId?: string;
+  serviceAccountId?: string;
+  workspaceId?: string;
+}
+
+/**
+ * Extract Anthropic WIF identifiers from the Step 4 (Test) curl/Python/JSON
+ * snippet so operators can paste once instead of copying 4 fields one by one.
+ */
+export function parseAnthropicWifSnippet(
+  raw: string,
+): ParsedAnthropicWifSnippet {
+  const ruleMatch = /\bfdrl_[A-Za-z0-9]+\b/.exec(raw);
+  const serviceAccountMatch = /\bsvac_[A-Za-z0-9]+\b/.exec(raw);
+  const workspaceMatch = /\bwrkspc_[A-Za-z0-9]+\b/.exec(raw);
+  const orgJsonMatch =
+    /["']?organization_id["']?\s*[:=]\s*["']?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|org_[A-Za-z0-9]+)["']?/i.exec(
+      raw,
+    ) ??
+    /\bANTHROPIC_ORGANIZATION_ID\s*=\s*["']?([^\s"']+)["']?/.exec(raw) ??
+    /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(
+      raw,
+    );
+
+  return {
+    ...(ruleMatch ? { federationRuleId: ruleMatch[0] } : {}),
+    ...(orgJsonMatch ? { organizationId: orgJsonMatch[1] } : {}),
+    ...(serviceAccountMatch
+      ? { serviceAccountId: serviceAccountMatch[0] }
+      : {}),
+    ...(workspaceMatch ? { workspaceId: workspaceMatch[0] } : {}),
+  };
+}
+
 export function buildWifConfig(
   draft: WifFormDraft,
+  catalog?: UpstreamCatalog | null,
 ): { ok: true; config: WifConfig } | { ok: false; error: string } {
-  let subjectSource: WifSubjectSource;
-  switch (draft.subjectKind) {
-    case 'file': {
-      const path = draft.filePath.trim();
-      if (!path) {
-        return { ok: false, error: 'Enter the projected token file path.' };
-      }
-      if (!path.startsWith('/')) {
-        return { ok: false, error: 'Token file path must be absolute.' };
-      }
-      subjectSource = { kind: 'file', path };
-      break;
-    }
-    case 'k8s_token_request': {
-      const namespace = draft.k8sNamespace.trim();
-      const service_account = draft.k8sServiceAccount.trim();
-      const audience = draft.k8sAudience.trim();
-      if (!namespace || !service_account || !audience) {
-        return {
-          ok: false,
-          error:
-            'Kubernetes TokenRequest requires namespace, service account, and audience.',
-        };
-      }
-      let expiration_seconds: number | undefined;
-      if (draft.k8sExpirationSeconds.trim()) {
-        const parsed = Number(draft.k8sExpirationSeconds.trim());
-        if (!Number.isInteger(parsed) || parsed < 600) {
-          return {
-            ok: false,
-            error: 'Expiration seconds must be an integer >= 600.',
-          };
-        }
-        expiration_seconds = parsed;
-      }
-      subjectSource = {
-        kind: 'k8s_token_request',
-        namespace,
-        service_account,
-        audience,
-        ...(expiration_seconds !== undefined ? { expiration_seconds } : {}),
-      };
-      break;
-    }
-    case 'gcp_metadata': {
-      const audience = draft.gcpAudience.trim();
-      if (draft.exchangeKind !== 'google_direct_metadata' && !audience) {
-        return {
-          ok: false,
-          error: 'GCP metadata identity token requires a target OIDC audience.',
-        };
-      }
-      subjectSource = {
-        kind: 'gcp_metadata',
-        ...(optionalTrim(draft.gcpServiceAccount)
-          ? { service_account: optionalTrim(draft.gcpServiceAccount) }
-          : {}),
-        audience,
-      };
-      break;
-    }
-    case 'aws_sts': {
-      const audience = draft.awsAudience.trim();
-      if (!audience) {
-        return {
-          ok: false,
-          error: 'AWS STS assertion requires an audience resource name.',
-        };
-      }
-      subjectSource = {
-        kind: 'aws_sts',
-        audience,
-        ...(optionalTrim(draft.awsRegion)
-          ? { region: optionalTrim(draft.awsRegion) }
-          : {}),
-      };
-      break;
-    }
-    case 'azure_imds': {
-      const resource = draft.azureResource.trim();
-      if (!resource) {
-        return {
-          ok: false,
-          error: 'Azure IMDS requires a target Entra resource URI.',
-        };
-      }
-      const selectors = [
-        optionalTrim(draft.azureClientId),
-        optionalTrim(draft.azureObjectId),
-        optionalTrim(draft.azureMsiResId),
-      ].filter(Boolean);
-      if (selectors.length > 1) {
-        return {
-          ok: false,
-          error:
-            'Specify at most one of Azure client ID, object ID, or resource ID.',
-        };
-      }
-      subjectSource = {
-        kind: 'azure_imds',
-        resource,
-        ...(optionalTrim(draft.azureClientId)
-          ? { client_id: optionalTrim(draft.azureClientId) }
-          : {}),
-        ...(optionalTrim(draft.azureObjectId)
-          ? { object_id: optionalTrim(draft.azureObjectId) }
-          : {}),
-        ...(optionalTrim(draft.azureMsiResId)
-          ? { msi_res_id: optionalTrim(draft.azureMsiResId) }
-          : {}),
-      };
-      break;
-    }
-    case 'spiffe_socket': {
-      const audience = parseScopes(draft.spiffeAudience);
-      if (audience.length === 0) {
-        return {
-          ok: false,
-          error: 'SPIFFE Workload API requires at least one audience.',
-        };
-      }
-      subjectSource = {
-        kind: 'spiffe_socket',
-        audience,
-        ...(optionalTrim(draft.spiffeId)
-          ? { spiffe_id: optionalTrim(draft.spiffeId) }
-          : {}),
-      };
-      break;
-    }
+  const identities = catalog?.wif_runtime.identities ?? [];
+  const chosenIdentityId = draft.identityId.trim();
+  const usingLegacySubjectSource =
+    !chosenIdentityId && Boolean(draft.legacySubjectSource);
+
+  if (!usingLegacySubjectSource && identities.length > 0 && !chosenIdentityId) {
+    return {
+      ok: false,
+      error: 'Select a deployment workload identity for this upstream.',
+    };
+  }
+  if (!usingLegacySubjectSource && !chosenIdentityId) {
+    return {
+      ok: false,
+      error:
+        'Configure a deployment workload identity under [[upstream_wif.identities]] first.',
+    };
   }
 
+  const chosenIdentity = identities.find(
+    (item) => item.id === chosenIdentityId,
+  );
+  if (
+    chosenIdentity?.kind === 'azure_imds' &&
+    draft.exchangeKind !== 'google_direct_metadata' &&
+    !optionalTrim(draft.audienceOverride)
+  ) {
+    return {
+      ok: false,
+      error:
+        'Azure IMDS requires an Entra Application ID URI (api://<APP_ID>) in Expected audience.',
+    };
+  }
+  if (
+    draft.exchangeKind === 'google_direct_metadata' &&
+    chosenIdentity &&
+    !chosenIdentity.supports_google_direct
+  ) {
+    return {
+      ok: false,
+      error:
+        'Direct GCP metadata access tokens require a gcp_metadata deployment identity.',
+    };
+  }
+
+  const override = optionalTrim(draft.audienceOverride);
   let exchange: WifExchangeConfig;
   switch (draft.exchangeKind) {
     case 'anthropic_rfc7523': {
       const federation_rule_id = draft.anthropicFederationRuleId.trim();
       const organization_id = draft.anthropicOrganizationId.trim();
       const service_account_id = draft.anthropicServiceAccountId.trim();
-      const expected_audience = draft.anthropicExpectedAudience.trim();
-      if (
-        !federation_rule_id ||
-        !organization_id ||
-        !service_account_id ||
-        !expected_audience
-      ) {
+      if (!federation_rule_id || !organization_id || !service_account_id) {
         return {
           ok: false,
           error:
-            'Anthropic WIF requires federation rule ID, organization ID, service account ID, and expected audience.',
+            'Anthropic WIF requires federation rule ID, organization ID, and service account ID.',
         };
       }
       exchange = {
@@ -331,19 +312,18 @@ export function buildWifConfig(
         ...(optionalTrim(draft.anthropicWorkspaceId)
           ? { workspace_id: optionalTrim(draft.anthropicWorkspaceId) }
           : {}),
-        expected_audience,
+        expected_audience: override ?? DEFAULT_ANTHROPIC_AUDIENCE,
       };
       break;
     }
     case 'openai_rfc8693': {
       const identity_provider_id = draft.openaiIdentityProviderId.trim();
       const service_account_id = draft.openaiServiceAccountId.trim();
-      const expected_audience = draft.openaiExpectedAudience.trim();
-      if (!identity_provider_id || !service_account_id || !expected_audience) {
+      if (!identity_provider_id || !service_account_id) {
         return {
           ok: false,
           error:
-            'OpenAI WIF requires identity provider ID, service account ID, and expected audience.',
+            'OpenAI WIF requires identity provider ID and service account ID.',
         };
       }
       exchange = {
@@ -351,7 +331,7 @@ export function buildWifConfig(
         identity_provider_id,
         service_account_id,
         subject_token_type: draft.openaiSubjectTokenType,
-        expected_audience,
+        expected_audience: override ?? DEFAULT_OPENAI_AUDIENCE,
       };
       break;
     }
@@ -368,6 +348,7 @@ export function buildWifConfig(
       exchange = {
         kind: 'google_sts',
         workload_identity_provider,
+        ...(override ? { expected_audience: override } : {}),
         ...(optionalTrim(draft.googleServiceAccountEmail)
           ? {
               service_account_email: optionalTrim(
@@ -383,18 +364,8 @@ export function buildWifConfig(
       break;
     }
     case 'google_direct_metadata': {
-      if (draft.subjectKind !== 'gcp_metadata') {
-        return {
-          ok: false,
-          error:
-            'Direct GCP metadata exchange requires GCP Metadata as Stage 1 source.',
-        };
-      }
       exchange = {
         kind: 'google_direct_metadata',
-        ...(optionalTrim(draft.gcpServiceAccount)
-          ? { service_account: optionalTrim(draft.gcpServiceAccount) }
-          : {}),
         ...(optionalTrim(draft.googleDirectQuotaProjectId)
           ? {
               quota_project_id: optionalTrim(draft.googleDirectQuotaProjectId),
@@ -408,58 +379,38 @@ export function buildWifConfig(
 
   return {
     ok: true,
-    config: {
-      version: 1,
-      subject_source: subjectSource,
-      exchange,
-    },
+    config:
+      usingLegacySubjectSource && draft.legacySubjectSource
+        ? {
+            version: 1,
+            subject_source: draft.legacySubjectSource,
+            exchange,
+          }
+        : {
+            version: 1,
+            identity_id: chosenIdentityId,
+            ...(override ? { audience_override: override } : {}),
+            exchange,
+          },
   };
 }
 
-const SOURCE_OPTIONS: SelectOption[] = [
-  { value: 'file', label: 'Projected token file', hint: 'Filesystem root' },
-  {
-    value: 'k8s_token_request',
-    label: 'Kubernetes TokenRequest',
-    hint: 'In-cluster API',
-  },
-  {
-    value: 'gcp_metadata',
-    label: 'GCP metadata server',
-    hint: 'GKE / GCE',
-  },
-  {
-    value: 'aws_sts',
-    label: 'AWS STS GetCallerIdentity',
-    hint: 'IMDSv2 / IRSA / ECS',
-  },
-  {
-    value: 'azure_imds',
-    label: 'Azure IMDS Managed Identity',
-    hint: 'Azure VM / AKS',
-  },
-  {
-    value: 'spiffe_socket',
-    label: 'SPIFFE Workload API',
-    hint: 'Unix socket SVID',
-  },
-];
-
 const OPENAI_TOKEN_TYPE_OPTIONS: SelectOption[] = [
-  { value: 'jwt', label: 'JWT (urn:ietf:params:oauth:token-type:jwt)' },
+  { value: 'jwt', label: 'OIDC JWT (urn:ietf:params:oauth:token-type:jwt)' },
   {
     value: 'id_token',
-    label: 'ID token (urn:ietf:params:oauth:token-type:id_token)',
+    label: 'OIDC ID token (urn:ietf:params:oauth:token-type:id_token)',
   },
 ];
 
-const GOOGLE_EXCHANGE_OPTIONS: SelectOption[] = [
-  { value: 'google_sts', label: 'Google Cloud STS (federated)' },
-  {
-    value: 'google_direct_metadata',
-    label: 'GCP Metadata direct access token',
-  },
-];
+const IDENTITY_KIND_SHORT: Record<WifDeploymentIdentity['kind'], string> = {
+  file: 'Projected file',
+  k8s_token_request: 'K8s TokenRequest',
+  gcp_metadata: 'GCP Metadata',
+  aws_sts: 'AWS STS SigV4',
+  azure_imds: 'Azure IMDS',
+  spiffe_socket: 'SPIFFE UDS',
+};
 
 export function WifConfigForm({
   kind,
@@ -467,6 +418,8 @@ export function WifConfigForm({
   onChange,
   catalog,
   busy = false,
+  hideIdentitySelector = false,
+  enforcePreflight = false,
   showEndpointDisclosure = true,
   endpointHint = 'Requests go here instead of the provider default endpoint (HTTPS required unless explicitly allowlisted).',
 }: {
@@ -475,42 +428,92 @@ export function WifConfigForm({
   onChange: (next: WifFormDraft) => void;
   catalog?: UpstreamCatalog | null;
   busy?: boolean;
+  hideIdentitySelector?: boolean;
+  enforcePreflight?: boolean;
   showEndpointDisclosure?: boolean;
   endpointHint?: string;
 }) {
   const runtime = catalog?.wif_runtime;
+  const allIdentities = runtime?.identities ?? [];
   const isGoogle = kind === 'vertex_credential' || kind === 'gemini_api_key';
+  const [advancedOpen, setAdvancedOpen] = useState(
+    Boolean(draft.baseUrlOpen || (!enforcePreflight && draft.skipPreflight)),
+  );
+  const [snippetStatus, setSnippetStatus] = useState<string | null>(null);
+  const [snippetDraft, setSnippetDraft] = useState('');
 
-  const sourceCapabilityNote = useMemo(() => {
-    if (!runtime) return null;
-    if (!runtime.enabled) {
-      return 'Server [upstream_wif] is disabled in deployment config; enable skip preflight or configure deployment WIF settings.';
-    }
-    if (draft.subjectKind === 'file' && !runtime.file_roots_configured) {
-      return 'No [upstream_wif.allowed_file_roots] are configured on this server.';
-    }
+  const applyAnthropicSnippet = (raw: string): number => {
+    const parsed = parseAnthropicWifSnippet(raw);
+    const count =
+      (parsed.federationRuleId ? 1 : 0) +
+      (parsed.organizationId ? 1 : 0) +
+      (parsed.serviceAccountId ? 1 : 0) +
+      (parsed.workspaceId ? 1 : 0);
+    if (count === 0) return 0;
+    onChange({
+      ...draft,
+      ...(parsed.federationRuleId
+        ? { anthropicFederationRuleId: parsed.federationRuleId }
+        : {}),
+      ...(parsed.organizationId
+        ? { anthropicOrganizationId: parsed.organizationId }
+        : {}),
+      ...(parsed.serviceAccountId
+        ? { anthropicServiceAccountId: parsed.serviceAccountId }
+        : {}),
+      ...(parsed.workspaceId
+        ? { anthropicWorkspaceId: parsed.workspaceId }
+        : {}),
+    });
+    setSnippetStatus(`Auto-filled ${count} field${count === 1 ? '' : 's'}`);
+    return count;
+  };
+
+  const compatibleIdentities = useMemo(
+    () => compatibleIdentitiesFor(allIdentities, kind, draft.exchangeKind),
+    [allIdentities, kind, draft.exchangeKind],
+  );
+
+  const anyGoogleDirectSupported = useMemo(
+    () =>
+      compatibleIdentitiesFor(allIdentities, kind, 'google_direct_metadata')
+        .length > 0,
+    [allIdentities, kind],
+  );
+
+  const googleExchangeOptions = useMemo<SelectOption[]>(() => {
+    const opts: SelectOption[] = [
+      { value: 'google_sts', label: 'Google Cloud STS (federated)' },
+    ];
     if (
-      draft.subjectKind === 'k8s_token_request' &&
-      !runtime.k8s_token_request_enabled
+      anyGoogleDirectSupported ||
+      draft.exchangeKind === 'google_direct_metadata'
     ) {
-      return 'Kubernetes TokenRequest is disabled on this server.';
+      opts.push({
+        value: 'google_direct_metadata',
+        label: 'GCP Metadata direct access token',
+      });
     }
-    if (
-      (draft.subjectKind === 'gcp_metadata' ||
-        draft.subjectKind === 'aws_sts' ||
-        draft.subjectKind === 'azure_imds') &&
-      !runtime.cloud_metadata_enabled
-    ) {
-      return 'Cloud metadata access is disabled on this server.';
-    }
-    if (
-      draft.subjectKind === 'spiffe_socket' &&
-      !runtime.spiffe_socket_enabled
-    ) {
-      return 'SPIFFE Workload API socket access is disabled on this server.';
-    }
-    return null;
-  }, [runtime, draft.subjectKind]);
+    return opts;
+  }, [anyGoogleDirectSupported, draft.exchangeKind]);
+
+  const selectedIdentity = useMemo(() => {
+    if (draft.legacySubjectSource && !draft.identityId.trim()) return null;
+    return (
+      compatibleIdentities.find((item) => item.id === draft.identityId) ??
+      compatibleIdentities[0] ??
+      null
+    );
+  }, [compatibleIdentities, draft.identityId, draft.legacySubjectSource]);
+
+  const identityOptions = useMemo<SelectOption[]>(
+    () =>
+      compatibleIdentities.map((item) => ({
+        value: item.id,
+        label: `${item.id} · ${IDENTITY_KIND_SHORT[item.kind]}`,
+      })),
+    [compatibleIdentities],
+  );
 
   const set = <K extends keyof WifFormDraft>(
     key: K,
@@ -519,246 +522,203 @@ export function WifConfigForm({
     onChange({ ...draft, [key]: value });
   };
 
-  return (
-    <div className="flex flex-col gap-3">
-      {sourceCapabilityNote ? (
-        <Notice tone="warning">{sourceCapabilityNote}</Notice>
-      ) : null}
+  const autoAudience = derivedAudienceFor(draft);
+  const effectiveAudience =
+    optionalTrim(draft.audienceOverride) ?? autoAudience;
+  const isAzureImds = selectedIdentity?.kind === 'azure_imds';
+  const showPromotedAudience =
+    draft.exchangeKind !== 'google_direct_metadata' &&
+    (isAzureImds ||
+      Boolean(selectedIdentity?.fixed_audience) ||
+      draft.baseUrlOpen ||
+      Boolean(optionalTrim(draft.audienceOverride)));
+  const fixedAudienceMismatch =
+    Boolean(selectedIdentity?.fixed_audience) &&
+    draft.exchangeKind !== 'google_direct_metadata' &&
+    effectiveAudience !== selectedIdentity?.fixed_audience;
 
-      <Field
-        label="Stage 1 subject source"
-        hint="Where cc-lb reads or mints the workload assertion."
-      >
-        <Select
-          aria-label="Stage 1 subject source"
-          value={draft.subjectKind}
-          options={SOURCE_OPTIONS}
-          disabled={busy}
-          className="w-full"
-          onChange={(next) => {
-            const subjectKind = next as WifSubjectSourceKind;
-            onChange({
-              ...draft,
-              subjectKind,
-              ...(subjectKind === 'gcp_metadata' &&
-              draft.exchangeKind === 'anthropic_rfc7523' &&
-              !draft.gcpAudience
-                ? { gcpAudience: DEFAULT_ANTHROPIC_AUDIENCE }
-                : subjectKind === 'gcp_metadata' &&
-                    draft.exchangeKind === 'openai_rfc8693' &&
-                    !draft.gcpAudience
-                  ? { gcpAudience: DEFAULT_OPENAI_AUDIENCE }
-                  : {}),
-            });
-          }}
-        />
-      </Field>
-
-      {draft.subjectKind === 'file' ? (
+  const audienceField =
+    draft.exchangeKind !== 'google_direct_metadata' ? (
+      <div className="flex flex-col gap-2">
         <Field
-          label="Token file path"
-          hint="Absolute path inside an allowed host token root."
+          label={
+            isAzureImds
+              ? 'Expected audience (Entra Application ID URI)'
+              : selectedIdentity?.fixed_audience
+                ? 'Expected audience (fixed-aud identity)'
+                : draft.baseUrlOpen
+                  ? 'Expected audience (custom endpoint)'
+                  : 'Expected audience override (optional)'
+          }
+          hint={
+            isAzureImds
+              ? 'Required for Microsoft Entra ID (e.g. api://<APP_ID>); must match Entra App Registration URI and provider Allowed audience.'
+              : draft.exchangeKind === 'google_sts'
+                ? `Leave blank to match Workload Identity Provider (${autoAudience}). Set only if GCP provider configures Allowed audiences.`
+                : `Leave blank to use ${autoAudience}.`
+          }
         >
           <input
-            aria-label="Token file path"
+            aria-label="Audience override"
             className={INPUT_CLASS}
-            value={draft.filePath}
-            placeholder="/var/run/secrets/workload-identity/token"
+            value={draft.audienceOverride}
+            placeholder={
+              isAzureImds ? 'api://<AZURE_APP_ID>' : `Auto (${autoAudience})`
+            }
             spellCheck={false}
             disabled={busy}
-            onChange={(e) => set('filePath', e.target.value)}
+            onChange={(e) => set('audienceOverride', e.target.value)}
           />
         </Field>
-      ) : draft.subjectKind === 'k8s_token_request' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Namespace">
-            <input
-              aria-label="Namespace"
-              className={INPUT_CLASS}
-              value={draft.k8sNamespace}
-              placeholder="default"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('k8sNamespace', e.target.value)}
-            />
-          </Field>
-          <Field label="Service account">
-            <input
-              aria-label="Service account"
-              className={INPUT_CLASS}
-              value={draft.k8sServiceAccount}
-              placeholder="cc-lb-proxy"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('k8sServiceAccount', e.target.value)}
-            />
-          </Field>
-          <Field label="TokenRequest audience">
-            <input
-              aria-label="TokenRequest audience"
-              className={INPUT_CLASS}
-              value={draft.k8sAudience}
-              placeholder={DEFAULT_ANTHROPIC_AUDIENCE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('k8sAudience', e.target.value)}
-            />
-          </Field>
-          <Field label="Expiration seconds (optional)" hint=">= 600s if set">
-            <input
-              aria-label="Expiration seconds"
-              className={INPUT_CLASS}
-              value={draft.k8sExpirationSeconds}
-              placeholder="3600"
-              inputMode="numeric"
-              disabled={busy}
-              onChange={(e) => set('k8sExpirationSeconds', e.target.value)}
-            />
-          </Field>
-        </div>
-      ) : draft.subjectKind === 'gcp_metadata' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Metadata service account" hint="Optional (default)">
-            <input
-              aria-label="Metadata service account"
-              className={INPUT_CLASS}
-              value={draft.gcpServiceAccount}
-              placeholder="default"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('gcpServiceAccount', e.target.value)}
-            />
-          </Field>
-          {draft.exchangeKind !== 'google_direct_metadata' ? (
-            <Field label="Metadata OIDC audience">
-              <input
-                aria-label="Metadata OIDC audience"
-                className={INPUT_CLASS}
-                value={draft.gcpAudience}
-                placeholder={DEFAULT_ANTHROPIC_AUDIENCE}
-                spellCheck={false}
+        {fixedAudienceMismatch && selectedIdentity?.fixed_audience ? (
+          <Notice
+            tone="warning"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
                 disabled={busy}
-                onChange={(e) => set('gcpAudience', e.target.value)}
-              />
-            </Field>
-          ) : null}
-        </div>
-      ) : draft.subjectKind === 'aws_sts' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field
-            label="AWS STS audience"
-            hint="x-goog-cloud-target-resource value"
+                onClick={() =>
+                  set('audienceOverride', selectedIdentity.fixed_audience ?? '')
+                }
+              >
+                Use fixed aud
+              </Button>
+            }
           >
-            <input
-              aria-label="AWS STS audience"
-              className={INPUT_CLASS}
-              value={draft.awsAudience}
-              placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/aws"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('awsAudience', e.target.value)}
+            <span className="font-mono">{selectedIdentity.id}</span> emits
+            tokens with fixed <span className="font-mono">aud</span>{' '}
+            <span className="font-mono">{selectedIdentity.fixed_audience}</span>
+            , which differs from{' '}
+            <span className="font-mono">{effectiveAudience}</span>. Configure
+            the provider or set override to match.
+          </Notice>
+        ) : null}
+      </div>
+    ) : null;
+
+  return (
+    <div className="flex flex-col gap-3">
+      {runtime && !runtime.enabled ? (
+        <Notice tone="warning">
+          Server <span className="font-mono">[upstream_wif]</span> is disabled
+          in deployment config. Enable workload identities in Helm /{' '}
+          <span className="font-mono">cc-lb.toml</span>
+          {enforcePreflight
+            ? ' before verifying this upstream.'
+            : ' or toggle skip preflight below to save a draft.'}
+        </Notice>
+      ) : null}
+
+      {draft.legacySubjectSource && !draft.identityId.trim() ? (
+        <Notice tone="info">
+          This upstream currently uses a legacy inline{' '}
+          <span className="font-mono">subject_source</span> (
+          <span className="font-mono">{draft.legacySubjectSource.kind}</span>).
+          Saving keeps that source unless you bind a deployment workload
+          identity from{' '}
+          <span className="font-mono">[[upstream_wif.identities]]</span>.
+        </Notice>
+      ) : null}
+
+      {runtime?.enabled &&
+      !draft.legacySubjectSource &&
+      compatibleIdentities.length === 0 ? (
+        <Notice tone="warning">
+          No configured deployment workload identity matches this provider or
+          exchange mode. Review{' '}
+          <span className="font-mono">Settings → Workload identities</span>.
+        </Notice>
+      ) : null}
+
+      {!hideIdentitySelector &&
+      !draft.legacySubjectSource &&
+      compatibleIdentities.length === 1 &&
+      selectedIdentity ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-subtle bg-bg-sub px-3 py-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-caption text-text-muted">
+            <span>Workload identity</span>
+            <HelpIcon
+              label="Server workload identity"
+              text="Workload identities are declared at deployment time in cc-lb.toml / Helm ([[upstream_wif.identities]]) and shown under Settings. Short-lived Stage 1 tokens are minted on demand for each upstream's required audience."
             />
-          </Field>
-          <Field label="AWS region (optional)">
-            <input
-              aria-label="AWS region"
-              className={INPUT_CLASS}
-              value={draft.awsRegion}
-              placeholder="us-east-1"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('awsRegion', e.target.value)}
-            />
-          </Field>
+          </div>
+          <div className="flex min-w-0 items-center gap-2 text-body-sm">
+            <span className="font-mono font-medium text-text">
+              {selectedIdentity.id}
+            </span>
+            <span className="text-text-muted">
+              {selectedIdentity.label} ({selectedIdentity.target_summary})
+            </span>
+          </div>
         </div>
-      ) : draft.subjectKind === 'azure_imds' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Azure Entra resource URI">
-            <input
-              aria-label="Azure Entra resource URI"
-              className={INPUT_CLASS}
-              value={draft.azureResource}
-              placeholder="api://AzureADTokenExchange"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('azureResource', e.target.value)}
+      ) : !hideIdentitySelector && compatibleIdentities.length > 0 ? (
+        <Field
+          label="Workload identity"
+          labelHelp={
+            <HelpIcon
+              label="Deployment workload identities"
+              text="Choose which server workload identity declared at deployment time signs or mints assertions for this upstream."
             />
-          </Field>
-          <Field label="Client ID (optional)">
-            <input
-              aria-label="Azure client ID"
-              className={INPUT_CLASS}
-              value={draft.azureClientId}
-              placeholder="00000000-..."
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('azureClientId', e.target.value)}
-            />
-          </Field>
-          <Field label="Object ID (optional)">
-            <input
-              aria-label="Azure object ID"
-              className={INPUT_CLASS}
-              value={draft.azureObjectId}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('azureObjectId', e.target.value)}
-            />
-          </Field>
-          <Field label="MSI resource ID (optional)">
-            <input
-              aria-label="Azure MSI resource ID"
-              className={INPUT_CLASS}
-              value={draft.azureMsiResId}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('azureMsiResId', e.target.value)}
-            />
-          </Field>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="SPIFFE audiences" hint="Comma-separated">
-            <input
-              aria-label="SPIFFE audiences"
-              className={INPUT_CLASS}
-              value={draft.spiffeAudience}
-              placeholder={DEFAULT_ANTHROPIC_AUDIENCE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('spiffeAudience', e.target.value)}
-            />
-          </Field>
-          <Field label="SPIFFE ID selector (optional)">
-            <input
-              aria-label="SPIFFE ID selector"
-              className={INPUT_CLASS}
-              value={draft.spiffeId}
-              placeholder="spiffe://trust.domain/workload"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('spiffeId', e.target.value)}
-            />
-          </Field>
-        </div>
-      )}
+          }
+          hint={
+            selectedIdentity
+              ? `${IDENTITY_KIND_SHORT[selectedIdentity.kind]} · ${selectedIdentity.target_summary}${
+                  selectedIdentity.fixed_audience
+                    ? ` · fixed aud ${selectedIdentity.fixed_audience}`
+                    : ''
+                }${
+                  selectedIdentity.restriction_reason
+                    ? ` · ${selectedIdentity.restriction_reason}`
+                    : ''
+                }`
+              : undefined
+          }
+        >
+          <Select
+            aria-label="Workload identity"
+            value={selectedIdentity?.id ?? ''}
+            options={
+              draft.legacySubjectSource
+                ? [
+                    {
+                      value: '',
+                      label: `Keep legacy inline (${draft.legacySubjectSource.kind})`,
+                    },
+                    ...identityOptions,
+                  ]
+                : identityOptions
+            }
+            disabled={busy}
+            className="w-full"
+            onChange={(next) => set('identityId', next)}
+          />
+        </Field>
+      ) : null}
 
       {isGoogle ? (
-        <Field label="Stage 2 Google exchange">
+        <Field label="Google exchange">
           <Select
-            aria-label="Stage 2 Google exchange"
+            aria-label="Google exchange"
             value={draft.exchangeKind}
-            options={GOOGLE_EXCHANGE_OPTIONS}
+            options={googleExchangeOptions}
             disabled={busy}
             className="w-full"
             onChange={(next) => {
               const exchangeKind = next as WifExchangeKind;
+              const nextCompatible = compatibleIdentitiesFor(
+                allIdentities,
+                kind,
+                exchangeKind,
+              );
               onChange({
                 ...draft,
                 exchangeKind,
-                ...(exchangeKind === 'google_direct_metadata'
-                  ? { subjectKind: 'gcp_metadata' }
-                  : {}),
+                identityId:
+                  nextCompatible.find((item) => item.id === draft.identityId)
+                    ?.id ??
+                  nextCompatible[0]?.id ??
+                  draft.identityId,
               });
             }}
           />
@@ -766,65 +726,104 @@ export function WifConfigForm({
       ) : null}
 
       {draft.exchangeKind === 'anthropic_rfc7523' ? (
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Federation rule ID">
+        <div className="flex flex-col gap-3">
+          <div className="well flex flex-col gap-1.5 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="anthropic-wif-quick-paste"
+                className="text-caption font-medium text-text"
+              >
+                Quick fill from Anthropic Step 4 curl snippet
+              </label>
+              {snippetStatus ? (
+                <span
+                  data-testid="anthropic-snippet-status"
+                  className="text-caption font-medium text-ok"
+                >
+                  {snippetStatus}
+                </span>
+              ) : null}
+            </div>
             <input
-              aria-label="Federation rule ID"
+              id="anthropic-wif-quick-paste"
+              aria-label="Paste Anthropic Step 4 snippet"
               className={INPUT_CLASS}
-              value={draft.anthropicFederationRuleId}
-              placeholder="fdrl_..."
+              value={snippetDraft}
+              placeholder="Paste the entire curl command or JSON from Step 4 (Test)…"
               spellCheck={false}
               disabled={busy}
-              onChange={(e) => set('anthropicFederationRuleId', e.target.value)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setSnippetDraft(raw);
+                const applied = applyAnthropicSnippet(raw);
+                if (applied > 0) setSnippetDraft('');
+                else setSnippetStatus(null);
+              }}
             />
-          </Field>
-          <Field label="Organization ID">
-            <input
-              aria-label="Organization ID"
-              className={INPUT_CLASS}
-              value={draft.anthropicOrganizationId}
-              placeholder="org UUID"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('anthropicOrganizationId', e.target.value)}
-            />
-          </Field>
-          <Field label="Service account ID">
-            <input
-              aria-label="Service account ID"
-              className={INPUT_CLASS}
-              value={draft.anthropicServiceAccountId}
-              placeholder="svac_..."
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('anthropicServiceAccountId', e.target.value)}
-            />
-          </Field>
-          <Field label="Workspace ID (optional)">
-            <input
-              aria-label="Workspace ID"
-              className={INPUT_CLASS}
-              value={draft.anthropicWorkspaceId}
-              placeholder="wrkspc_..."
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('anthropicWorkspaceId', e.target.value)}
-            />
-          </Field>
-          <Field
-            label="Expected audience"
-            hint="Verified against the Stage 1 JWT aud claim before exchange."
-          >
-            <input
-              aria-label="Expected audience"
-              className={INPUT_CLASS}
-              value={draft.anthropicExpectedAudience}
-              placeholder={DEFAULT_ANTHROPIC_AUDIENCE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('anthropicExpectedAudience', e.target.value)}
-            />
-          </Field>
+          </div>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Federation rule ID">
+              <input
+                aria-label="Federation rule ID"
+                className={INPUT_CLASS}
+                value={draft.anthropicFederationRuleId}
+                placeholder="fdrl_..."
+                spellCheck={false}
+                disabled={busy}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text');
+                  if (applyAnthropicSnippet(pasted) > 1) {
+                    e.preventDefault();
+                  }
+                }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (
+                    val.includes('svac_') ||
+                    val.includes('organization_id')
+                  ) {
+                    if (applyAnthropicSnippet(val) > 0) return;
+                  }
+                  set('anthropicFederationRuleId', val);
+                }}
+              />
+            </Field>
+            <Field label="Organization ID">
+              <input
+                aria-label="Organization ID"
+                className={INPUT_CLASS}
+                value={draft.anthropicOrganizationId}
+                placeholder="org UUID"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) => set('anthropicOrganizationId', e.target.value)}
+              />
+            </Field>
+            <Field label="Service account ID">
+              <input
+                aria-label="Service account ID"
+                className={INPUT_CLASS}
+                value={draft.anthropicServiceAccountId}
+                placeholder="svac_..."
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) =>
+                  set('anthropicServiceAccountId', e.target.value)
+                }
+              />
+            </Field>
+            <Field label="Workspace ID (optional)">
+              <input
+                aria-label="Workspace ID"
+                className={INPUT_CLASS}
+                value={draft.anthropicWorkspaceId}
+                placeholder="wrkspc_..."
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) => set('anthropicWorkspaceId', e.target.value)}
+              />
+            </Field>
+          </div>
         </div>
       ) : draft.exchangeKind === 'openai_rfc8693' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -833,7 +832,7 @@ export function WifConfigForm({
               aria-label="Identity provider ID"
               className={INPUT_CLASS}
               value={draft.openaiIdentityProviderId}
-              placeholder="idp_..."
+              placeholder="wip_..."
               spellCheck={false}
               disabled={busy}
               onChange={(e) => set('openaiIdentityProviderId', e.target.value)}
@@ -844,7 +843,7 @@ export function WifConfigForm({
               aria-label="Service account ID"
               className={INPUT_CLASS}
               value={draft.openaiServiceAccountId}
-              placeholder="sa_..."
+              placeholder="svc_..."
               spellCheck={false}
               disabled={busy}
               onChange={(e) => set('openaiServiceAccountId', e.target.value)}
@@ -862,23 +861,12 @@ export function WifConfigForm({
               }
             />
           </Field>
-          <Field label="Expected audience">
-            <input
-              aria-label="Expected audience"
-              className={INPUT_CLASS}
-              value={draft.openaiExpectedAudience}
-              placeholder={DEFAULT_OPENAI_AUDIENCE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('openaiExpectedAudience', e.target.value)}
-            />
-          </Field>
         </div>
       ) : draft.exchangeKind === 'google_sts' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field
             label="Workload Identity Provider"
-            hint="//iam.googleapis.com/projects/.../providers/..."
+            hint="//iam.googleapis.com/projects/... (https:// converts automatically)"
           >
             <input
               aria-label="Workload Identity Provider"
@@ -888,7 +876,10 @@ export function WifConfigForm({
               spellCheck={false}
               disabled={busy}
               onChange={(e) =>
-                set('googleWorkloadIdentityProvider', e.target.value)
+                set(
+                  'googleWorkloadIdentityProvider',
+                  normalizeGoogleWipResource(e.target.value),
+                )
               }
             />
           </Field>
@@ -955,31 +946,63 @@ export function WifConfigForm({
         </div>
       )}
 
-      {showEndpointDisclosure ? (
-        <CustomEndpointDisclosure
-          open={draft.baseUrlOpen}
-          value={draft.baseUrl}
-          busy={busy}
-          hint={endpointHint}
-          onOpen={() => onChange({ ...draft, baseUrlOpen: true })}
-          onChange={(value) => set('baseUrl', value)}
-          onUseDefault={() =>
-            onChange({ ...draft, baseUrlOpen: false, baseUrl: '' })
-          }
-        />
-      ) : null}
+      {showPromotedAudience ? audienceField : null}
 
-      <ToggleSwitch
-        label="Skip live token preflight"
-        description={
-          runtime?.preflight_supported === false
-            ? 'Split admin server cannot execute live Stage 1/2 preflight.'
-            : 'Save configuration without running a live token exchange probe first.'
-        }
-        checked={draft.skipPreflight}
-        disabled={busy}
-        onChange={(e) => set('skipPreflight', e.target.checked)}
-      />
+      <div className="border-t border-subtle pt-2">
+        <button
+          type="button"
+          className="inline-flex items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+        >
+          {advancedOpen ? (
+            <ChevronDown className="size-3.5" aria-hidden="true" />
+          ) : (
+            <ChevronRight className="size-3.5" aria-hidden="true" />
+          )}
+          Advanced options
+          <span className="font-mono text-text-faint">
+            {!showPromotedAudience &&
+            draft.exchangeKind !== 'google_direct_metadata'
+              ? `· aud: ${optionalTrim(draft.audienceOverride) ?? 'Auto'}`
+              : ''}
+          </span>
+        </button>
+
+        {advancedOpen ? (
+          <div className="mt-3 flex flex-col gap-3">
+            {!showPromotedAudience ? audienceField : null}
+
+            {showEndpointDisclosure ? (
+              <CustomEndpointDisclosure
+                open={draft.baseUrlOpen}
+                value={draft.baseUrl}
+                busy={busy}
+                hint={endpointHint}
+                onOpen={() => onChange({ ...draft, baseUrlOpen: true })}
+                onChange={(value) => set('baseUrl', value)}
+                onUseDefault={() =>
+                  onChange({ ...draft, baseUrlOpen: false, baseUrl: '' })
+                }
+              />
+            ) : null}
+
+            {!enforcePreflight ? (
+              <ToggleSwitch
+                label="Skip live token preflight"
+                description={
+                  runtime?.preflight_supported === false
+                    ? 'Split admin server cannot execute live Stage 1/2 preflight.'
+                    : 'Save configuration without running a live token exchange probe first.'
+                }
+                checked={draft.skipPreflight}
+                disabled={busy}
+                onChange={(e) => set('skipPreflight', e.target.checked)}
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

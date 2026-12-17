@@ -1,10 +1,17 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, test } from 'vitest';
-import type { UpstreamKind } from '../../lib/api';
+import type {
+  UpstreamCatalog,
+  UpstreamKind,
+  WifDeploymentIdentity,
+} from '../../lib/api';
 import {
   buildWifConfig,
+  compatibleIdentitiesFor,
   initialWifDraft,
+  normalizeGoogleWipResource,
+  parseAnthropicWifSnippet,
   WifConfigForm,
   type WifFormDraft,
 } from './WifConfigForm';
@@ -13,123 +20,245 @@ afterEach(() => {
   cleanup();
 });
 
+const SAMPLE_IDENTITIES: WifDeploymentIdentity[] = [
+  {
+    id: 'gke-main',
+    label: 'GKE Workload Identity SA',
+    kind: 'gcp_metadata',
+    target_summary: 'metadata default SA',
+    available: true,
+    restriction_reason: null,
+    allowed_providers: [],
+    compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+    supports_google_direct: true,
+    fixed_audience: null,
+    issuer_url: null,
+    jwks_public_hint: null,
+    upstream_count: 1,
+  },
+  {
+    id: 'k8s-prod',
+    label: 'Kubernetes TokenRequest',
+    kind: 'k8s_token_request',
+    target_summary: 'ns: llm-proxy · sa: cc-lb-prod',
+    available: true,
+    restriction_reason: null,
+    allowed_providers: ['anthropic', 'openai'],
+    compatible_providers: ['anthropic', 'openai'],
+    supports_google_direct: false,
+    fixed_audience: null,
+    issuer_url: 'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+    jwks_public_hint: true,
+    upstream_count: 0,
+  },
+  {
+    id: 'aws-ec2',
+    label: 'AWS STS Role',
+    kind: 'aws_sts',
+    target_summary: 'AWS STS (us-east-1)',
+    available: true,
+    restriction_reason: null,
+    allowed_providers: [],
+    compatible_providers: ['gemini', 'vertex'],
+    supports_google_direct: false,
+    fixed_audience: null,
+    issuer_url: null,
+    jwks_public_hint: null,
+    upstream_count: 0,
+  },
+  {
+    id: 'azure-mi',
+    label: 'Azure Managed Identity',
+    kind: 'azure_imds',
+    target_summary: 'Managed Identity client_id cid-1',
+    available: true,
+    restriction_reason: null,
+    allowed_providers: [],
+    compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+    supports_google_direct: false,
+    fixed_audience: null,
+    issuer_url: 'https://login.microsoftonline.com/tenant-1/v2.0',
+    jwks_public_hint: true,
+    upstream_count: 0,
+  },
+  {
+    id: 'anth-file',
+    label: 'Projected Anthropic JWT',
+    kind: 'file',
+    target_summary: 'Configured projected token file',
+    available: true,
+    restriction_reason: null,
+    allowed_providers: ['anthropic'],
+    compatible_providers: ['anthropic'],
+    supports_google_direct: false,
+    fixed_audience: 'https://api.anthropic.com',
+    issuer_url: null,
+    jwks_public_hint: null,
+    upstream_count: 0,
+  },
+];
+
+const SAMPLE_CATALOG: UpstreamCatalog = {
+  wif_runtime: {
+    enabled: true,
+    file_roots_configured: true,
+    k8s_token_request_enabled: true,
+    cloud_metadata_enabled: true,
+    spiffe_socket_enabled: false,
+    preflight_supported: true,
+    identities: SAMPLE_IDENTITIES,
+  },
+  kinds: [],
+};
+
 function Harness({ kind }: { kind: UpstreamKind }) {
-  const [draft, setDraft] = useState<WifFormDraft>(() => initialWifDraft(kind));
-  return <WifConfigForm kind={kind} draft={draft} onChange={setDraft} />;
+  const [draft, setDraft] = useState<WifFormDraft>(() =>
+    initialWifDraft(kind, null, null, SAMPLE_IDENTITIES),
+  );
+  return (
+    <WifConfigForm
+      kind={kind}
+      draft={draft}
+      onChange={setDraft}
+      catalog={SAMPLE_CATALOG}
+    />
+  );
 }
 
-describe('WifConfigForm', () => {
-  test('renders Anthropic RFC 7523 fields and builds valid config', () => {
-    const draft = initialWifDraft('anthropic_api_key');
-    draft.filePath = '/var/run/secrets/wif/token';
+describe('WifConfigForm (2-stage deployment identity model)', () => {
+  test('filters identities by provider and Stage 2 exchange mode', () => {
+    expect(
+      compatibleIdentitiesFor(
+        SAMPLE_IDENTITIES,
+        'anthropic_api_key',
+        'anthropic_rfc7523',
+      ).map((i) => i.id),
+    ).toEqual(['gke-main', 'k8s-prod', 'azure-mi', 'anth-file']);
+
+    expect(
+      compatibleIdentitiesFor(
+        SAMPLE_IDENTITIES,
+        'vertex_credential',
+        'google_sts',
+      ).map((i) => i.id),
+    ).toEqual(['gke-main', 'aws-ec2', 'azure-mi']);
+
+    expect(
+      compatibleIdentitiesFor(
+        SAMPLE_IDENTITIES,
+        'vertex_credential',
+        'google_direct_metadata',
+      ).map((i) => i.id),
+    ).toEqual(['gke-main']);
+  });
+
+  test('builds identity_id WifConfig with auto-derived audience for Anthropic and OpenAI', () => {
+    const draft = initialWifDraft(
+      'anthropic_api_key',
+      null,
+      null,
+      SAMPLE_IDENTITIES,
+    );
+    draft.identityId = 'k8s-prod';
     draft.anthropicFederationRuleId = 'fdrl_123';
     draft.anthropicOrganizationId = 'org_456';
     draft.anthropicServiceAccountId = 'svac_789';
 
-    const built = buildWifConfig(draft);
+    const built = buildWifConfig(draft, SAMPLE_CATALOG);
     expect(built.ok).toBe(true);
     if (built.ok) {
-      expect(built.config.subject_source).toEqual({
-        kind: 'file',
-        path: '/var/run/secrets/wif/token',
+      expect(built.config.identity_id).toBe('k8s-prod');
+      expect(built.config.audience_override).toBeUndefined();
+      expect(built.config.subject_source).toBeUndefined();
+      expect(built.config.exchange).toEqual({
+        kind: 'anthropic_rfc7523',
+        federation_rule_id: 'fdrl_123',
+        organization_id: 'org_456',
+        service_account_id: 'svac_789',
+        expected_audience: 'https://api.anthropic.com',
       });
-      expect(built.config.exchange.kind).toBe('anthropic_rfc7523');
     }
 
-    render(<Harness kind="anthropic_api_key" />);
-    expect(screen.getByLabelText('Federation rule ID')).toBeTruthy();
-    expect(screen.getByLabelText('Organization ID')).toBeTruthy();
-    expect(screen.getByLabelText('Service account ID')).toBeTruthy();
-  });
-
-  test('renders OpenAI RFC 8693 fields when kind is openai_api_key', () => {
     render(<Harness kind="openai_api_key" />);
     expect(screen.getByLabelText('Identity provider ID')).toBeTruthy();
+    expect(screen.getByLabelText('Service account ID')).toBeTruthy();
     expect(screen.getByLabelText('Subject token type')).toBeTruthy();
-
-    const draft = initialWifDraft('openai_api_key');
-    draft.subjectKind = 'k8s_token_request';
-    draft.k8sNamespace = 'prod';
-    draft.k8sServiceAccount = 'cc-lb';
-    draft.openaiIdentityProviderId = 'idp_1';
-    draft.openaiServiceAccountId = 'sa_2';
-
-    const built = buildWifConfig(draft);
-    expect(built.ok).toBe(true);
-    if (built.ok) {
-      expect(built.config.subject_source.kind).toBe('k8s_token_request');
-      expect(built.config.exchange.kind).toBe('openai_rfc8693');
-    }
   });
 
-  test('rejects relative token file paths and google_direct_metadata without gcp_metadata', () => {
-    const fileDraft = initialWifDraft('anthropic_api_key');
-    fileDraft.filePath = 'relative/token';
-    fileDraft.anthropicFederationRuleId = 'fdrl_1';
-    fileDraft.anthropicOrganizationId = 'org_1';
-    fileDraft.anthropicServiceAccountId = 'svac_1';
-    expect(buildWifConfig(fileDraft)).toEqual({
-      ok: false,
-      error: 'Token file path must be absolute.',
+  test('promotes Entra Expected audience for azure_imds and propagates into google_sts', () => {
+    const draft = initialWifDraft(
+      'vertex_credential',
+      null,
+      null,
+      SAMPLE_IDENTITIES,
+    );
+    draft.identityId = 'azure-mi';
+    draft.exchangeKind = 'google_sts';
+    draft.googleWorkloadIdentityProvider =
+      '//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/entra';
+
+    expect(buildWifConfig(draft, SAMPLE_CATALOG).ok).toBe(false);
+
+    draft.audienceOverride = 'api://00000000-0000-0000-0000-000000000001';
+    const built = buildWifConfig(draft, SAMPLE_CATALOG);
+    expect(built.ok).toBe(true);
+    if (built.ok && built.config.exchange.kind === 'google_sts') {
+      expect(built.config.audience_override).toBe(
+        'api://00000000-0000-0000-0000-000000000001',
+      );
+      expect(built.config.exchange.expected_audience).toBe(
+        'api://00000000-0000-0000-0000-000000000001',
+      );
+    }
+
+    const { rerender } = render(
+      <WifConfigForm
+        kind="vertex_credential"
+        draft={draft}
+        onChange={() => {}}
+        catalog={SAMPLE_CATALOG}
+      />,
+    );
+    expect(screen.getByLabelText('Audience override')).toBeTruthy();
+    rerender(<Harness kind="anthropic_api_key" />);
+  });
+
+  test('rejects google_direct_metadata with non-gcp identity and preserves single-identity label', () => {
+    const draft = initialWifDraft(
+      'gemini_api_key',
+      null,
+      null,
+      SAMPLE_IDENTITIES,
+    );
+    draft.exchangeKind = 'google_direct_metadata';
+    draft.identityId = 'aws-ec2';
+    expect(buildWifConfig(draft, SAMPLE_CATALOG).ok).toBe(false);
+
+    draft.identityId = 'gke-main';
+    expect(buildWifConfig(draft, SAMPLE_CATALOG).ok).toBe(true);
+
+    render(<Harness kind="anthropic_api_key" />);
+    expect(screen.getByLabelText('Workload identity')).toBeTruthy();
+  });
+
+  test('parses Anthropic Step 4 curl/JSON snippets and normalizes Google WIP URLs', () => {
+    const parsed = parseAnthropicWifSnippet(`
+      curl -X POST https://api.anthropic.com/v1/oauth/token \\
+        -d '{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","federation_rule_id":"fdrl_01ABC","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01XYZ","workspace_id":"wrkspc_01WS"}'
+    `);
+    expect(parsed).toEqual({
+      federationRuleId: 'fdrl_01ABC',
+      organizationId: '123e4567-e89b-12d3-a456-426614174000',
+      serviceAccountId: 'svac_01XYZ',
+      workspaceId: 'wrkspc_01WS',
     });
 
-    const gcpDraft = initialWifDraft('vertex_credential');
-    gcpDraft.filePath = '/var/run/token';
-    gcpDraft.exchangeKind = 'google_direct_metadata';
-    expect(buildWifConfig(gcpDraft).ok).toBe(false);
-
-    gcpDraft.subjectKind = 'gcp_metadata';
-    const okGcp = buildWifConfig(gcpDraft);
-    expect(okGcp.ok).toBe(true);
-  });
-
-  test('supports aws_sts, azure_imds, spiffe_socket, and gemini_api_key WIF targets', () => {
-    const awsDraft = initialWifDraft('gemini_api_key');
-    awsDraft.subjectKind = 'aws_sts';
-    awsDraft.awsAudience = '//iam.googleapis.com/projects/1/providers/aws';
-    awsDraft.awsRegion = 'us-west-2';
-    awsDraft.googleWorkloadIdentityProvider = awsDraft.awsAudience;
-    const awsBuilt = buildWifConfig(awsDraft);
-    expect(awsBuilt.ok).toBe(true);
-    if (awsBuilt.ok) {
-      expect(awsBuilt.config.subject_source).toEqual({
-        kind: 'aws_sts',
-        audience: awsDraft.awsAudience,
-        region: 'us-west-2',
-      });
-    }
-
-    const azureDraft = initialWifDraft('openai_api_key');
-    azureDraft.subjectKind = 'azure_imds';
-    azureDraft.azureResource = 'api://AzureADTokenExchange';
-    azureDraft.azureClientId = 'cid-1';
-    azureDraft.openaiIdentityProviderId = 'idp_1';
-    azureDraft.openaiServiceAccountId = 'sa_1';
-    const azureBuilt = buildWifConfig(azureDraft);
-    expect(azureBuilt.ok).toBe(true);
-    if (azureBuilt.ok) {
-      expect(azureBuilt.config.subject_source).toEqual({
-        kind: 'azure_imds',
-        resource: 'api://AzureADTokenExchange',
-        client_id: 'cid-1',
-      });
-    }
-
-    const spiffeDraft = initialWifDraft('anthropic_api_key');
-    spiffeDraft.subjectKind = 'spiffe_socket';
-    spiffeDraft.spiffeAudience = 'https://api.anthropic.com, custom-aud';
-    spiffeDraft.spiffeId = 'spiffe://example.org/wl';
-    spiffeDraft.anthropicFederationRuleId = 'fdrl_1';
-    spiffeDraft.anthropicOrganizationId = 'org_1';
-    spiffeDraft.anthropicServiceAccountId = 'svac_1';
-    const spiffeBuilt = buildWifConfig(spiffeDraft);
-    expect(spiffeBuilt.ok).toBe(true);
-    if (spiffeBuilt.ok) {
-      expect(spiffeBuilt.config.subject_source).toEqual({
-        kind: 'spiffe_socket',
-        audience: ['https://api.anthropic.com', 'custom-aud'],
-        spiffe_id: 'spiffe://example.org/wl',
-      });
-    }
+    expect(
+      normalizeGoogleWipResource(
+        'https://iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s',
+      ),
+    ).toBe(
+      '//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s',
+    );
   });
 });

@@ -26,6 +26,8 @@ import { Route } from './upstreams';
 let searchState: {
   selectedId?: string;
   action?: 'new' | 'reconnect';
+  wifIdentity?: string;
+  wifProvider?: 'anthropic' | 'openai' | 'gemini' | 'xai';
   q?: string;
 } = {};
 const navigateMock = vi.fn();
@@ -66,6 +68,7 @@ vi.mock('../lib/queries', async () => {
     useTriggerSubscriptionMetadataRefresh: vi.fn(),
     useUpdateUpstreamWarmupSettings: vi.fn(),
     useUpstreamOAuthStatus: vi.fn(),
+    useUpstreamCatalog: vi.fn(),
     useUpstreamSubscriptionMetadata: vi.fn(),
     useUpstreamKeyUsage: vi.fn(),
     useUpstreams: vi.fn(),

@@ -21,6 +21,7 @@ import {
 } from '../../../lib/providers';
 import {
   useCreateFromOauthDraft,
+  useUpstreamCatalog,
   useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
 } from '../../../lib/queries';
@@ -78,7 +79,11 @@ const PENDING_INPUT_CLASS =
 
 /** What the dialog is opened for; `null` keeps it closed. */
 export type UpstreamConnectTarget =
-  | { mode: 'create' }
+  | {
+      mode: 'create';
+      initialWifIdentityId?: string;
+      initialProvider?: ProviderFamily;
+    }
   | { mode: 'reconnect'; upstream: Upstream }
   | { mode: 'replace'; upstream: Upstream }
   | { mode: 'wif-replace'; upstream: Upstream };
@@ -116,7 +121,11 @@ export function UpstreamConnectDialog({
   }
   return (
     <ConnectDialogBody
-      key={target.mode === 'create' ? 'create' : target.upstream.id}
+      key={
+        target.mode === 'create'
+          ? `create:${target.initialWifIdentityId ?? ''}:${target.initialProvider ?? ''}`
+          : target.upstream.id
+      }
       target={target}
       onClose={onClose}
       onCreated={onCreated}
@@ -291,6 +300,14 @@ function ConnectDialogBody({
 }) {
   const upstream = target.mode === 'reconnect' ? target.upstream : null;
   const isCreate = upstream === null;
+  const initialWifIdentityId =
+    target.mode === 'create' ? target.initialWifIdentityId : undefined;
+  const initialProvider =
+    target.mode === 'create' ? target.initialProvider : undefined;
+  const directWifStart = Boolean(initialWifIdentityId && initialProvider);
+  const catalogQ = useUpstreamCatalog(
+    isCreate && Boolean(initialWifIdentityId),
+  );
 
   // Reconnect's #1 risk is signing in with the wrong Claude account because
   // the browser is logged into another one, so the previous account is shown
@@ -304,10 +321,14 @@ function ConnectDialogBody({
     upstream !== null && oauthStatus.data?.has_credentials === false;
 
   const [provider, setProvider] = useState<ProviderFamily>(() =>
-    upstream ? providerOf(upstream.kind) : 'anthropic',
+    upstream ? providerOf(upstream.kind) : (initialProvider ?? 'anthropic'),
   );
   const [kind, setKind] = useState<UpstreamKind>(() =>
-    upstream ? upstream.kind : 'anthropic_oauth',
+    upstream
+      ? upstream.kind
+      : directWifStart && initialProvider
+        ? (wifUpstreamKindForProvider(initialProvider) ?? 'anthropic_api_key')
+        : 'anthropic_oauth',
   );
   const [credentialMode, setCredentialMode] = useState<CredentialMode>(() =>
     upstream
@@ -315,9 +336,13 @@ function ConnectDialogBody({
         (upstreamAuthMode(upstream.kind) === 'subscription'
           ? 'oauth'
           : 'stored_secret'))
-      : 'oauth',
+      : directWifStart
+        ? 'wif'
+        : 'oauth',
   );
-  const [step, setStep] = useState<StepId>(isCreate ? 'provider' : 'signin');
+  const [step, setStep] = useState<StepId>(
+    directWifStart ? 'wif' : isCreate ? 'provider' : 'signin',
+  );
   const [sessionWanted, setSessionWanted] = useState(!isCreate);
 
   const session = useOAuthConnectSession(
@@ -366,9 +391,12 @@ function ConnectDialogBody({
   const wif = useWifConnect({
     replace: null,
     provider,
+    initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
     onCancel: () => requestClose(),
-    onBackToKind: () => setStep('kind'),
+    onBackToKind: directWifStart
+      ? undefined
+      : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
     onDone: (created) => {
       onCreated(created);
       onClose();
@@ -411,11 +439,15 @@ function ConnectDialogBody({
     'finish',
   ];
   const rail = inWifFlow
-    ? [
-        stepMeta('provider', true, provider),
-        stepMeta('kind', true, provider),
-        ...wif.rail,
-      ]
+    ? directWifStart
+      ? [...wif.rail]
+      : initialWifIdentityId
+        ? [stepMeta('provider', true, provider), ...wif.rail]
+        : [
+            stepMeta('provider', true, provider),
+            stepMeta('kind', true, provider),
+            ...wif.rail,
+          ]
     : inVertexFlow
       ? [
           stepMeta('provider', true, provider),
@@ -430,11 +462,17 @@ function ConnectDialogBody({
           ]
         : steps.map((id) => stepMeta(id, isCreate, provider));
   const stepIndex = inWifFlow
-    ? step === 'provider'
-      ? 0
-      : step === 'kind'
-        ? 1
-        : 2 + wif.activeIndex
+    ? directWifStart
+      ? wif.activeIndex
+      : initialWifIdentityId
+        ? step === 'provider'
+          ? 0
+          : 1 + wif.activeIndex
+        : step === 'provider'
+          ? 0
+          : step === 'kind'
+            ? 1
+            : 2 + wif.activeIndex
     : inVertexFlow
       ? step === 'provider'
         ? 0
@@ -462,6 +500,14 @@ function ConnectDialogBody({
 
   const selectProviderAndContinue = (next: ProviderFamily) => {
     setProvider(next);
+    if (initialWifIdentityId) {
+      const nextKind = wifUpstreamKindForProvider(next) ?? 'anthropic_api_key';
+      setKind(nextKind);
+      setCredentialMode('wif');
+      setSessionWanted(false);
+      setStep('wif');
+      return;
+    }
     setKind(`${next}_oauth` as UpstreamKind);
     setCredentialMode('oauth');
     setStep('kind');
@@ -635,6 +681,20 @@ function ConnectDialogBody({
           {step === 'provider' ? (
             <ProviderStep
               provider={provider}
+              wifIdentityId={initialWifIdentityId}
+              allowedProviders={(() => {
+                if (!initialWifIdentityId) return undefined;
+                const entry = catalogQ.data?.wif_runtime.identities.find(
+                  (item) => item.id === initialWifIdentityId,
+                );
+                const raw = entry?.compatible_providers ?? [];
+                if (raw.length === 0) {
+                  return ['anthropic', 'openai', 'gemini'] as ProviderFamily[];
+                }
+                return Array.from(
+                  new Set(raw.map((p) => (p === 'vertex' ? 'gemini' : p))),
+                ) as ProviderFamily[];
+              })()}
               onSelectProvider={selectProviderAndContinue}
             />
           ) : null}
@@ -939,20 +999,31 @@ function stepMeta(
 
 function ProviderStep({
   provider,
+  wifIdentityId,
+  allowedProviders,
   onSelectProvider,
 }: {
   provider: ProviderFamily;
+  wifIdentityId?: string;
+  allowedProviders?: readonly ProviderFamily[];
   onSelectProvider: (provider: ProviderFamily) => void;
 }) {
+  const options = allowedProviders
+    ? PROVIDER_FAMILIES.filter((opt) => allowedProviders.includes(opt))
+    : PROVIDER_FAMILIES;
   return (
     <div className="flex flex-col gap-4">
       <StepHeading
         title="Choose provider"
-        subtitle="Add an upstream from any supported provider."
+        subtitle={
+          wifIdentityId
+            ? `Choose which provider to bind with workload identity ${wifIdentityId}.`
+            : 'Add an upstream from any supported provider.'
+        }
       />
       <fieldset className="flex flex-col gap-2">
         <legend className="sr-only">Provider</legend>
-        {PROVIDER_FAMILIES.map((option) => (
+        {options.map((option) => (
           <ChoiceCard
             key={option}
             selected={provider === option}
