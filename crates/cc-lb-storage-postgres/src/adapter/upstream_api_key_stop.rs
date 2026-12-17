@@ -1,7 +1,7 @@
 //! Replicated API-key stop state (billing exhaustion and invalid credentials).
 //!
 //! Every deadline uses Postgres `clock_timestamp()` so replicas never compare wall clocks.
-//! Migration 0196 owns two triggers: secret replacement clears a stop, and every change to a
+//! The migration installs two triggers: secret replacement clears a stop, and every change to a
 //! stop's existence, reason, or generation emits `API_KEY_STOP_NOTIFY_PAYLOAD` on
 //! `ChangeChannel::UpstreamHealth` inside the writing transaction.
 

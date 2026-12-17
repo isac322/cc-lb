@@ -1,7 +1,7 @@
 //! Replicated API-key stop state (billing exhaustion and invalid credentials).
 //!
 //! Times use the storage clock in milliseconds, like `upstream_health_state_v1`.
-//! Secret replacement clears a stop through triggers created by migration 0151.
+//! Secret replacement clears a stop through the API-key secret table's triggers.
 
 use cc_lb_clock::unix_millis;
 use cc_lb_storage_api::{
