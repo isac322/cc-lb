@@ -462,7 +462,7 @@ fn push_list_filters(
         builder.push(" AND r.thread_id = ");
         builder.push_bind(thread_id);
     }
-    push_harness_filters(&mut builder, &query.filters, "r.");
+    push_harness_filters(builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
         builder.push(" AND r.list_status BETWEEN ");
