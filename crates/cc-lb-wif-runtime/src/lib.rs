@@ -706,5 +706,37 @@ mod tests {
         assert_eq!(subject.kind, SubjectTokenKind::Jwt);
         assert_eq!(subject.token.as_str(), "hdr.spiffe.proof");
         server_task.abort();
+
+        // Stalled UDS server must time out cleanly rather than hanging indefinitely.
+        let stalled_sock = dir.path().join("stalled.sock");
+        let stalled_listener = tokio::net::UnixListener::bind(&stalled_sock).unwrap();
+        let stalled_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = stalled_listener.accept().await {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let err = crate::spiffe_source::fetch_spiffe_jwt_unix_with_timeout(
+            &stalled_sock,
+            &["aud".to_owned()],
+            None,
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("stalled UDS server must timeout");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        stalled_task.abort();
+    }
+
+    #[test]
+    fn eks_pod_identity_link_local_endpoints_are_allowed_by_local_transport() {
+        assert!(crate::transport::is_local_metadata_or_loopback(
+            &Url::parse("http://169.254.170.23/v1/credentials").unwrap()
+        ));
+        assert!(crate::transport::is_local_metadata_or_loopback(
+            &Url::parse("http://[fd00:ec2::23]/v1/credentials").unwrap()
+        ));
+        assert!(!crate::transport::is_local_metadata_or_loopback(
+            &Url::parse("http://169.254.170.99/v1/credentials").unwrap()
+        ));
     }
 }

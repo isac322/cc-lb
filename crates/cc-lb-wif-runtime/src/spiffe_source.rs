@@ -83,113 +83,144 @@ impl SubjectTokenProvider for SpiffeSocketSubjectProvider {
 }
 
 #[cfg(unix)]
+const DEFAULT_SPIFFE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[cfg(unix)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+#[cfg(unix)]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(unix)]
 async fn fetch_spiffe_jwt_unix(
     socket_path: &std::path::Path,
     audience: &[String],
     spiffe_id: Option<&str>,
 ) -> Result<SubjectToken, WifError> {
-    use bytes::{BufMut, Bytes, BytesMut};
-    use http::{Method, Request};
-    use tokio::net::UnixStream;
+    fetch_spiffe_jwt_unix_with_timeout(
+        socket_path,
+        audience,
+        spiffe_id,
+        DEFAULT_SPIFFE_EXCHANGE_TIMEOUT,
+    )
+    .await
+}
 
-    let stream = UnixStream::connect(socket_path).await.map_err(|e| {
-        WifError::Stage1(format!(
-            "failed connecting to SPIFFE workload socket `{}`: {e}",
-            socket_path.display()
-        ))
-    })?;
-    let (mut sender, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(|e| WifError::Stage1(format!("SPIFFE HTTP/2 handshake failed: {e}")))?;
+#[cfg(unix)]
+pub(crate) async fn fetch_spiffe_jwt_unix_with_timeout(
+    socket_path: &std::path::Path,
+    audience: &[String],
+    spiffe_id: Option<&str>,
+    timeout_duration: std::time::Duration,
+) -> Result<SubjectToken, WifError> {
+    tokio::time::timeout(timeout_duration, async move {
+        use bytes::{BufMut, Bytes, BytesMut};
+        use http::{Method, Request};
+        use tokio::net::UnixStream;
 
-    let conn_task = tokio::spawn(async move {
-        let _ = connection.await;
-    });
+        let stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            WifError::Stage1(format!(
+                "failed connecting to SPIFFE workload socket `{}`: {e}",
+                socket_path.display()
+            ))
+        })?;
+        let (mut sender, connection) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| WifError::Stage1(format!("SPIFFE HTTP/2 handshake failed: {e}")))?;
 
-    let proto_req = encode_jwt_svid_request(audience, spiffe_id)?;
-    let frame_len = u32::try_from(proto_req.len())
-        .map_err(|_| WifError::Stage1("SPIFFE request payload exceeds u32".to_owned()))?;
-    let mut framed = BytesMut::with_capacity(5 + proto_req.len());
-    framed.put_u8(0);
-    framed.put_u32(frame_len);
-    framed.extend_from_slice(&proto_req);
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
+            let _ = connection.await;
+        }));
 
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri("http://localhost/SpiffeWorkloadAPI/FetchJWTSVID")
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .header("workload.spiffe.io", "true")
-        .body(())
-        .map_err(|e| WifError::Stage1(format!("failed building SPIFFE gRPC request: {e}")))?;
+        let proto_req = encode_jwt_svid_request(audience, spiffe_id)?;
+        let frame_len = u32::try_from(proto_req.len())
+            .map_err(|_| WifError::Stage1("SPIFFE request payload exceeds u32".to_owned()))?;
+        let mut framed = BytesMut::with_capacity(5 + proto_req.len());
+        framed.put_u8(0);
+        framed.put_u32(frame_len);
+        framed.extend_from_slice(&proto_req);
 
-    let (response_fut, mut send_stream) = sender
-        .send_request(request, false)
-        .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC send_request failed: {e}")))?;
-    send_stream
-        .send_data(framed.freeze(), true)
-        .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC send_data failed: {e}")))?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/SpiffeWorkloadAPI/FetchJWTSVID")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("workload.spiffe.io", "true")
+            .body(())
+            .map_err(|e| WifError::Stage1(format!("failed building SPIFFE gRPC request: {e}")))?;
 
-    let response = response_fut
-        .await
-        .map_err(|e| WifError::Stage1(format!("SPIFFE FetchJWTSVID response failed: {e}")))?;
-    let status = response.status();
-    let mut grpc_status = response
-        .headers()
-        .get("grpc-status")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
-    let mut grpc_message = response
-        .headers()
-        .get("grpc-message")
-        .and_then(|v| v.to_str().ok())
-        .map(ToOwned::to_owned);
+        let (response_fut, mut send_stream) = sender
+            .send_request(request, false)
+            .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC send_request failed: {e}")))?;
+        send_stream
+            .send_data(framed.freeze(), true)
+            .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC send_data failed: {e}")))?;
 
-    let mut body = response.into_body();
-    let mut raw_bytes = BytesMut::new();
-    while let Some(chunk_res) = body.data().await {
-        let chunk: Bytes = chunk_res
-            .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC body read failed: {e}")))?;
-        if raw_bytes.len().saturating_add(chunk.len()) > MAX_WIF_TOKEN_BYTES + 16 {
-            conn_task.abort();
-            return Err(WifError::Stage1(
-                "SPIFFE FetchJWTSVID response exceeded 64 KiB cap".to_owned(),
-            ));
+        let response = response_fut
+            .await
+            .map_err(|e| WifError::Stage1(format!("SPIFFE FetchJWTSVID response failed: {e}")))?;
+        let status = response.status();
+        let mut grpc_status = response
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let mut grpc_message = response
+            .headers()
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
+        let mut body = response.into_body();
+        let mut raw_bytes = BytesMut::new();
+        while let Some(chunk_res) = body.data().await {
+            let chunk: Bytes = chunk_res
+                .map_err(|e| WifError::Stage1(format!("SPIFFE gRPC body read failed: {e}")))?;
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_WIF_TOKEN_BYTES + 16 {
+                return Err(WifError::Stage1(
+                    "SPIFFE FetchJWTSVID response exceeded 64 KiB cap".to_owned(),
+                ));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+            let _ = body.flow_control().release_capacity(chunk.len());
         }
-        raw_bytes.extend_from_slice(&chunk);
-        let _ = body.flow_control().release_capacity(chunk.len());
-    }
-    if let Ok(Some(trailers)) = body.trailers().await {
-        if let Some(s) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
-            grpc_status = Some(s.to_owned());
+        if let Ok(Some(trailers)) = body.trailers().await {
+            if let Some(s) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
+                grpc_status = Some(s.to_owned());
+            }
+            if let Some(m) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                grpc_message = Some(m.to_owned());
+            }
         }
-        if let Some(m) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
-            grpc_message = Some(m.to_owned());
+
+        if !status.is_success() {
+            return Err(WifError::Stage1(format!(
+                "SPIFFE Workload API returned HTTP {}",
+                status.as_u16()
+            )));
         }
-    }
-    conn_task.abort();
+        if let Some(code) = grpc_status.as_deref()
+            && code != "0"
+        {
+            return Err(WifError::Stage1(format!(
+                "SPIFFE FetchJWTSVID gRPC error code {code}: {}",
+                grpc_message.unwrap_or_default()
+            )));
+        }
 
-    if !status.is_success() {
-        return Err(WifError::Stage1(format!(
-            "SPIFFE Workload API returned HTTP {}",
-            status.as_u16()
-        )));
-    }
-    if let Some(code) = grpc_status.as_deref()
-        && code != "0"
-    {
-        return Err(WifError::Stage1(format!(
-            "SPIFFE FetchJWTSVID gRPC error code {code}: {}",
-            grpc_message.unwrap_or_default()
-        )));
-    }
-
-    let token = decode_first_jwt_svid(&raw_bytes)?;
-    Ok(SubjectToken {
-        token,
-        kind: SubjectTokenKind::Jwt,
-        expires_at_unix_secs: None,
+        let token = decode_first_jwt_svid(&raw_bytes)?;
+        Ok(SubjectToken {
+            token,
+            kind: SubjectTokenKind::Jwt,
+            expires_at_unix_secs: None,
+        })
     })
+    .await
+    .map_err(|_| WifError::Stage1("SPIFFE FetchJWTSVID exchange timed out".to_owned()))?
 }
 
 fn encode_varint(mut value: u64, out: &mut Vec<u8>) {
