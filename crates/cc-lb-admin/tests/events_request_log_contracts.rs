@@ -568,6 +568,53 @@ async fn events_stream_retracts_a_partial_when_final_kind_is_identified() {
 }
 
 #[tokio::test]
+async fn events_stream_retracts_enriched_partial_before_finalization() {
+    let (_dir, storage) = temp_storage().await;
+    let bus = event_bus();
+    let mut state = test_state(Config::default(), Some(storage));
+    state.event_bus = Some(Arc::clone(&bus) as Arc<dyn RequestEventBus>);
+    let mut body = stream_response_with_query(state, "missing_identity=kind")
+        .await
+        .into_body();
+    wait_for_initial_cursor(&mut body).await;
+
+    for (id, kind) in [
+        ("pending", None),
+        ("pending", Some("main")),
+        ("pending", Some("main")),
+        ("other", None),
+    ] {
+        bus.publish(RequestEventUpdate::partial(RequestEventPartial {
+            event_id: id.to_owned(),
+            request_kind: kind.map(str::to_owned),
+            ..RequestEventPartial::default()
+        }));
+    }
+    let mut frames = Vec::new();
+    while frames.len() < 3 {
+        let frame = next_frame_text(&mut body).await;
+        if frame.contains("event: message") || frame.contains("event: remove") {
+            frames.push(frame);
+        }
+        if frames
+            .last()
+            .is_some_and(|frame| frame.contains(r#""event_id":"other""#))
+        {
+            break;
+        }
+    }
+    let [first, removal, next] = frames.as_slice() else {
+        panic!("expected a single removal before the next partial, got {frames:?}");
+    };
+    assert!(first.contains(r#""event_id":"pending""#));
+    assert!(removal.contains("event: remove"));
+    assert!(removal.contains(r#""event_id":"pending""#));
+    assert!(removal.contains(r#""finalized":false"#));
+    assert!(!removal.contains("main"));
+    assert!(next.contains(r#""event_id":"other""#));
+}
+
+#[tokio::test]
 async fn events_endpoints_reject_invalid_missing_identity() {
     let (_dir, storage) = temp_storage().await;
     let state = test_state(Config::default(), Some(storage));

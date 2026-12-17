@@ -453,6 +453,7 @@ export function useLiveEventStream(
         eventsMapRef.current,
         tombstonesRef.current,
         raw.event_id,
+        !('finalized' in raw && raw.finalized === false),
       );
     }
 

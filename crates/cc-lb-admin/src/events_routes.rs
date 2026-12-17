@@ -274,17 +274,22 @@ pub async fn handle_events_stream(
                     match bus_result {
                         BusUpdateResult::Update(update) => {
                             if !apply_filters_to_update(&update, &filters) {
-                                if let RequestEventUpdate::Final(final_update) = &update {
-                                    stream_state.mark_finalized_out_of_scope(
-                                        &final_update.event,
-                                        final_update.cursor,
-                                    );
-                                    if let Some(sse) = stream_state.remove_partial_event(
-                                        &final_update.event,
-                                        stream_state.last_finalized_cursor,
-                                    ) {
-                                        yield Ok::<Event, Infallible>(sse);
+                                let (event_id, finalized) = match &update {
+                                    RequestEventUpdate::Final(final_update) => {
+                                        stream_state.mark_finalized_out_of_scope(
+                                            &final_update.event,
+                                            final_update.cursor,
+                                        );
+                                        (final_event_id(&final_update.event), true)
                                     }
+                                    RequestEventUpdate::Partial(partial) => (Some(partial.event_id.as_str()), false),
+                                };
+                                if let Some(sse) = stream_state.remove_partial_event(
+                                    event_id,
+                                    stream_state.last_finalized_cursor,
+                                    finalized,
+                                ) {
+                                    yield Ok::<Event, Infallible>(sse);
                                 }
                                 continue;
                             }
@@ -312,7 +317,7 @@ pub async fn handle_events_stream(
                                 stream_state
                                     .mark_finalized_out_of_scope(&update.event, update.cursor);
                                 if let Some(sse) =
-                                    stream_state.remove_partial_event(&update.event, update.cursor)
+                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor, true)
                                 {
                                     yield Ok::<Event, Infallible>(sse);
                                 }
@@ -479,17 +484,28 @@ impl StreamEmitState {
         })
     }
 
-    // Retract a partial without exposing the out-of-scope final payload.
-    fn remove_partial_event(&mut self, event: &RequestEvent, sse_cursor: u64) -> Option<Event> {
-        let event_id = final_event_id(event)?;
+    // Only a final closes the stream for this ID. A later matching partial
+    // may re-enter the filter after a removal.
+    fn remove_partial_event(
+        &mut self,
+        event_id: Option<&str>,
+        sse_cursor: u64,
+        finalized: bool,
+    ) -> Option<Event> {
+        let event_id = event_id?;
         if !self.active_partials.as_mut()?.remove(event_id) {
             return None;
         }
+        let data = if finalized {
+            json!({ "event_id": event_id })
+        } else {
+            json!({ "event_id": event_id, "finalized": false })
+        };
         Some(
             Event::default()
                 .event("remove")
                 .id(sse_id_from_cursor(sse_cursor))
-                .data(json!({ "event_id": event_id }).to_string()),
+                .data(data.to_string()),
         )
     }
 
@@ -957,7 +973,11 @@ mod tests {
             ..Default::default()
         };
         state.mark_finalized_out_of_scope(&final_evt, 11);
-        assert!(state.remove_partial_event(&final_evt, 11).is_some());
+        assert!(
+            state
+                .remove_partial_event(final_event_id(&final_evt), 11, true)
+                .is_some()
+        );
         state.advance_bookmark(11);
 
         // A delayed PG NOTIFY partial carrying the same `event_id` must not resurrect it.

@@ -91,14 +91,15 @@ function evictOldestFinal(
   rememberEvictedFinal(tombstones, oldestId);
 }
 
-/** Retire a scoped request that finalized outside this feed after failover. */
+/** A filtered partial can match again until its final arrives. */
 export function removeLivePartial(
   eventsMap: LiveEventMap,
   tombstones: Set<string>,
   eventId: string,
+  finalized: boolean,
 ): boolean {
   if (eventsMap.get(eventId)?.phase === 'final') return false;
-  rememberEvictedFinal(tombstones, eventId);
+  if (finalized) rememberEvictedFinal(tombstones, eventId);
   return eventsMap.delete(eventId);
 }
 
