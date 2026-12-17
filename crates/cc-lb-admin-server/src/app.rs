@@ -370,8 +370,7 @@ async fn build_admin_app_with_storage_inner(
 
     let key_store = Arc::new(KeyStore::new(managed_store));
     let in_memory_bus = InMemoryBus::with_capacity(config.event_bus.broadcast_capacity);
-    let storage_tail_tx =
-        tokio::sync::broadcast::channel(cc_lb_admin::events::DEFAULT_STORAGE_TAIL_CAPACITY).0;
+    let storage_tail_tx = cc_lb_admin::events::storage_tail_channel();
 
     let (event_fanout_shutdown_tx, event_fanout_shutdown_rx) = watch::channel(false);
     let mut event_fanout_tasks = Vec::new();

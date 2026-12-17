@@ -4,7 +4,7 @@ mod realtime_websocket_tests {
 mod websocket_handshake_tests {
     include!("../app_websocket_handshake_tests.rs");
 }
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -42,6 +42,7 @@ use cc_lb_upstream::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use http_body_util::BodyExt;
+use hyper::body::{Frame, SizeHint};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
@@ -544,19 +545,19 @@ async fn oversized_content_length_rejects_without_polling_body() {
 }
 
 #[tokio::test]
-async fn single_frame_body_remains_zero_copy_at_cap() {
-    // Given
+async fn single_nonempty_frame_remains_zero_copy_at_cap() {
     let input = Bytes::from_static(b"single frame");
-    let input_ptr = input.as_ptr();
+    let body = Body::from_stream(stream::iter([
+        Ok::<_, Infallible>(Bytes::new()),
+        Ok(input.clone()),
+        Ok(Bytes::new()),
+    ]));
 
-    // When
-    let (output, io_timings) =
-        read_with_timings(HeaderMap::new(), Body::from(input.clone()), input.len()).await;
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, input.len()).await;
     let output = output.expect("body at cap should collect");
 
-    // Then
     assert_eq!(output, input);
-    assert_eq!(output.as_ptr(), input_ptr);
+    assert_eq!(output.as_ptr(), input.as_ptr());
     assert_eq!(io_timings.request_body_chunk_count, Some(1));
 }
 
@@ -652,19 +653,160 @@ async fn empty_data_frames_do_not_start_data_markers_or_increment_count() {
 
 #[tokio::test]
 async fn multi_frame_body_collects_into_contiguous_bytes_at_cap() {
-    // Given
     let body = Body::from_stream(stream::iter([
         Ok::<_, Infallible>(Bytes::from_static(b"abc")),
-        Ok::<_, Infallible>(Bytes::from_static(b"def")),
+        Ok(Bytes::from_static(b"def")),
+        Ok(Bytes::from_static(b"ghi")),
     ]));
 
-    // When
-    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 6).await;
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 9).await;
     let output = output.expect("body at cap should collect");
 
-    // Then
-    assert_eq!(output, Bytes::from_static(b"abcdef"));
+    assert_eq!(output, Bytes::from_static(b"abcdefghi"));
+    assert_eq!(io_timings.request_body_chunk_count, Some(3));
+}
+
+struct ExactHintBody {
+    length: u64,
+    frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+}
+
+impl hyper::body::Body for ExactHintBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.frames.pop_front())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.length)
+    }
+}
+
+#[tokio::test]
+async fn exact_hint_bounds_growth_without_reserving_unreceived_bytes() {
+    for (length, cap, max_capacity) in [
+        (11, 1024, 11),
+        (11, 11, 11),
+        (1024, 1024, 20),
+        (10, 1024, 20),
+        (u64::MAX, 1024, 20),
+    ] {
+        let body = Body::new(ExactHintBody {
+            length,
+            frames: [
+                Ok(Frame::data(Bytes::from_static(b"abcde"))),
+                Ok(Frame::data(Bytes::new())),
+                Ok(Frame::data(Bytes::from_static(b"fghij"))),
+                Ok(Frame::data(Bytes::from_static(b"k"))),
+                Ok(Frame::trailers(HeaderMap::new())),
+            ]
+            .into(),
+        });
+
+        let (output, io_timings) = read_with_timings(HeaderMap::new(), body, cap).await;
+        let output = output.expect("transport hint must not change admitted data");
+        assert_eq!(output, Bytes::from_static(b"abcdefghijk"), "hint {length}");
+        assert_eq!(
+            io_timings.request_body_chunk_count,
+            Some(3),
+            "hint {length}"
+        );
+        let buffer = output.try_into_mut().expect("output has one owner");
+        assert!(
+            buffer.capacity() <= max_capacity,
+            "hint {length}: retained {} bytes, expected at most {max_capacity}",
+            buffer.capacity(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_hint_does_not_hide_a_later_transport_error() {
+    let body = Body::new(ExactHintBody {
+        length: 3,
+        frames: [
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Err(io::Error::other("transport failed after hinted length")),
+        ]
+        .into(),
+    });
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 3).await;
+    let Err(RequestBodyReadError::Read(source)) = output else {
+        panic!("receiving the hinted length must not finish collection");
+    };
+    assert!(
+        source
+            .to_string()
+            .contains("transport failed after hinted length")
+    );
+    assert_eq!(io_timings.request_body_chunk_count, Some(1));
+}
+
+#[tokio::test]
+async fn streamed_body_cap_wins_over_a_short_exact_hint() {
+    let body = Body::new(ExactHintBody {
+        length: 3,
+        frames: [
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Ok(Frame::data(Bytes::from_static(b"def"))),
+            Ok(Frame::data(Bytes::from_static(b"ghi"))),
+        ]
+        .into(),
+    });
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 8).await;
+    assert!(matches!(output, Err(RequestBodyReadError::TooLarge)));
     assert_eq!(io_timings.request_body_chunk_count, Some(2));
+}
+
+#[tokio::test]
+async fn oversized_first_frame_is_not_counted() {
+    let body = Body::from(Bytes::from_static(b"abc"));
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 2).await;
+    assert!(matches!(output, Err(RequestBodyReadError::TooLarge)));
+    assert_eq!(io_timings.request_body_first_chunk_ms, None);
+    assert_eq!(io_timings.request_body_chunk_count, Some(0));
+}
+
+#[tokio::test]
+async fn auth_failure_leaves_oversized_chunked_body_unpolled() {
+    const CHUNK: &[u8] = &[b'x'; 16 * 1024];
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    state.body_caps.messages = CHUNK.len();
+    let body_polls = Arc::new(AtomicU64::new(0));
+    let observed_polls = body_polls.clone();
+    let body = Body::from_stream(stream::iter(0..2).map(move |_| {
+        observed_polls.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, Infallible>(Bytes::from_static(CHUNK))
+    }));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(axum::http::header::TRANSFER_ENCODING, "chunked")
+        .body(body)
+        .expect("chunked request builds");
+
+    let response = super::app_router(state, 30)
+        .oneshot(request)
+        .await
+        .expect("proxy responds");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_polls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

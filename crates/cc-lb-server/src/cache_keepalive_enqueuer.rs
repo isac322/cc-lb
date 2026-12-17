@@ -124,7 +124,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
             &record.session_key_hash,
             record.upstream_id,
             record.generation,
-            &request.snapshot.to_persisted(),
+            &request.snapshot,
         )
         .map_err(cache_keepalive_enqueue_error)?;
         if !CacheKeepaliveSessionStore::update_cache_keepalive_payload(

@@ -670,7 +670,9 @@ pub fn resolve_data_dir(
 pub(super) async fn build_runtime_with_storage_core(
     config: Config,
     role: ProxyRole,
-    storage_tail_tx: Option<tokio::sync::broadcast::Sender<cc_lb_request_log::StorageTailUpdate>>,
+    storage_tail_tx: Option<
+        tokio::sync::broadcast::Sender<Arc<cc_lb_request_log::StorageTailUpdate>>,
+    >,
     managed_store: Arc<dyn ManagedKeyStore>,
     storage: Arc<dyn Storage>,
     aead: Arc<AeadService>,

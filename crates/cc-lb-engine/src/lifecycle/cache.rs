@@ -1611,7 +1611,6 @@ pub(super) fn plugin_cache_breakpoint_from_v3(
 
 #[derive(Clone, Default)]
 pub(crate) struct RequestCacheMetadata {
-    pub(crate) request_json: Option<Value>,
     pub(crate) thread_id: Option<String>,
     pub(crate) observed_session_id: Option<String>,
     pub(crate) request_kind: Option<String>,
@@ -2142,7 +2141,6 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         })
         .flatten();
     RequestCacheMetadata {
-        request_json: None,
         thread_id,
         observed_session_id,
         request_kind,

@@ -43,7 +43,6 @@ pub struct RequestSnapshot {
     pub(crate) prefix_hash: Option<String>,
     pub(crate) prefix_policy_version: Option<String>,
     pub(crate) prefix_schema_version: Option<String>,
-    keepalive_body: Bytes,
     keepalive_model: String,
     pub(crate) surface: Option<String>,
 }
@@ -125,8 +124,37 @@ impl RequestSnapshot {
             }
             Err(_) => return Err(SnapshotError::InvalidJson),
         };
+        Self::capture_parsed(
+            &value,
+            url,
+            method,
+            headers,
+            body,
+            upstream_id,
+            ttl,
+            max_bytes,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn capture_parsed(
+        value: &Value,
+        url: Url,
+        method: Method,
+        headers: HeaderMap,
+        body: Bytes,
+        upstream_id: Uuid,
+        ttl: CacheTtl,
+        max_bytes: usize,
+        is_responses: bool,
+    ) -> Result<Self, SnapshotError> {
         let map = value.as_object().ok_or(SnapshotError::NotAnObject)?;
-        let messages = trim_uncached_messages_for_keepalive(map, &body)?;
+        let messages = if is_responses {
+            None
+        } else {
+            trim_uncached_messages_for_keepalive(map, &body)?
+        };
         let body = if let Some(messages) = messages {
             Bytes::from(rewrite_object(&body, &[("messages", Some(&messages))])?)
         } else {
@@ -138,7 +166,6 @@ impl RequestSnapshot {
                 max: max_bytes,
             });
         }
-        let keepalive_body = transform_for_keepalive(&body)?;
         let keepalive_model = value
             .get("model")
             .and_then(Value::as_str)
@@ -155,9 +182,8 @@ impl RequestSnapshot {
             prefix_hash: None,
             prefix_policy_version: None,
             prefix_schema_version: None,
-            keepalive_body: Bytes::from(keepalive_body),
             keepalive_model,
-            surface: None,
+            surface: is_responses.then(|| "responses".to_owned()),
         })
     }
 
@@ -179,30 +205,17 @@ impl RequestSnapshot {
             });
         }
         let value: Value = sonic_rs::from_slice(&body).map_err(|_| SnapshotError::InvalidJson)?;
-        if !value.is_object() {
-            return Err(SnapshotError::NotAnObject);
-        }
-        let keepalive_model = value
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let surface = Some("responses".to_owned());
-        Ok(Self {
+        Self::capture_parsed(
+            &value,
             url,
             method,
             headers,
-            body: body.clone(),
+            body,
             upstream_id,
             ttl,
-            prefix_fingerprint: None,
-            prefix_hash: None,
-            prefix_policy_version: None,
-            prefix_schema_version: None,
-            keepalive_body: body,
-            keepalive_model,
-            surface,
-        })
+            max_bytes,
+            true,
+        )
     }
     pub(crate) fn with_prefix_evidence(
         mut self,
@@ -225,12 +238,8 @@ impl RequestSnapshot {
     /// Returns the effective `service_tier` sent by cache keepalive renewals so
     /// admission reservations match finalizer pricing.
     pub fn keepalive_service_tier(&self) -> Option<String> {
-        let body = if self.surface.as_deref() == Some("responses") {
-            &self.body
-        } else {
-            &self.keepalive_body
-        };
-        sonic_rs::get_from_slice(body, &["service_tier"])
+        // Neither provider's renewal rewrite touches service_tier.
+        sonic_rs::get_from_slice(&self.body, &["service_tier"])
             .ok()
             .and_then(|value| sonic_rs::JsonValueTrait::as_str(&value).map(str::to_owned))
     }
@@ -270,7 +279,9 @@ impl RequestSnapshot {
             )
             .map(Bytes::from);
         }
-        Ok(self.keepalive_body.clone())
+        // A new real request often supersedes the snapshot before it fires.
+        // Materialize the renewal bytes only when the dispatcher needs them.
+        transform_for_keepalive(&self.body).map(Bytes::from)
     }
     pub fn cache_input_token_estimate(&self) -> u64 {
         if self.surface.as_deref() == Some("responses") {
@@ -651,6 +662,23 @@ mod tests {
             usize::MAX,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn renewal_after_storage_preserves_raw_prefix_and_effective_tier() {
+        let wire = Bytes::from_static(
+            br#"{"model":"m","service_tier":"standard_only","messages":[{"role":"user","content":[{"type":"text","text":"\u0061","cache_control":{"type":"ephemeral"}}]}],"max_tokens":37,"stream":true}"#
+        );
+        let snapshot = empty_snapshot(wire.clone());
+        assert_eq!(snapshot.body.as_ptr(), wire.as_ptr());
+        let restored = RequestSnapshot::from_persisted(snapshot.to_persisted()).unwrap();
+        assert_eq!(
+            restored.keepalive_service_tier().as_deref(),
+            Some("standard_only")
+        );
+        let renewed = restored.build_keepalive_body().unwrap();
+        assert_eq!(&renewed[..],br#"{"model":"m","service_tier":"standard_only","messages":[{"role":"user","content":[{"type":"text","text":"\u0061","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0}"#);
+        assert_eq!(restored.body, wire);
     }
 
     #[test]

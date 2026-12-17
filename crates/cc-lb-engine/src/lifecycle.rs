@@ -8279,16 +8279,13 @@ impl Lifecycle {
                     request_start_order,
                 );
                 if let Some(shaped_body) = keepalive_shaped_body {
-                    let mut metadata = cache_metadata.clone();
-                    if track_keepalive_response {
-                        metadata.request_json = body_view.value().cloned();
-                    }
+                    // Keep only the bytes actually sent. The request parser's
+                    // success remains a prerequisite even if a plugin rewrote them.
                     context.with_renewal(
                         Some(success.key_id.clone()),
-                        metadata,
+                        cache_metadata.clone(),
                         resolved_upstream_id,
-                        shaped_body,
-                        ctx.body_bytes.clone(),
+                        body_view.value().map(|_| shaped_body),
                         ctx.downstream_headers.clone(),
                     )
                 } else if compaction_response_enabled {

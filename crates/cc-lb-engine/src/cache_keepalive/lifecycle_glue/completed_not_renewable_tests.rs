@@ -188,6 +188,78 @@ fn view(record: &StoragePrincipalRecord, generation: u64) -> Arc<DynamicView> {
         .build()
 }
 
+#[tokio::test]
+async fn detached_renewal_uses_final_wire_body_for_eligibility_and_capture() {
+    let record = principal_record();
+    let principal = Principal {
+        id: record.id.to_string(),
+        kind: cc_lb_domain::PrincipalKind::InternalKey,
+    };
+    let headers = HeaderMap::new();
+    let upstream = Uuid::new_v4();
+    for choice in ["auto", "any"] {
+        let state = Arc::new(CompletionState {
+            markers: Mutex::new(HashMap::new()),
+            settled: Notify::new(),
+        });
+        let (events, mut received) = mpsc::unbounded_channel();
+        let keepalive = LifecycleKeepalive::new(
+            Some(Arc::new(CompletionEnqueuer {
+                state: state.clone(),
+                events,
+            })),
+            Arc::new(DynamicViewHolder::new(view(&record, 0))),
+        );
+        let mut metadata = RequestCacheMetadata::default();
+        metadata.thread_id = Some(choice.into());
+        metadata.claude_agent_id = Some("main".into());
+        metadata
+            .cache_breakpoints
+            .push(cc_lb_request_log::RequestCacheBreakpoint {
+                block_index: 0,
+                source: cc_lb_request_log::RequestCacheBreakpointSource::System,
+                path: "system[0]".to_owned(),
+                message_index: None,
+                ttl: Some("5m".to_owned()),
+                prefix_hash: "prefix".into(),
+                prefix_token_count: 12_000,
+                lookback_prefixes: vec![],
+                token_estimate_source: None,
+            });
+        let key = cache_keepalive_session_key(&principal, &metadata)
+            .unwrap()
+            .to_string();
+        let wire = Bytes::from(format!(
+            r#"{{"model":"claude-test","max_tokens":10,"tool_choice":{{"type":"{choice}"}}}}"#
+        ));
+        keepalive.on_response_completed(
+            &serde_json::json!({"stop_reason":"pause_turn"}),
+            &principal,
+            "key".to_owned(),
+            &metadata,
+            upstream,
+            Some(wire),
+            &headers,
+            Duration::ZERO,
+            12_000,
+            None,
+        );
+        drop(metadata);
+        drop(keepalive);
+        state.settled.notified().await;
+        assert!(matches!(received.recv().await, Some(Event::Observe(id)) if id == key));
+        if choice == "auto" {
+            assert!(matches!(received.recv().await, Some(Event::Enqueue(id)) if id == key));
+        } else {
+            assert!(matches!(received.recv().await, Some(Event::NotTracked(id)) if id == key));
+            assert!(
+                matches!(received.recv().await, Some(Event::Cancel { key: id, reason, .. })
+                if id == key && reason == "zero_token_renewal_unsupported")
+            );
+        }
+    }
+}
+
 async fn assert_completion_gap(gap: CompletionGap, newer_primary: bool, newer_sibling: bool) {
     let mut record = principal_record();
     let dynamic_view = Arc::new(DynamicViewHolder::new(view(&record, 0)));
@@ -254,7 +326,6 @@ async fn assert_completion_gap(gap: CompletionGap, newer_primary: bool, newer_si
     });
     let mut metadata = RequestCacheMetadata::default();
     metadata.thread_id = Some("completion-gap".to_owned());
-    metadata.request_json = Some(request_json.clone());
     metadata.cache_breakpoints = vec![cc_lb_request_log::RequestCacheBreakpoint {
         block_index: 0,
         source: cc_lb_request_log::RequestCacheBreakpointSource::System,
@@ -271,8 +342,7 @@ async fn assert_completion_gap(gap: CompletionGap, newer_primary: bool, newer_si
         Some(&primary),
         "fixture must capture the real dispatch identity",
     );
-    let mut original_body = Bytes::from(serde_json::to_vec(&request_json).unwrap());
-    let mut shaped_body = original_body.clone();
+    let mut shaped_body = Some(Bytes::from(serde_json::to_vec(&request_json).unwrap()));
     match gap {
         CompletionGap::ConfigRemoved => record.cache_keepalive = None,
         CompletionGap::ConfigDisabled => record.cache_keepalive.as_mut().unwrap().enabled = false,
@@ -285,18 +355,10 @@ async fn assert_completion_gap(gap: CompletionGap, newer_primary: bool, newer_si
                 .classifier
                 .openai_responses_enabled = false;
         }
-        CompletionGap::MissingRequestJson => metadata.request_json = None,
-        CompletionGap::InvalidShapedJson => shaped_body = Bytes::from_static(b"{"),
-        CompletionGap::SnapshotNotObject => {
-            shaped_body = Bytes::from_static(b"[]");
-            original_body = shaped_body.clone();
-        }
-        CompletionGap::SnapshotInvalidJson => {
-            // Equal byte bodies intentionally bypass eligibility re-parsing;
-            // capture itself must report the non-size InvalidJson failure.
-            shaped_body = Bytes::from_static(b"{");
-            original_body = shaped_body.clone();
-        }
+        CompletionGap::MissingRequestJson => shaped_body = None,
+        CompletionGap::InvalidShapedJson => shaped_body = Some(Bytes::from_static(b"{")),
+        CompletionGap::SnapshotNotObject => shaped_body = Some(Bytes::from_static(b"[]")),
+        CompletionGap::SnapshotInvalidJson => shaped_body = Some(Bytes::new()),
     }
     dynamic_view.store(view(&record, dynamic_view.generation()));
     keepalive.on_response_completed(
@@ -309,7 +371,6 @@ async fn assert_completion_gap(gap: CompletionGap, newer_primary: bool, newer_si
         &metadata,
         Uuid::nil(),
         shaped_body,
-        original_body,
         &HeaderMap::new(),
         Duration::from_secs(2),
         12_000,

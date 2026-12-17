@@ -143,42 +143,53 @@ async fn events_stream_reconnect_drains_after_last_event_id() {
 }
 
 #[tokio::test]
-async fn events_stream_writes_reset_frame_when_bus_lagged() {
-    let (_dir, storage) = temp_storage().await;
-    let bus = Arc::new(InMemoryBus::with_capacity(1));
-    let mut state = test_state(Config::default(), Some(storage));
-    state.event_bus = Some(bus.clone() as Arc<dyn RequestEventBus>);
+async fn events_stream_resets_only_the_slow_client_and_replays_from_durable_bookmark() {
+    for (via_storage_tail, reason) in [(false, "bus_lagged"), (true, "storage_error")] {
+        let (_dir, storage) = temp_storage().await;
+        let bus = Arc::new(InMemoryBus::with_capacity(1));
+        let mut state = test_state(Config::default(), Some(storage.clone()));
+        state.event_bus = Some(bus.clone() as Arc<dyn RequestEventBus>);
+        state.storage_tail = tokio::sync::broadcast::channel(1).0;
+        let storage_tail = state.storage_tail.clone();
 
-    let response = stream_response(state, Some("0")).await;
-    let mut body = response.into_body();
+        let mut fast = stream_response(state.clone(), Some("0")).await.into_body();
+        let mut slow = stream_response(state.clone(), Some("0")).await.into_body();
+        read_sse_until(&mut fast, "event: cursor").await;
+        read_sse_until(&mut slow, "event: cursor").await;
 
-    let mut text = String::new();
-    while !text.contains("event: cursor") {
-        let frame = timeout(Duration::from_secs(2), body.frame())
-            .await
-            .expect("initial cursor frame timeout")
-            .expect("stream ended before initial cursor")
-            .expect("frame ok");
-        if let Ok(data) = frame.into_data() {
-            text.push_str(std::str::from_utf8(&data).unwrap());
+        for index in 1..=2 {
+            let event = request_event(index);
+            let cursor = storage.append_request_event(&event).await.unwrap();
+            if via_storage_tail {
+                storage_tail
+                    .send(Arc::new(StorageTailUpdate { event, cursor }))
+                    .unwrap();
+            } else {
+                bus.publish(RequestEventUpdate::final_(event, cursor));
+            }
+            let received = read_sse_until(&mut fast, "event: message").await;
+            assert_eq!(message_request_ids(&received), [format!("req-{index}")]);
         }
+
+        let reset = read_sse_until(&mut slow, "event: reset").await;
+        assert!(
+            reset.contains(&format!(r#""reason":"{reason}""#)),
+            "{reset}"
+        );
+        let bookmark = sse_frame_id(&reset, "reset").expect("reset carries bookmark");
+        assert_eq!(bookmark, 0);
+        assert!(
+            timeout(Duration::from_secs(2), slow.frame())
+                .await
+                .expect("lagged stream should end")
+                .is_none()
+        );
+        drop(fast);
+
+        let response = stream_response(state, Some(&bookmark.to_string())).await;
+        let replay = read_backfill(response.into_body()).await;
+        assert_eq!(message_request_ids(&replay), ["req-1", "req-2"]);
     }
-
-    bus.publish(RequestEventUpdate::final_(request_event(1), 1));
-    bus.publish(RequestEventUpdate::final_(request_event(2), 2));
-
-    while !text.contains("event: reset") {
-        let frame = timeout(Duration::from_secs(2), body.frame())
-            .await
-            .expect("reset frame timeout")
-            .expect("stream ended before reset")
-            .expect("frame ok");
-        if let Ok(data) = frame.into_data() {
-            text.push_str(std::str::from_utf8(&data).unwrap());
-        }
-    }
-
-    assert!(text.contains(r#"reason":"bus_lagged"#));
 }
 
 #[tokio::test]
@@ -668,7 +679,7 @@ async fn events_stream_retracts_failover_partials_without_leaking_scoped_finals(
 
         if via_storage_tail {
             storage_tail
-                .send(StorageTailUpdate { event, cursor: 2 })
+                .send(Arc::new(StorageTailUpdate { event, cursor: 2 }))
                 .unwrap();
         } else {
             bus.publish(RequestEventUpdate::final_(event, 2));
