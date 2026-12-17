@@ -13,6 +13,7 @@ use cc_lb_storage_api::{
     UpstreamUpdate, validate_identifier,
 };
 use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
+use url::Url;
 use uuid::Uuid;
 
 use super::upstream_api_key::{reset_api_key_poll_state_in_tx, write_api_key_access_in_tx};
@@ -51,7 +52,17 @@ impl UpstreamStore for SqliteStorage {
         expected_revision: u64,
         wif_config: WifConfig,
     ) -> StorageResult<UpstreamRecord> {
-        set_split_wif_credential(self, id, expected_revision, wif_config).await
+        set_split_wif_credential(self, id, expected_revision, wif_config, None).await
+    }
+
+    async fn set_wif_credential_with_destination(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        base_url_update: Option<Option<Url>>,
+    ) -> StorageResult<UpstreamRecord> {
+        set_split_wif_credential(self, id, expected_revision, wif_config, base_url_update).await
     }
 
     async fn get_by_name(&self, name: &str) -> StorageResult<Option<UpstreamRecord>> {
@@ -576,6 +587,7 @@ async fn set_split_wif_credential(
     id: Uuid,
     expected_revision: u64,
     wif_config: WifConfig,
+    base_url_update: Option<Option<Url>>,
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.begin_immediate().await?;
     let kind_raw: Option<String> = sqlx::query_scalar(
@@ -598,17 +610,36 @@ async fn set_split_wif_credential(
         })?;
     let config_json = canonical_wif_config_json(&wif_config)?;
     let config_hash = canonical_wif_config_hash(&wif_config)?;
+    let (update_base_url, next_base_url) = match base_url_update {
+        Some(maybe_url) => (true, maybe_url.map(|u| u.to_string())),
+        None => (false, None),
+    };
+    let next_quota_project = match &wif_config.exchange {
+        cc_lb_domain::WifExchangeConfig::GoogleSts {
+            quota_project_id, ..
+        }
+        | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+            quota_project_id, ..
+        } => (true, quota_project_id.clone()),
+        _ => (false, None),
+    };
 
     let updated = sqlx::query(
         "UPDATE upstream_spec_v1
             SET credential_mode = 'wif',
                 vertex_credential_type = CASE WHEN kind = 'vertex_credential' THEN NULL ELSE vertex_credential_type END,
+                vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
+                base_url = CASE WHEN ? THEN ? ELSE base_url END,
                 spec_revision = spec_revision + 1,
                 owner_epoch = owner_epoch + 1,
                 updated_at = unixepoch()
           WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL
           RETURNING id",
     )
+    .bind(next_quota_project.0)
+    .bind(next_quota_project.1)
+    .bind(update_base_url)
+    .bind(next_base_url)
     .bind(id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
     .fetch_optional(&mut *tx)

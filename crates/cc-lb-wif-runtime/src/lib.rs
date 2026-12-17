@@ -214,13 +214,40 @@ mod tests {
         let big_provider = FileSubjectTokenProvider::new(&big_file, vec![root.clone()]).unwrap();
         assert!(big_provider.fetch_subject_token().await.is_err());
 
-        // Symlink inside root pointing outside rejected on Unix.
+        // Symlinks escaping root (absolute or relative `..`) rejected on Unix;
+        // Kubernetes projected-volume symlinks confined inside root succeed.
         #[cfg(unix)]
         {
             let link_path = root.join("escape-link");
             std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
-            let link_provider = FileSubjectTokenProvider::new(&link_path, vec![root]).unwrap();
+            let link_provider =
+                FileSubjectTokenProvider::new(&link_path, vec![root.clone()]).unwrap();
             assert!(link_provider.fetch_subject_token().await.is_err());
+
+            let rel_escape = root.join("rel-escape-link");
+            std::os::unix::fs::symlink("../outside/secret", &rel_escape).unwrap();
+            let rel_provider =
+                FileSubjectTokenProvider::new(&rel_escape, vec![root.clone()]).unwrap();
+            assert!(rel_provider.fetch_subject_token().await.is_err());
+
+            // Projected volume layout: ..2026_12_17/token <- ..data <- sa-token
+            let versioned_dir = root.join("..2026_12_17");
+            std::fs::create_dir(&versioned_dir).unwrap();
+            std::fs::write(versioned_dir.join("token"), "k8s.projected.jwt\n").unwrap();
+            std::os::unix::fs::symlink("..2026_12_17", root.join("..data")).unwrap();
+            let proj_token = root.join("sa-token");
+            std::os::unix::fs::symlink("..data/token", &proj_token).unwrap();
+
+            let proj_provider = FileSubjectTokenProvider::new(&proj_token, vec![root]).unwrap();
+            let proj_subject = proj_provider
+                .fetch_subject_token()
+                .await
+                .expect("projected symlink inside root succeeds");
+            assert_eq!(proj_subject.token.as_str(), "k8s.projected.jwt");
+
+            let platform_bytes = crate::file_source::read_bounded_platform_file(&proj_token)
+                .expect("platform projected token succeeds");
+            assert_eq!(platform_bytes.as_slice(), b"k8s.projected.jwt\n");
         }
     }
 

@@ -359,13 +359,14 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
     .await;
     assert_eq!(missing_if_match.status, StatusCode::PRECONDITION_REQUIRED);
 
-    // Valid transition clears api_key_ciphertext and bumps owner_epoch + revision.
+    // Valid transition + simultaneous base_url clears api_key_ciphertext and bumps revision once.
     let switched = send(
         &app,
         "PUT",
         &format!("/admin/v1/upstreams/{}/wif-credential", seeded.id),
         Some(json!({
             "wif_config": sample_anthropic_wif(&token_path),
+            "base_url": "https://proxy.internal.example",
             "skip_preflight": true,
         })),
         Some(&format!("W/\"{}\"", seeded.revision)),
@@ -373,6 +374,8 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
     .await;
     assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
     assert_eq!(switched.body["credential_mode"], "wif");
+    assert_eq!(switched.body["base_url"], "https://proxy.internal.example/");
+    assert_eq!(switched.body["spec_revision"], seeded.revision + 1);
     assert!(switched.body.get("key_hint").is_none());
 
     let reloaded = UpstreamStore::get_by_id(storage.as_ref(), seeded.id)

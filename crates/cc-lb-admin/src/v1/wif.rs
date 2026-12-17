@@ -11,7 +11,7 @@ use cc_lb_domain::{CredentialMode, Provider, UpstreamKind, WifConfig, WifExchang
 use cc_lb_provider_spi::ProviderWifDescriptor;
 use cc_lb_providers::builtin_provider_registry;
 use cc_lb_storage_api::{
-    StorageError, UpstreamStore, UpstreamUpdate, UpstreamWarmupDialectPlugin, UpstreamWifCreate,
+    StorageError, UpstreamStore, UpstreamWarmupDialectPlugin, UpstreamWifCreate,
     VertexUpstreamConfig, WarmupLane,
 };
 use cc_lb_wif::Stage2Transport;
@@ -224,6 +224,35 @@ pub(super) async fn validate_and_preflight_wif(
         });
     }
     validate_wif_base_url_for_state(state, kind, base_url)?;
+    // Verify runtime minter construction independently of live preflight so unimplemented
+    // or invalid runtime sources cannot be admitted even with `skip_preflight: true`.
+    let probe_stage1 = Arc::new(LocalPlatformTransport::new());
+    let probe_stage2: Arc<dyn Stage2Transport> = Arc::new(HardenedHttpsTransport::new());
+    build_two_stage_minter(
+        kind,
+        wif_config,
+        &state.config.upstream_wif,
+        probe_stage1,
+        probe_stage2,
+    )
+    .map_err(|error| match error {
+        WifRuntimeError::Disabled(detail) => UpstreamError::BadRequest {
+            error: "wif_policy_disabled",
+            detail,
+        },
+        WifRuntimeError::InvalidBaseUrl(reason) => UpstreamError::InvalidInput {
+            field: "base_url".to_owned(),
+            reason,
+        },
+        WifRuntimeError::Config(reason) => UpstreamError::InvalidInput {
+            field: "wif_config".to_owned(),
+            reason,
+        },
+        WifRuntimeError::Wif(err) => UpstreamError::BadRequest {
+            error: "wif_preflight_failed",
+            detail: err.to_string(),
+        },
+    })?;
     if !skip_preflight {
         run_wif_live_preflight(state, kind, wif_config).await?;
     }
@@ -440,11 +469,12 @@ async fn install_upstream_wif_credential(
     .await?;
 
     let storage = storage_arc(&state)?;
-    let updated = match UpstreamStore::set_wif_credential(
+    let updated = match UpstreamStore::set_wif_credential_with_destination(
         storage.as_ref(),
         current.id,
         current.revision,
         body.wif_config,
+        base_url_update,
     )
     .await
     {
@@ -454,21 +484,6 @@ async fn install_upstream_wif_credential(
                 .await;
         }
         Err(error) => return Err(error.into()),
-    };
-
-    let updated = if let Some(next_base_url) = base_url_update {
-        UpstreamStore::update(
-            storage.as_ref(),
-            updated.id,
-            updated.revision,
-            UpstreamUpdate {
-                base_url: Some(next_base_url),
-                ..UpstreamUpdate::default()
-            },
-        )
-        .await?
-    } else {
-        updated
     };
 
     let post_commit_tracker = state.post_commit_tracker.clone();

@@ -1682,11 +1682,14 @@ async fn apply_upstreams(
             if upstream.kind == UpstreamKind::GeminiApiKey {
                 Some("gemini direct WIF is enabled in PR 4".to_owned())
             } else if let Some(wif) = upstream.wif_config.as_ref() {
-                cc_lb_wif_runtime::ensure_source_allowed_by_config(
+                cc_lb_wif_runtime::build_two_stage_minter(
+                    upstream.kind,
+                    wif,
                     &stores.vertex_state.wif_config,
-                    &wif.subject_source,
+                    Arc::clone(&stores.vertex_state.wif_stage1_transport),
+                    Arc::clone(&stores.vertex_state.wif_stage2_transport),
                 )
-                .and_then(|()| {
+                .and_then(|_| {
                     cc_lb_wif_runtime::validate_wif_base_url(
                         upstream.kind,
                         upstream.base_url.as_ref(),
@@ -2176,7 +2179,7 @@ fn build_wif_signer_for_record(
             Ok(Arc::new(cc_lb_signers::AnthropicKeySigner::new_dynamic(
                 source,
                 record.workspace_id.as_deref(),
-                Some("oauth-2025-04-20"),
+                None,
             )?))
         }
         UpstreamKind::OpenaiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
@@ -2190,17 +2193,14 @@ fn build_wif_signer_for_record(
                 .ok_or_else(|| SignerError::MissingCredentials {
                     reason: "vertex WIF upstream missing Vertex configuration".to_owned(),
                 })?;
-            let quota_project = record.vertex_quota_project_id.clone().or_else(|| {
-                record.wif_config.as_ref().and_then(|w| match &w.exchange {
-                    cc_lb_domain::WifExchangeConfig::GoogleSts {
-                        quota_project_id, ..
-                    }
-                    | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
-                        quota_project_id,
-                        ..
-                    } => quota_project_id.clone(),
-                    _ => None,
-                })
+            let quota_project = record.wif_config.as_ref().and_then(|w| match &w.exchange {
+                cc_lb_domain::WifExchangeConfig::GoogleSts {
+                    quota_project_id, ..
+                }
+                | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    quota_project_id, ..
+                } => quota_project_id.clone(),
+                _ => None,
             });
             Ok(Arc::new(VertexSigner::new(
                 &record.id.to_string(),
