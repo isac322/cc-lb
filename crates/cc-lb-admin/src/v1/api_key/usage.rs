@@ -590,10 +590,12 @@ async fn estimated_month(
     month_end_unix_secs: u64,
 ) -> Result<MonthTotals, UpstreamError> {
     let rollups = storage
-        .query_usage_rollups_in_range(
+        .query_usage_rollups_filtered(
             UsageRollupResolution::Hour,
             start_unix_secs,
             month_end_unix_secs,
+            Some(std::slice::from_ref(&upstream_id)),
+            None,
         )
         .await?;
     let mut totals = MonthTotals {
@@ -602,10 +604,7 @@ async fn estimated_month(
         cost_usd_micros: 0,
         pricing: PricingCompletenessInput::default(),
     };
-    for rollup in rollups
-        .iter()
-        .filter(|rollup| rollup.upstream_id == upstream_id)
-    {
+    for rollup in &rollups {
         totals.tokens = [
             rollup.input_tokens,
             rollup.output_tokens,

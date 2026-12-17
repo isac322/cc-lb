@@ -6,8 +6,8 @@ use axum::http::{StatusCode, header};
 use cc_lb_clock::{ClockHandle, TestClock};
 use cc_lb_config::Config;
 use cc_lb_storage_api::{
-    PricingCompleteness, PricingCompletenessInput, RequestEvent, RequestEventStore, UpstreamCreate,
-    UpstreamKind, UpstreamStore, UsageRollupResolution, UsageRollupStore,
+    PricingCompleteness, PricingCompletenessInput, RequestEvent, RequestEventStore, Storage,
+    UpstreamCreate, UpstreamKind, UpstreamStore, UsageRollupResolution, UsageRollupStore,
     derive_pricing_completeness, normalize_usage_rollup_dimension,
 };
 
@@ -88,9 +88,59 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
     storage.rollup_usage_once().await.unwrap();
     let admin_app = app(test_state_with_clock(
         Config::default(),
-        Some(storage),
+        Some(storage.clone()),
         clock,
     ));
+    for (range, steps) in [
+        ("15m", &["minute"][..]),
+        ("1h", &["minute", "hour"][..]),
+        ("6h", &["minute", "hour"][..]),
+        ("24h", &["minute", "hour"][..]),
+        ("7d", &["hour"][..]),
+    ] {
+        for step in steps {
+            let base = format!(
+                "/admin/v1/dashboard/usage?range={range}&step={step}&group_by=principal&projection=totals"
+            );
+            let batch_uri = format!("{base}&by_provider=true&providers=openai,gemini,anthropic");
+            let (status, headers, batch, _) =
+                authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!headers.contains_key(header::ETAG));
+            for provider in ["anthropic", "openai", "gemini"] {
+                let uri = format!("{base}&providers={provider}");
+                let (legacy_status, _, legacy, _) =
+                    authed_json(admin_app.clone(), "GET", &uri, None).await;
+                assert_eq!(legacy_status, StatusCode::OK);
+                assert_eq!(batch["providers"][provider]["data"], legacy, "{uri}");
+            }
+            assert_eq!(batch["providers"]["gemini"]["data"]["observed"], false);
+            assert!(batch["providers"].get("xai").is_none());
+        }
+    }
+    for (query, expected_error) in [
+        (
+            "range=15m&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic",
+            "step_too_fine_for_range",
+        ),
+        (
+            "range=7d&step=minute&group_by=principal&projection=totals&by_provider=true&providers=anthropic",
+            "step_too_fine_for_range",
+        ),
+        (
+            "range=7d&group_by=principal&projection=totals&by_provider=true",
+            "invalid_providers",
+        ),
+        (
+            "range=7d&group_by=model&projection=totals&by_provider=true&providers=anthropic",
+            "invalid_by_provider",
+        ),
+    ] {
+        let uri = format!("/admin/v1/dashboard/usage?{query}");
+        let (status, _, body, _) = authed_json(admin_app.clone(), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(body["error"], expected_error, "{uri}");
+    }
     for group_by in ["none", "model", "upstream", "principal", "provider"] {
         for (provider_query, all_tokens, a_tokens, b_tokens) in
             [("", 36, 8, 28), ("&providers=anthropic", 14, 3, 11)]
@@ -124,6 +174,71 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
             }
         }
     }
+
+    // SQLite stores this as text. It fails the typed rollup decoder if loaded.
+    // The healthy provider must never decode that row.
+    let update =
+        "UPDATE usage_rollups_v2 SET input_tokens = ? WHERE upstream_id = ? AND principal_id = ?";
+    assert_eq!(
+        sqlx::query(update)
+            .bind("corrupt")
+            .bind(anthropic_id.to_string())
+            .bind(&principal_a)
+            .execute(storage.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        2,
+    );
+    let batch_uri = format!(
+        "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai&principal_id={principal_a}"
+    );
+    let (status, _, batch, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        batch["providers"]["anthropic"],
+        serde_json::json!({ "status": 500, "error": "storage_error" }),
+    );
+    assert_eq!(
+        batch["providers"]["openai"]["data"]["series"][0]["buckets"][0]["input_tokens"],
+        5,
+    );
+    assert_eq!(batch["providers"]["gemini"]["data"]["observed"], false);
+    assert_eq!(batch["providers"]["xai"]["data"]["observed"], false);
+
+    // The summary must fail on a rollup error, not emit an empty success.
+    let summary_uri = "/admin/v1/dashboard/summary?range=6h&providers=anthropic";
+    let (status, _, _, _) = authed_json(admin_app.clone(), "GET", summary_uri, None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    sqlx::query(update)
+        .bind(3_i64)
+        .bind(anthropic_id.to_string())
+        .bind(&principal_a)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    let (status, _, repaired, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        repaired["providers"]["anthropic"]["data"]["series"][0]["buckets"][0]["input_tokens"], 3,
+        "failures must not be cached as successful empty data",
+    );
+
+    sqlx::query("DROP TABLE overview_excluded_error_rollups_v1")
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    let summary_uri = "/admin/v1/dashboard/summary?range=7d&providers=anthropic";
+    let usage_uri =
+        "/admin/v1/dashboard/usage?range=7d&step=hour&group_by=model&providers=anthropic";
+    let (summary, usage) = tokio::join!(
+        authed_json(admin_app.clone(), "GET", summary_uri, None),
+        authed_json(admin_app, "GET", usage_uri, None),
+    );
+    assert_eq!(summary.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(usage.0, StatusCode::OK);
+    assert!(usage.2["observed"].as_bool().unwrap());
 }
 
 async fn usage_etag_isolated_by_principal_filter() {
@@ -1933,6 +2048,84 @@ fn usage_event(
         retry_overhead_ms: None,
         ..Default::default()
     }
+}
+
+async fn assert_scoped_rollup_bounds(storage: &dyn Storage) {
+    let start = TEST_NOW_UNIX_SECS / 60 * 60 - 600;
+    let end = start + 120;
+    let target = Uuid::from_u128(0x101);
+    let other = Uuid::from_u128(0x102);
+    let principal_a = Uuid::from_u128(0x201).to_string();
+    let principal_b = Uuid::from_u128(0x202).to_string();
+    for (id, timestamp, upstream, principal, tokens) in [
+        ("before-start", start - 60, target, &principal_a, 1),
+        ("at-start", start, target, &principal_a, 2),
+        ("in-scope", start + 60, target, &principal_a, 3),
+        ("at-end", end, target, &principal_a, 4),
+        ("other-upstream", start, other, &principal_a, 5),
+        ("other-principal", start, target, &principal_b, 6),
+    ] {
+        let mut event = usage_event(timestamp, id, upstream, "scope", tokens);
+        event.principal_id = Some(principal.clone());
+        storage.append_request_event(&event).await.unwrap();
+    }
+    storage.rollup_usage_once().await.unwrap();
+    for (upstreams, principal, expected_tokens) in [
+        (None, None, 16),
+        (Some(&[target][..]), Some(principal_a.as_str()), 5),
+        (
+            Some(&[target, other, target][..]),
+            Some(principal_a.as_str()),
+            10,
+        ),
+        (Some(&[other][..]), Some(principal_b.as_str()), 0),
+        (Some(&[][..]), None, 0),
+    ] {
+        let scoped = storage
+            .query_usage_rollups_filtered(
+                UsageRollupResolution::Minute,
+                start,
+                end,
+                upstreams,
+                principal,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped.iter().map(|row| row.input_tokens).sum::<u64>(),
+            expected_tokens,
+        );
+        assert!(scoped.iter().all(|row| {
+            row.bucket_start >= start
+                && row.bucket_start < end
+                && upstreams.is_none_or(|ids| ids.contains(&row.upstream_id))
+                && principal.is_none_or(|id| row.principal == id)
+        }));
+    }
+}
+
+#[tokio::test]
+async fn dashboard_scoped_usage_rollups_sqlite() {
+    let (_dir, storage) = temp_storage_with_clock(test_clock()).await;
+    assert_scoped_rollup_bounds(storage.as_ref()).await;
+}
+
+#[tokio::test]
+async fn dashboard_scoped_usage_rollups_postgres() {
+    use cc_lb_storage_api::MetaStore;
+    let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
+        eprintln!("skip: CI_POSTGRES_URL not set");
+        return;
+    };
+    let isolated = crate::pg_template_helper::IsolatedPg::create_templated(&url)
+        .await
+        .expect("create dashboard test database");
+    let storage = cc_lb_storage_postgres::PostgresStorage::new(
+        isolated.pool(4).await.expect("postgres pool"),
+        test_clock(),
+    );
+    storage.initialize().await.expect("dashboard migrations");
+    assert_scoped_rollup_bounds(&storage).await;
 }
 
 #[tokio::test]
