@@ -752,19 +752,19 @@ fn validate_upstream_wif(config: &Config) -> Result<(), ValidationError> {
     }
     for (idx, host) in wif.allowed_upstream_hosts.iter().enumerate() {
         let field = format!("upstream_wif.allowed_upstream_hosts[{idx}]");
+        let is_ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
         if host.is_empty()
             || host != &host.to_ascii_lowercase()
             || host.contains('*')
-            || host.contains(':')
             || host.contains('/')
             || host
                 .bytes()
                 .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            || host.split('.').any(str::is_empty)
+            || (!is_ipv6 && (host.contains(':') || host.split('.').any(str::is_empty)))
         {
             return Err(ValidationError::new(
                 field,
-                "allowed_upstream_hosts entries must be clean lowercase hostnames without scheme, port, path, or wildcards",
+                "allowed_upstream_hosts entries must be lowercase hostnames or IP literals without scheme, port, brackets, path, or wildcards",
             ));
         }
     }

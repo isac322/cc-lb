@@ -2096,6 +2096,59 @@ scenario!(
         ensure!(migrated.revision == initial.revision + 1);
         ensure!(migrated.owner_epoch == initial.owner_epoch + 1);
         ensure!(migrated.wif_config.is_some());
+
+        let reverted = store
+            .update(
+                migrated.id,
+                migrated.revision,
+                UpstreamUpdate {
+                    api_key_ciphertext: Some(vec![1, 2, 3]),
+                    vertex_credential_type: Some(Some(
+                        cc_lb_domain::VertexCredentialType::ServiceAccount,
+                    )),
+                    vertex_quota_project_id: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(reverted.credential_mode == cc_lb_domain::CredentialMode::StoredSecret);
+        ensure!(reverted.wif_config.is_none());
+        ensure!(reverted.api_key_ciphertext.as_deref() == Some(&[1, 2, 3][..]));
+        ensure!(
+            reverted.vertex_credential_type
+                == Some(cc_lb_domain::VertexCredentialType::ServiceAccount)
+        );
+        ensure!(reverted.vertex_quota_project_id.is_none());
+        ensure!(reverted.revision == migrated.revision + 1);
+        ensure!(reverted.owner_epoch == migrated.owner_epoch + 1);
+
+        let gemini = store
+            .create_wif(cc_lb_storage_api::UpstreamWifCreate {
+                id: Uuid::new_v4(),
+                name: format!("gemini-wif-{}", Uuid::new_v4().simple()),
+                kind: UpstreamKind::GeminiApiKey,
+                base_url: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_quota_project_id: Some("should-stay-null".to_owned()),
+                wif_config: cc_lb_domain::WifConfig {
+                    version: 1,
+                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                        service_account: None,
+                        audience: String::new(),
+                    },
+                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        service_account: None,
+                        quota_project_id: Some("gcp-quota-proj".to_owned()),
+                        scopes: vec![],
+                    },
+                },
+            })
+            .await?;
+        ensure!(gemini.credential_mode == cc_lb_domain::CredentialMode::Wif);
+        ensure!(gemini.vertex_quota_project_id.is_none());
         Ok(())
     }
 );

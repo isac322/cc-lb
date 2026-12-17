@@ -293,7 +293,7 @@ impl WifConfig {
             ) => {
                 validate_google_wip(workload_identity_provider)?;
                 if let Some(email) = service_account_email.as_deref() {
-                    validate_token_field("exchange.service_account_email", email)?;
+                    validate_url_segment("exchange.service_account_email", email)?;
                 }
                 if let Some(project) = quota_project_id.as_deref() {
                     validate_token_field("exchange.quota_project_id", project)?;
@@ -315,7 +315,7 @@ impl WifConfig {
                     ));
                 }
                 if let Some(sa) = service_account.as_deref() {
-                    validate_token_field("exchange.service_account", sa)?;
+                    validate_url_segment("exchange.service_account", sa)?;
                 }
                 if let Some(project) = quota_project_id.as_deref() {
                     validate_token_field("exchange.quota_project_id", project)?;
@@ -353,8 +353,8 @@ impl WifConfig {
                 audience,
                 expiration_seconds,
             } => {
-                validate_token_field("subject_source.namespace", namespace)?;
-                validate_token_field("subject_source.service_account", service_account)?;
+                validate_url_segment("subject_source.namespace", namespace)?;
+                validate_url_segment("subject_source.service_account", service_account)?;
                 validate_audience("subject_source.audience", audience)?;
                 if let Some(exp) = expiration_seconds
                     && *exp < 600
@@ -370,7 +370,7 @@ impl WifConfig {
                 audience,
             } => {
                 if let Some(sa) = service_account.as_deref() {
-                    validate_token_field("subject_source.service_account", sa)?;
+                    validate_url_segment("subject_source.service_account", sa)?;
                 }
                 if !matches!(
                     self.exchange,
@@ -527,6 +527,24 @@ fn validate_token_field(field: &str, value: &str) -> Result<(), WifValidationErr
         return Err(WifValidationError::new(
             field,
             "must not contain whitespace",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url_segment(field: &str, value: &str) -> Result<(), WifValidationError> {
+    validate_token_field(field, value)?;
+    if value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('%')
+    {
+        return Err(WifValidationError::new(
+            field,
+            "must be a safe URL path segment without `/`, `\\`, `?`, `#`, `%`, `.`, or `..`",
         ));
     }
     Ok(())
@@ -707,5 +725,75 @@ mod tests {
             .expect("vertex sts valid");
         cfg.validate_for_kind(UpstreamKind::GeminiApiKey)
             .expect("gemini sts valid");
+    }
+
+    #[test]
+    fn rejects_url_path_injection_in_url_segments() {
+        for bad in [
+            "../admin", "a/b", "sa?x=1", "sa#frag", "sa%2f", ".", "..", "a\\b",
+        ] {
+            let k8s_ns = WifConfig {
+                version: 1,
+                subject_source: WifSubjectSource::K8sTokenRequest {
+                    namespace: bad.to_owned(),
+                    service_account: "proxy".to_owned(),
+                    audience: "https://api.openai.com/v1".to_owned(),
+                    expiration_seconds: Some(900),
+                },
+                exchange: WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_1".to_owned(),
+                    service_account_id: "sa_1".to_owned(),
+                    subject_token_type: OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            };
+            assert!(
+                k8s_ns
+                    .validate_for_kind(UpstreamKind::OpenaiApiKey)
+                    .is_err(),
+                "namespace `{bad}` must fail"
+            );
+
+            let k8s_sa = WifConfig {
+                version: 1,
+                subject_source: WifSubjectSource::K8sTokenRequest {
+                    namespace: "prod".to_owned(),
+                    service_account: bad.to_owned(),
+                    audience: "https://api.openai.com/v1".to_owned(),
+                    expiration_seconds: Some(900),
+                },
+                exchange: WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_1".to_owned(),
+                    service_account_id: "sa_1".to_owned(),
+                    subject_token_type: OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            };
+            assert!(
+                k8s_sa
+                    .validate_for_kind(UpstreamKind::OpenaiApiKey)
+                    .is_err(),
+                "service_account `{bad}` must fail"
+            );
+
+            let gcp_sa = WifConfig {
+                version: 1,
+                subject_source: WifSubjectSource::GcpMetadata {
+                    service_account: Some(bad.to_owned()),
+                    audience: String::new(),
+                },
+                exchange: WifExchangeConfig::GoogleDirectMetadata {
+                    service_account: Some(bad.to_owned()),
+                    quota_project_id: None,
+                    scopes: vec![],
+                },
+            };
+            assert!(
+                gcp_sa
+                    .validate_for_kind(UpstreamKind::VertexCredential)
+                    .is_err(),
+                "GCP SA `{bad}` must fail"
+            );
+        }
     }
 }

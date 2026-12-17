@@ -1773,6 +1773,14 @@ allow_k8s_token_request = true
             load_config("[upstream_wif]\nallowed_upstream_hosts = [\"https://example.com\"]\n")
                 .is_err()
         );
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"::1\", \"2001:db8::1\"]\n")
+                .is_ok()
+        );
+        assert!(load_config("[upstream_wif]\nallowed_upstream_hosts = [\"[::1]\"]\n").is_err());
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"127.0.0.1:8080\"]\n").is_err()
+        );
         assert!(load_config("[upstream_wif]\nspiffe_socket_path = \"relative.sock\"\n").is_err());
     }
 }

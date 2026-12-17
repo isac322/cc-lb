@@ -215,7 +215,9 @@ async fn create_split(
         .bind(vertex_api_version)
         .bind(vertex_express)
         .bind(create.vertex_credential_type.map(|v| v.as_str()))
-        .bind(create.vertex_quota_project_id.as_deref())
+        .bind((create.kind == UpstreamKind::VertexCredential)
+        .then_some(create.vertex_quota_project_id.as_deref())
+        .flatten())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -235,7 +237,9 @@ async fn create_split(
         .bind(vertex_api_version)
         .bind(vertex_express)
         .bind(create.vertex_credential_type.map(|v| v.as_str()))
-        .bind(create.vertex_quota_project_id.as_deref())
+        .bind((create.kind == UpstreamKind::VertexCredential)
+        .then_some(create.vertex_quota_project_id.as_deref())
+        .flatten())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
@@ -328,7 +332,9 @@ async fn create_split_wif(
     .bind(create.vertex.as_ref().and_then(|v| match &v.target { cc_lb_domain::VertexTarget::Regional { location, .. } => Some(location.as_ref()), cc_lb_domain::VertexTarget::Express => None }))
     .bind(create.vertex.as_ref().map(|v| v.api_version.as_str()))
     .bind(create.vertex.as_ref().map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express)))
-    .bind(create.vertex_quota_project_id.as_deref())
+    .bind((create.kind == UpstreamKind::VertexCredential)
+        .then_some(create.vertex_quota_project_id.as_deref())
+        .flatten())
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -535,7 +541,7 @@ async fn update_split(
     // one transaction so a partial update can never commit independently.
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
     let base_url_changed = if has_spec_update {
-        update_split_spec_in_tx(&mut tx, id, expected_revision, update).await?
+        update_split_spec_in_tx(&mut tx, id, expected_revision, update, credential_changed).await?
     } else {
         ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
         false
@@ -646,6 +652,7 @@ async fn update_split_spec_in_tx(
     id: Uuid,
     expected_revision: u64,
     update: UpstreamUpdate,
+    api_key_changed: bool,
 ) -> StorageResult<bool> {
     let base_url_present = update.base_url.is_some();
     let base_url = update
@@ -726,6 +733,7 @@ async fn update_split_spec_in_tx(
                vertex_express = CASE WHEN $17 THEN $18 ELSE vertex_express END,
                vertex_credential_type = CASE WHEN $19 THEN $20 ELSE vertex_credential_type END,
                vertex_quota_project_id = CASE WHEN $21 THEN $22 ELSE vertex_quota_project_id END,
+               credential_mode = CASE WHEN $23 AND credential_mode = 'wif' THEN 'stored_secret' ELSE credential_mode END,
                spec_revision = spec_revision + 1,
                updated_at = NOW()
          WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL
@@ -759,6 +767,7 @@ async fn update_split_spec_in_tx(
     .bind(vertex_credential_type)
     .bind(vertex_quota_project_id_present)
     .bind(vertex_quota_project_id)
+    .bind(api_key_changed)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -791,13 +800,6 @@ async fn update_split_api_key_secret_in_tx(
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-    sqlx::query(
-        "UPDATE upstream_spec_v1 SET credential_mode = 'stored_secret', updated_at = NOW() WHERE id = $1 AND credential_mode = 'wif'",
-    )
-    .bind(id)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_error)?;
     let kind: Option<String> =
         sqlx::query_scalar("SELECT kind FROM upstream_spec_v1 WHERE id = $1")
             .bind(id)
