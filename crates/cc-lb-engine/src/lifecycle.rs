@@ -7541,24 +7541,15 @@ impl Lifecycle {
             }
 
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
-            let mut collected_rate_limit = None;
+            let failed_rate_limit_upstream_id = routed.route.upstream_id;
+            let mut gemini_header_retry_after = None;
             if http_rate_limited && request_capability.provider() == Provider::Gemini {
                 let now = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
-                let mut retry_after =
+                gemini_header_retry_after =
                     crate::error_envelope::parse_retry_after_from_headers(response.headers(), now);
-                if retry_after.is_none() {
-                    let collected = collect_error_response(std::mem::replace(
-                        &mut response,
-                        Response::new(Body::empty()),
-                    ))
-                    .instrument(tracing::info_span!("proxy.collect_upstream_error_body"))
-                    .await;
-                    retry_after = gemini_http_retry_after(&collected);
-                    collected_rate_limit = Some(collected);
-                }
                 self.availability.record_rate_limit(
-                    routed.route.upstream_id,
-                    retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
+                    failed_rate_limit_upstream_id,
+                    gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
                 );
             }
             let xai_spending_limit = if !http_rate_limited
@@ -7584,13 +7575,27 @@ impl Lifecycle {
                     FailoverReason::RateLimited,
                 )
             {
-                // Drop the upstream body without reading unless bounded
-                // inspection was needed for the cooldown hint.
-                drop(response);
+                if http_rate_limited
+                    && request_capability.provider() == Provider::Gemini
+                    && gemini_header_retry_after.is_none()
+                {
+                    // Refine the fallback cooldown from Google RetryInfo without
+                    // delaying failover to a healthy peer.
+                    let availability = Arc::clone(&self.availability);
+                    tokio::spawn(
+                        async move {
+                            let collected = collect_error_response(response).await;
+                            if let Some(retry_after) = gemini_http_retry_after(&collected) {
+                                availability
+                                    .record_rate_limit(failed_rate_limit_upstream_id, retry_after);
+                            }
+                        }
+                        .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
+                    );
+                } else {
+                    drop(response);
+                }
                 continue;
-            }
-            if let Some(collected) = collected_rate_limit {
-                response = response_from_collected(collected, request_capability);
             }
             if matches!(response.status().as_u16(), 503 | 529) {
                 let retry_after = crate::error_envelope::parse_retry_after_from_headers(

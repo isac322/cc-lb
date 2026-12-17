@@ -353,7 +353,7 @@ fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model()
 
 #[tokio::test]
 async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
-    for (header, cooldown_secs) in [(None, 2), (Some("5"), 5)] {
+    for (header, cooldown_secs) in [(None, 60), (Some("5"), 5)] {
         let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
         let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
         let mut second = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
@@ -366,7 +366,7 @@ async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
         );
         let mut rejected = upstream_response(
             StatusCode::TOO_MANY_REQUESTS,
-            br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1.5s"}]}}"#,
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}"#,
         );
         if let Some(header) = header {
             rejected
