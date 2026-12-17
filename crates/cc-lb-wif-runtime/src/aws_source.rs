@@ -394,7 +394,7 @@ impl AwsStsSubjectProvider {
         let k_region = hmac_sha256(&k_date, self.region.as_bytes());
         let k_service = hmac_sha256(&k_region, b"sts");
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()).as_slice());
 
         let authorization = format!(
             "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers_list}, Signature={signature}",
@@ -469,9 +469,9 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Result<String, WifError> {
     Ok(val.to_owned())
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<Vec<u8>> {
     let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    hmac::sign(&signing_key, data).as_ref().to_vec()
+    Zeroizing::new(hmac::sign(&signing_key, data).as_ref().to_vec())
 }
 
 fn sha256_hex(data: &[u8]) -> String {

@@ -431,6 +431,7 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
                 },
                 "exchange": {
                     "kind": "google_direct_metadata",
+                    "quota_project_id": "gcp-quota-proj",
                     "scopes": ["https://www.googleapis.com/auth/generative-language.retriever"]
                 }
             }
@@ -446,4 +447,74 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
     );
     assert_eq!(gemini_wif.body["kind"], "gemini_api_key");
     assert_eq!(gemini_wif.body["credential_mode"], "wif");
+    let gemini_id: uuid::Uuid = gemini_wif.body["id"].as_str().unwrap().parse().unwrap();
+    let gemini_record = UpstreamStore::get_by_id(storage.as_ref(), gemini_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gemini_record.vertex_quota_project_id, None);
+
+    // (VertexCredential, Wif) -> StoredSecret reverse transition via PUT /google-credential.
+    let vertex_wif = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-wif-revert",
+            "kind": "vertex_credential",
+            "credential_mode": "wif",
+            "project_id": "demo-project",
+            "location": "us-central1",
+            "api_version": "v1beta1",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": {
+                    "kind": "gcp_metadata",
+                    "service_account": "default",
+                    "audience": ""
+                },
+                "exchange": {
+                    "kind": "google_direct_metadata",
+                    "quota_project_id": "demo-quota",
+                    "scopes": []
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        vertex_wif.status,
+        StatusCode::CREATED,
+        "{}",
+        vertex_wif.body
+    );
+    let vertex_id = vertex_wif.body["id"].as_str().unwrap();
+
+    let reverted = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{vertex_id}/google-credential"),
+        Some(json!({
+            "google_credential": json!({
+                "type": "authorized_user",
+                "client_id": "fixture-client",
+                "client_secret": "fixture-secret",
+                "refresh_token": "fixture-refresh",
+                "quota_project_id": "demo-quota"
+            }).to_string(),
+            "vertex_credential_type": "authorized_user",
+            "skip_preflight": true
+        })),
+        Some(&vertex_wif.etag()),
+    )
+    .await;
+    assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
+    assert_eq!(reverted.body["credential_mode"], "stored_secret");
+    assert_eq!(
+        reverted.body["vertex"]["credential_type"],
+        "authorized_user"
+    );
+    assert!(reverted.body.get("wif_config").is_none());
 }

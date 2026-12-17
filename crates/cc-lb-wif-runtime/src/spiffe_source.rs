@@ -326,8 +326,11 @@ fn decode_first_jwt_svid(grpc_frame: &[u8]) -> Result<Zeroizing<String>, WifErro
     }
     let msg_len =
         u32::from_be_bytes([grpc_frame[1], grpc_frame[2], grpc_frame[3], grpc_frame[4]]) as usize;
+    let frame_end = 5usize
+        .checked_add(msg_len)
+        .ok_or_else(|| WifError::Stage1("SPIFFE frame length overflow".to_owned()))?;
     let payload = grpc_frame
-        .get(5..5 + msg_len)
+        .get(5..frame_end)
         .ok_or_else(|| WifError::Stage1("SPIFFE gRPC frame length exceeds body".to_owned()))?;
 
     let mut pos = 0usize;
@@ -337,10 +340,13 @@ fn decode_first_jwt_svid(grpc_frame: &[u8]) -> Result<Zeroizing<String>, WifErro
         let wire_type = tag & 0x07;
         if field_num == 1 && wire_type == 2 {
             let svid_len = read_varint(payload, &mut pos)? as usize;
+            let svid_end = pos
+                .checked_add(svid_len)
+                .ok_or_else(|| WifError::Stage1("SPIFFE frame length overflow".to_owned()))?;
             let svid_msg = payload
-                .get(pos..pos + svid_len)
+                .get(pos..svid_end)
                 .ok_or_else(|| WifError::Stage1("truncated JWTSVID message".to_owned()))?;
-            pos += svid_len;
+            pos = svid_end;
             if let Some(token) = parse_jwt_svid_message(svid_msg)? {
                 return Ok(token);
             }
@@ -361,8 +367,11 @@ fn parse_jwt_svid_message(bytes: &[u8]) -> Result<Option<Zeroizing<String>>, Wif
         let wire_type = tag & 0x07;
         if field_num == 2 && wire_type == 2 {
             let len = read_varint(bytes, &mut pos)? as usize;
+            let token_end = pos
+                .checked_add(len)
+                .ok_or_else(|| WifError::Stage1("SPIFFE frame length overflow".to_owned()))?;
             let token_bytes = bytes
-                .get(pos..pos + len)
+                .get(pos..token_end)
                 .ok_or_else(|| WifError::Stage1("truncated JWT SVID string".to_owned()))?;
             let token_str = std::str::from_utf8(token_bytes)
                 .map_err(|_| WifError::Stage1("SPIFFE JWT SVID is not valid UTF-8".to_owned()))?
