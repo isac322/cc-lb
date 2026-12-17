@@ -2787,7 +2787,7 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
     }
 }
 
-struct XaiWebSocketTestSigner(cc_lb_signer_anthropic_key::ProviderKeyKind);
+struct XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind);
 
 impl ApiKeyAwareSignerFactory for XaiWebSocketTestSigner {
     fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
@@ -2801,9 +2801,10 @@ impl SignerFactory for XaiWebSocketTestSigner {
         &self,
         _upstream: &cc_lb_domain::Upstream,
     ) -> Result<Arc<dyn Signer>, SignerError> {
-        Ok(Arc::new(
-            cc_lb_signer_anthropic_key::ProviderKeySigner::new(self.0, "loopback-xai-key")?,
-        ))
+        Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
+            self.0,
+            "loopback-xai-key",
+        )?))
     }
 }
 
@@ -2888,9 +2889,7 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
         vec![decoy.clone(), owner.clone()],
         TerminalStrategy::FirstPick,
         DrainController::new(),
-        Arc::new(XaiWebSocketTestSigner(
-            cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
-        )),
+        Arc::new(XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind::Xai)),
         Arc::new(FixtureKeyStore),
         vec!["*".to_owned()],
         Some("sqlite::memory:".to_owned()),
@@ -3116,9 +3115,7 @@ async fn xai_websocket_session_hint_reconnect_fails_over_on_upgrade_rejection() 
         vec![up_a, up_b],
         TerminalStrategy::FirstPick,
         DrainController::new(),
-        Arc::new(XaiWebSocketTestSigner(
-            cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
-        )),
+        Arc::new(XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind::Xai)),
         Arc::new(FixtureKeyStore),
         vec!["*".to_owned()],
         Some("sqlite::memory:".to_owned()),
@@ -3374,7 +3371,7 @@ async fn xai_websocket_upgrade_rejects_unauthenticated_and_cli_proxy_api_key() {
 
 #[tokio::test]
 async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
-    use cc_lb_signer_anthropic_key::{ProviderKeyKind, XAI_GROK_CLIENT_VERSION};
+    use cc_lb_signers::{ProviderKeyKind, XAI_GROK_CLIENT_VERSION};
 
     let subscription = UpstreamRecord {
         id: Uuid::from_u128(1),

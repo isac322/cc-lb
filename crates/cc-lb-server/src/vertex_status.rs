@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cc_lb_storage_api::{UpstreamStatusUpdate, UpstreamStore};
-use cc_lb_vertex_auth::{BearerSource, BearerToken, MintError};
+use cc_lb_upstream::{CoarseMintError, DynamicCredentialSource, MintedBearer};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
@@ -95,16 +96,16 @@ impl VertexStatusSink {
     }
 }
 
-pub(crate) struct ReportingBearerSource {
-    source: Arc<dyn BearerSource>,
+pub(crate) struct ReportingCredentialSource {
+    source: Arc<dyn DynamicCredentialSource>,
     sink: VertexStatusSink,
     upstream_id: Uuid,
     expected_revision: u64,
 }
 
-impl ReportingBearerSource {
+impl ReportingCredentialSource {
     pub(crate) fn new(
-        source: Arc<dyn BearerSource>,
+        source: Arc<dyn DynamicCredentialSource>,
         sink: VertexStatusSink,
         upstream_id: Uuid,
         expected_revision: u64,
@@ -119,12 +120,12 @@ impl ReportingBearerSource {
 }
 
 #[async_trait]
-impl BearerSource for ReportingBearerSource {
-    async fn bearer(&self) -> Result<BearerToken, MintError> {
-        match self.source.bearer().await {
+impl DynamicCredentialSource for ReportingCredentialSource {
+    async fn credential(&self) -> Result<MintedBearer, CoarseMintError> {
+        match self.source.credential().await {
             Ok(token) => Ok(token),
             Err(error) => {
-                if let Some(reason) = error.terminal_reason() {
+                if let CoarseMintError::Terminal { reason } = error {
                     self.sink
                         .record_terminal(self.upstream_id, self.expected_revision, reason);
                 }
@@ -139,6 +140,10 @@ impl BearerSource for ReportingBearerSource {
 
     fn quota_project(&self) -> Option<&str> {
         self.source.quota_project()
+    }
+
+    fn scrub_secrets<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.source.scrub_secrets(text)
     }
 }
 

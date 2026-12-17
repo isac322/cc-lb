@@ -27,6 +27,33 @@ export const FORBIDDEN_NORMAL_DEPS = new Map([
       'cc-lb-storage-sqlite',
       'cc-lb-storage-postgres',
       'cc-lb-scheduler',
+      'cc-lb-vertex-auth',
+    ]),
+  ],
+  [
+    'crates/cc-lb-vertex-rewrite/Cargo.toml',
+    new Set([
+      'sqlx',
+      'reqwest',
+      'ring',
+      'tokio',
+      'cc-lb-admin',
+      'cc-lb-server',
+      'cc-lb-vertex-auth',
+      'cc-lb-credential-runtime',
+      'cc-lb-storage-api',
+    ]),
+  ],
+  [
+    'crates/cc-lb-signers/Cargo.toml',
+    new Set([
+      'sqlx',
+      'reqwest',
+      'ring',
+      'cc-lb-admin',
+      'cc-lb-server',
+      'cc-lb-vertex-auth',
+      'cc-lb-storage-api',
     ]),
   ],
   [
@@ -349,6 +376,14 @@ export const FORBIDDEN_TRANSITIVE_NORMAL_DEPS = new Map([
     new Set(['rust-embed', 'cc-lb-admin', 'cc-lb-server', 'cc-lb-scheduler']),
   ],
   ['crates/cc-lb-domain/Cargo.toml', FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-domain/Cargo.toml')],
+  [
+    'crates/cc-lb-vertex-rewrite/Cargo.toml',
+    FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-vertex-rewrite/Cargo.toml'),
+  ],
+  [
+    'crates/cc-lb-signers/Cargo.toml',
+    FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-signers/Cargo.toml'),
+  ],
   [
     'crates/cc-lb-routing-trace/Cargo.toml',
     FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-routing-trace/Cargo.toml'),

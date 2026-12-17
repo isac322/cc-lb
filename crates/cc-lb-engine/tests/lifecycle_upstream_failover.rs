@@ -30,9 +30,7 @@ use cc_lb_event_pipeline::{
     spawn_lifecycle_limit_reconcile_subscriber, spawn_lifecycle_subscription_quota_subscriber,
 };
 use cc_lb_lifecycle::{LifecycleEvent, LimitDecisionKind};
-use cc_lb_signer_anthropic_key::{
-    AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory,
-};
+use cc_lb_signers::{AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory};
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{

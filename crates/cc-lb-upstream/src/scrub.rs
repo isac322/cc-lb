@@ -15,16 +15,39 @@ const MIN_FRAGMENT_BYTES: usize = 12;
 /// No state is precomputed; the work happens only when called, i.e. only on
 /// error paths. Returns [`Cow::Borrowed`] when nothing matched.
 pub fn scrub_secret<'a>(secret: &str, text: &'a str) -> Cow<'a, str> {
-    if secret.is_empty() || text.is_empty() {
+    scrub_secrets_all(&[secret], text)
+}
+
+/// Masks every full occurrence and >=12-byte fragment across all `secrets` in
+/// one merged pass over `text` so shared prefixes across active/rotated tokens
+/// never fracture each other's redaction spans.
+pub fn scrub_secrets_all<'a>(secrets: &[&str], text: &'a str) -> Cow<'a, str> {
+    if text.is_empty() || secrets.iter().all(|s| s.is_empty()) {
         return Cow::Borrowed(text);
     }
-    let spans = secret_spans(secret.as_bytes(), text);
-    if spans.is_empty() {
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for secret in secrets {
+        if !secret.is_empty() {
+            collect_secret_spans(secret.as_bytes(), text.as_bytes(), &mut covered);
+        }
+    }
+    if covered.is_empty() {
         return Cow::Borrowed(text);
+    }
+    covered.sort_unstable_by_key(|span| (span.0, span.1));
+    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
+    for (mut start, mut end) in covered {
+        while start > 0 && !text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end < text.len() && !text.is_char_boundary(end) {
+            end += 1;
+        }
+        push_merged(&mut aligned, (start, end));
     }
     let mut scrubbed = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (start, end) in spans {
+    for (start, end) in aligned {
         if let Some(kept) = text.get(cursor..start) {
             scrubbed.push_str(kept);
         }
@@ -37,10 +60,7 @@ pub fn scrub_secret<'a>(secret: &str, text: &'a str) -> Cow<'a, str> {
     Cow::Owned(scrubbed)
 }
 
-/// Sorted, merged, char-boundary-aligned byte spans of `text` to mask.
-fn secret_spans(secret: &[u8], text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut covered: Vec<(usize, usize)> = Vec::new();
+fn collect_secret_spans(secret: &[u8], bytes: &[u8], covered: &mut Vec<(usize, usize)>) {
     if secret.len() < MIN_FRAGMENT_BYTES {
         let mut search_from = 0;
         while let Some(found) = bytes
@@ -56,21 +76,10 @@ fn secret_spans(secret: &[u8], text: &str) -> Vec<(usize, usize)> {
         let windows: HashSet<&[u8]> = secret.windows(MIN_FRAGMENT_BYTES).collect();
         for (start, window) in bytes.windows(MIN_FRAGMENT_BYTES).enumerate() {
             if windows.contains(window) {
-                push_merged(&mut covered, (start, start + MIN_FRAGMENT_BYTES));
+                covered.push((start, start + MIN_FRAGMENT_BYTES));
             }
         }
     }
-    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(covered.len());
-    for (mut start, mut end) in covered {
-        while start > 0 && !text.is_char_boundary(start) {
-            start -= 1;
-        }
-        while end < text.len() && !text.is_char_boundary(end) {
-            end += 1;
-        }
-        push_merged(&mut aligned, (start, end));
-    }
-    aligned
 }
 
 /// Appends `span`, merging it into the last span when they overlap or touch.

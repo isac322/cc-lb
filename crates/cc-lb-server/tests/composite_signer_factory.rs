@@ -215,11 +215,8 @@ async fn apikey_upstream_routes_to_key_signer() {
     let fixture = Fixture::new().await;
     let _upstream_id = fixture.create_apikey_upstream("apikey-test").await;
 
-    let factory = cc_lb_signer_anthropic_key::AnthropicKeySignerFactory::new(
-        "sk-ant-test-api-key-12345",
-        None,
-    )
-    .expect("factory");
+    let factory = cc_lb_signers::AnthropicKeySignerFactory::new("sk-ant-test-api-key-12345", None)
+        .expect("factory");
 
     let signer = factory
         .build(&Upstream::AnthropicDirect { base_url: None })

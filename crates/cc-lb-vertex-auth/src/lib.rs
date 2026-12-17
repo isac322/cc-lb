@@ -9,8 +9,9 @@ pub use credential::{
     MAX_RESPONSE_BYTES, ServiceAccountCredential, parse_credential,
 };
 pub use token::{
-    BearerSource, BearerToken, MintError, TokenEndpoint, TokenRegistry, TokenRequest,
-    TokenResponse, TokenSource, TokenTransport, TransportError, mint_once,
+    BearerSource, BearerToken, GoogleStaticMinter, MintError, TokenEndpoint, TokenRegistry,
+    TokenRequest, TokenResponse, TokenSource, TokenTransport, TransportError,
+    VERTEX_FAILURE_POLICY, VertexMintErrorExt, mint_once,
 };
 /// Domain-separated AAD for encrypted Vertex credential blobs.
 pub fn vertex_credential_aad(upstream_id: &str) -> Vec<u8> {

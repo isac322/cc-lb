@@ -10,6 +10,9 @@ use cc_lb_control::{
     ApplyStatus, DynamicView, DynamicViewBuilder, UpstreamRateLimitCache, UpstreamStatusEntry,
     UpstreamStatusSnapshot,
 };
+use cc_lb_credential_runtime::{
+    CachedCredentialSource, CredentialMinter, CredentialRegistry, TokenTransport,
+};
 use cc_lb_domain::{BUILTIN_SUBSCRIPTION_PREFERENCE_ID, Provider, Upstream};
 use cc_lb_oauth_protocol::refresh_requires_reconnect;
 use cc_lb_quota::plan_capacity::{
@@ -18,10 +21,7 @@ use cc_lb_quota::plan_capacity::{
 use cc_lb_routing::FilterPlugin;
 use cc_lb_routing_eval::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
 use cc_lb_runtime_wasmtime::{WasmPluginWireDispatch, WasmtimeRuntime};
-use cc_lb_vertex_auth::{
-    BearerSource, TokenRegistry, TokenSource, TokenTransport, parse_credential,
-    vertex_credential_aad,
-};
+use cc_lb_vertex_auth::{GoogleStaticMinter, parse_credential, vertex_credential_aad};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -29,11 +29,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use crate::vertex_status::{ReportingBearerSource, VertexStatusSink};
+use crate::vertex_status::{ReportingCredentialSource, VertexStatusSink};
 use crate::vertex_transport::production_transport;
 use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 
-use cc_lb_signer_vertex::{VertexCredentialSource, VertexSigner};
+use cc_lb_signers::{VertexCredentialSource, VertexSigner};
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
     AnthropicCompatibilityKvStore, AuditStore, FederationStore, MetadataTierMappingOverrideRecord,
@@ -96,18 +96,22 @@ impl SharedSignerState {
     }
 }
 
+/// Shared process-local credential runtime across dynamic Bearer upstreams
+/// (Vertex static JSON today, workload identity federation sources in PR 3+).
 #[derive(Clone)]
-pub struct VertexState {
-    pub(crate) token_registry: Arc<TokenRegistry>,
+pub struct CredentialRuntime {
+    pub(crate) token_registry: Arc<CredentialRegistry>,
     pub(crate) token_transport: Arc<dyn TokenTransport>,
     pub(crate) status_sink: Arc<VertexStatusSink>,
     pub(crate) shared_signer_state: Arc<SharedSignerState>,
 }
 
-impl VertexState {
+pub type VertexState = CredentialRuntime;
+
+impl CredentialRuntime {
     pub fn new(store: Arc<dyn UpstreamStore>) -> Self {
         Self {
-            token_registry: Arc::new(TokenRegistry::new()),
+            token_registry: Arc::new(CredentialRegistry::new()),
             token_transport: vertex_token_transport(),
             status_sink: Arc::new(VertexStatusSink::new(store)),
             shared_signer_state: Arc::new(SharedSignerState::new()),
@@ -1736,10 +1740,10 @@ async fn apply_upstreams(
 fn build_vertex_sources(
     upstreams: &[UpstreamRecord],
     aead: &AeadService,
-    registry: &TokenRegistry,
+    registry: &CredentialRegistry,
     transport: &Arc<dyn TokenTransport>,
     clock: &cc_lb_clock::ClockHandle,
-) -> HashMap<Uuid, Arc<TokenSource>> {
+) -> HashMap<Uuid, Arc<CachedCredentialSource>> {
     upstreams
         .iter()
         .filter(|record| record.kind == UpstreamKind::VertexCredential)
@@ -1751,13 +1755,12 @@ fn build_vertex_sources(
                     .decrypt(ciphertext, &vertex_credential_aad(&upstream_id))
                     .ok()?;
                 let credential = parse_credential(&plaintext).ok()?;
-                Some(registry.source_for(
-                    upstream_id,
-                    ciphertext,
+                let minter: Arc<dyn CredentialMinter> = Arc::new(GoogleStaticMinter::new(
                     credential,
                     transport.clone(),
                     clock.clone(),
-                ))
+                ));
+                Some(registry.source_for(upstream_id, ciphertext, minter, clock.clone()))
             })?;
             Some((record.id, source))
         })
@@ -1780,8 +1783,8 @@ struct DbCompositeSignerFactoryInner {
     clock: cc_lb_clock::ClockHandle,
     gemini_config: Arc<cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Arc<cc_lb_config::AntigravityOAuthConfig>,
-    token_registry: Arc<TokenRegistry>,
-    vertex_sources: Arc<HashMap<Uuid, Arc<TokenSource>>>,
+    token_registry: Arc<CredentialRegistry>,
+    vertex_sources: Arc<HashMap<Uuid, Arc<CachedCredentialSource>>>,
     vertex_status_sink: Arc<VertexStatusSink>,
 }
 
@@ -1826,7 +1829,10 @@ impl DbCompositeSignerFactory {
             cc_lb_config::GeminiOAuthConfig,
             cc_lb_config::AntigravityOAuthConfig,
         ),
-        (vertex_state, vertex_sources): (Arc<VertexState>, Arc<HashMap<Uuid, Arc<TokenSource>>>),
+        (vertex_state, vertex_sources): (
+            Arc<VertexState>,
+            Arc<HashMap<Uuid, Arc<CachedCredentialSource>>>,
+        ),
     ) -> Self {
         let gemini_config = Arc::new(oauth_configs.0);
         let antigravity_config = Arc::new(oauth_configs.1);
@@ -2040,8 +2046,8 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
 fn build_static_signer_for_record(
     record: &UpstreamRecord,
     aead: &AeadService,
-    vertex_sources: &HashMap<Uuid, Arc<TokenSource>>,
-    token_registry: &TokenRegistry,
+    vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
+    token_registry: &CredentialRegistry,
     vertex_status_sink: &VertexStatusSink,
 ) -> Result<Arc<dyn Signer>, SignerError> {
     match record.kind {
@@ -2061,12 +2067,10 @@ fn build_static_signer_for_record(
                     },
                 }
             })?;
-            Ok(Arc::new(
-                cc_lb_signer_anthropic_key::AnthropicKeySigner::new(
-                    api_key.as_str(),
-                    record.workspace_id.as_deref(),
-                )?,
-            ))
+            Ok(Arc::new(cc_lb_signers::AnthropicKeySigner::new(
+                api_key.as_str(),
+                record.workspace_id.as_deref(),
+            )?))
         }
         UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
@@ -2097,14 +2101,15 @@ fn build_static_signer_for_record(
                 }
             })?;
             let kind = match record.kind {
-                UpstreamKind::OpenaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Openai,
-                UpstreamKind::GeminiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Gemini,
-                UpstreamKind::XaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
+                UpstreamKind::OpenaiApiKey => cc_lb_signers::ProviderKeyKind::Openai,
+                UpstreamKind::GeminiApiKey => cc_lb_signers::ProviderKeyKind::Gemini,
+                UpstreamKind::XaiApiKey => cc_lb_signers::ProviderKeyKind::Xai,
                 _ => unreachable!("provider arm restricts upstream kind"),
             };
-            Ok(Arc::new(
-                cc_lb_signer_anthropic_key::ProviderKeySigner::new(kind, api_key.as_str())?,
-            ))
+            Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
+                kind,
+                api_key.as_str(),
+            )?))
         }
         UpstreamKind::VertexApiKey => {
             let api_key =
@@ -2154,8 +2159,8 @@ fn build_static_signer_for_record(
                 .ok_or_else(|| SignerError::MissingCredentials {
                     reason: "vertex credential source unavailable".to_owned(),
                 })?;
-            let source: Arc<dyn BearerSource> = Arc::new(source);
-            let source = ReportingBearerSource::new(
+            let source: Arc<dyn cc_lb_upstream::DynamicCredentialSource> = source;
+            let source = ReportingCredentialSource::new(
                 source,
                 vertex_status_sink.clone(),
                 record.id,
@@ -2540,14 +2545,14 @@ fn build_subscription_signer_with_policy(
     match record.kind {
         UpstreamKind::OpenaiOauth => {
             let signer = if tokens.never_refresh || !refreshing {
-                cc_lb_signer_anthropic_key::OpenaiSubscriptionSigner::new(
+                cc_lb_signers::OpenaiSubscriptionSigner::new(
                     tokens.access_token.as_str(),
                     tokens.account_id.as_deref(),
                     tokens.never_refresh.then_some(tokens.expires_at_unix_secs),
                     clock,
                 )?
             } else {
-                cc_lb_signer_anthropic_key::OpenaiSubscriptionSigner::new_refreshing(
+                cc_lb_signers::OpenaiSubscriptionSigner::new_refreshing(
                     tokens.access_token.as_str(),
                     tokens.account_id.as_deref(),
                     tokens.expires_at_unix_secs,
@@ -2576,7 +2581,7 @@ fn build_subscription_signer_with_policy(
                 reason: "Gemini Code Assist URL is invalid".to_owned(),
             })?;
             let signer = if tokens.never_refresh || !refreshing {
-                cc_lb_signer_anthropic_key::GeminiSubscriptionSigner::new_for_target(
+                cc_lb_signers::GeminiSubscriptionSigner::new_for_target(
                     tokens.access_token.as_str(),
                     tokens.project_id.as_deref(),
                     tokens.never_refresh.then_some(tokens.expires_at_unix_secs),
@@ -2584,7 +2589,7 @@ fn build_subscription_signer_with_policy(
                     target,
                 )?
             } else {
-                cc_lb_signer_anthropic_key::GeminiSubscriptionSigner::new_refreshing_for_target(
+                cc_lb_signers::GeminiSubscriptionSigner::new_refreshing_for_target(
                     tokens.access_token.as_str(),
                     tokens.project_id.as_deref(),
                     tokens.expires_at_unix_secs,
@@ -2621,14 +2626,12 @@ fn build_subscription_signer_with_policy(
             let signer = signer.with_catalog_endpoint(catalog_target.endpoint());
             Ok(Arc::new(signer))
         }
-        UpstreamKind::XaiOauth => Ok(Arc::new(
-            cc_lb_signer_anthropic_key::XaiSubscriptionSigner::new(
-                tokens.access_token.as_str(),
-                tokens.expires_at_unix_secs,
-                tokens.never_refresh || !refreshing,
-                clock,
-            )?,
-        )),
+        UpstreamKind::XaiOauth => Ok(Arc::new(cc_lb_signers::XaiSubscriptionSigner::new(
+            tokens.access_token.as_str(),
+            tokens.expires_at_unix_secs,
+            tokens.never_refresh || !refreshing,
+            clock,
+        )?)),
         _ => Err(SignerError::SigningFailed {
             reason: "subscription signer requires OpenAI, Gemini, or xAI OAuth".to_owned(),
         }),
@@ -6797,7 +6800,7 @@ mod tests {
         );
         assert_eq!(
             signed.headers()["x-grok-client-version"],
-            cc_lb_signer_anthropic_key::XAI_GROK_CLIENT_VERSION
+            cc_lb_signers::XAI_GROK_CLIENT_VERSION
         );
         assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
 
