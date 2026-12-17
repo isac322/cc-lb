@@ -29,7 +29,7 @@ pub use types::{
     ProxyKeysConfig, RecurringJobConfig, RuntimeConfig, SchedulerConfig, SchedulerPoolConfig,
     ShapeOriginPolicy, StorageConfig, SubscriptionQuotaConfig, TimeoutsConfig, TlsConfig,
     UnavailableOpenaiReasoningOwnerPolicy, UnknownOpenaiReasoningPolicy, UpstreamAffinityConfig,
-    WarmupConfig, WasmtimeAllocationStrategy, WasmtimeConfig,
+    UpstreamWifConfig, WarmupConfig, WasmtimeAllocationStrategy, WasmtimeConfig,
 };
 pub use validation::{ValidationError, validate_postgres_url};
 

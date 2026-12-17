@@ -2,15 +2,17 @@ use async_trait::async_trait;
 use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_clock::{Clock, unix_secs};
 use cc_lb_storage_api::upstream::{
-    OAuthRefreshFence, UpstreamKind, UpstreamStatusUpdate, UpstreamWarmupDialectPlugin,
-    credential_failure_is_terminal, has_sticky_credential_failure,
+    CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamStatusUpdate,
+    UpstreamWarmupDialectPlugin, UpstreamWifCreate, WifConfig, canonical_wif_config_hash,
+    canonical_wif_config_json, credential_failure_is_terminal_for_mode,
+    has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID;
 use cc_lb_storage_api::{
     OAuthTokensCreate, StorageError, StorageResult, UpstreamCreate, UpstreamRecord, UpstreamStore,
     UpstreamUpdate, validate_identifier,
 };
-use sqlx::{Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
+use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
 
 use super::upstream_api_key::{reset_api_key_poll_state_in_tx, write_api_key_access_in_tx};
@@ -18,13 +20,13 @@ use crate::{SqliteStorage, map_sqlx_error};
 
 macro_rules! split_upstream_columns {
     () => {
-        "spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id"
+        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
     };
 }
 
 macro_rules! split_upstream_joins {
     () => {
-        " FROM upstream_spec_v1 spec LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id LEFT JOIN upstream_oauth_token_v1 token ON token.upstream_id = spec.id LEFT JOIN upstream_status_v1 status ON status.upstream_id = spec.id "
+        " FROM upstream_spec_v1 spec LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id LEFT JOIN upstream_oauth_token_v1 token ON token.upstream_id = spec.id LEFT JOIN upstream_status_v1 status ON status.upstream_id = spec.id LEFT JOIN upstream_wif_config_v1 wif ON wif.upstream_id = spec.id "
     };
 }
 
@@ -36,6 +38,20 @@ impl UpstreamStore for SqliteStorage {
     async fn create(&self, create: UpstreamCreate) -> StorageResult<UpstreamRecord> {
         validate_identifier("upstream.name", &create.name)?;
         create_split(self, create).await
+    }
+
+    async fn create_wif(&self, create: UpstreamWifCreate) -> StorageResult<UpstreamRecord> {
+        validate_identifier("upstream.name", &create.name)?;
+        create_split_wif(self, create).await
+    }
+
+    async fn set_wif_credential(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+    ) -> StorageResult<UpstreamRecord> {
+        set_split_wif_credential(self, id, expected_revision, wif_config).await
     }
 
     async fn get_by_name(&self, name: &str) -> StorageResult<Option<UpstreamRecord>> {
@@ -175,25 +191,78 @@ async fn create_split(
     // ever observes the upstream without its credential.
     let mut tx = storage.begin_immediate().await?;
     let id = create.id;
-    sqlx::query(
-        "INSERT INTO upstream_spec_v1 (id, name, kind, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())",
+    let has_wif: bool = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'upstream_wif_config_v1'",
     )
-    .bind(id.to_string())
-    .bind(&create.name)
-    .bind(create.kind.as_str())
-    .bind(create.base_url.as_ref().map(ToString::to_string))
-    .bind(create.warmup_enabled)
-    .bind(json_string(create.warmup_dialect_plugin.as_ref())?)
-    .bind(create.workspace_id.as_deref())
-    .bind(create.vertex.as_ref().and_then(|v| match &v.target { cc_lb_domain::VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()), cc_lb_domain::VertexTarget::Express => None }))
-    .bind(create.vertex.as_ref().and_then(|v| match &v.target { cc_lb_domain::VertexTarget::Regional { location, .. } => Some(location.as_ref()), cc_lb_domain::VertexTarget::Express => None }))
-    .bind(create.vertex.as_ref().map(|v| v.api_version.as_str()))
-    .bind(create.vertex.as_ref().map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express)))
-    .bind(create.vertex_credential_type.map(|v| v.as_str()))
-    .bind(create.vertex_quota_project_id.as_deref())
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(map_sqlite_error)?;
+    .map_err(map_sqlx_error)?
+        > 0;
+    let base_url_str = create.base_url.as_ref().map(ToString::to_string);
+    let warmup_plugin = json_string(create.warmup_dialect_plugin.as_ref())?;
+    let vertex_project = create.vertex.as_ref().and_then(|v| match &v.target {
+        cc_lb_domain::VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
+        cc_lb_domain::VertexTarget::Express => None,
+    });
+    let vertex_location = create.vertex.as_ref().and_then(|v| match &v.target {
+        cc_lb_domain::VertexTarget::Regional { location, .. } => Some(location.as_ref()),
+        cc_lb_domain::VertexTarget::Express => None,
+    });
+    let vertex_api_version = create.vertex.as_ref().map(|v| v.api_version.as_str());
+    let vertex_express = create
+        .vertex
+        .as_ref()
+        .map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express));
+    if has_wif {
+        sqlx::query(
+            "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())",
+        )
+        .bind(id.to_string())
+        .bind(&create.name)
+        .bind(create.kind.as_str())
+        .bind(create.kind.default_credential_mode().as_str())
+        .bind(base_url_str)
+        .bind(create.warmup_enabled)
+        .bind(warmup_plugin)
+        .bind(create.workspace_id.as_deref())
+        .bind(vertex_project)
+        .bind(vertex_location)
+        .bind(vertex_api_version)
+        .bind(vertex_express)
+        .bind(create.vertex_credential_type.map(|v| v.as_str()))
+        .bind(
+        (create.kind == UpstreamKind::VertexCredential)
+            .then_some(create.vertex_quota_project_id.as_deref())
+            .flatten(),
+    )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlite_error)?;
+    } else {
+        sqlx::query(
+            "INSERT INTO upstream_spec_v1 (id, name, kind, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, unixepoch(), unixepoch())",
+        )
+        .bind(id.to_string())
+        .bind(&create.name)
+        .bind(create.kind.as_str())
+        .bind(base_url_str)
+        .bind(create.warmup_enabled)
+        .bind(warmup_plugin)
+        .bind(create.workspace_id.as_deref())
+        .bind(vertex_project)
+        .bind(vertex_location)
+        .bind(vertex_api_version)
+        .bind(vertex_express)
+        .bind(create.vertex_credential_type.map(|v| v.as_str()))
+        .bind(
+        (create.kind == UpstreamKind::VertexCredential)
+            .then_some(create.vertex_quota_project_id.as_deref())
+            .flatten(),
+    )
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlite_error)?;
+    }
 
     if let Some(api_key_ciphertext) = create.api_key_ciphertext {
         sqlx::query(
@@ -224,9 +293,35 @@ async fn create_split(
         write_api_key_access_in_tx(&mut tx, id, access, now).await?;
     }
 
-    let record = require_split_in_tx(&mut tx, id).await?;
+    let record = if has_wif {
+        require_split_in_tx(&mut tx, id).await?
+    } else {
+        require_legacy_split_in_tx(&mut tx, id).await?
+    };
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(record)
+}
+
+async fn require_legacy_split_in_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+) -> StorageResult<UpstreamRecord> {
+    let row = sqlx::query(
+        "SELECT spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id
+           FROM upstream_spec_v1 spec
+           LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
+           LEFT JOIN upstream_oauth_token_v1 token ON token.upstream_id = spec.id
+           LEFT JOIN upstream_status_v1 status ON status.upstream_id = spec.id
+          WHERE spec.id = ?",
+    )
+    .bind(id.to_string())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?
+    .ok_or_else(|| StorageError::Corrupted {
+        message: "upstream spec disappeared inside create transaction".to_owned(),
+    })?;
+    split_row_to_record(row)
 }
 
 async fn get_split_by_name(pool: &SqlitePool, name: &str) -> StorageResult<Option<UpstreamRecord>> {
@@ -345,7 +440,7 @@ async fn update_split(
     // one transaction so a partial update can never commit independently.
     let mut tx = storage.begin_immediate().await?;
     let spec_owner_changed = if has_spec_update {
-        update_split_spec_in_tx(&mut tx, id, expected_revision, update).await?
+        update_split_spec_in_tx(&mut tx, id, expected_revision, update, api_key_changed).await?
     } else {
         ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
         false
@@ -423,6 +518,137 @@ async fn update_split(
     Ok(record)
 }
 
+async fn create_split_wif(
+    storage: &SqliteStorage,
+    create: UpstreamWifCreate,
+) -> StorageResult<UpstreamRecord> {
+    create
+        .wif_config
+        .validate_for_kind(create.kind)
+        .map_err(|err| StorageError::InvalidInput {
+            field: err.field,
+            reason: err.message,
+        })?;
+    let config_json = canonical_wif_config_json(&create.wif_config)?;
+    let config_hash = canonical_wif_config_hash(&create.wif_config)?;
+    let mut tx = storage.begin_immediate().await?;
+    let id = create.id;
+    sqlx::query(
+        "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES (?, ?, ?, 'wif', ?, 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 1, unixepoch(), unixepoch())",
+    )
+    .bind(id.to_string())
+    .bind(&create.name)
+    .bind(create.kind.as_str())
+    .bind(create.base_url.as_ref().map(ToString::to_string))
+    .bind(create.warmup_enabled)
+    .bind(json_string(create.warmup_dialect_plugin.as_ref())?)
+    .bind(create.workspace_id.as_deref())
+    .bind(create.vertex.as_ref().and_then(|v| match &v.target { cc_lb_domain::VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()), cc_lb_domain::VertexTarget::Express => None }))
+    .bind(create.vertex.as_ref().and_then(|v| match &v.target { cc_lb_domain::VertexTarget::Regional { location, .. } => Some(location.as_ref()), cc_lb_domain::VertexTarget::Express => None }))
+    .bind(create.vertex.as_ref().map(|v| v.api_version.as_str()))
+    .bind(create.vertex.as_ref().map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express)))
+    .bind(
+        (create.kind == UpstreamKind::VertexCredential)
+            .then_some(create.vertex_quota_project_id.as_deref())
+            .flatten(),
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlite_error)?;
+
+    sqlx::query(
+        "INSERT INTO upstream_wif_config_v1 (upstream_id, config_json, config_hash, created_at, updated_at) VALUES (?, ?, ?, unixepoch(), unixepoch())",
+    )
+    .bind(id.to_string())
+    .bind(config_json)
+    .bind(config_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    let record = require_split_in_tx(&mut tx, id).await?;
+    tx.commit().await.map_err(map_sqlx_error)?;
+    Ok(record)
+}
+
+async fn set_split_wif_credential(
+    storage: &SqliteStorage,
+    id: Uuid,
+    expected_revision: u64,
+    wif_config: WifConfig,
+) -> StorageResult<UpstreamRecord> {
+    let mut tx = storage.begin_immediate().await?;
+    let kind_raw: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM upstream_spec_v1 WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL",
+    )
+    .bind(id.to_string())
+    .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let Some(kind_raw) = kind_raw else {
+        return Err(conflict("stale upstream revision"));
+    };
+    let kind = parse_kind(kind_raw)?;
+    wif_config
+        .validate_for_kind(kind)
+        .map_err(|err| StorageError::InvalidInput {
+            field: err.field,
+            reason: err.message,
+        })?;
+    let config_json = canonical_wif_config_json(&wif_config)?;
+    let config_hash = canonical_wif_config_hash(&wif_config)?;
+
+    let updated = sqlx::query(
+        "UPDATE upstream_spec_v1
+            SET credential_mode = 'wif',
+                vertex_credential_type = CASE WHEN kind = 'vertex_credential' THEN NULL ELSE vertex_credential_type END,
+                spec_revision = spec_revision + 1,
+                owner_epoch = owner_epoch + 1,
+                updated_at = unixepoch()
+          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL
+          RETURNING id",
+    )
+    .bind(id.to_string())
+    .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlite_error)?;
+    if updated.is_none() {
+        return Err(conflict("stale upstream revision"));
+    }
+
+    sqlx::query("DELETE FROM upstream_api_key_secret_v1 WHERE upstream_id = ?")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "INSERT INTO upstream_wif_config_v1 (upstream_id, config_json, config_hash, created_at, updated_at)
+         VALUES (?, ?, ?, unixepoch(), unixepoch())
+         ON CONFLICT (upstream_id) DO UPDATE
+         SET config_json = excluded.config_json,
+             config_hash = excluded.config_hash,
+             updated_at = unixepoch()",
+    )
+    .bind(id.to_string())
+    .bind(config_json)
+    .bind(config_hash)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    clear_split_apply_error_in_tx(&mut tx, id).await?;
+
+    let record = require_split_in_tx(&mut tx, id).await?;
+    tx.commit().await.map_err(map_sqlx_error)?;
+    Ok(record)
+}
+
 /// Details-row side of a spec update, inside the caller's transaction (which
 /// already validated the spec revision). `None`/`false` leave the row as is.
 async fn write_split_details_in_tx(
@@ -452,6 +678,7 @@ async fn update_split_spec_in_tx(
     id: Uuid,
     expected_revision: u64,
     update: UpstreamUpdate,
+    api_key_changed: bool,
 ) -> StorageResult<bool> {
     let warmup_dialect_plugin = json_string(update.warmup_dialect_plugin.as_ref())?;
     let base_url_present = update.base_url.is_some();
@@ -533,6 +760,7 @@ async fn update_split_spec_in_tx(
                vertex_express = CASE WHEN ? THEN ? ELSE vertex_express END,
                vertex_credential_type = CASE WHEN ? THEN ? ELSE vertex_credential_type END,
                vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
+               credential_mode = CASE WHEN ? AND credential_mode = 'wif' THEN 'stored_secret' ELSE credential_mode END,
                owner_epoch = owner_epoch,
                spec_revision = spec_revision + 1,
                updated_at = unixepoch()
@@ -559,6 +787,7 @@ async fn update_split_spec_in_tx(
     .bind(vertex_credential_type)
     .bind(vertex_quota_project_id_present)
     .bind(vertex_quota_project_id)
+    .bind(api_key_changed)
     .bind(id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
     .fetch_optional(&mut **tx)
@@ -588,6 +817,11 @@ async fn update_split_api_key_secret_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
+    sqlx::query("DELETE FROM upstream_wif_config_v1 WHERE upstream_id = ?")
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
     let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM upstream_spec_v1 WHERE id = ?")
         .bind(id.to_string())
         .fetch_optional(&mut **tx)
@@ -869,7 +1103,7 @@ async fn set_split_status_in_tx(
         ensure_split_spec_revision_in_tx(tx, id, expected_revision).await?;
     }
     let row = sqlx::query(
-        "SELECT spec.kind, status.last_apply_error, status.last_apply_at, status.last_warmup_at
+        "SELECT spec.kind, spec.credential_mode, status.last_apply_error, status.last_apply_at, status.last_warmup_at
            FROM upstream_spec_v1 spec
            LEFT JOIN upstream_status_v1 status ON status.upstream_id = spec.id
           WHERE spec.id = ?",
@@ -885,11 +1119,23 @@ async fn set_split_status_in_tx(
         .transpose()
         .map_err(map_sqlx_error)?;
     let kind = kind.map(parse_kind).transpose()?;
+    let mode = row
+        .as_ref()
+        .zip(kind)
+        .map(|(row, kind)| {
+            parse_credential_mode_row(
+                row.try_get::<String, _>("credential_mode").ok().as_deref(),
+                kind,
+            )
+        })
+        .transpose()?;
     let mut current = StatusFields::from_row(row.as_ref())?;
     if let Some(value) = status.last_apply_error
-        && (!kind.is_some_and(|kind| {
-            has_sticky_credential_failure(kind, current.last_apply_error.as_deref())
-        }) || kind.is_some_and(|kind| credential_failure_is_terminal(kind, value.as_deref())))
+        && (!kind.zip(mode).is_some_and(|(kind, mode)| {
+            has_sticky_credential_failure_for_mode(kind, mode, current.last_apply_error.as_deref())
+        }) || kind.zip(mode).is_some_and(|(kind, mode)| {
+            credential_failure_is_terminal_for_mode(kind, mode, value.as_deref())
+        }))
     {
         current.last_apply_error = value;
     }
@@ -926,6 +1172,29 @@ async fn set_split_status_in_tx(
 pub(crate) fn split_row_to_record(row: SqliteRow) -> StorageResult<UpstreamRecord> {
     let id = row.try_get::<String, _>("id").map_err(map_sqlx_error)?;
     let kind = parse_kind(row.try_get::<String, _>("kind").map_err(map_sqlx_error)?)?;
+    let has_wif_columns = row
+        .columns()
+        .iter()
+        .any(|col| col.name() == "credential_mode");
+    let (credential_mode, wif_config, wif_config_hash) = if has_wif_columns {
+        let mode = parse_credential_mode_row(
+            row.try_get::<Option<String>, _>("credential_mode")
+                .map_err(map_sqlx_error)?
+                .as_deref(),
+            kind,
+        )?;
+        let wif_cfg = row
+            .try_get::<Option<String>, _>("wif_config_json")
+            .map_err(map_sqlx_error)?
+            .map(|value| serde_json::from_str::<WifConfig>(&value))
+            .transpose()?;
+        let wif_hash = row
+            .try_get::<Option<String>, _>("wif_config_hash")
+            .map_err(map_sqlx_error)?;
+        (mode, wif_cfg, wif_hash)
+    } else {
+        (kind.default_credential_mode(), None, None)
+    };
     let base_url = row
         .try_get::<Option<String>, _>("base_url")
         .map_err(map_sqlx_error)?
@@ -1011,6 +1280,9 @@ pub(crate) fn split_row_to_record(row: SqliteRow) -> StorageResult<UpstreamRecor
         vertex_quota_project_id: row
             .try_get("vertex_quota_project_id")
             .map_err(map_sqlx_error)?,
+        credential_mode,
+        wif_config,
+        wif_config_hash,
     })
 }
 
@@ -1097,6 +1369,23 @@ fn vertex_config_from_row(
             api_version: version,
         },
     ))
+}
+
+fn parse_credential_mode_row(
+    raw: Option<&str>,
+    kind: UpstreamKind,
+) -> StorageResult<CredentialMode> {
+    match raw {
+        None => Ok(kind.default_credential_mode()),
+        Some("stored_secret") if kind.credential_kind() == CredentialKind::Oauth => {
+            Ok(CredentialMode::Oauth)
+        }
+        Some(other) => other
+            .parse::<CredentialMode>()
+            .map_err(|_| StorageError::Corrupted {
+                message: format!("invalid credential_mode `{other}`"),
+            }),
+    }
 }
 
 fn parse_kind(value: String) -> StorageResult<UpstreamKind> {

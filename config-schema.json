@@ -266,6 +266,18 @@
         "unknown_openai_reasoning": "hybrid"
       }
     },
+    "upstream_wif": {
+      "$ref": "#/$defs/UpstreamWifConfig",
+      "default": {
+        "allow_cloud_metadata": false,
+        "allow_k8s_token_request": false,
+        "allow_spiffe_socket": false,
+        "allowed_file_roots": [],
+        "allowed_upstream_hosts": [],
+        "enabled": false,
+        "spiffe_socket_path": null
+      }
+    },
     "warmup": {
       "$ref": "#/$defs/WarmupConfig",
       "default": {
@@ -1782,6 +1794,57 @@
         "unknown_openai_reasoning": {
           "$ref": "#/$defs/UnknownOpenaiReasoningPolicy",
           "default": "hybrid"
+        }
+      },
+      "additionalProperties": false
+    },
+    "UpstreamWifConfig": {
+      "description": "Deployment-owned feature gates and filesystem/host allowlists for two-stage\nupstream Workload Identity Federation (`[upstream_wif]`).",
+      "type": "object",
+      "properties": {
+        "allow_cloud_metadata": {
+          "description": "Permits cloud instance metadata / IMDS / STS endpoints (`gcp_metadata`, `aws_sts`, `azure_imds`). Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_k8s_token_request": {
+          "description": "Permits in-cluster Kubernetes TokenRequest API (`k8s_token_request`). Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "allow_spiffe_socket": {
+          "description": "Permits SPIFFE Workload API over Unix Domain Socket (`spiffe_socket`). Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "allowed_file_roots": {
+          "description": "Absolute directory roots permitted for `file` subject sources.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_upstream_hosts": {
+          "description": "Additional lowercase inference hostnames permitted when forwarding minted WIF Bearer tokens.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "description": "Master deployment gate enabling upstream WIF runtime minting. Defaults to `false`.",
+          "type": "boolean",
+          "default": false
+        },
+        "spiffe_socket_path": {
+          "description": "Optional explicit SPIFFE Workload API Unix Domain Socket path override.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false

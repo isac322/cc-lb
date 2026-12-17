@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use thiserror::Error;
 
@@ -35,6 +35,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
+    validate_upstream_wif(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
     validate_scheduler_keepalive_dispatch_timeout(config)?;
@@ -52,6 +53,7 @@ pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigE
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
+    validate_upstream_wif(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
     validate_scheduler_keepalive_dispatch_timeout(config)?;
@@ -739,6 +741,49 @@ pub fn validate_postgres_url(url: &str) -> Result<(), ConfigError> {
         });
     }
 
+    Ok(())
+}
+
+fn validate_upstream_wif(config: &Config) -> Result<(), ValidationError> {
+    let wif = &config.upstream_wif;
+    for (idx, root) in wif.allowed_file_roots.iter().enumerate() {
+        let field = format!("upstream_wif.allowed_file_roots[{idx}]");
+        validate_clean_absolute_path(&field, root)?;
+    }
+    for (idx, host) in wif.allowed_upstream_hosts.iter().enumerate() {
+        let field = format!("upstream_wif.allowed_upstream_hosts[{idx}]");
+        let is_ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+        if host.is_empty()
+            || host != &host.to_ascii_lowercase()
+            || host.contains('*')
+            || host.contains('/')
+            || host
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || (!is_ipv6 && (host.contains(':') || host.split('.').any(str::is_empty)))
+        {
+            return Err(ValidationError::new(
+                field,
+                "allowed_upstream_hosts entries must be lowercase hostnames or IP literals without scheme, port, brackets, path, or wildcards",
+            ));
+        }
+    }
+    if let Some(socket) = wif.spiffe_socket_path.as_deref() {
+        validate_clean_absolute_path("upstream_wif.spiffe_socket_path", socket)?;
+    }
+    Ok(())
+}
+
+fn validate_clean_absolute_path(field: &str, path: &Path) -> Result<(), ValidationError> {
+    if !path.is_absolute() {
+        return Err(ValidationError::new(field, "must be an absolute path"));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ValidationError::new(
+            field,
+            "must not contain parent directory (`..`) segments",
+        ));
+    }
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use cc_lb_domain::Provider;
 use cc_lb_provider_spi::{
     AuthKindDescriptor, AuthKindId, AuthMode, ErrorFormatRequest, ProviderAdapter, ProviderId,
+    ProviderWifDescriptor,
 };
 use serde_json::json;
 
@@ -17,6 +18,23 @@ use serde_json::json;
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/";
 /// Default OpenAI Codex OAuth proxy backend base URL.
 pub const DEFAULT_OPENAI_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+/// Default OpenAI WIF RFC 8693 token exchange endpoint.
+pub const DEFAULT_OPENAI_WIF_TOKEN_ENDPOINT: &str = "https://auth.openai.com/oauth/token";
+/// Default OpenAI WIF expected OIDC audience.
+pub const DEFAULT_OPENAI_WIF_AUDIENCE: &str = "https://api.openai.com/v1";
+
+static WIF_DESCRIPTORS: LazyLock<[ProviderWifDescriptor; 1]> = LazyLock::new(|| {
+    [ProviderWifDescriptor {
+        auth_kind_id: AuthKindId::OPENAI_API_KEY,
+        exchange_kinds: &["openai_rfc8693"],
+        token_endpoint: Some(DEFAULT_OPENAI_WIF_TOKEN_ENDPOINT),
+        default_audience: Some(DEFAULT_OPENAI_WIF_AUDIENCE),
+        supports_live_websocket: true,
+        default_upstream_hosts: &["api.openai.com"],
+        summary: Cow::Borrowed("OpenAI RFC 8693 workload identity token exchange"),
+    }]
+});
 
 static AUTH_KINDS: LazyLock<[AuthKindDescriptor; 2]> = LazyLock::new(|| {
     [
@@ -62,6 +80,10 @@ impl ProviderAdapter for OpenaiProviderAdapter {
 
     fn auth_kinds(&self) -> &[AuthKindDescriptor] {
         AUTH_KINDS.as_slice()
+    }
+
+    fn wif_descriptors(&self) -> &[ProviderWifDescriptor] {
+        WIF_DESCRIPTORS.as_slice()
     }
 
     fn format_error_body(&self, req: ErrorFormatRequest<'_>) -> Bytes {

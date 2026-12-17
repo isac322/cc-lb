@@ -365,6 +365,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled \
+               AND spec.credential_mode = 'stored_secret' \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND ($1::uuid IS NULL OR spec.id = $1) \
                AND ( \
@@ -431,12 +432,14 @@ impl UpstreamApiKeyStore for PostgresStorage {
                 AND ( \
                      (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                               WHERE spec.id = upstream_api_key_details_v1.upstream_id \
+                                AND spec.credential_mode = 'stored_secret' \
                                 AND spec.kind = 'anthropic_api_key') \
                       AND (upstream_api_key_details_v1.usage_report_state IS NULL \
                            OR (upstream_api_key_details_v1.usage_report_state = 'ok' \
                                AND upstream_api_key_details_v1.key_class = 'org_scoped'))) \
                      OR (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                                  WHERE spec.id = upstream_api_key_details_v1.upstream_id \
+                                   AND spec.credential_mode = 'stored_secret' \
                                    AND spec.kind IN ('openai_api_key', 'gemini_api_key')) \
                          AND (upstream_api_key_details_v1.provider_report_state IS NULL \
                               OR upstream_api_key_details_v1.provider_report_state IN ('unavailable', 'failed', 'stale'))) \
@@ -717,7 +720,7 @@ async fn ensure_pollable_spec_revision_in_tx(
 ) -> StorageResult<()> {
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1 \
-         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled \
+         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled AND credential_mode = 'stored_secret' \
          FOR SHARE",
     )
     .bind(upstream_id)

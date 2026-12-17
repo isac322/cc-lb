@@ -437,6 +437,9 @@ mod tests {
             warmup_dialect_plugin: None,
             last_warmup_at_unix_secs: None,
             workspace_id: None,
+            credential_mode: Default::default(),
+            wif_config: None,
+            wif_config_hash: None,
         }
     }
 }

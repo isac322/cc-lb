@@ -71,6 +71,8 @@ pub struct Config {
     pub federation: FederationConfig,
     #[serde(default)]
     pub proxy_keys: ProxyKeysConfig,
+    #[serde(default)]
+    pub upstream_wif: UpstreamWifConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -99,8 +101,37 @@ impl Default for Config {
             limit_reservation_ttl: LimitReservationTtlConfig::default(),
             federation: FederationConfig::default(),
             proxy_keys: ProxyKeysConfig::default(),
+            upstream_wif: UpstreamWifConfig::default(),
         }
     }
+}
+
+/// Deployment-owned feature gates and filesystem/host allowlists for two-stage
+/// upstream Workload Identity Federation (`[upstream_wif]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpstreamWifConfig {
+    /// Master deployment gate enabling upstream WIF runtime minting. Defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute directory roots permitted for `file` subject sources.
+    #[serde(default)]
+    pub allowed_file_roots: Vec<PathBuf>,
+    /// Additional lowercase inference hostnames permitted when forwarding minted WIF Bearer tokens.
+    #[serde(default)]
+    pub allowed_upstream_hosts: Vec<String>,
+    /// Permits in-cluster Kubernetes TokenRequest API (`k8s_token_request`). Defaults to `false`.
+    #[serde(default)]
+    pub allow_k8s_token_request: bool,
+    /// Permits cloud instance metadata / IMDS / STS endpoints (`gcp_metadata`, `aws_sts`, `azure_imds`). Defaults to `false`.
+    #[serde(default)]
+    pub allow_cloud_metadata: bool,
+    /// Permits SPIFFE Workload API over Unix Domain Socket (`spiffe_socket`). Defaults to `false`.
+    #[serde(default)]
+    pub allow_spiffe_socket: bool,
+    /// Optional explicit SPIFFE Workload API Unix Domain Socket path override.
+    #[serde(default)]
+    pub spiffe_socket_path: Option<PathBuf>,
 }
 
 /// Controls static proxy-key authentication and issuance (`[proxy_keys]`).
@@ -1707,5 +1738,49 @@ audiences = ["cc-lb"]
         let unknown = load_config("[proxy_keys]\ndisabled = true\nextra = 1\n")
             .expect_err("unknown field under [proxy_keys] must be rejected");
         assert!(unknown.to_string().contains("unknown"), "{unknown}");
+    }
+
+    #[test]
+    fn upstream_wif_config_defaults_disabled_and_validates_roots_and_hosts() {
+        let defaults = Config::default();
+        assert!(!defaults.upstream_wif.enabled);
+        assert!(defaults.upstream_wif.allowed_file_roots.is_empty());
+
+        let valid = load_config(
+            r#"
+[upstream_wif]
+enabled = true
+allowed_file_roots = ["/var/run/secrets/tokens"]
+allowed_upstream_hosts = ["proxy.internal.example"]
+allow_k8s_token_request = true
+"#,
+        )
+        .expect("valid upstream_wif loads");
+        assert!(valid.upstream_wif.enabled);
+
+        assert!(load_config("[upstream_wif]\nallowed_file_roots = [\"relative/path\"]\n").is_err());
+        assert!(
+            load_config("[upstream_wif]\nallowed_file_roots = [\"/var/run/../etc\"]\n").is_err()
+        );
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"*.example.com\"]\n").is_err()
+        );
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"UPPER.example.com\"]\n")
+                .is_err()
+        );
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"https://example.com\"]\n")
+                .is_err()
+        );
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"::1\", \"2001:db8::1\"]\n")
+                .is_ok()
+        );
+        assert!(load_config("[upstream_wif]\nallowed_upstream_hosts = [\"[::1]\"]\n").is_err());
+        assert!(
+            load_config("[upstream_wif]\nallowed_upstream_hosts = [\"127.0.0.1:8080\"]\n").is_err()
+        );
+        assert!(load_config("[upstream_wif]\nspiffe_socket_path = \"relative.sock\"\n").is_err());
     }
 }
