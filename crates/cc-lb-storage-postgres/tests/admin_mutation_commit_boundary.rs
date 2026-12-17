@@ -1134,10 +1134,19 @@ struct Fixture {
 
 impl Fixture {
     async fn create(url: &str) -> Result<Self> {
-        let isolated = crate::pg_test_support::IsolatedPg::create_templated(url).await?;
+        let shared_options: PgConnectOptions = url.parse()?;
+        let isolated =
+            crate::pg_test_support::IsolatedPg::create_templated_or_empty_db(url).await?;
         // `pg_catalog` follows the test schema so a schema-local function can
         // deterministically shadow `pg_notify` for the rollback case.
         let options = isolated.connect_options_with_pg_catalog();
+        // LISTEN/NOTIFY channels are database-wide; a schema fallback leaks events.
+        if options.get_database() == shared_options.get_database() {
+            isolated.drop().await?;
+            anyhow::bail!(
+                "notification tests require CI_POSTGRES_URL to allow creating a database"
+            );
+        }
         let pool = match PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options.clone())

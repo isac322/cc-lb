@@ -193,6 +193,25 @@ impl LogBuffer {
 /// nor the managed key, on success and on an error that echoes the key.
 #[tokio::test(flavor = "current_thread")]
 async fn sec_02_trace_logs_never_carry_the_key() {
+    // Tracing caches callsite interest process-wide. A scoped subscriber
+    // lets another test thread register a callsite as disabled.
+    const CHILD: &str = "CC_LB_SECRET_HYGIENE_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Libtest names this thread after the exact test filter.
+        let thread = std::thread::current();
+        let test_name = thread.name().expect("libtest thread name");
+        let status = Command::new(std::env::current_exe().expect("integration test executable"))
+            .args(["--exact", test_name])
+            .env(CHILD, "1")
+            .status()
+            .expect("spawn secret hygiene trace child test");
+        assert!(
+            status.success(),
+            "secret hygiene trace child failed: {status}"
+        );
+        return;
+    }
+
     let logs = LogBuffer::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::registry().with(
