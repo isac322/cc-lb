@@ -10,6 +10,10 @@ use crate::AdminState;
 pub(crate) enum RouteRule {
     Session,
     Ordinary(&'static str),
+    WithProjection {
+        permission: &'static str,
+        projection: &'static str,
+    },
     Management(&'static [&'static str]),
     ModeTransition,
 }
@@ -18,7 +22,10 @@ impl RouteRule {
     pub(crate) fn audit_permission(self) -> Option<&'static str> {
         match self {
             Self::Session => None,
-            Self::Ordinary(name) => Some(name),
+            Self::Ordinary(name)
+            | Self::WithProjection {
+                permission: name, ..
+            } => Some(name),
             Self::Management(names) => names.first().copied(),
             Self::ModeTransition => Some(MANAGER[0]),
         }
@@ -39,6 +46,12 @@ macro_rules! route {
         (stringify!($method), concat!("/admin/v1", $path), $rule)
     };
 }
+
+pub(crate) const UPSTREAM_ACCOUNT_READ: &str = "upstreams:read_account";
+
+/// The optional projection was allowed under the same policy as its detail route.
+#[derive(Clone, Copy)]
+pub(crate) struct GrantedProjection(pub &'static str);
 
 const ORDINARY_ROUTES: [Route; 107] = [
     route!(GET "/auth/session", RouteRule::Session),
@@ -61,7 +74,13 @@ const ORDINARY_ROUTES: [Route; 107] = [
     route!(GET "/subscription-quotas/credit-history" => "quotas:read"),
     route!(GET "/subscription-quotas/aggregate" => "quotas:read"),
     route!(GET "/subscription-quotas/pool-history" => "quotas:read"),
-    route!(GET "/upstreams" => "upstreams:read"),
+    route!(
+        GET "/upstreams",
+        RouteRule::WithProjection {
+            permission: "upstreams:read",
+            projection: UPSTREAM_ACCOUNT_READ,
+        }
+    ),
     route!(GET "/upstreams/catalog" => "upstreams:read"),
     route!(POST "/upstreams" => "upstreams:create"),
     route!(GET "/upstreams/{id}" => "upstreams:read"),
@@ -74,7 +93,7 @@ const ORDINARY_ROUTES: [Route; 107] = [
     route!(GET "/upstreams/{id}/usage" => "usage:read"),
     route!(GET "/upstreams/{id}/subscription-metadata" => "upstreams:read_account"),
     route!(POST "/upstreams/{id}/subscription-metadata/refresh" => "upstreams:probe_stored"),
-    route!(GET "/upstreams/{id}/oauth/status" => "upstreams:read_account"),
+    route!(GET "/upstreams/{id}/oauth/status", RouteRule::Ordinary(UPSTREAM_ACCOUNT_READ)),
     route!(PUT "/upstreams/{id}/api-key" => "upstream_credentials:update"),
     route!(PUT "/upstreams/{id}/google-credential" => "upstream_credentials:update"),
     route!(PUT "/upstreams/{id}/oauth-credential" => "upstream_credentials:update"),
@@ -329,6 +348,14 @@ mod tests {
                     RouteRule::Ordinary(name) => assert!(
                         CATALOG.permission(name).is_some(),
                         "unknown permission for {method} {path}"
+                    ),
+                    RouteRule::WithProjection {
+                        permission,
+                        projection,
+                    } => assert!(
+                        [permission, projection]
+                            .into_iter()
+                            .all(|name| CATALOG.permission(name).is_some())
                     ),
                     RouteRule::Management(names) => {
                         assert!(names.iter().all(|name| CATALOG.permission(name).is_some()))

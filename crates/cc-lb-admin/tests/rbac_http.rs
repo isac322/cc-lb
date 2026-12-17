@@ -213,6 +213,221 @@ fn has(value: &Value, permission: &str) -> bool {
 }
 
 #[tokio::test]
+async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission() {
+    use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
+    use cc_lb_storage_api::UpstreamStore;
+    use uuid::Uuid;
+
+    const INVENTORY: &str = "/admin/v1/upstreams";
+    const FIELDS: [&str; 7] = [
+        "status",
+        "has_credentials",
+        "expires_at_unix_secs",
+        "refresh_token_present",
+        "refresh_token_expires_at_unix_secs",
+        "mode",
+        "can_refresh",
+    ];
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let reader = fixture.human("inventory-reader");
+    let actor = fixture.session(Some(&reader)).await;
+    let inventory_role = fixture
+        .create(None, "inventory-only", &["upstreams:read"])
+        .await;
+    let account_role = fixture
+        .create(None, "account-only", &["upstreams:read_account"])
+        .await;
+    fixture.assign(&actor, &inventory_role, false).await;
+    let account_reader = fixture.human("account-reader");
+    fixture
+        .assign(
+            &fixture.session(Some(&account_reader)).await,
+            &account_role,
+            false,
+        )
+        .await;
+    let mut rows = Vec::new();
+    let now = unix_secs();
+    let aead = AeadService::from_master_key([0; 32]);
+    for (name, kind, expected) in [
+        ("yearly", "anthropic_oauth", "active"),
+        ("expired", "openai_oauth", "expired"),
+        ("corrupted", "gemini_oauth", "corrupted"),
+        ("missing", "xai_oauth", "missing"),
+        ("wrong-kind", "openai_api_key", "wrong_kind"),
+    ] {
+        let (status, _, row) = fixture
+            .request(
+                None,
+                "POST",
+                INVENTORY,
+                None,
+                Some(json!({"kind": kind, "name": name})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{row}");
+        let id = Uuid::parse_str(text(&row, "id")).expect("valid upstream ID");
+        let (status, _, row) = fixture
+            .request(
+                None,
+                "PATCH",
+                &format!("{INVENTORY}/{id}"),
+                Some(num(&row, "spec_revision")),
+                Some(json!({"enabled": false})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{row}");
+        if matches!(expected, "active" | "expired" | "corrupted") {
+            let never_refresh = expected == "active";
+            let aad = if expected == "corrupted" {
+                Uuid::nil()
+            } else {
+                id
+            };
+            let tokens = AeadEncryptedField::encrypt(
+                &aead,
+                &OAuthTokenBundle {
+                    access_token: "fixture-access".to_owned(),
+                    refresh_token: "fixture-refresh".to_owned(),
+                    expires_at_unix_secs: if never_refresh {
+                        now + 2_000_000
+                    } else {
+                        now - 10
+                    },
+                    refresh_token_expires_at_unix_secs: Some(now + 2_000),
+                    account_id: Some("fixture-identity".to_owned()),
+                    scopes: vec!["fixture-scope".to_owned()],
+                    never_refresh,
+                    project_id: None,
+                    oauth_profile: Default::default(),
+                },
+                aad.as_bytes(),
+            )
+            .expect("seal fixture credential");
+            fixture
+                .server
+                .storage
+                .store_oauth_tokens(id, num(&row, "spec_revision"), tokens, never_refresh)
+                .await
+                .expect("store fixture credential");
+        }
+        rows.push((id, expected));
+    }
+
+    // In off and shadow modes the ordinary detail read is also allowed.
+    for mode in ["off", "shadow"] {
+        if mode == "shadow" {
+            fixture.advance(&manager, "off", "shadow").await;
+        }
+        let (status, _, body) = fixture
+            .request(Some(&reader), "GET", INVENTORY, None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body["upstreams"].as_array().expect("inventory").len(),
+            rows.len()
+        );
+        assert!(
+            body["upstreams"]
+                .as_array()
+                .expect("inventory")
+                .iter()
+                .any(|row| {
+                    row["name"] == "yearly" && row["oauth_reconnect"]["mode"] == "long_lived_365d"
+                })
+        );
+    }
+    fixture.advance(&manager, "shadow", "enforce").await;
+
+    let (status, _, denied) = fixture
+        .request(Some(&reader), "GET", INVENTORY, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        denied["upstreams"]
+            .as_array()
+            .expect("inventory")
+            .iter()
+            .all(|row| { row.get("oauth_reconnect").is_none() })
+    );
+    let yearly_uri = format!("{INVENTORY}/{}", rows.first().expect("yearly case").0);
+    let oauth_uri = format!("{yearly_uri}/oauth/status");
+    let (status, _, detail) = fixture
+        .request(Some(&reader), "GET", &yearly_uri, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.get("oauth_reconnect").is_none());
+    let (status, _, _) = fixture
+        .request(Some(&reader), "GET", &oauth_uri, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = fixture
+        .request(Some(&account_reader), "GET", INVENTORY, None, None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = fixture
+        .request(Some(&account_reader), "GET", &oauth_uri, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = fixture
+        .server
+        .client
+        .json_without_bearer("GET", INVENTORY, None, &[])
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    fixture
+        .assign(&fixture.session(Some(&reader)).await, &account_role, false)
+        .await;
+    let (status, headers, allowed) = fixture
+        .request(Some(&reader), "GET", INVENTORY, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let (status, _, detail) = fixture
+        .request(Some(&reader), "GET", &yearly_uri, None, None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(detail.get("oauth_reconnect").is_none());
+    let result = allowed["upstreams"].as_array().expect("inventory");
+    for (id, expected) in rows {
+        let id = id.to_string();
+        let row = result
+            .iter()
+            .find(|row| row["id"] == id)
+            .expect("seeded row");
+        assert_eq!(row["enabled"], false);
+        let (status, _, detail) = fixture
+            .request(
+                Some(&reader),
+                "GET",
+                &format!("{INVENTORY}/{id}/oauth/status"),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(detail["status"], expected);
+        if expected == "wrong_kind" {
+            assert!(row.get("oauth_reconnect").is_none());
+            continue;
+        }
+        let projection = row["oauth_reconnect"]
+            .as_object()
+            .expect("inventory OAuth projection");
+        assert_eq!(projection.len(), FIELDS.len());
+        for key in FIELDS {
+            assert_eq!(projection.get(key), detail.get(key), "{id}: {key}");
+        }
+        if expected == "active" {
+            assert!(projection["refresh_token_expires_at_unix_secs"].is_null());
+            assert_eq!(projection["can_refresh"], false);
+        }
+    }
+}
+
+#[tokio::test]
 async fn oauth_import_requires_the_credential_grant_in_enforce() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,
