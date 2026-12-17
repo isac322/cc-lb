@@ -174,14 +174,21 @@ describe('useLiveEventStream connection lifecycle', () => {
     expect(result.current.malformedFrameCount).toBe(4);
   });
 
-  it.each([false, true])(
-    'on reconnect clears unresolvable scoped partials only (scoped=%s)',
-    (scoped) => {
+  it.each([
+    { filters: {}, retain: true },
+    { filters: { upstream_id: 'upstream-a' }, retain: false },
+    { filters: { providers: 'anthropic' }, retain: false },
+    { filters: { harness: 'omp' }, retain: false },
+    { filters: { harness_session_id: 'session-a' }, retain: false },
+    { filters: { request_kind: 'main' }, retain: false },
+    { filters: { missing_identity: 'kind' }, retain: false },
+  ])(
+    'on reconnect keeps only resolvable partials for $filters',
+    ({ filters, retain }) => {
       const client = new QueryClient();
-      const { result } = renderHook(
-        () => useLiveEventStream(scoped ? { upstream_id: 'upstream-a' } : {}),
-        { wrapper: makeWrapper(client) },
-      );
+      const { result } = renderHook(() => useLiveEventStream(filters), {
+        wrapper: makeWrapper(client),
+      });
       const options = eventSourceOptionsAt(0);
       act(() => {
         options.onMessage?.({
@@ -194,7 +201,7 @@ describe('useLiveEventStream connection lifecycle', () => {
       });
       act(() => result.current.forceReconnect());
       act(() => eventSourceOptionsAt(1).onConnect?.());
-      expect(result.current.eventsMap.has('partial-a')).toBe(!scoped);
+      expect(result.current.eventsMap.has('partial-a')).toBe(retain);
       expect(result.current.eventsMap.get('event-7')?.phase).toBe('final');
     },
   );

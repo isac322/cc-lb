@@ -349,7 +349,14 @@ export function useLiveEventStream(
         if (!isCurrentConnection()) return;
         // The server tracks admitted partials per connection. A completion
         // outside this scope cannot be replayed by the filtered delta query.
-        if (connectionFilters.upstream_id || connectionFilters.providers) {
+        if (
+          connectionFilters.upstream_id ||
+          connectionFilters.providers ||
+          connectionFilters.harness ||
+          connectionFilters.harness_session_id ||
+          connectionFilters.request_kind ||
+          connectionFilters.missing_identity
+        ) {
           let changed = false;
           for (const [id, entry] of eventsMapRef.current) {
             if (entry.phase === 'partial') {
