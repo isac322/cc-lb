@@ -364,7 +364,10 @@ export function useLiveEventStream(
               changed = true;
             }
           }
-          if (changed) flushVersionUpdate();
+          if (changed) {
+            versionDirtyRef.current = true;
+            flushVersionUpdate();
+          }
         }
         updateStatus('connecting');
         setError(null);

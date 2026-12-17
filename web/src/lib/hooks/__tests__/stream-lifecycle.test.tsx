@@ -199,8 +199,14 @@ describe('useLiveEventStream connection lifecycle', () => {
         });
         options.onMessage?.(makeFinalMessage(7));
       });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
       act(() => result.current.forceReconnect());
+      const settledVersion = result.current.version;
       act(() => eventSourceOptionsAt(1).onConnect?.());
+      // The feed memoizes rows by revision because the map mutates in place.
+      expect(result.current.version).toBe(settledVersion + (retain ? 0 : 1));
       expect(result.current.eventsMap.has('partial-a')).toBe(retain);
       expect(result.current.eventsMap.get('event-7')?.phase).toBe('final');
     },
