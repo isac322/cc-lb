@@ -25,7 +25,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderName, Request, Response, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::routing::{any, get, post};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cc_lb_aead::AeadService;
 #[cfg(all(test, feature = "admin"))]
 use cc_lb_clock::ClockHandle;

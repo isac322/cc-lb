@@ -1,3 +1,5 @@
+use hyper::body::Body as _;
+
 use super::*;
 
 /// Response extension carrying the terminal classification for a response
@@ -438,17 +440,14 @@ pub(super) async fn lifecycle_handler(
 
 /// Buffers the request body under `cap`.
 ///
-/// `_auth` is the proof that the request was already authenticated: the body
-/// must never be buffered for a caller that has not authenticated. The
-/// parameter is unused here on purpose — it exists so that moving this call
-/// ahead of authentication fails to compile instead of silently reopening
-/// the pre-auth buffering hole.
+/// The authentication proof keeps body inspection and buffering behind
+/// authentication, including the header and transport length checks.
 pub(super) async fn read_request_body(
     headers: &HeaderMap,
     body: Body,
     cap: usize,
     observer: Option<cc_lb_engine::LifecycleContext>,
-    _auth: &cc_lb_engine::Authenticated,
+    auth: &cc_lb_engine::Authenticated,
 ) -> Result<Bytes, RequestBodyReadError> {
     let mut timings = RequestBodyTimingGuard::new(observer);
     let content_length_too_large = content_length_exceeds_cap(headers, cap);
@@ -457,7 +456,7 @@ pub(super) async fn read_request_body(
         return Err(RequestBodyReadError::TooLarge);
     }
 
-    let result = collect_limited_body(body, cap, &mut timings)
+    let result = collect_limited_body(body, cap, &mut timings, auth)
         .await
         .map_err(|source| {
             if source.is::<LengthLimitError>() {
@@ -482,10 +481,18 @@ async fn collect_limited_body(
     body: Body,
     cap: usize,
     timings: &mut RequestBodyTimingGuard,
+    _auth: &cc_lb_engine::Authenticated,
 ) -> Result<Bytes, tower::BoxError> {
+    // Read the transport's hint before Limited can clamp it to the cap.
+    // It can only reduce a growth step; Limited still checks every frame.
+    let hinted_len = body
+        .size_hint()
+        .exact()
+        .and_then(|length| usize::try_from(length).ok())
+        .filter(|length| *length <= cap);
     let mut body = Limited::new(body, cap);
     let mut first: Option<Bytes> = None;
-    let mut combined: Option<BytesMut> = None;
+    let mut combined: Option<Vec<u8>> = None;
 
     loop {
         timings.begin_wait();
@@ -506,9 +513,20 @@ async fn collect_limited_body(
 
         timings.observe_data(received);
         if let Some(buffer) = combined.as_mut() {
+            // Limited already checked that the total fits in cap.
+            let required = buffer.len() + data.len();
+            let capacity = buffer.capacity();
+            if required > capacity {
+                // If the body outgrows its hint, resume geometric growth.
+                let bound = hinted_len
+                    .filter(|length| *length >= required)
+                    .unwrap_or(cap);
+                let target = capacity.saturating_mul(2).max(required).min(bound);
+                buffer.reserve_exact(target - buffer.len());
+            }
             buffer.extend_from_slice(&data);
         } else if let Some(initial) = first.take() {
-            let mut buffer = BytesMut::with_capacity(initial.len().saturating_add(data.len()));
+            let mut buffer = Vec::with_capacity(initial.len() + data.len());
             buffer.extend_from_slice(&initial);
             buffer.extend_from_slice(&data);
             combined = Some(buffer);
@@ -517,7 +535,7 @@ async fn collect_limited_body(
         }
     }
 
-    Ok(combined.map(BytesMut::freeze).or(first).unwrap_or_default())
+    Ok(combined.map(Bytes::from).or(first).unwrap_or_default())
 }
 
 pub(super) fn body_too_large_provider(
