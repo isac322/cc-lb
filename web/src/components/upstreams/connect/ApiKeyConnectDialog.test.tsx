@@ -273,13 +273,7 @@ function openApiKeyStep() {
     within(rendered.dialog).getByRole('button', { name: /Anthropic/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   return rendered;
 }
@@ -366,40 +360,38 @@ describe('provider selection and imported credentials', () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
     expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
+    expect(
       within(dialog).getAllByRole('button', {
         name: /Anthropic|OpenAI|Gemini/,
       }),
     ).toHaveLength(3);
-    expect(within(dialog).queryAllByRole('radio')).toHaveLength(0);
     expect(dialog.textContent).not.toContain('API key');
     expect(dialog.textContent).not.toContain('Subscription');
 
     fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
     expect(
       within(dialog).getByText('Google AI Pro/Ultra via Gemini/Antigravity'),
     ).toBeDefined();
     expect(within(dialog).getByText('Google AI Studio')).toBeDefined();
     expect(
-      within(dialog).getByRole('radio', { name: /API key/ }),
+      within(dialog).getByRole('button', { name: /API key/ }),
     ).toBeDefined();
     expect(
-      within(dialog).getByRole('radio', { name: /Subscription/ }),
+      within(dialog).getByRole('button', { name: /Subscription/ }),
     ).toBeDefined();
 
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-    expect(
-      within(dialog)
-        .getByRole('button', { name: /Gemini/ })
-        .getAttribute('aria-pressed'),
-    ).toBe('true');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    expect(
-      within(dialog)
-        .getByRole('radio', { name: /API key/ })
-        .getAttribute('aria-checked'),
-    ).toBe('true');
+    const backFromKind = within(dialog).getByRole('button', { name: 'Back' });
+    expect(backFromKind.className).toContain('border-subtle-strong');
+    fireEvent.click(backFromKind);
+    expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    expect(currentStep(dialog)).toBe('Key');
   });
 
   test('resets a checked API-key draft when switching providers', async () => {
@@ -409,18 +401,14 @@ describe('provider selection and imported credentials', () => {
         : { status: 404, body: {} };
     const { dialog } = renderDialog({ mode: 'create' });
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: /OpenAI/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     const input = await within(dialog).findByPlaceholderText(
       'Paste the provider key',
     );
@@ -462,9 +450,7 @@ describe('provider selection and imported credentials', () => {
           name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
         }),
       );
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-      fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+      fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
       await paste(dialog, key);
       await within(dialog).findByText(`${label} key verified`);
       expect(within(dialog).queryByText(/Workspace|Anthropic/)).toBeNull();
@@ -509,13 +495,7 @@ describe('provider-native API-key checks', () => {
       within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
     );
     fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+      within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'openai-invalid-key');
     const alert = await within(rendered.dialog).findByRole('alert');
@@ -540,13 +520,7 @@ describe('provider-native API-key checks', () => {
       within(rendered.dialog).getByRole('button', { name: /Gemini/ }),
     );
     fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+      within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'AIza-unreachable-key');
     fireEvent.click(
@@ -588,13 +562,7 @@ test('saves optional OpenAI project provenance without workspace fields', async 
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   await paste(rendered.dialog, 'sk-proj-with-provenance');
   await within(rendered.dialog).findByRole('heading', {
@@ -632,13 +600,7 @@ test('does not preflight or save an empty custom endpoint', async () => {
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   fireEvent.click(
     within(rendered.dialog).getByRole('button', {
@@ -699,31 +661,29 @@ describe('provider-native replacement', () => {
 // ─── Kind step and rail ──────────────────────────────────────────────────────
 
 describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
-  test('UI-D-01: provider then two kind cards; choosing API key goes to Key', () => {
+  test('UI-D-01: provider then kind cards; choosing API key goes straight to Key', () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    const radios = within(dialog).getAllByRole('radio');
-    expect(radios).toHaveLength(3);
-    const subscription = within(dialog)
-      .getByText('Subscription')
-      .closest('label');
-    expect(subscription?.textContent).not.toContain('Recommended');
-    expect(railTitles(dialog)).toEqual([
-      'Provider',
-      'Connect',
-      'Sign in',
-      'Paste code',
-      'Name & save',
-    ]);
+    const subscription = within(dialog).getByRole('button', {
+      name: /Subscription/,
+    });
+    expect(subscription.textContent).not.toContain('Recommended');
+    expect(
+      within(dialog).getByRole('button', { name: /API key/ }),
+    ).toBeDefined();
+    expect(
+      within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+    ).toBeDefined();
     expect(currentStep(dialog)).toBe('Connect');
-    expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
-      'Continue',
-    ]);
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
 
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     expect(railTitles(dialog)).toEqual([
       'Provider',
       'Connect',
@@ -1686,19 +1646,17 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   const cloud = renderDialog({ mode: 'create' });
   fireEvent.click(within(cloud.dialog).getByRole('button', { name: /Gemini/ }));
   fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
+    within(cloud.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
+  // Vertex mode selection is also single-click (no Continue) and has a bordered Back button.
+  expect(
+    within(cloud.dialog).queryByRole('button', { name: 'Continue' }),
+  ).toBeNull();
+  expect(
+    within(cloud.dialog).getByRole('button', { name: 'Back' }).className,
+  ).toContain('border-subtle-strong');
   fireEvent.click(
-    within(cloud.dialog).getByRole('radio', { name: /Google Cloud/ }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('radio', { name: /Cloud API key/ }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
+    within(cloud.dialog).getByRole('button', { name: /Cloud API key/ }),
   );
   fireEvent.change(within(cloud.dialog).getByLabelText('API key'), {
     target: { value: 'AIza-cloud-key' },
@@ -1735,19 +1693,10 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     within(express.dialog).getByRole('button', { name: /Gemini/ }),
   );
   fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
+    within(express.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
   fireEvent.click(
-    within(express.dialog).getByRole('radio', { name: /Google Cloud/ }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('radio', { name: /Express key/ }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
+    within(express.dialog).getByRole('button', { name: /Express key/ }),
   );
   fireEvent.change(within(express.dialog).getByLabelText('API key'), {
     target: { value: 'AIza-express-key' },
@@ -1783,11 +1732,10 @@ test('Vertex permission copy for a forbidden preflight', async () => {
       : { status: 404, body: {} };
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
   fireEvent.change(within(dialog).getByLabelText('API key'), {
     target: { value: 'AIza-forbidden' },
   });
@@ -1831,13 +1779,10 @@ test('Vertex connects by creating the typed spec then installing credentials', a
   };
   const { dialog, onCreated } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
   fireEvent.click(
-    within(dialog).getByRole('radio', { name: /Credential file/ }),
+    within(dialog).getByRole('button', { name: /Credential file/ }),
   );
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   const pasteField = within(dialog).getByLabelText('Paste credential JSON');
   fireEvent.paste(pasteField, {
     clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
@@ -2102,11 +2047,10 @@ test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
   fireEvent.change(within(dialog).getByLabelText('API key'), {
     target: { value: '{"type":"authorized_user"}' },
   });
@@ -2173,9 +2117,7 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
 
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
   fireEvent.change(input, { target: { value: 'xai-test-key-value-123456' } });
@@ -2230,9 +2172,7 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
 
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
   fireEvent.change(input, { target: { value: 'xai-media-only-key-123456' } });
@@ -2254,5 +2194,39 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
       (saveCall?.body as Record<string, unknown> | undefined)?.skip_preflight,
     ).toBeUndefined();
   });
+  cleanup();
+});
+
+test('bordered Back button is present on API-key guide, WIF, and Vertex mode/input steps', () => {
+  // Anthropic API-key guide step has bordered Back
+  const { dialog } = openApiKeyStep();
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Don't have a key/i }),
+  );
+  const guideBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(guideBack.className).toContain('border-subtle-strong');
+  fireEvent.click(guideBack);
+  expect(currentStep(dialog)).toBe('Connect');
+
+  // WIF step has bordered Back
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+  );
+  const wifBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(wifBack.className).toContain('border-subtle-strong');
+  fireEvent.click(wifBack);
+  expect(currentStep(dialog)).toBe('Connect');
+
+  // Return to Provider -> Gemini -> Google Cloud -> Express -> Back chain
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  const modeBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(modeBack.className).toContain('border-subtle-strong');
+  fireEvent.click(within(dialog).getByRole('button', { name: /Express key/ }));
+  const inputBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(inputBack.className).toContain('border-subtle-strong');
+  fireEvent.click(inputBack);
+  expect(within(dialog).getByText('Connect Google Cloud')).toBeDefined();
   cleanup();
 });

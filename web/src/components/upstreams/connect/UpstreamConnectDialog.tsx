@@ -1,6 +1,5 @@
 // One dialog for every way an operator attaches an account to cc-lb.
 
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
 import {
   Check,
   CornerUpLeft,
@@ -40,12 +39,12 @@ import { apiKeyUsable } from '../ApiKeyNotice';
 import {
   AccountCard,
   BrowserSignInPanel,
+  ChoiceCard,
   CodePasteField,
   CopyLinkButton,
   CustomEndpointDisclosure,
   DeviceCodePanel,
   IdentityVerdictNotice,
-  KindOption,
   oauthNameSuggestion,
   SessionStartError,
   SessionTimer,
@@ -373,6 +372,7 @@ function ConnectDialogBody({
   const vertex = useVertexConnect({
     replace: null,
     onCancel: () => requestClose(),
+    onBackToKind: () => setStep('kind'),
     onDone: (created) => {
       onCreated(created);
       onClose();
@@ -475,21 +475,30 @@ function ConnectDialogBody({
     }
   };
 
-  const continueFromProvider = () => {
+  const selectProviderAndContinue = (next: ProviderFamily) => {
+    setProvider(next);
+    setKind(`${next}_oauth` as UpstreamKind);
+    setCredentialMode('oauth');
     setStep('kind');
   };
 
-  const continueFromKind = () => {
-    if (credentialMode === 'wif') {
+  const continueWithKind = (
+    nextKind: UpstreamKind,
+    nextMode: CredentialMode,
+  ) => {
+    setKind(nextKind);
+    setCredentialMode(nextMode);
+    if (nextMode === 'wif') {
       setSessionWanted(false);
       setStep('wif');
-    } else if (upstreamAuthMode(kind) === 'subscription') {
+    } else if (upstreamAuthMode(nextKind) === 'subscription') {
       setSessionWanted(true);
       setStep('signin');
-    } else if (kind === 'vertex_api_key') {
+    } else if (nextKind === 'vertex_api_key') {
       setSessionWanted(false);
       setStep('vertex');
     } else {
+      setSessionWanted(false);
       setStep('apikey');
     }
   };
@@ -557,22 +566,12 @@ function ConnectDialogBody({
 
   let footer: ReactNode;
   if (step === 'provider') {
-    footer = (
-      <>
-        {cancelButton}
-        <Button variant="primary" onClick={continueFromProvider}>
-          Continue
-        </Button>
-      </>
-    );
+    footer = cancelButton;
   } else if (step === 'kind') {
     footer = (
       <>
         {backButton('provider')}
         {cancelButton}
-        <Button variant="primary" onClick={continueFromKind}>
-          Continue
-        </Button>
       </>
     );
   } else if (step === 'signin') {
@@ -597,25 +596,31 @@ function ConnectDialogBody({
     footer = wif.footer;
   } else if (isCreate) {
     footer = draftExpired ? (
-      <Button
-        variant="primary"
-        onClick={() => {
-          void session.restart();
-          setStep('signin');
-        }}
-      >
-        Sign in again
-      </Button>
+      <>
+        {cancelButton}
+        <Button
+          variant="primary"
+          onClick={() => {
+            void session.restart();
+            setStep('signin');
+          }}
+        >
+          Sign in again
+        </Button>
+      </>
     ) : (
-      <Button
-        variant="primary"
-        data-testid="upstream-connect-submit"
-        loading={createFromDraft.isPending}
-        disabled={!oauthName.trim()}
-        onClick={() => void saveOauth()}
-      >
-        {createFromDraft.isPending ? 'Adding…' : 'Add upstream'}
-      </Button>
+      <>
+        {cancelButton}
+        <Button
+          variant="primary"
+          data-testid="upstream-connect-submit"
+          loading={createFromDraft.isPending}
+          disabled={!oauthName.trim()}
+          onClick={() => void saveOauth()}
+        >
+          {createFromDraft.isPending ? 'Adding…' : 'Add upstream'}
+        </Button>
+      </>
     );
   } else {
     footer = (
@@ -649,13 +654,7 @@ function ConnectDialogBody({
               {step === 'provider' ? (
                 <ProviderStep
                   provider={provider}
-                  onProviderChange={(next) => {
-                    setProvider(next);
-                    if (next !== provider) {
-                      setKind(`${next}_oauth` as UpstreamKind);
-                      setCredentialMode('oauth');
-                    }
-                  }}
+                  onSelectProvider={selectProviderAndContinue}
                 />
               ) : null}
 
@@ -664,11 +663,7 @@ function ConnectDialogBody({
                   provider={provider}
                   kind={kind}
                   credentialMode={credentialMode}
-                  onSelect={(nextKind, nextMode) => {
-                    setKind(nextKind);
-                    setCredentialMode(nextMode);
-                  }}
-                  onContinue={continueFromKind}
+                  onSelectAndContinue={continueWithKind}
                 />
               ) : null}
 
@@ -966,10 +961,10 @@ function stepMeta(
 
 function ProviderStep({
   provider,
-  onProviderChange,
+  onSelectProvider,
 }: {
   provider: ProviderFamily;
-  onProviderChange: (provider: ProviderFamily) => void;
+  onSelectProvider: (provider: ProviderFamily) => void;
 }) {
   return (
     <div className="flex flex-col gap-4">
@@ -980,27 +975,21 @@ function ProviderStep({
       <fieldset className="flex flex-col gap-2">
         <legend className="sr-only">Provider</legend>
         {PROVIDER_FAMILIES.map((option) => (
-          <button
+          <ChoiceCard
             key={option}
-            type="button"
-            aria-pressed={provider === option}
-            className={cx(
-              'flex min-h-10 w-full items-center gap-3 rounded-sm border px-3 py-2 text-left text-body',
-              provider === option
-                ? 'border-text bg-selected text-text'
-                : 'border-subtle text-text-muted hover:bg-overlay-2',
-            )}
-            onClick={() => onProviderChange(option)}
-          >
-            <ProviderLogo
-              provider={option}
-              size={24}
-              className="shrink-0 text-text-muted"
-            />
-            <span className="text-label">
-              {option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]}
-            </span>
-          </button>
+            selected={provider === option}
+            icon={
+              <ProviderLogo
+                provider={option}
+                size={20}
+                className="shrink-0 text-text-muted"
+              />
+            }
+            title={
+              option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
+            }
+            onClick={() => onSelectProvider(option)}
+          />
         ))}
       </fieldset>
     </div>
@@ -1011,14 +1000,12 @@ function KindStep({
   provider,
   kind,
   credentialMode,
-  onSelect,
-  onContinue,
+  onSelectAndContinue,
 }: {
   provider: ProviderFamily;
   kind: UpstreamKind;
   credentialMode: CredentialMode;
-  onSelect: (kind: UpstreamKind, mode: CredentialMode) => void;
-  onContinue: () => void;
+  onSelectAndContinue: (kind: UpstreamKind, mode: CredentialMode) => void;
 }) {
   const descriptions: Record<
     ProviderFamily,
@@ -1054,32 +1041,13 @@ function KindStep({
     },
   };
   const wifKind = wifUpstreamKindForProvider(provider);
-  const selectedRadioValue =
-    credentialMode === 'wif' ? 'wif' : (kind as string);
 
   return (
     <div className="flex flex-col gap-4">
       <StepHeading title="How to connect" />
-      <BaseRadioGroup
-        name="kind"
-        value={selectedRadioValue}
-        onValueChange={(value) => {
-          if (value === 'wif' && wifKind) {
-            onSelect(wifKind, 'wif');
-            return;
-          }
-          const nextKind = value as UpstreamKind;
-          onSelect(
-            nextKind,
-            upstreamAuthMode(nextKind) === 'subscription'
-              ? 'oauth'
-              : 'stored_secret',
-          );
-        }}
-        className="flex flex-col gap-2"
-      >
-        <KindOption
-          value={`${provider}_oauth`}
+      <fieldset className="flex flex-col gap-2">
+        <legend className="sr-only">How to connect</legend>
+        <ChoiceCard
           selected={
             credentialMode !== 'wif' &&
             upstreamAuthMode(kind) === 'subscription'
@@ -1087,10 +1055,11 @@ function KindStep({
           icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
           title="Subscription"
           description={descriptions[provider].subscription}
-          onActivate={onContinue}
+          onClick={() =>
+            onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
+          }
         />
-        <KindOption
-          value={`${provider}_api_key`}
+        <ChoiceCard
           selected={
             credentialMode !== 'wif' &&
             (provider === 'gemini'
@@ -1100,30 +1069,35 @@ function KindStep({
           icon={<KeyRound className="w-4 h-4" strokeWidth={1.75} />}
           title="API key"
           description={descriptions[provider].apiKey}
-          onActivate={onContinue}
+          onClick={() =>
+            onSelectAndContinue(
+              `${provider}_api_key` as UpstreamKind,
+              'stored_secret',
+            )
+          }
         />
         {provider === 'gemini' ? (
-          <KindOption
-            value="vertex_api_key"
+          <ChoiceCard
             selected={credentialMode !== 'wif' && kind === 'vertex_api_key'}
             icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
             title="Google Cloud"
             description={descriptions.gemini.googleCloud}
-            onActivate={onContinue}
+            onClick={() =>
+              onSelectAndContinue('vertex_api_key', 'stored_secret')
+            }
           />
         ) : null}
         {wifKind && descriptions[provider].wif ? (
-          <KindOption
-            value="wif"
+          <ChoiceCard
             selected={credentialMode === 'wif'}
             icon={<ShieldCheck className="w-4 h-4" strokeWidth={1.75} />}
             title="Workload identity (WIF)"
             badge="Keyless"
             description={descriptions[provider].wif}
-            onActivate={onContinue}
+            onClick={() => onSelectAndContinue(wifKind, 'wif')}
           />
         ) : null}
-      </BaseRadioGroup>
+      </fieldset>
     </div>
   );
 }

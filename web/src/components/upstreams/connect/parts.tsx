@@ -6,6 +6,7 @@ import { Radio as BaseRadio } from '@base-ui/react/radio';
 import {
   Check,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Copy,
   ExternalLink,
@@ -938,6 +939,62 @@ export function KindOption({
         <BaseRadio.Indicator className="h-2 w-2 rounded-full bg-accent" />
       </BaseRadio.Root>
     </label>
+  );
+}
+
+/** Single-click navigation card for immediate selection without a Continue button. */
+export function ChoiceCard({
+  selected = false,
+  icon,
+  title,
+  badge,
+  description,
+  onClick,
+}: {
+  selected?: boolean;
+  icon: ReactNode;
+  title: string;
+  badge?: string;
+  description?: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cx(
+        'flex min-h-10 w-full items-center gap-3 rounded-sm border px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent',
+        selected
+          ? 'border-accent bg-overlay-2 text-text'
+          : 'border-subtle text-text hover:bg-overlay-2',
+      )}
+    >
+      <span
+        className={cx(
+          'flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-colors',
+          selected
+            ? 'bg-accent-dim text-accent-text'
+            : 'bg-overlay-3 text-text-muted',
+        )}
+      >
+        {icon}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-body font-medium text-text">{title}</span>
+          {badge ? <Badge tone="accent">{badge}</Badge> : null}
+        </span>
+        {description ? (
+          <span className="mt-0.5 block text-body-sm text-text-muted">
+            {description}
+          </span>
+        ) : null}
+      </span>
+      <ChevronRight
+        className="size-4 shrink-0 text-text-faint"
+        aria-hidden="true"
+      />
+    </button>
   );
 }
 

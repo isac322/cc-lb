@@ -302,11 +302,11 @@ export function useWifConnect({
   const footer = (
     <>
       {!isReplace && onBackToKind ? (
-        <Button variant="ghost" disabled={busy} onClick={onBackToKind}>
+        <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
           Back
         </Button>
       ) : null}
-      <Button variant="ghost" disabled={busy} onClick={onCancel}>
+      <Button disabled={busy} onClick={onCancel}>
         Cancel
       </Button>
       <Button

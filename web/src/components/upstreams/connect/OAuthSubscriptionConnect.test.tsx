@@ -177,15 +177,9 @@ async function chooseSubscription(
     );
   });
   await act(async () => {
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  });
-  await act(async () => {
     fireEvent.click(
-      within(dialog).getByRole('radio', { name: /Subscription/ }),
+      within(dialog).getByRole('button', { name: /Subscription/ }),
     );
-  });
-  await act(async () => {
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   });
 }
 beforeEach(() => {
