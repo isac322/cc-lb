@@ -7567,21 +7567,18 @@ impl Lifecycle {
                 }
             }
 
-            // Keep streaming errors on the relay path, including a 429
-            // with a text/event-stream body that may never terminate.
-            let may_have_error_envelope = response.status().is_client_error()
-                && (!response.headers().contains_key(CONTENT_TYPE)
-                    || has_json_content_type(response.headers()));
-            let api_key_stop_inspected = may_have_error_envelope
-                && streaming::is_api_key_stop_candidate(routed.record, response.status());
-            if api_key_stop_inspected
-                && let Some((stop, collected)) = streaming::collect_api_key_stop(
-                    &mut response,
-                    request_capability,
-                    routed.record,
-                )
-                .await
-            {
+            let api_key_stop_inspected =
+                streaming::is_api_key_stop_candidate(routed.record, response.status());
+            let inspection = if api_key_stop_inspected {
+                let nonblocking = response.status() == StatusCode::TOO_MANY_REQUESTS
+                    && reasoning_owner_failover.is_none()
+                    && failover.enabled;
+                streaming::collect_api_key_stop(&mut response, routed.record, nonblocking).await
+            } else {
+                streaming::ErrorInspection::Unmatched
+            };
+            let incomplete = matches!(inspection, streaming::ErrorInspection::Incomplete);
+            if let streaming::ErrorInspection::Matched(stop, collected) = inspection {
                 view.api_key_stops.record(
                     routed.record,
                     stop,
@@ -7664,112 +7661,8 @@ impl Lifecycle {
             } else {
                 None
             };
-            let mut rate_limit_failover_tried = false;
-            if http_rate_limited
-                && may_have_error_envelope
-                && streaming::is_api_key_stop_429_candidate(routed.record)
-            {
-                let failed_record = routed.record;
-                let model = request_model
-                    .as_deref()
-                    .unwrap_or(&ctx.canonical_model_id)
-                    .to_owned();
-                let mut pending = Box::pin(collect_error_response(std::mem::replace(
-                    &mut response,
-                    Response::new(Body::empty()),
-                )));
-                // One poll: a buffered body classifies before failover so the
-                // stop excludes the key at once; a stalled body never holds
-                // the rate-limit failover.
-                let ready = tokio::select! {
-                    biased;
-                    collected = &mut pending => Some(collected),
-                    () = std::future::ready(()) => None,
-                };
-                if ready.is_none() && reasoning_owner_failover.is_none() {
-                    rate_limit_failover_tried = true;
-                    if try_http_failover(
-                        self,
-                        &mut failover,
-                        &mut routed,
-                        &mut ctx,
-                        &mut body_view,
-                        &mut request_affinity,
-                        &mut pending_request_keys,
-                        &mut unknown_reasoning_recovery,
-                        &mut single_unestablished_probe,
-                        &mut reasoning_owner_failover,
-                        FailoverReason::RateLimited,
-                    ) {
-                        let stops = Arc::clone(&view.api_key_stops);
-                        let record = failed_record.clone();
-                        tokio::spawn(
-                            async move {
-                                let collected = pending.await;
-                                if let Some(reason) =
-                                    streaming::classify_collected_api_key_stop(&record, &collected)
-                                {
-                                    stops.record(&record, reason, &model);
-                                }
-                            }
-                            .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
-                        );
-                        continue;
-                    }
-                }
-                // Ready, owner-bound, or terminal: classify before deciding,
-                // so a billing stop never takes the stripping failover path.
-                let collected = match ready {
-                    Some(collected) => collected,
-                    None => {
-                        pending
-                            .instrument(tracing::info_span!("proxy.collect_upstream_error_body"))
-                            .await
-                    }
-                };
-                let stop = streaming::classify_collected_api_key_stop(failed_record, &collected);
-                if let Some(stop) = stop {
-                    view.api_key_stops.record(failed_record, stop, &model);
-                }
-                if !rate_limit_failover_tried {
-                    rate_limit_failover_tried = true;
-                    // A failed body read leaves `stop` empty: the 429 status
-                    // alone still fails over.
-                    let reason = match stop {
-                        Some(ApiKeyStopReason::Billing) => FailoverReason::ApiKeyBilling,
-                        Some(ApiKeyStopReason::Invalid) => FailoverReason::ApiKeyInvalid,
-                        None => FailoverReason::RateLimited,
-                    };
-                    if try_http_failover(
-                        self,
-                        &mut failover,
-                        &mut routed,
-                        &mut ctx,
-                        &mut body_view,
-                        &mut request_affinity,
-                        &mut pending_request_keys,
-                        &mut unknown_reasoning_recovery,
-                        &mut single_unestablished_probe,
-                        &mut reasoning_owner_failover,
-                        reason,
-                    ) {
-                        continue;
-                    }
-                }
-                response = response_from_collected(collected, request_capability);
-                if stop.is_some() {
-                    break (
-                        response,
-                        dispatch_started,
-                        dispatch_unix_secs,
-                        signer,
-                        attempt_probe_guard,
-                        attempt_rl_epoch,
-                        None,
-                    );
-                }
-            }
-            if !rate_limit_failover_tried
+            // An incomplete error cannot justify stripping owner-bound reasoning.
+            if !(incomplete && reasoning_owner_failover.is_some())
                 && (http_rate_limited || xai_spending_limit.is_some())
                 && try_http_failover(
                     self,
@@ -7802,6 +7695,22 @@ impl Lifecycle {
                         }
                         .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
                     );
+                } else if incomplete && http_rate_limited {
+                    let view = Arc::clone(&view);
+                    let model = request_model
+                        .as_deref()
+                        .unwrap_or(&ctx.canonical_model_id)
+                        .to_owned();
+                    tokio::spawn(async move {
+                        let collected = collect_error_response(response).await;
+                        if let Some(record) = view
+                            .upstreams_snapshot()
+                            .iter()
+                            .find(|row| row.id == failed_rate_limit_upstream_id)
+                        {
+                            record_api_key_stop(&view, record, &collected, &model);
+                        }
+                    });
                 } else {
                     drop(response);
                 }

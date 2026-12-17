@@ -5624,6 +5624,24 @@ async fn billing_400_stops_key_and_later_requests_skip_it() {
 }
 
 #[tokio::test]
+async fn event_stream_labeled_billing_json_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::Body {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "text/event-stream",
+            body: Bytes::from_static(CREDIT_BALANCE_BODY),
+        }]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
 async fn ordinary_and_malformed_400_relay_unchanged_without_stop() {
     for body in [
         br#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}"#.as_slice(),

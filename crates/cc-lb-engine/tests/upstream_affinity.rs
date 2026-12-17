@@ -1428,6 +1428,36 @@ async fn invalid_api_key_reasoning_owner_401_is_not_stripped_onto_fallback() {
     assert!(view.load().api_key_stops.is_blocked(&owner));
 }
 
+#[tokio::test]
+async fn event_stream_labeled_quota_json_never_strips_owner_reasoning() {
+    let origin = Uuid::from_u128(0xa);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let replay = learn_openai_reasoning_owner(&store, origin).await;
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("content-type", "text/event-stream")],
+            json!({"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}),
+        ),
+        ResponseSpec::Json(json!({"id":"resp-fallback","object":"response","output":[]})),
+    ]);
+    let owner = openai_upstream_record(origin, "origin", true);
+    let (proxy, view) = lifecycle_without_refresh(
+        vec![
+            owner.clone(),
+            openai_upstream_record(Uuid::from_u128(0xb), "fallback", true),
+        ],
+        dispatch.clone(),
+        store,
+    );
+    let response = handle_authenticated(&proxy, responses_request(replay))
+        .await
+        .unwrap();
+    assert_eq!(dispatch.call_count(), 1);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(view.load().api_key_stops.is_blocked(&owner));
+}
+
 /// A later request whose reasoning owner is API-key stopped is not routed
 /// through the generic unavailable-owner strip-and-failover path either.
 #[tokio::test]

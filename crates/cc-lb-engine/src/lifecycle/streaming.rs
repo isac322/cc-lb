@@ -950,9 +950,10 @@ async fn collect_xai_error_matching(
     if capability.provider() != cc_lb_domain::Provider::Xai || response.status() != target_status {
         return None;
     }
-    collect_error_classified(response, capability, |body| predicate(body).then_some(()))
-        .await
-        .map(|((), collected)| collected)
+    match collect_error_classified(response, false, |body| predicate(body).then_some(())).await {
+        ErrorInspection::Matched((), collected) => Some(collected),
+        _ => None,
+    }
 }
 
 /// Only a stored static key can be stopped: a WIF-minted credential is
@@ -962,10 +963,7 @@ pub(super) fn api_key_stop_applies(record: &cc_lb_storage_api::UpstreamRecord) -
         && record.credential_mode == cc_lb_domain::CredentialMode::StoredSecret
 }
 
-/// Whether `collect_api_key_stop` reads this response: only statuses on which
-/// the provider documents an invalid-key or billing stop. 401 belongs to the
-/// unauthorized path, an xAI 400 to `collect_xai_bad_request`, and 429 to
-/// `is_api_key_stop_429_candidate`, so none is read twice or delays failover.
+/// 401 and xAI's invalid-key 400 already pass through the signer path.
 pub(super) fn is_api_key_stop_candidate(
     record: &cc_lb_storage_api::UpstreamRecord,
     status: StatusCode,
@@ -974,35 +972,27 @@ pub(super) fn is_api_key_stop_candidate(
     api_key_stop_applies(record)
         && matches!(
             (record.kind.provider(), status.as_u16()),
-            (Provider::Anthropic, 400 | 402)
+            (Provider::Anthropic, 400 | 402 | 429)
+                | (Provider::Openai, 429)
                 | (Provider::Gemini, 400 | 402 | 403)
                 | (Provider::Xai, 403)
         )
 }
 
-/// Whether a 429 can carry a billing stop. The body is observed without
-/// holding the rate-limit failover hostage.
-pub(super) fn is_api_key_stop_429_candidate(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
-    use cc_lb_domain::Provider;
-    api_key_stop_applies(record)
-        && matches!(
-            record.kind.provider(),
-            Provider::Anthropic | Provider::Openai
-        )
+pub(super) enum ErrorInspection<T> {
+    Matched(T, CollectedResponse),
+    Unmatched,
+    Incomplete,
 }
 
-/// Collects a candidate error body (see `is_api_key_stop_candidate`) and
-/// classifies it as a billing or invalid-key stop. Any other response,
-/// including a malformed or ordinary 4xx body, is left for the caller with its
-/// bytes intact.
 pub(super) async fn collect_api_key_stop(
     response: &mut Response<Body>,
-    capability: ProviderCapability,
     record: &cc_lb_storage_api::UpstreamRecord,
-) -> Option<(cc_lb_storage_api::ApiKeyStopReason, CollectedResponse)> {
+    nonblocking: bool,
+) -> ErrorInspection<cc_lb_storage_api::ApiKeyStopReason> {
     let status = response.status();
     let kind = record.kind;
-    collect_error_classified(response, capability, |body| {
+    collect_error_classified(response, nonblocking, |body| {
         cc_lb_control::api_key_stop::classify(kind, status.as_u16(), body)
     })
     .await
@@ -1033,53 +1023,76 @@ pub(super) fn classify_collected_api_key_stop(
 /// body is restored unchanged (an inconclusive read keeps streaming).
 async fn collect_error_classified<T>(
     response: &mut Response<Body>,
-    capability: ProviderCapability,
+    nonblocking: bool,
     classify: impl FnOnce(&[u8]) -> Option<T>,
-) -> Option<(T, CollectedResponse)> {
-    if http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
-        return None;
+) -> ErrorInspection<T> {
+    let size = http_body::Body::size_hint(response.body());
+    if size.lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
+        return ErrorInspection::Incomplete;
     }
+    // Even an SSE-labelled rejection can contain a JSON object. For an
+    // open stream, consume only frames already available to this task.
+    let streaming = nonblocking
+        || (size.exact().is_none()
+            && response.headers().contains_key(CONTENT_TYPE)
+            && !has_json_content_type(response.headers()));
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
     let mut frames = Vec::new();
     let mut len = 0usize;
     let inspected = tokio::time::timeout(ERROR_BODY_COLLECT_DEADLINE, async {
-        while let Some(frame) = body.frame().await {
-            let frame = frame?;
+        loop {
+            let frame = if streaming {
+                tokio::select! {
+                    biased;
+                    frame = body.frame() => frame,
+                    () = std::future::ready(()) => return false,
+                }
+            } else {
+                body.frame().await
+            };
+            let Some(frame) = frame else { return true };
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    frames.push(Err(error));
+                    return false;
+                }
+            };
             if let Some(data) = frame.data_ref() {
                 if data.is_empty() {
                     continue;
                 }
                 len = len.saturating_add(data.len());
             }
-            frames.push(frame);
+            frames.push(Ok(frame));
             if len > ERROR_BODY_COLLECT_CAP_BYTES {
-                break;
+                return false;
             }
         }
-        Ok::<(), axum::Error>(())
     })
     .await;
-    if matches!(inspected, Ok(Err(_))) {
-        *response = failed_buffered_error_response(capability);
-        return None;
-    }
-    if inspected.is_err() || len > ERROR_BODY_COLLECT_CAP_BYTES {
-        // An inconclusive inspection must not replace the upstream response.
+    if !matches!(inspected, Ok(true)) {
+        // Replay the exact frames, including transport errors, to the normal
+        // relay so streaming errors retain their original classification.
+        if frames.is_empty() {
+            *response.body_mut() = body;
+            return ErrorInspection::Incomplete;
+        }
         let stream = async_stream::stream! {
             for frame in frames {
-                yield Ok(frame);
+                yield frame;
             }
             while let Some(frame) = body.frame().await {
                 yield frame;
             }
         };
         *response.body_mut() = Body::new(http_body_util::StreamBody::new(stream));
-        return None;
+        return ErrorInspection::Incomplete;
     }
 
     let mut chunks = frames
         .into_iter()
-        .filter_map(|frame| frame.into_data().ok());
+        .filter_map(|frame| frame.ok()?.into_data().ok());
     let first = chunks.next().unwrap_or_default();
     let bytes = if first.len() == len {
         first
@@ -1103,16 +1116,16 @@ async fn collect_error_classified<T>(
     .and_then(classify);
     let Some(matched) = matched else {
         *response.body_mut() = Body::from(bytes);
-        return None;
+        return ErrorInspection::Unmatched;
     };
-    Some((
+    ErrorInspection::Matched(
         matched,
         CollectedResponse {
             status: response.status(),
             headers: std::mem::take(response.headers_mut()),
             body: Some(bytes),
         },
-    ))
+    )
 }
 
 pub(super) fn response_from_collected(
@@ -1306,6 +1319,60 @@ pub(super) fn is_sse_response(
 mod xai_bad_request_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn event_stream_label_requires_complete_json_and_never_waits_for_eof() {
+        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind, UpstreamRecord};
+
+        let record = UpstreamRecord {
+            kind: UpstreamKind::OpenaiApiKey,
+            ..Default::default()
+        };
+        let payload = Bytes::from_static(br#"{"error":{"code":"credit_balance_exhausted"}}"#);
+        for open in [true, false] {
+            let chunk = payload.clone();
+            let stream = async_stream::stream! {
+                yield Ok::<_, Infallible>(chunk.slice(..12));
+                yield Ok(chunk.slice(12..));
+                if open {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let result = collect_api_key_stop(&mut response, &record, false).await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            if open {
+                assert!(matches!(result, ErrorInspection::Incomplete));
+                let first = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                let second = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                assert_eq!([first, second].concat(), payload);
+            } else {
+                assert!(matches!(
+                    result,
+                    ErrorInspection::Matched(ApiKeyStopReason::Billing, _)
+                ));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn xai_bad_request_replays_chunked_validation_errors_after_the_inspection_cap() {
