@@ -15,10 +15,7 @@ import {
   providersForRequestEventKind,
 } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
-import {
-  reasoningBadgeText,
-  serviceTierBadgeText,
-} from '../../lib/reasoningTier';
+import { serviceTierBadgeText } from '../../lib/reasoningTier';
 import { CostCell } from './CostCell';
 import { LatencyCell } from './latency/LatencyCell';
 import { ProviderLogo } from './ProviderLogo';
@@ -480,12 +477,6 @@ const RequestEventRow = memo(function RequestEventRow({
   );
   const tone = requestOutcomeTone(outcome);
   const tierBadge = serviceTierBadgeText(event.service_tier);
-  const reasoningBadge = reasoningBadgeText(
-    event.reasoning_effort,
-    event.thinking_budget_tokens,
-    event.thinking_tokens,
-    event.thinking_level,
-  );
   const modelName = event.model?.replace(CLAUDE_PREFIX_RE, '') ?? null;
   // Keep the model family and version visible before optional badges.
   const modelFloorCh = modelName == null ? 0 : Math.min(modelName.length, 11);
@@ -655,19 +646,12 @@ const RequestEventRow = memo(function RequestEventRow({
           ) : (
             <EmptyValue label="No model" />
           )}
-          {(reasoningBadge != null || tierBadge != null) && (
+          {tierBadge != null && (
             <span className="-ml-2 flex h-5 min-w-0 flex-wrap gap-x-2 overflow-hidden">
               <span aria-hidden="true" className="h-5 w-0" />
-              {reasoningBadge != null && (
-                <Badge tone="neutral" className="shrink-0">
-                  {reasoningBadge}
-                </Badge>
-              )}
-              {tierBadge != null && (
-                <Badge tone="neutral" className="shrink-0">
-                  {tierBadge}
-                </Badge>
-              )}
+              <Badge tone="neutral" className="shrink-0">
+                {tierBadge}
+              </Badge>
             </span>
           )}
         </span>

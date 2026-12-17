@@ -1212,7 +1212,7 @@ describe('RequestEventsTable', () => {
   });
 
   describe('Badges', () => {
-    it('shows the same Gemini reasoning and service tiers in the table and drawer', async () => {
+    it('shows only the service tier badge in the table and keeps Gemini reasoning in the drawer', async () => {
       const user = userEvent.setup();
       const event = {
         event_id: 'evt_gemini_metadata',
@@ -1239,8 +1239,9 @@ describe('RequestEventsTable', () => {
       const row = screen.getByRole('row', {
         name: 'View request evt_gemini_metadata',
       });
-      expect(within(row).getByText('high · 8.2k')).toBeDefined();
       expect(within(row).getByText('priority')).toBeDefined();
+      expect(within(row).queryByText('high')).toBeNull();
+      expect(within(row).queryByText('high · 8.2k')).toBeNull();
       expect(within(row).queryByText('low · 8.2k')).toBeNull();
 
       await user.click(row);
@@ -1257,11 +1258,10 @@ describe('RequestEventsTable', () => {
     it.each([
       ['claude-sonnet-4-5', undefined],
       ['gpt-5', undefined],
+      ['gemini-2.5-pro', 'HIGH'],
       ['gemini-2.5-pro', null],
-      ['gemini-2.5-pro', ''],
-      ['gemini-2.5-pro', '  '],
     ] as const)(
-      'uses reasoning effort for %s when thinking level is %s',
+      'omits reasoning and thinking level badges from the table for %s (thinking_level=%s) while showing priority tier',
       (model, thinkingLevel) => {
         render(
           <RequestEventsTable
@@ -1285,12 +1285,12 @@ describe('RequestEventsTable', () => {
         );
 
         expect(screen.queryByText('high')).toBeNull();
-        expect(screen.getByText('max')).toBeDefined();
+        expect(screen.queryByText('max')).toBeNull();
         expect(screen.getByText('priority')).toBeDefined();
       },
     );
 
-    it('uses the budget for the reasoning badge when there is no explicit tier', () => {
+    it('does not render the reasoning badge in the table even when reasoning fields are set', () => {
       const events: RequestEventWithPhase[] = [
         {
           event_id: 'evt_reasoning',
@@ -1300,6 +1300,7 @@ describe('RequestEventsTable', () => {
           status: 200,
           duration_ms: 100,
           model: 'claude-3-5-sonnet',
+          reasoning_effort: 'max',
           thinking_budget_tokens: 18000,
           thinking_tokens: 8200,
           _phase: 'final',
@@ -1313,7 +1314,9 @@ describe('RequestEventsTable', () => {
         />,
       );
 
-      expect(screen.getByText('high · 8.2k')).toBeDefined();
+      expect(screen.queryByText('max · 8.2k')).toBeNull();
+      expect(screen.queryByText('high · 8.2k')).toBeNull();
+      expect(screen.queryByText(/low|medium|high|xhigh|max/)).toBeNull();
     });
 
     it('renders no reasoning badge when thinking_budget_tokens, reasoning_effort, and thinking_tokens are omitted', () => {
