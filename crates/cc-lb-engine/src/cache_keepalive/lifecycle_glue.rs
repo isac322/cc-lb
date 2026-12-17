@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -145,8 +144,7 @@ struct LifecycleKeepaliveRenewal {
     accounting_key_id: Option<String>,
     cache_metadata: RequestCacheMetadata,
     upstream_id: Uuid,
-    shaped_body: Bytes,
-    original_body: Bytes,
+    shaped_body: Option<Bytes>,
     downstream_headers: HeaderMap,
 }
 
@@ -171,8 +169,7 @@ impl LifecycleKeepaliveContext {
         accounting_key_id: Option<String>,
         cache_metadata: RequestCacheMetadata,
         upstream_id: Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: HeaderMap,
     ) -> Self {
         self.renewal = Some(LifecycleKeepaliveRenewal {
@@ -180,7 +177,6 @@ impl LifecycleKeepaliveContext {
             cache_metadata,
             upstream_id,
             shaped_body,
-            original_body,
             downstream_headers,
         });
         self
@@ -224,7 +220,6 @@ impl LifecycleKeepaliveContext {
                 &renewal.cache_metadata,
                 renewal.upstream_id,
                 renewal.shaped_body,
-                renewal.original_body,
                 &renewal.downstream_headers,
                 cache_anchor_age,
                 cached_tokens,
@@ -444,8 +439,7 @@ impl LifecycleKeepalive {
         accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: &HeaderMap,
         cache_anchor_age: Duration,
         cached_tokens: u64,
@@ -544,7 +538,6 @@ impl LifecycleKeepalive {
                     &cache_metadata,
                     upstream_id,
                     shaped_body,
-                    original_body,
                     &downstream_headers,
                     cache_anchor_age,
                     cached_tokens,
@@ -732,8 +725,7 @@ impl LifecycleKeepalive {
         accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: &HeaderMap,
         cache_anchor_age: Duration,
         cached_tokens: u64,
@@ -777,7 +769,7 @@ impl LifecycleKeepalive {
                 )
                 .await;
         }
-        let Some(request_json) = cache_metadata.request_json.as_ref() else {
+        let Some(shaped_body) = shaped_body else {
             return CompletionDisposition::NotRenewable;
         };
         let ttl = cache_metadata.cache_keepalive_ttl.unwrap_or_else(|| {
@@ -811,22 +803,16 @@ impl LifecycleKeepalive {
                 }
             }
         };
-        let renewal_request_json =
-            match keepalive_eligibility_request_json(request_json, &original_body, &shaped_body) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "cache_keepalive",
-                        principal_id = principal.id.as_str(),
-                        %error,
-                        "skipping cache keep-alive eligibility: shaped body is not valid JSON"
-                    );
-                    return CompletionDisposition::NotRenewable;
-                }
-            };
+        // Capture already parses the final wire body to locate cache
+        // boundaries. Share that parse with eligibility, including plugin edits.
+        let Ok(request) = sonic_rs::from_slice::<Value>(&shaped_body) else {
+            return CompletionDisposition::NotRenewable;
+        };
         if cache_metadata.cache_keepalive_surface.is_none()
-            && let Some(reason) = zero_token_renewal_unsupported_reason(&renewal_request_json)
+            && let Some(reason) = zero_token_renewal_unsupported_reason(&request)
         {
+            drop(request);
+            drop(shaped_body);
             self.record_not_tracked(
                 &session_key,
                 principal,
@@ -857,8 +843,8 @@ impl LifecycleKeepalive {
             .iter()
             .find(|upstream| upstream.id == upstream_id)
             .map(|upstream| upstream.kind);
-        let snapshot_url = if cache_metadata.cache_keepalive_surface.as_deref() == Some("responses")
-        {
+        let is_responses = cache_metadata.cache_keepalive_surface.as_deref() == Some("responses");
+        let snapshot_url = if is_responses {
             if upstream_kind == Some(cc_lb_storage_api::upstream::UpstreamKind::OpenaiOauth) {
                 KEEPALIVE_OPENAI_OAUTH_SNAPSHOT_URL
             } else {
@@ -868,28 +854,18 @@ impl LifecycleKeepalive {
             KEEPALIVE_SNAPSHOT_URL
         };
         let url = Url::parse(snapshot_url).expect("cache keep-alive snapshot URL is valid");
-        let snapshot_result =
-            if cache_metadata.cache_keepalive_surface.as_deref() == Some("responses") {
-                RequestSnapshot::capture_openai(
-                    url,
-                    http::Method::POST,
-                    keepalive_forward_headers(downstream_headers, upstream_kind),
-                    shaped_body,
-                    upstream_id,
-                    ttl,
-                    config.snapshot_max_bytes as usize,
-                )
-            } else {
-                RequestSnapshot::capture(
-                    url,
-                    http::Method::POST,
-                    keepalive_forward_headers(downstream_headers, None),
-                    shaped_body,
-                    upstream_id,
-                    ttl,
-                    config.snapshot_max_bytes as usize,
-                )
-            };
+        let snapshot_result = RequestSnapshot::capture_parsed(
+            &request,
+            url,
+            http::Method::POST,
+            keepalive_forward_headers(downstream_headers, upstream_kind.filter(|_| is_responses)),
+            shaped_body,
+            upstream_id,
+            ttl,
+            config.snapshot_max_bytes as usize,
+            is_responses,
+        );
+        drop(request);
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(super::SnapshotError::TooLarge { actual, max }) => {
@@ -935,8 +911,6 @@ impl LifecycleKeepalive {
                 return CompletionDisposition::NotRenewable;
             }
         };
-        let (fingerprint, hash, policy, schema) = cache_prefix_evidence(cache_metadata);
-        let snapshot = snapshot.with_prefix_evidence(fingerprint, hash, policy, schema);
         let decision = if cache_metadata.cache_keepalive_surface.is_some() {
             super::TurnDecision::AgentInTurn
         } else {
@@ -950,6 +924,7 @@ impl LifecycleKeepalive {
                     config.min_cache_tokens
                 };
                 if cached_tokens < min_cache_tokens {
+                    drop(snapshot);
                     let reason = CacheKeepaliveDisplayReason::CachedPrefixTooSmall {
                         cached_tokens,
                         min_cache_tokens,
@@ -987,6 +962,7 @@ impl LifecycleKeepalive {
                     return CompletionDisposition::Handled(CancelReason::SessionIdentityChanged);
                 }
                 if ttl == CacheTtl::Ttl12h {
+                    drop(snapshot);
                     self.record_not_tracked(
                         &session_key,
                         principal,
@@ -1042,6 +1018,8 @@ impl LifecycleKeepalive {
                         .await;
                     return CompletionDisposition::Handled(CancelReason::RenewalNotBeneficial);
                 }
+                let (fingerprint, hash, policy, schema) = cache_prefix_evidence(cache_metadata);
+                let snapshot = snapshot.with_prefix_evidence(fingerprint, hash, policy, schema);
                 let params =
                     super::ScheduleParams::from_cache_anchor_age(config, ttl, cache_anchor_age);
                 let display_reason =
@@ -1079,6 +1057,7 @@ impl LifecycleKeepalive {
                 CompletionDisposition::Handled(CancelReason::SessionIdentityChanged)
             }
             super::TurnDecision::UserTurn => {
+                drop(snapshot);
                 self.record_not_tracked(
                     &session_key,
                     principal,
@@ -1104,6 +1083,7 @@ impl LifecycleKeepalive {
                 CompletionDisposition::Handled(CancelReason::UserTurnDetected)
             }
             super::TurnDecision::Ambiguous => {
+                drop(snapshot);
                 self.record_not_tracked(
                     &session_key,
                     principal,
@@ -1448,21 +1428,8 @@ fn keepalive_forward_headers(
     out
 }
 
-fn keepalive_eligibility_request_json<'a>(
-    request_json: &'a Value,
-    original_body: &Bytes,
-    shaped_body: &Bytes,
-) -> Result<Cow<'a, Value>, sonic_rs::Error> {
-    if shaped_body == original_body {
-        Ok(Cow::Borrowed(request_json))
-    } else {
-        sonic_rs::from_slice(shaped_body).map(Cow::Owned)
-    }
-}
-
-/// Fields Anthropic rejects with `max_tokens: 0` cannot be rewritten without
-/// changing the live request's cache prefix. Inspect the already-parsed body
-/// before capturing a snapshot or classifying the response.
+/// Check the final wire request before scheduling a zero-token renewal.
+/// Removing incompatible fields would change the client's cache prefix.
 fn zero_token_renewal_unsupported_reason(request: &Value) -> Option<CacheKeepaliveDisplayReason> {
     let feature = if request
         .get("thinking")
@@ -2139,8 +2106,7 @@ mod tests {
                         "accounting-key".to_owned(),
                         &auxiliary,
                         Uuid::nil(),
-                        body.clone(),
-                        body.clone(),
+                        Some(body.clone()),
                         &headers,
                         Duration::ZERO,
                         12_000,
@@ -2159,8 +2125,7 @@ mod tests {
                 "accounting-key".to_owned(),
                 &legitimate,
                 Uuid::nil(),
-                body.clone(),
-                body.clone(),
+                Some(body.clone()),
                 &headers,
                 Duration::ZERO,
                 12_000,
@@ -2173,8 +2138,7 @@ mod tests {
                     "accounting-key".to_owned(),
                     &auxiliary,
                     Uuid::nil(),
-                    body.clone(),
-                    body,
+                    Some(body),
                     &headers,
                     Duration::ZERO,
                     12_000,
@@ -2239,15 +2203,14 @@ mod tests {
                 "type": "message",
                 "content": [{"type": "tool_use", "id": "toolu_pending", "name": "Bash", "input": {}}],
                 "stop_reason": "tool_use"
-            }), &principal, "accounting-key".to_owned(), &legitimate, Uuid::nil(), body.clone(), body.clone(), &headers, Duration::ZERO, 12_000, None);
+            }), &principal, "accounting-key".to_owned(), &legitimate, Uuid::nil(), Some(body.clone()), &headers, Duration::ZERO, 12_000, None);
             keepalive.on_response_completed(
                 &ordinary_response,
                 &principal,
                 "accounting-key".to_owned(),
                 &ordinary,
                 Uuid::nil(),
-                body.clone(),
-                body,
+                Some(body),
                 &headers,
                 Duration::ZERO,
                 12_000,
@@ -2275,41 +2238,6 @@ mod tests {
                 ]
             );
         }
-    }
-
-    #[test]
-    fn keepalive_eligibility_reuses_cached_json_for_unchanged_bytes() {
-        let cached = serde_json::json!({"tool_choice": {"type": "auto"}});
-        // Invalid bytes prove the unchanged path never parses them again.
-        let original = Bytes::from_static(b"already parsed at the request boundary");
-        for shaped in [original.clone(), Bytes::copy_from_slice(&original)] {
-            let value = keepalive_eligibility_request_json(&cached, &original, &shaped)
-                .expect("cached JSON");
-            assert!(matches!(value, Cow::Borrowed(value) if std::ptr::eq(value, &cached)));
-        }
-    }
-
-    #[test]
-    fn keepalive_eligibility_parses_changed_shape_instead_of_original_fields() {
-        let cached = serde_json::json!({"tool_choice": {"type": "auto"}});
-        let original = Bytes::from_static(br#"{"tool_choice":{"type":"auto"}}"#);
-        let shaped = Bytes::from_static(br#"{"tool_choice":{"type":"any"}}"#);
-        let value =
-            keepalive_eligibility_request_json(&cached, &original, &shaped).expect("shaped JSON");
-        assert!(matches!(&value, Cow::Owned(_)));
-        assert_eq!(
-            zero_token_renewal_unsupported_reason(&value).map(|reason| reason.to_string()),
-            Some("zero-token renewal unsupported: forced tool_choice".to_owned()),
-        );
-        assert!(
-            keepalive_eligibility_request_json(
-                &cached,
-                &original,
-                &Bytes::from_static(b"invalid shaped JSON"),
-            )
-            .is_err(),
-            "invalid changed bytes must not fall back to original eligibility"
-        );
     }
 
     #[test]
@@ -2808,7 +2736,6 @@ mod tests {
             let body = Bytes::from(serde_json::to_vec(&request_json).unwrap());
             let mut metadata = RequestCacheMetadata::default();
             metadata.cache_prefix_hash = Some("custom".to_owned());
-            metadata.request_json = Some(request_json);
             metadata.cache_breakpoints = vec![cc_lb_request_log::RequestCacheBreakpoint {
                 block_index: 0,
                 source: cc_lb_request_log::RequestCacheBreakpointSource::System,
@@ -2832,7 +2759,7 @@ mod tests {
                     "stop_reason":"tool_use"
                 }),
                 &principal, "key".to_owned(), &metadata, Uuid::nil(),
-                body.clone(), body, &HeaderMap::new(), Duration::ZERO, 12_000,
+                Some(body), &HeaderMap::new(), Duration::ZERO, 12_000,
                 Some(RequestStartOrder {
                     session_key: k1.clone(), sequence: 1,
                     expected_generation: Some(completion_ticket(7)), sibling_generation: None,
@@ -3241,8 +3168,7 @@ mod tests {
             "request-owner-key".to_owned(),
             &metadata,
             Uuid::nil(),
-            Bytes::new(),
-            Bytes::new(),
+            None,
             &HeaderMap::new(),
             Duration::ZERO,
             12_000,
@@ -3345,7 +3271,6 @@ mod tests {
         });
         let request_body = Bytes::from(serde_json::to_vec(&request_json).expect("request JSON"));
         let mut metadata = RequestCacheMetadata::default();
-        metadata.request_json = Some(request_json);
         metadata.thread_id = Some("stale-order".to_owned());
         metadata.cache_breakpoints = vec![cc_lb_request_log::RequestCacheBreakpoint {
             block_index: 0,
@@ -3385,8 +3310,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3401,8 +3325,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3440,8 +3363,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3456,8 +3378,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                Bytes::new(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3497,8 +3418,7 @@ mod tests {
                 "key".to_owned(),
                 &no_breakpoint,
                 Uuid::nil(),
-                Bytes::new(),
-                Bytes::new(),
+                None,
                 &HeaderMap::new(),
                 Duration::ZERO,
                 0,

@@ -4055,16 +4055,13 @@ async fn assert_explicit_auxiliary_completion_ordering(detached_gate: bool) {
         "x-claude-code-request-class",
         HeaderValue::from_static("main"),
     );
-    let request_json: Value = serde_json::from_slice(&body).expect("ordered request fixture");
-    let mut legitimate = request_cache_metadata(&headers, &body);
-    legitimate.request_json = Some(request_json.clone());
+    let legitimate = request_cache_metadata(&headers, &body);
     assert_eq!(legitimate.request_kind.as_deref(), Some("main"));
     headers.insert(
         "x-claude-code-request-class",
         HeaderValue::from_static("auxiliary"),
     );
-    let mut auxiliary = request_cache_metadata(&headers, &body);
-    auxiliary.request_json = Some(request_json);
+    let auxiliary = request_cache_metadata(&headers, &body);
     assert_eq!(auxiliary.request_kind.as_deref(), Some("unknown"));
 
     let mut record = principal_record("principal-test");

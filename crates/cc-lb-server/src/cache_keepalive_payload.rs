@@ -1,7 +1,8 @@
 use std::borrow::Cow;
+use std::io::Write;
 
 use cc_lb_aead::{AeadError, AeadService};
-use cc_lb_engine::cache_keepalive::PersistedRequestSnapshot;
+use cc_lb_engine::cache_keepalive::{PersistedRequestSnapshot, RequestSnapshot};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -45,67 +46,50 @@ pub(crate) enum CacheKeepalivePayloadError {
 }
 
 #[derive(Deserialize, Serialize)]
-struct SnapshotFrameHeader {
-    name: String,
-    value: Vec<u8>,
+struct SnapshotFrameHeader<S, B> {
+    name: S,
+    value: B,
 }
 
 #[derive(Deserialize, Serialize)]
-struct SnapshotFrameMetadata {
-    url: String,
-    method: String,
-    headers: Vec<SnapshotFrameHeader>,
+struct SnapshotFrameMetadata<S, B> {
+    url: S,
+    method: S,
+    headers: Vec<SnapshotFrameHeader<S, B>>,
     upstream_id: Uuid,
     ttl: cc_lb_storage_api::CacheTtl,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix_fingerprint: Option<String>,
+    prefix_fingerprint: Option<S>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix_hash: Option<String>,
+    prefix_hash: Option<S>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix_policy_version: Option<String>,
+    prefix_policy_version: Option<S>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix_schema_version: Option<String>,
+    prefix_schema_version: Option<S>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    surface: Option<String>,
+    surface: Option<S>,
 }
 
-fn encode_snapshot_frame(
-    snapshot: &PersistedRequestSnapshot,
-) -> Result<Vec<u8>, CacheKeepalivePayloadError> {
-    let metadata = serde_json::to_vec(&SnapshotFrameMetadata {
-        url: snapshot.url.clone(),
-        method: snapshot.method.clone(),
+fn encode_snapshot_metadata(snapshot: &RequestSnapshot) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec(&SnapshotFrameMetadata {
+        url: snapshot.url.as_str(),
+        method: snapshot.method.as_str(),
         headers: snapshot
             .headers
             .iter()
-            .map(|header| SnapshotFrameHeader {
-                name: header.name.clone(),
-                value: header.value.clone(),
+            .map(|(name, value)| SnapshotFrameHeader {
+                name: name.as_str(),
+                value: value.as_bytes(),
             })
             .collect(),
         upstream_id: snapshot.upstream_id,
         ttl: snapshot.ttl,
-        prefix_fingerprint: snapshot.prefix_fingerprint.clone(),
-        prefix_hash: snapshot.prefix_hash.clone(),
-        prefix_policy_version: snapshot.prefix_policy_version.clone(),
-        prefix_schema_version: snapshot.prefix_schema_version.clone(),
-        surface: snapshot.surface.clone(),
-    })?;
-    let metadata_len =
-        u64::try_from(metadata.len()).map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
-    let body_len = u64::try_from(snapshot.body.len())
-        .map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
-    let mut frame = Vec::with_capacity(
-        SNAPSHOT_FRAME_HEADER_LEN
-            .saturating_add(metadata.len())
-            .saturating_add(snapshot.body.len()),
-    );
-    frame.extend_from_slice(SNAPSHOT_FRAME_MAGIC);
-    frame.extend_from_slice(&metadata_len.to_be_bytes());
-    frame.extend_from_slice(&body_len.to_be_bytes());
-    frame.extend_from_slice(&metadata);
-    frame.extend_from_slice(&snapshot.body);
-    Ok(frame)
+        prefix_fingerprint: snapshot.prefix_fingerprint(),
+        prefix_hash: snapshot.prefix_hash(),
+        prefix_policy_version: snapshot.prefix_policy_version(),
+        prefix_schema_version: snapshot.prefix_schema_version(),
+        surface: snapshot.surface(),
+    })
 }
 
 fn decode_snapshot_frame(
@@ -140,7 +124,7 @@ fn decode_snapshot_frame(
     if body_end != frame.len() {
         return Err(CacheKeepalivePayloadError::InvalidLength);
     }
-    let metadata: SnapshotFrameMetadata =
+    let metadata: SnapshotFrameMetadata<String, Vec<u8>> =
         serde_json::from_slice(&frame[payload_start..body_start])?;
     let snapshot = PersistedRequestSnapshot {
         url: metadata.url,
@@ -168,17 +152,45 @@ pub(crate) fn encrypt_cache_keepalive_payload(
     session_key_hash: &str,
     upstream_id: Uuid,
     payload_generation: u64,
-    snapshot: &PersistedRequestSnapshot,
+    snapshot: &RequestSnapshot,
 ) -> Result<Vec<u8>, CacheKeepalivePayloadError> {
-    let encoded = encode_snapshot_frame(snapshot)?;
-    let compressed = zstd::bulk::compress(&encoded, ZSTD_LEVEL)?;
-    let (codec, plaintext) = if compressed.len() < encoded.len() {
-        (CODEC_ZSTD_FRAMED, compressed.as_slice())
-    } else {
-        (CODEC_RAW_FRAMED, encoded.as_slice())
-    };
+    let metadata = encode_snapshot_metadata(snapshot)?;
+    let metadata_len = u64::try_from(metadata.len())
+        .map_err(|_| CacheKeepalivePayloadError::InvalidLength)?
+        .to_be_bytes();
+    let body_len = u64::try_from(snapshot.body.len())
+        .map_err(|_| CacheKeepalivePayloadError::InvalidLength)?
+        .to_be_bytes();
+    let frame_len = SNAPSHOT_FRAME_HEADER_LEN
+        .checked_add(metadata.len())
+        .and_then(|len| len.checked_add(snapshot.body.len()))
+        .ok_or(CacheKeepalivePayloadError::InvalidLength)?;
     let encoded_len =
-        u64::try_from(encoded.len()).map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
+        u64::try_from(frame_len).map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
+    let chunks: [&[u8]; 5] = [
+        SNAPSHOT_FRAME_MAGIC,
+        &metadata_len,
+        &body_len,
+        &metadata,
+        &snapshot.body,
+    ];
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+    encoder.set_pledged_src_size(Some(encoded_len))?;
+    for chunk in chunks {
+        encoder.write_all(chunk)?;
+    }
+    let compressed = encoder.finish()?;
+    let (codec, plaintext) = if compressed.len() < frame_len {
+        (CODEC_ZSTD_FRAMED, compressed)
+    } else {
+        // Only materialize the raw frame after releasing the rejected compressed buffer.
+        drop(compressed);
+        let mut frame = Vec::with_capacity(frame_len);
+        for chunk in chunks {
+            frame.extend_from_slice(chunk);
+        }
+        (CODEC_RAW_FRAMED, frame)
+    };
     let aad = v2_aad(
         principal_id,
         session_key_hash,
@@ -187,7 +199,8 @@ pub(crate) fn encrypt_cache_keepalive_payload(
         codec,
         encoded_len,
     );
-    let ciphertext = aead.encrypt(plaintext, &aad)?;
+    let ciphertext = aead.encrypt(&plaintext, &aad)?;
+    drop(plaintext);
     let mut payload = Vec::with_capacity(HEADER_LEN + ciphertext.len());
     payload.extend_from_slice(MAGIC);
     payload.push(codec);
@@ -299,9 +312,51 @@ fn v2_aad(
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use cc_lb_storage_api::CacheTtl;
+    use http::{HeaderMap, HeaderValue, Method};
 
     use super::*;
+
+    // Reference encoder for the framed format shipped before streaming compression.
+    fn encode_snapshot_frame(
+        snapshot: &PersistedRequestSnapshot,
+    ) -> Result<Vec<u8>, CacheKeepalivePayloadError> {
+        let metadata = serde_json::to_vec(&SnapshotFrameMetadata {
+            url: snapshot.url.clone(),
+            method: snapshot.method.clone(),
+            headers: snapshot
+                .headers
+                .iter()
+                .map(|header| SnapshotFrameHeader {
+                    name: header.name.clone(),
+                    value: header.value.clone(),
+                })
+                .collect(),
+            upstream_id: snapshot.upstream_id,
+            ttl: snapshot.ttl,
+            prefix_fingerprint: snapshot.prefix_fingerprint.clone(),
+            prefix_hash: snapshot.prefix_hash.clone(),
+            prefix_policy_version: snapshot.prefix_policy_version.clone(),
+            prefix_schema_version: snapshot.prefix_schema_version.clone(),
+            surface: snapshot.surface.clone(),
+        })?;
+        let metadata_len =
+            u64::try_from(metadata.len()).map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
+        let body_len = u64::try_from(snapshot.body.len())
+            .map_err(|_| CacheKeepalivePayloadError::InvalidLength)?;
+        let mut frame = Vec::with_capacity(
+            SNAPSHOT_FRAME_HEADER_LEN
+                .saturating_add(metadata.len())
+                .saturating_add(snapshot.body.len()),
+        );
+        frame.extend_from_slice(SNAPSHOT_FRAME_MAGIC);
+        frame.extend_from_slice(&metadata_len.to_be_bytes());
+        frame.extend_from_slice(&body_len.to_be_bytes());
+        frame.extend_from_slice(&metadata);
+        frame.extend_from_slice(&snapshot.body);
+        Ok(frame)
+    }
 
     fn snapshot(body: Vec<u8>) -> PersistedRequestSnapshot {
         PersistedRequestSnapshot {
@@ -529,56 +584,66 @@ mod tests {
     }
 
     #[test]
-    fn v2_roundtrip_compacts_large_json_body_and_survives_refresh_generations() {
+    fn v2_roundtrip_compacts_large_json_body_and_survives_refresh_generations()
+    -> Result<(), Box<dyn std::error::Error>> {
         let aead = AeadService::from_master_key([7; 32]);
-        let mut snapshot = snapshot(
-            br#"{"model":"claude-test","messages":[{"role":"user","content":"repeated context repeated context repeated context"}]}"#
-                .repeat(4_096),
-        );
-        snapshot.headers = serde_json::from_value(serde_json::json!([
-            {"name": "content-type", "value": [97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110]}
-        ]))
-        .expect("snapshot header decodes");
-        let legacy_json = serde_json::to_vec(&snapshot).expect("legacy JSON encodes");
+        let mut headers = HeaderMap::new();
+        headers.append("x-repeated", HeaderValue::from_static("first"));
+        headers.append("x-repeated", HeaderValue::from_static("second"));
+        headers.append("x-binary", HeaderValue::from_bytes(&[128, 255])?);
+        let body = Bytes::from(format!(
+            " \n{{\"stream\":true,\"input\":\"{}\",\"model\":\"test\"}}\t",
+            "repeated context ".repeat(4_096),
+        ));
+        let captured = RequestSnapshot::capture_openai(
+            "https://example.test/v1/responses?preserve=%2F".parse()?,
+            Method::POST,
+            headers,
+            body.clone(),
+            Uuid::from_u128(7),
+            CacheTtl::Ttl5m,
+            body.len(),
+        )?;
+        let snapshot = captured.to_persisted();
+        assert_ne!(captured.build_keepalive_body()?, body);
+        let legacy_json = serde_json::to_vec(&snapshot)?;
+        let expected_frame = encode_snapshot_frame(&snapshot)?;
         let payload = encrypt_cache_keepalive_payload(
             &aead,
             "principal",
             "session",
             snapshot.upstream_id,
             4,
-            &snapshot,
-        )
-        .expect("v2 payload encrypts");
+            &captured,
+        )?;
 
-        let codec = payload[MAGIC.len()];
-        assert_eq!(codec, CODEC_ZSTD_FRAMED);
-        let encoded_len = u64::from_be_bytes(
-            payload[MAGIC.len() + 1 + size_of::<u64>()..HEADER_LEN]
-                .try_into()
-                .unwrap(),
-        );
-        let encoded_len = usize::try_from(encoded_len).unwrap();
-        let plaintext = aead
-            .decrypt(
-                &payload[HEADER_LEN..],
-                &v2_aad(
-                    "principal",
-                    "session",
-                    snapshot.upstream_id,
-                    4,
-                    codec,
-                    u64::try_from(encoded_len).unwrap(),
-                ),
-            )
-            .unwrap();
-        let framed = if codec == CODEC_ZSTD_FRAMED {
-            zstd::bulk::decompress(&plaintext, encoded_len).unwrap()
-        } else {
-            plaintext
-        };
-        assert_eq!(framed.len(), encoded_len);
-        assert!(framed.len() < legacy_json.len());
-        assert_eq!(decode_snapshot_frame(&framed).unwrap(), snapshot);
+        assert_eq!(payload.get(MAGIC.len()), Some(&CODEC_ZSTD_FRAMED));
+        let plaintext = aead.decrypt(
+            payload.get(HEADER_LEN..).ok_or("missing ciphertext")?,
+            &v2_aad(
+                "principal",
+                "session",
+                snapshot.upstream_id,
+                4,
+                CODEC_ZSTD_FRAMED,
+                u64::try_from(expected_frame.len())?,
+            ),
+        )?;
+        let framed = zstd::bulk::decompress(&plaintext, expected_frame.len())?;
+        assert_eq!(framed, expected_frame);
+        let metadata: serde_json::Value = serde_json::from_slice(
+            framed
+                .get(SNAPSHOT_FRAME_HEADER_LEN..framed.len() - body.len())
+                .ok_or("missing frame metadata")?,
+        )?;
+        for key in [
+            "prefix_fingerprint",
+            "prefix_hash",
+            "prefix_policy_version",
+            "prefix_schema_version",
+        ] {
+            assert!(metadata.get(key).is_none(), "{key} must be omitted");
+        }
 
         assert!(payload.len() < legacy_json.len() / 10);
         let decoded = decrypt_cache_keepalive_payload(
@@ -589,11 +654,53 @@ mod tests {
             7,
             3,
             &payload,
-        )
-        .expect("v2 payload decrypts after refresh generations advance");
+        )?;
         assert_eq!(decoded.snapshot, snapshot);
-        assert_eq!(decoded.snapshot.headers, snapshot.headers);
+        assert_eq!(decoded.snapshot.body.as_slice(), body.as_ref());
         assert!(!decoded.needs_rewrite);
+        Ok(())
+    }
+
+    #[test]
+    fn incompressible_framed_payload_falls_back_to_raw() -> Result<(), Box<dyn std::error::Error>> {
+        let aead = AeadService::from_master_key([31; 32]);
+        let mut captured = RequestSnapshot::from_persisted(snapshot(b"{}".to_vec()))?;
+        // Model an opaque, high-entropy body spanning enough zstd blocks that
+        // their overhead exceeds any savings from compressing the metadata.
+        let mut state = 0xa98b_7d6c_u32;
+        captured.body = Bytes::from(
+            std::iter::repeat_with(|| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let [byte, ..] = state.to_le_bytes();
+                byte
+            })
+            .take(4 * 1024 * 1024)
+            .collect::<Vec<_>>(),
+        );
+        let expected = captured.to_persisted();
+        let payload = encrypt_cache_keepalive_payload(
+            &aead,
+            "principal",
+            "session",
+            captured.upstream_id,
+            5,
+            &captured,
+        )?;
+        assert_eq!(payload.get(MAGIC.len()), Some(&CODEC_RAW_FRAMED));
+        let decoded = decrypt_cache_keepalive_payload(
+            &aead,
+            "principal",
+            "session",
+            captured.upstream_id,
+            5,
+            0,
+            &payload,
+        )?;
+        assert_eq!(decoded.snapshot, expected);
+        assert!(!decoded.needs_rewrite);
+        Ok(())
     }
 
     #[test]
@@ -645,15 +752,35 @@ mod tests {
     }
 
     #[test]
-    fn legacy_json_payload_remains_readable_and_requests_one_rewrite() {
+    fn legacy_json_payload_remains_readable_and_requests_one_rewrite()
+    -> Result<(), Box<dyn std::error::Error>> {
         let aead = AeadService::from_master_key([9; 32]);
-        let snapshot = snapshot(br#"{"model":"claude-test","messages":[]}"#.to_vec());
-        let legacy = aead
-            .encrypt(
-                &serde_json::to_vec(&snapshot).expect("legacy JSON encodes"),
-                &cache_keepalive_payload_aad("principal", "session", snapshot.upstream_id, 6),
-            )
-            .expect("legacy payload encrypts");
+        let mut snapshot = snapshot(
+            b" \n{\"stream\":true,\"max_tokens\":2048,\"model\":\"claude-test\"}\t".to_vec(),
+        );
+        snapshot.prefix_fingerprint = Some("fp".to_owned());
+        snapshot.prefix_hash = Some("hash".to_owned());
+        snapshot.prefix_policy_version = Some("policy".to_owned());
+        snapshot.prefix_schema_version = Some("schema".to_owned());
+        snapshot.headers = serde_json::from_value(serde_json::json!([
+            {"name": "x-binary", "value": [128, 255]}
+        ]))?;
+        let legacy = aead.encrypt(
+            &serde_json::to_vec(&snapshot)?,
+            &cache_keepalive_payload_aad("principal", "session", snapshot.upstream_id, 6),
+        )?;
+        assert!(matches!(
+            decrypt_cache_keepalive_payload(
+                &aead,
+                "principal",
+                "wrong",
+                snapshot.upstream_id,
+                6,
+                2,
+                &legacy,
+            ),
+            Err(CacheKeepalivePayloadError::Aead(_))
+        ));
 
         let decoded = decrypt_cache_keepalive_payload(
             &aead,
@@ -663,16 +790,41 @@ mod tests {
             6,
             2,
             &legacy,
-        )
-        .expect("legacy payload decrypts");
+        )?;
         assert_eq!(decoded.snapshot, snapshot);
         assert!(decoded.needs_rewrite);
+
+        let captured = RequestSnapshot::from_persisted(decoded.snapshot)?;
+        let base_generation = base_payload_generation(6, 2)?;
+        let rewritten = encrypt_cache_keepalive_payload(
+            &aead,
+            "principal",
+            "session",
+            snapshot.upstream_id,
+            base_generation,
+            &captured,
+        )?;
+        let decoded = decrypt_cache_keepalive_payload(
+            &aead,
+            "principal",
+            "session",
+            snapshot.upstream_id,
+            7,
+            3,
+            &rewritten,
+        )?;
+        assert_eq!(decoded.snapshot, snapshot);
+        assert!(!decoded.needs_rewrite);
+        Ok(())
     }
 
     #[test]
-    fn v2_payload_rejects_replay_from_an_older_real_request() {
+    fn v2_payload_rejects_replay_from_an_older_real_request()
+    -> Result<(), Box<dyn std::error::Error>> {
         let aead = AeadService::from_master_key([11; 32]);
-        let snapshot = snapshot(br#"{"model":"claude-test","messages":[]}"#.to_vec());
+        let snapshot = RequestSnapshot::from_persisted(snapshot(
+            br#"{"model":"claude-test","messages":[]}"#.to_vec(),
+        ))?;
         let payload = encrypt_cache_keepalive_payload(
             &aead,
             "principal",
@@ -680,8 +832,7 @@ mod tests {
             snapshot.upstream_id,
             4,
             &snapshot,
-        )
-        .expect("v2 payload encrypts");
+        )?;
 
         assert!(matches!(
             decrypt_cache_keepalive_payload(
@@ -695,6 +846,7 @@ mod tests {
             ),
             Err(CacheKeepalivePayloadError::InvalidGeneration)
         ));
+        Ok(())
     }
 
     #[test]
