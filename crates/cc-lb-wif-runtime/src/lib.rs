@@ -18,34 +18,274 @@ mod policy;
 mod spiffe_source;
 mod transport;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use cc_lb_config::UpstreamWifConfig;
+use cc_lb_config::{UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind};
 use cc_lb_credential_runtime::CredentialMinter;
-use cc_lb_domain::{UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource};
-use cc_lb_wif::{Stage2Transport, SubjectTokenProvider, TwoStageWifMinter, WifError};
+use cc_lb_domain::{
+    UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource, google_or_exact_audience_matches,
+};
+use cc_lb_wif::{Stage2Transport, SubjectTokenProvider, TwoStageWifMinter};
 
 pub use aws_source::{AwsCredentials, AwsStsSubjectProvider};
 pub use azure_source::AzureImdsSubjectProvider;
 pub use file_source::{FileSubjectTokenProvider, read_jailed_file};
 pub use gcp_source::{GcpMetadataMode, GcpMetadataSubjectProvider};
 pub use k8s_source::K8sTokenRequestProvider;
-pub use policy::{WifRuntimeError, ensure_source_allowed_by_config, validate_wif_base_url};
+pub use policy::{
+    IssuerReachability, WifRuntimeError, classify_issuer_reachability,
+    ensure_source_allowed_by_config, identity_kind_for_subject_source, identity_kind_restriction,
+    target_provider_for_upstream_kind, validate_wif_base_url,
+};
 pub use spiffe_source::SpiffeSocketSubjectProvider;
 pub use transport::{HardenedHttpsTransport, LocalPlatformTransport};
 
-/// Constructs a Stage 1 [`SubjectTokenProvider`] from `config`, gated by `runtime_cfg`.
-pub fn create_subject_provider(
+/// Resolved runtime WIF configuration after looking up any deployment `identity_id`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedWifConfig {
+    /// Concrete Stage 1 subject source.
+    pub subject_source: WifSubjectSource,
+    /// Normalized inline [`WifConfig`] (`subject_source: Some(...)`) ready for `TwoStageWifMinter`.
+    pub effective_config: WifConfig,
+    /// Effective SPIFFE Unix socket path override (identity override -> deployment global override).
+    pub spiffe_socket_override: Option<PathBuf>,
+    /// Deployment identity ID when resolved from `[[upstream_wif.identities]]`.
+    pub identity_id: Option<String>,
+}
+
+/// Resolves a persisted [`WifConfig`] (either `identity_id` or legacy inline `subject_source`)
+/// against deployment `[upstream_wif]` policy and `kind`.
+pub fn resolve_wif_config(
+    kind: UpstreamKind,
     config: &WifConfig,
     runtime_cfg: &UpstreamWifConfig,
+) -> Result<ResolvedWifConfig, WifRuntimeError> {
+    if !runtime_cfg.enabled {
+        return Err(WifRuntimeError::Disabled(
+            "upstream_wif.enabled must be true in deployment config".to_owned(),
+        ));
+    }
+    config
+        .validate_for_kind(kind)
+        .map_err(|e| WifRuntimeError::Config(e.to_string()))?;
+
+    let (subject_source, spiffe_socket_override, identity_id) = match (
+        config.identity_id.as_deref(),
+        config.subject_source.as_ref(),
+    ) {
+        (Some(id), None) => {
+            let identity = runtime_cfg
+                .identities
+                .iter()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| {
+                    WifRuntimeError::Config(format!(
+                        "unknown WIF identity_id `{id}` in [upstream_wif.identities]"
+                    ))
+                })?;
+
+            let target_provider = target_provider_for_upstream_kind(kind).ok_or_else(|| {
+                WifRuntimeError::Config(format!(
+                    "upstream kind `{}` does not support WIF",
+                    kind.as_str()
+                ))
+            })?;
+            if !identity.kind.supports_target_provider(target_provider) {
+                return Err(WifRuntimeError::Config(format!(
+                    "WIF identity `{id}` (kind `{}`) does not support provider `{}`",
+                    identity.kind.as_str(),
+                    target_provider.as_str()
+                )));
+            }
+            if !identity.allowed_providers.is_empty()
+                && !identity.allowed_providers.contains(&target_provider)
+            {
+                return Err(WifRuntimeError::Config(format!(
+                    "WIF identity `{id}` is restricted and does not allow provider `{}`",
+                    target_provider.as_str()
+                )));
+            }
+            if matches!(
+                config.exchange,
+                WifExchangeConfig::GoogleDirectMetadata { .. }
+            ) && identity.kind != UpstreamWifIdentityKind::GcpMetadata
+            {
+                return Err(WifRuntimeError::Config(
+                    "google_direct_metadata requires a gcp_metadata identity".to_owned(),
+                ));
+            }
+            if identity.kind == UpstreamWifIdentityKind::AwsSts
+                && !matches!(config.exchange, WifExchangeConfig::GoogleSts { .. })
+            {
+                return Err(WifRuntimeError::Config(
+                    "aws_sts identity is only supported with google_sts exchange".to_owned(),
+                ));
+            }
+
+            let derived_audience = derive_identity_stage1_audience(config, identity)?;
+            let src = synthesize_subject_source(identity, &derived_audience)?;
+            let spiffe_override = identity
+                .socket_path
+                .clone()
+                .or_else(|| runtime_cfg.spiffe_socket_path.clone());
+            (src, spiffe_override, Some(id.to_owned()))
+        }
+        (None, Some(src)) => {
+            if matches!(
+                config.exchange,
+                WifExchangeConfig::GoogleDirectMetadata { .. }
+            ) && !matches!(src, WifSubjectSource::GcpMetadata { .. })
+            {
+                return Err(WifRuntimeError::Config(
+                    "google_direct_metadata requires gcp_metadata subject_source".to_owned(),
+                ));
+            }
+            (src.clone(), runtime_cfg.spiffe_socket_path.clone(), None)
+        }
+        _ => {
+            return Err(WifRuntimeError::Config(
+                "must specify either identity_id or subject_source".to_owned(),
+            ));
+        }
+    };
+
+    ensure_source_allowed_by_config(runtime_cfg, &subject_source)?;
+    let effective_config = WifConfig::inline(subject_source.clone(), config.exchange.clone());
+    effective_config
+        .validate_for_kind(kind)
+        .map_err(|e| WifRuntimeError::Config(e.to_string()))?;
+
+    Ok(ResolvedWifConfig {
+        subject_source,
+        effective_config,
+        spiffe_socket_override,
+        identity_id,
+    })
+}
+
+fn derive_identity_stage1_audience(
+    config: &WifConfig,
+    identity: &UpstreamWifIdentityConfig,
+) -> Result<String, WifRuntimeError> {
+    if matches!(
+        config.exchange,
+        WifExchangeConfig::GoogleDirectMetadata { .. }
+    ) {
+        return Ok(String::new());
+    }
+    let expected = config.exchange.expected_audience().ok_or_else(|| {
+        WifRuntimeError::Config("exchange has no expected_audience".to_owned())
+    })?;
+    let requested = config.audience_override.as_deref().unwrap_or(expected);
+    if let Some(fixed) = identity.fixed_audience.as_deref() {
+        if !google_or_exact_audience_matches(fixed, expected, &config.exchange) {
+            return Err(WifRuntimeError::Config(format!(
+                "identity `{}` has fixed_audience `{fixed}` which does not match exchange expected_audience `{expected}`",
+                identity.id
+            )));
+        }
+        if let Some(override_aud) = config.audience_override.as_deref()
+            && !google_or_exact_audience_matches(override_aud, fixed, &config.exchange)
+        {
+            return Err(WifRuntimeError::Config(format!(
+                "audience_override `{override_aud}` does not match identity `{}` fixed_audience `{fixed}`",
+                identity.id
+            )));
+        }
+        return Ok(fixed.to_owned());
+    }
+    Ok(requested.to_owned())
+}
+
+fn synthesize_subject_source(
+    identity: &UpstreamWifIdentityConfig,
+    audience: &str,
+) -> Result<WifSubjectSource, WifRuntimeError> {
+    match identity.kind {
+        UpstreamWifIdentityKind::File => {
+            let path = identity.path.as_ref().ok_or_else(|| {
+                WifRuntimeError::Config(format!("identity `{}` missing file path", identity.id))
+            })?;
+            Ok(WifSubjectSource::File {
+                path: path.display().to_string(),
+            })
+        }
+        UpstreamWifIdentityKind::K8sTokenRequest => {
+            let namespace = identity.namespace.clone().ok_or_else(|| {
+                WifRuntimeError::Config(format!("identity `{}` missing namespace", identity.id))
+            })?;
+            let service_account = identity.service_account.clone().ok_or_else(|| {
+                WifRuntimeError::Config(format!(
+                    "identity `{}` missing service_account",
+                    identity.id
+                ))
+            })?;
+            Ok(WifSubjectSource::K8sTokenRequest {
+                namespace,
+                service_account,
+                audience: audience.to_owned(),
+                expiration_seconds: identity.expiration_seconds,
+            })
+        }
+        UpstreamWifIdentityKind::GcpMetadata => Ok(WifSubjectSource::GcpMetadata {
+            service_account: identity.service_account.clone(),
+            audience: audience.to_owned(),
+        }),
+        UpstreamWifIdentityKind::AwsSts => Ok(WifSubjectSource::AwsSts {
+            audience: audience.to_owned(),
+            region: identity.region.clone(),
+        }),
+        UpstreamWifIdentityKind::AzureImds => Ok(WifSubjectSource::AzureImds {
+            resource: audience.to_owned(),
+            client_id: identity.client_id.clone(),
+            object_id: identity.object_id.clone(),
+            msi_res_id: identity.msi_res_id.clone(),
+        }),
+        UpstreamWifIdentityKind::SpiffeSocket => Ok(WifSubjectSource::SpiffeSocket {
+            audience: vec![audience.to_owned()],
+            spiffe_id: identity.spiffe_id.clone(),
+        }),
+    }
+}
+
+/// Builds a Stage 1 [`SubjectTokenProvider`] directly for inspecting a deployment identity's live claims.
+///
+/// For `gcp_metadata` in `IdentityJwt` inspection mode, requests `/identity?audience=...&format=full`
+/// so standard claims (`sub`, `email`, `google.compute_engine.project_id`) are returned cleanly.
+pub fn build_identity_probe_provider(
+    identity: &UpstreamWifIdentityConfig,
+    runtime_cfg: &UpstreamWifConfig,
+    probe_audience: &str,
     stage1_transport: Arc<LocalPlatformTransport>,
 ) -> Result<Arc<dyn SubjectTokenProvider>, WifRuntimeError> {
-    config
-        .validate_for_current_platform()
-        .map_err(|e| WifRuntimeError::Config(e.to_string()))?;
-    ensure_source_allowed_by_config(runtime_cfg, &config.subject_source)?;
+    let eff_aud = identity
+        .fixed_audience
+        .as_deref()
+        .unwrap_or(probe_audience);
+    let source = synthesize_subject_source(identity, eff_aud)?;
+    ensure_source_allowed_by_config(runtime_cfg, &source)?;
+    let spiffe_override = identity
+        .socket_path
+        .as_ref()
+        .or(runtime_cfg.spiffe_socket_path.as_ref());
+    build_subject_provider_from_source(
+        &source,
+        None,
+        runtime_cfg,
+        spiffe_override,
+        stage1_transport,
+    )
+}
 
-    match &config.subject_source {
+fn build_subject_provider_from_source(
+    source: &WifSubjectSource,
+    direct_exchange: Option<&WifExchangeConfig>,
+    runtime_cfg: &UpstreamWifConfig,
+    spiffe_socket_override: Option<&PathBuf>,
+    stage1_transport: Arc<LocalPlatformTransport>,
+) -> Result<Arc<dyn SubjectTokenProvider>, WifRuntimeError> {
+    match source {
         WifSubjectSource::File { path } => {
             let provider =
                 FileSubjectTokenProvider::new(path, runtime_cfg.allowed_file_roots.clone())?;
@@ -67,12 +307,12 @@ pub fn create_subject_provider(
             service_account,
             audience,
         } => {
-            let (mode, effective_sa, scopes) = match &config.exchange {
-                WifExchangeConfig::GoogleDirectMetadata {
+            let (mode, effective_sa, scopes) = match direct_exchange {
+                Some(WifExchangeConfig::GoogleDirectMetadata {
                     service_account: ex_sa,
                     scopes,
                     ..
-                } => (
+                }) => (
                     GcpMetadataMode::DirectAccessToken,
                     ex_sa.as_deref().or(service_account.as_deref()),
                     scopes.clone(),
@@ -117,13 +357,30 @@ pub fn create_subject_provider(
             spiffe_id,
         } => {
             let provider = SpiffeSocketSubjectProvider::new(
-                runtime_cfg.spiffe_socket_path.as_ref(),
+                spiffe_socket_override,
                 audience.clone(),
                 spiffe_id.clone(),
             )?;
             Ok(Arc::new(provider))
         }
     }
+}
+
+/// Constructs a Stage 1 [`SubjectTokenProvider`] from `config`, gated by `runtime_cfg`.
+pub fn create_subject_provider(
+    kind: UpstreamKind,
+    config: &WifConfig,
+    runtime_cfg: &UpstreamWifConfig,
+    stage1_transport: Arc<LocalPlatformTransport>,
+) -> Result<Arc<dyn SubjectTokenProvider>, WifRuntimeError> {
+    let resolved = resolve_wif_config(kind, config, runtime_cfg)?;
+    build_subject_provider_from_source(
+        &resolved.subject_source,
+        Some(&resolved.effective_config.exchange),
+        runtime_cfg,
+        resolved.spiffe_socket_override.as_ref(),
+        stage1_transport,
+    )
 }
 
 /// Constructs a complete two-stage [`TwoStageWifMinter`] for `kind` and `config`.
@@ -134,11 +391,20 @@ pub fn build_two_stage_minter(
     stage1_transport: Arc<LocalPlatformTransport>,
     stage2_transport: Arc<dyn Stage2Transport>,
 ) -> Result<TwoStageWifMinter, WifRuntimeError> {
-    config
-        .validate_for_kind(kind)
-        .map_err(|e| WifRuntimeError::Config(e.to_string()))?;
-    let subject_provider = create_subject_provider(config, runtime_cfg, stage1_transport)?;
-    let minter = TwoStageWifMinter::new(kind, config.clone(), subject_provider, stage2_transport)?;
+    let resolved = resolve_wif_config(kind, config, runtime_cfg)?;
+    let subject_provider = build_subject_provider_from_source(
+        &resolved.subject_source,
+        Some(&resolved.effective_config.exchange),
+        runtime_cfg,
+        resolved.spiffe_socket_override.as_ref(),
+        stage1_transport,
+    )?;
+    let minter = TwoStageWifMinter::new(
+        kind,
+        resolved.effective_config,
+        subject_provider,
+        stage2_transport,
+    )?;
     Ok(minter)
 }
 
@@ -157,23 +423,6 @@ pub fn build_wif_minter(
         stage1_transport,
         stage2_transport,
     )?))
-}
-
-trait ValidatePlatformExt {
-    fn validate_for_current_platform(&self) -> Result<(), WifError>;
-}
-
-impl ValidatePlatformExt for WifConfig {
-    fn validate_for_current_platform(&self) -> Result<(), WifError> {
-        if let WifExchangeConfig::GoogleDirectMetadata { .. } = &self.exchange
-            && !matches!(self.subject_source, WifSubjectSource::GcpMetadata { .. })
-        {
-            return Err(WifError::Config(
-                "google_direct_metadata requires gcp_metadata subject_source".to_owned(),
-            ));
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -503,19 +752,18 @@ mod tests {
         );
 
         let cfg = UpstreamWifConfig::default();
-        let wif = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::File {
+        let wif = WifConfig::inline(
+            WifSubjectSource::File {
                 path: "/var/run/secrets/token".to_owned(),
             },
-            exchange: WifExchangeConfig::AnthropicRfc7523 {
+            WifExchangeConfig::AnthropicRfc7523 {
                 federation_rule_id: "fdrl_1".to_owned(),
                 organization_id: "org_1".to_owned(),
                 service_account_id: "svac_1".to_owned(),
                 workspace_id: None,
                 expected_audience: "https://api.anthropic.com".to_owned(),
             },
-        };
+        );
         let t1 = Arc::new(LocalPlatformTransport::new());
         let t2: Arc<dyn Stage2Transport> = Arc::new(HardenedHttpsTransport::new());
         assert!(
@@ -738,5 +986,173 @@ mod tests {
         assert!(!crate::transport::is_local_metadata_or_loopback(
             &Url::parse("http://169.254.170.99/v1/credentials").unwrap()
         ));
+    }
+
+    #[test]
+    fn resolve_wif_config_handles_identities_constraints_and_audience_derivation() {
+        use cc_lb_config::{UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider};
+        use cc_lb_domain::OpenaiSubjectTokenType;
+
+        let runtime_cfg = UpstreamWifConfig {
+            enabled: true,
+            allowed_file_roots: vec![PathBuf::from("/var/run/secrets/wif")],
+            allowed_upstream_hosts: vec![],
+            allow_k8s_token_request: true,
+            allow_cloud_metadata: true,
+            allow_spiffe_socket: false,
+            spiffe_socket_path: None,
+            identities: vec![
+                UpstreamWifIdentityConfig {
+                    id: "k8s-prod".to_owned(),
+                    label: Some("Cluster SA".to_owned()),
+                    kind: UpstreamWifIdentityKind::K8sTokenRequest,
+                    allowed_providers: vec![WifTargetProvider::Anthropic, WifTargetProvider::Openai],
+                    fixed_audience: None,
+                    issuer_url: Some("https://oidc.eks.us-east-1.amazonaws.com/id/EX1".to_owned()),
+                    jwks_public_hint: Some(true),
+                    path: None,
+                    namespace: Some("cc-lb".to_owned()),
+                    service_account: Some("proxy".to_owned()),
+                    expiration_seconds: Some(900),
+                    region: None,
+                    client_id: None,
+                    object_id: None,
+                    msi_res_id: None,
+                    spiffe_id: None,
+                    socket_path: None,
+                },
+                UpstreamWifIdentityConfig {
+                    id: "aws-role".to_owned(),
+                    label: None,
+                    kind: UpstreamWifIdentityKind::AwsSts,
+                    allowed_providers: vec![],
+                    fixed_audience: None,
+                    issuer_url: None,
+                    jwks_public_hint: None,
+                    path: None,
+                    namespace: None,
+                    service_account: None,
+                    expiration_seconds: None,
+                    region: Some("us-east-1".to_owned()),
+                    client_id: None,
+                    object_id: None,
+                    msi_res_id: None,
+                    spiffe_id: None,
+                    socket_path: None,
+                },
+                UpstreamWifIdentityConfig {
+                    id: "azure-mi".to_owned(),
+                    label: None,
+                    kind: UpstreamWifIdentityKind::AzureImds,
+                    allowed_providers: vec![],
+                    fixed_audience: None,
+                    issuer_url: Some("https://sts.windows.net/t1/".to_owned()),
+                    jwks_public_hint: None,
+                    path: None,
+                    namespace: None,
+                    service_account: None,
+                    expiration_seconds: None,
+                    region: None,
+                    client_id: Some("cid-1".to_owned()),
+                    object_id: None,
+                    msi_res_id: None,
+                    spiffe_id: None,
+                    socket_path: None,
+                },
+            ],
+        };
+
+        let ant_cfg = WifConfig::for_identity(
+            "k8s-prod",
+            WifExchangeConfig::AnthropicRfc7523 {
+                federation_rule_id: "fdrl_1".to_owned(),
+                organization_id: "org_1".to_owned(),
+                service_account_id: "svac_1".to_owned(),
+                workspace_id: None,
+                expected_audience: "https://api.anthropic.com".to_owned(),
+            },
+        );
+        let resolved = resolve_wif_config(UpstreamKind::AnthropicApiKey, &ant_cfg, &runtime_cfg)
+            .expect("k8s-prod resolves for anthropic");
+        assert_eq!(resolved.identity_id.as_deref(), Some("k8s-prod"));
+        assert!(matches!(
+            resolved.subject_source,
+            WifSubjectSource::K8sTokenRequest { ref audience, .. } if audience == "https://api.anthropic.com"
+        ));
+
+        // Restricted provider must fail.
+        let vtx_with_restricted = WifConfig::for_identity(
+            "k8s-prod",
+            WifExchangeConfig::GoogleSts {
+                workload_identity_provider: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/k".to_owned(),
+                expected_audience: None,
+                service_account_email: None,
+                quota_project_id: None,
+                scopes: vec![],
+            },
+        );
+        assert!(
+            resolve_wif_config(UpstreamKind::VertexCredential, &vtx_with_restricted, &runtime_cfg)
+                .is_err()
+        );
+
+        // aws_sts cannot pair with OpenAI even when allowed_providers is empty.
+        let aws_openai = WifConfig::for_identity(
+            "aws-role",
+            WifExchangeConfig::OpenaiRfc8693 {
+                identity_provider_id: "wip_1".to_owned(),
+                service_account_id: "svc_1".to_owned(),
+                subject_token_type: OpenaiSubjectTokenType::Jwt,
+                expected_audience: "https://api.openai.com/v1".to_owned(),
+            },
+        );
+        assert!(
+            resolve_wif_config(UpstreamKind::OpenaiApiKey, &aws_openai, &runtime_cfg).is_err()
+        );
+
+        // azure_imds + google_sts derives Azure IMDS resource from exchange.expected_audience.
+        let azure_vtx = WifConfig::for_identity(
+            "azure-mi",
+            WifExchangeConfig::GoogleSts {
+                workload_identity_provider: "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/entra".to_owned(),
+                expected_audience: Some("api://app-123".to_owned()),
+                service_account_email: None,
+                quota_project_id: Some("qproj".to_owned()),
+                scopes: vec![],
+            },
+        );
+        let resolved_azure =
+            resolve_wif_config(UpstreamKind::VertexCredential, &azure_vtx, &runtime_cfg)
+                .expect("azure + google_sts resolves with custom expected_audience");
+        assert!(matches!(
+            resolved_azure.subject_source,
+            WifSubjectSource::AzureImds { ref resource, client_id: Some(ref cid), .. }
+            if resource == "api://app-123" && cid == "cid-1"
+        ));
+    }
+
+    #[test]
+    fn classify_issuer_reachability_distinguishes_public_private_and_hints() {
+        assert_eq!(
+            classify_issuer_reachability(Some("https://oidc.eks.us-east-1.amazonaws.com/id/ABC"), None),
+            IssuerReachability::Public
+        );
+        assert_eq!(
+            classify_issuer_reachability(Some("https://kubernetes.default.svc.cluster.local"), None),
+            IssuerReachability::Private
+        );
+        assert_eq!(
+            classify_issuer_reachability(Some("https://10.0.1.5:6443"), None),
+            IssuerReachability::Private
+        );
+        assert_eq!(
+            classify_issuer_reachability(Some("https://cluster.example.com"), Some(false)),
+            IssuerReachability::Private
+        );
+        assert_eq!(
+            classify_issuer_reachability(Some("https://kubernetes.default.svc"), Some(true)),
+            IssuerReachability::Public
+        );
+        assert_eq!(classify_issuer_reachability(None, None), IssuerReachability::Unknown);
     }
 }

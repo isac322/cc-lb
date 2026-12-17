@@ -22,7 +22,7 @@ use cc_lb_credential_runtime::{
 use cc_lb_domain::{
     OpenaiSubjectTokenType, UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use url::Url;
@@ -187,16 +187,39 @@ pub trait Stage2Transport: Send + Sync + fmt::Debug {
     async fn post(&self, request: Stage2Request) -> Result<Stage2Response, TransportError>;
 }
 
-/// Decodes the unverified JWT payload segment and checks `aud` against `expected_aud`.
+/// Non-secret standard OIDC / cloud claims extracted from an unverified Stage 1 JWT payload.
 ///
-/// This is a pre-flight confused-deputy defense ensuring a token minted for another audience
-/// (e.g., internal service or another provider) is never forwarded to a provider token endpoint.
-pub fn verify_jwt_audience(jwt: &str, expected_aud: &str) -> Result<(), WifError> {
-    if expected_aud.trim().is_empty() || expected_aud.contains('*') {
-        return Err(WifError::AudienceMismatch(
-            "expected audience must be explicit and non-wildcard".to_owned(),
-        ));
-    }
+/// Used purely for operator preflight inspection and setup guidance; NEVER forwards or exposes the raw JWT.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnverifiedJwtClaims {
+    /// Token issuer (`iss` claim).
+    pub iss: Option<String>,
+    /// Token subject (`sub` claim).
+    pub sub: Option<String>,
+    /// Normalized `aud` claim entries.
+    #[serde(default)]
+    pub aud: Vec<String>,
+    /// Expiration timestamp (`exp` Unix seconds).
+    pub exp: Option<i64>,
+    /// Issued-at timestamp (`iat` Unix seconds).
+    pub iat: Option<i64>,
+    /// Optional email claim (`email`).
+    pub email: Option<String>,
+    /// Authorized party (`azp`).
+    pub azp: Option<String>,
+    /// Azure v1 application ID (`appid`).
+    pub appid: Option<String>,
+    /// Azure managed identity object ID (`oid`).
+    pub oid: Option<String>,
+    /// GCP metadata compute engine project ID (`google.compute_engine.project_id`).
+    pub google_project_id: Option<String>,
+    /// Kubernetes ServiceAccount namespace claim (`kubernetes.io.namespace`).
+    pub k8s_namespace: Option<String>,
+    /// Kubernetes ServiceAccount name claim (`kubernetes.io.serviceaccount.name`).
+    pub k8s_service_account: Option<String>,
+}
+
+fn parse_unverified_jwt_payload(jwt: &str) -> Result<serde_json::Value, WifError> {
     let trimmed = jwt.trim();
     let mut parts = trimmed.split('.');
     let _header = parts
@@ -226,8 +249,71 @@ pub fn verify_jwt_audience(jwt: &str, expected_aud: &str) -> Result<(), WifError
         ));
     }
 
-    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| WifError::InvalidSubjectToken("JWT payload is not valid JSON".to_owned()))?;
+    serde_json::from_slice(&payload_bytes)
+        .map_err(|_| WifError::InvalidSubjectToken("JWT payload is not valid JSON".to_owned()))
+}
+
+/// Decodes non-secret standard claims from a compact JWT payload without verifying signatures.
+pub fn decode_unverified_jwt_claims(jwt: &str) -> Result<UnverifiedJwtClaims, WifError> {
+    let claims = parse_unverified_jwt_payload(jwt)?;
+    let str_claim = |key: &str| {
+        claims
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let aud = match claims.get("aud") {
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let google_project_id = claims
+        .pointer("/google/compute_engine/project_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let k8s_namespace = claims
+        .get("kubernetes.io")
+        .and_then(|v| v.get("namespace"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let k8s_service_account = claims
+        .get("kubernetes.io")
+        .and_then(|v| v.get("serviceaccount"))
+        .and_then(|v| v.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    Ok(UnverifiedJwtClaims {
+        iss: str_claim("iss"),
+        sub: str_claim("sub"),
+        aud,
+        exp: claims.get("exp").and_then(serde_json::Value::as_i64),
+        iat: claims.get("iat").and_then(serde_json::Value::as_i64),
+        email: str_claim("email"),
+        azp: str_claim("azp"),
+        appid: str_claim("appid"),
+        oid: str_claim("oid"),
+        google_project_id,
+        k8s_namespace,
+        k8s_service_account,
+    })
+}
+
+/// Decodes the unverified JWT payload segment and checks `aud` against `expected_aud`.
+///
+/// This is a pre-flight confused-deputy defense ensuring a token minted for another audience
+/// (e.g., internal service or another provider) is never forwarded to a provider token endpoint.
+pub fn verify_jwt_audience(jwt: &str, expected_aud: &str) -> Result<(), WifError> {
+    if expected_aud.trim().is_empty() || expected_aud.contains('*') {
+        return Err(WifError::AudienceMismatch(
+            "expected audience must be explicit and non-wildcard".to_owned(),
+        ));
+    }
+    let claims = parse_unverified_jwt_payload(jwt)?;
     let aud = claims.get("aud").ok_or_else(|| {
         WifError::AudienceMismatch("subject JWT contains no `aud` claim".to_owned())
     })?;
@@ -473,6 +559,7 @@ pub async fn exchange_google_sts(
     transport: Arc<dyn Stage2Transport>,
     subject_provider: &dyn SubjectTokenProvider,
     workload_identity_provider: &str,
+    expected_audience: Option<&str>,
     service_account_email: Option<&str>,
     quota_project_id: Option<&str>,
     scopes: &[String],
@@ -484,12 +571,13 @@ pub async fn exchange_google_sts(
         scopes.iter().map(String::as_str).collect()
     };
     let scope_param = scope_list.join(" ");
+    let jwt_expected_aud = expected_audience.unwrap_or(workload_identity_provider);
 
     let exchange_sts = || async {
         let subject = subject_provider.fetch_subject_token().await?;
         let subject_token_type = match subject.kind {
             SubjectTokenKind::Jwt => {
-                require_jwt_subject(&subject, Some(workload_identity_provider))?;
+                require_jwt_subject(&subject, Some(jwt_expected_aud))?;
                 TOKEN_TYPE_JWT
             }
             SubjectTokenKind::AwsSigV4Json => {
@@ -564,12 +652,11 @@ pub async fn exchange_google_sts(
 }
 
 /// Validates and packages a direct GCP metadata `/token` bearer credential (no STS hop).
-pub async fn mint_google_direct_metadata(
-    subject_provider: &dyn SubjectTokenProvider,
+pub fn package_google_direct_metadata(
+    subject: &SubjectToken,
     quota_project_id: Option<&str>,
     now: u64,
 ) -> Result<MintedCredential, WifError> {
-    let subject = subject_provider.fetch_subject_token().await?;
     if subject.kind != SubjectTokenKind::GcpAccessToken {
         return Err(WifError::InvalidSubjectToken(
             "expected direct GCP access token from metadata server".to_owned(),
@@ -585,10 +672,32 @@ pub async fn mint_google_direct_metadata(
         .filter(|exp| *exp > now)
         .ok_or(WifError::Stage2(MintError::InvalidExpiry))?;
     Ok(MintedCredential {
-        secret: subject.token,
+        secret: subject.token.clone(),
         expires_at_unix,
         quota_project: quota_project_id.map(str::to_owned),
     })
+}
+
+/// Validates and packages a direct GCP metadata `/token` bearer credential (no STS hop).
+pub async fn mint_google_direct_metadata(
+    subject_provider: &dyn SubjectTokenProvider,
+    quota_project_id: Option<&str>,
+    now: u64,
+) -> Result<MintedCredential, WifError> {
+    let subject = subject_provider.fetch_subject_token().await?;
+    package_google_direct_metadata(&subject, quota_project_id, now)
+}
+
+#[derive(Debug)]
+struct PreFetchedSubjectProvider {
+    token: SubjectToken,
+}
+
+#[async_trait]
+impl SubjectTokenProvider for PreFetchedSubjectProvider {
+    async fn fetch_subject_token(&self) -> Result<SubjectToken, WifError> {
+        Ok(self.token.clone())
+    }
 }
 
 /// [`CredentialMinter`] implementation orchestrating Stage 1 acquisition and Stage 2 exchange.
@@ -641,8 +750,10 @@ impl TwoStageWifMinter {
         if matches!(
             config.exchange,
             WifExchangeConfig::GoogleDirectMetadata { .. }
-        ) && !matches!(config.subject_source, WifSubjectSource::GcpMetadata { .. })
-        {
+        ) && !matches!(
+            config.subject_source,
+            Some(WifSubjectSource::GcpMetadata { .. })
+        ) {
             return Err(WifError::Config(
                 "google_direct_metadata requires gcp_metadata subject source".to_owned(),
             ));
@@ -656,8 +767,16 @@ impl TwoStageWifMinter {
         })
     }
 
-    /// Performs a two-stage WIF mint preserving full [`WifError`] diagnostics for admin preflight.
-    pub async fn mint_wif(&self) -> Result<MintedCredential, WifError> {
+    /// Executes only Stage 1 subject assertion acquisition.
+    pub async fn fetch_stage1_subject(&self) -> Result<SubjectToken, WifError> {
+        self.subject_provider.fetch_subject_token().await
+    }
+
+    /// Executes only Stage 2 upstream provider exchange using a pre-fetched Stage 1 [`SubjectToken`].
+    pub async fn exchange_stage2_subject(
+        &self,
+        subject: &SubjectToken,
+    ) -> Result<MintedCredential, WifError> {
         let now = (self.clock)();
         match &self.config.exchange {
             WifExchangeConfig::AnthropicRfc7523 {
@@ -667,10 +786,9 @@ impl TwoStageWifMinter {
                 workspace_id,
                 expected_audience,
             } => {
-                let subject = self.subject_provider.fetch_subject_token().await?;
                 exchange_anthropic_rfc7523(
                     &*self.stage2_transport,
-                    &subject,
+                    subject,
                     AnthropicRfc7523Params {
                         federation_rule_id,
                         organization_id,
@@ -688,10 +806,9 @@ impl TwoStageWifMinter {
                 subject_token_type,
                 expected_audience,
             } => {
-                let subject = self.subject_provider.fetch_subject_token().await?;
                 exchange_openai_rfc8693(
                     &*self.stage2_transport,
-                    &subject,
+                    subject,
                     identity_provider_id,
                     service_account_id,
                     *subject_token_type,
@@ -702,14 +819,19 @@ impl TwoStageWifMinter {
             }
             WifExchangeConfig::GoogleSts {
                 workload_identity_provider,
+                expected_audience,
                 service_account_email,
                 quota_project_id,
                 scopes,
             } => {
+                let provider = PreFetchedSubjectProvider {
+                    token: subject.clone(),
+                };
                 exchange_google_sts(
                     Arc::clone(&self.stage2_transport),
-                    &*self.subject_provider,
+                    &provider,
                     workload_identity_provider,
+                    expected_audience.as_deref(),
                     service_account_email.as_deref(),
                     quota_project_id.as_deref(),
                     scopes,
@@ -719,13 +841,35 @@ impl TwoStageWifMinter {
             }
             WifExchangeConfig::GoogleDirectMetadata {
                 quota_project_id, ..
+            } => package_google_direct_metadata(subject, quota_project_id.as_deref(), now),
+        }
+    }
+
+    /// Performs a two-stage WIF mint preserving full [`WifError`] diagnostics for admin preflight.
+    pub async fn mint_wif(&self) -> Result<MintedCredential, WifError> {
+        match &self.config.exchange {
+            WifExchangeConfig::GoogleSts {
+                workload_identity_provider,
+                expected_audience,
+                service_account_email,
+                quota_project_id,
+                scopes,
             } => {
-                mint_google_direct_metadata(
+                exchange_google_sts(
+                    Arc::clone(&self.stage2_transport),
                     &*self.subject_provider,
+                    workload_identity_provider,
+                    expected_audience.as_deref(),
+                    service_account_email.as_deref(),
                     quota_project_id.as_deref(),
-                    now,
+                    scopes,
+                    &self.clock,
                 )
                 .await
+            }
+            _ => {
+                let subject = self.fetch_stage1_subject().await?;
+                self.exchange_stage2_subject(&subject).await
             }
         }
     }
@@ -860,19 +1004,18 @@ mod tests {
             },
         });
         let transport = RecordingStage2Transport::new(vec![]);
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::File {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::File {
                 path: "/var/run/secrets/token".to_owned(),
             },
-            exchange: WifExchangeConfig::AnthropicRfc7523 {
+            WifExchangeConfig::AnthropicRfc7523 {
                 federation_rule_id: "fdrl_1".to_owned(),
                 organization_id: "org_1".to_owned(),
                 service_account_id: "svac_1".to_owned(),
                 workspace_id: Some("wrkspc_1".to_owned()),
                 expected_audience: "https://api.anthropic.com".to_owned(),
             },
-        };
+        );
         let minter = TwoStageWifMinter::with_clock(
             UpstreamKind::AnthropicApiKey,
             cfg.clone(),
@@ -950,21 +1093,20 @@ mod tests {
             body: br#"{"access_token":"oa-wif-token","token_type":"Bearer","expires_in":1800}"#
                 .to_vec(),
         })]);
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::K8sTokenRequest {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::K8sTokenRequest {
                 namespace: "prod".to_owned(),
                 service_account: "proxy".to_owned(),
                 audience: "https://api.openai.com/v1".to_owned(),
                 expiration_seconds: Some(1800),
             },
-            exchange: WifExchangeConfig::OpenaiRfc8693 {
+            WifExchangeConfig::OpenaiRfc8693 {
                 identity_provider_id: "idp_abc".to_owned(),
                 service_account_id: "sa_xyz".to_owned(),
                 subject_token_type: OpenaiSubjectTokenType::Jwt,
                 expected_audience: "https://api.openai.com/v1".to_owned(),
             },
-        };
+        );
         let minter = TwoStageWifMinter::with_clock(
             UpstreamKind::OpenaiApiKey,
             cfg,
@@ -1012,18 +1154,18 @@ mod tests {
                     .to_vec(),
             }),
         ]);
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::File {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::File {
                 path: "/var/run/secrets/gcp".to_owned(),
             },
-            exchange: WifExchangeConfig::GoogleSts {
+            WifExchangeConfig::GoogleSts {
                 workload_identity_provider: wip.to_owned(),
+                expected_audience: None,
                 service_account_email: Some("runner@proj.iam.gserviceaccount.com".to_owned()),
                 quota_project_id: Some("billing-proj".to_owned()),
                 scopes: vec![CLOUD_PLATFORM_SCOPE.to_owned()],
             },
-        };
+        );
         let minter = TwoStageWifMinter::with_clock(
             UpstreamKind::VertexCredential,
             cfg,
@@ -1059,18 +1201,17 @@ mod tests {
             headers: vec![],
             body: vec![b'x'; MAX_WIF_TOKEN_BYTES + 1],
         })]);
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::File {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::File {
                 path: "/var/run/secrets/oa".to_owned(),
             },
-            exchange: WifExchangeConfig::OpenaiRfc8693 {
+            WifExchangeConfig::OpenaiRfc8693 {
                 identity_provider_id: "idp".to_owned(),
                 service_account_id: "sa".to_owned(),
                 subject_token_type: OpenaiSubjectTokenType::Jwt,
                 expected_audience: "https://api.openai.com/v1".to_owned(),
             },
-        };
+        );
         let minter = TwoStageWifMinter::new(UpstreamKind::OpenaiApiKey, cfg, subject, transport)
             .expect("valid");
         let err = minter
@@ -1078,5 +1219,90 @@ mod tests {
             .await
             .expect_err("oversized body rejected");
         assert!(matches!(err, WifError::Stage2(MintError::ResponseTooLarge)));
+    }
+
+    #[test]
+    fn decode_unverified_jwt_claims_extracts_standard_and_cloud_fields() {
+        let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            br#"{
+                "iss":"https://accounts.google.com",
+                "sub":"109876543210987654321",
+                "aud":"https://api.anthropic.com",
+                "exp":1700003600,
+                "iat":1700000000,
+                "email":"proxy@my-proj.iam.gserviceaccount.com",
+                "google":{"compute_engine":{"project_id":"my-proj"}},
+                "kubernetes.io":{"namespace":"cc-lb","serviceaccount":{"name":"proxy"}}
+            }"#,
+        );
+        let jwt = format!("{header}.{payload}.sig");
+        let claims = decode_unverified_jwt_claims(&jwt).expect("decode claims");
+        assert_eq!(claims.iss.as_deref(), Some("https://accounts.google.com"));
+        assert_eq!(claims.sub.as_deref(), Some("109876543210987654321"));
+        assert_eq!(claims.aud, vec!["https://api.anthropic.com"]);
+        assert_eq!(claims.exp, Some(1_700_003_600));
+        assert_eq!(claims.iat, Some(1_700_000_000));
+        assert_eq!(
+            claims.email.as_deref(),
+            Some("proxy@my-proj.iam.gserviceaccount.com")
+        );
+        assert_eq!(claims.google_project_id.as_deref(), Some("my-proj"));
+        assert_eq!(claims.k8s_namespace.as_deref(), Some("cc-lb"));
+        assert_eq!(claims.k8s_service_account.as_deref(), Some("proxy"));
+    }
+
+    #[tokio::test]
+    async fn google_sts_supports_custom_expected_audience_while_keeping_sts_audience() {
+        let wip = "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/entra";
+        let entra_aud = "api://00000000-0000-0000-0000-000000000042";
+        let subject: Arc<dyn SubjectTokenProvider> = Arc::new(StaticSubjectProvider {
+            token: SubjectToken {
+                token: Zeroizing::new(fake_jwt_with_aud(&format!(r#""{entra_aud}""#))),
+                kind: SubjectTokenKind::Jwt,
+                expires_at_unix_secs: None,
+            },
+        });
+        let transport = RecordingStage2Transport::new(vec![Ok(Stage2Response {
+            status: 200,
+            headers: vec![],
+            body: br#"{"access_token":"sts-entra-token","token_type":"Bearer","expires_in":3600}"#
+                .to_vec(),
+        })]);
+        let cfg = WifConfig::inline(
+            WifSubjectSource::AzureImds {
+                resource: entra_aud.to_owned(),
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+            },
+            WifExchangeConfig::GoogleSts {
+                workload_identity_provider: wip.to_owned(),
+                expected_audience: Some(entra_aud.to_owned()),
+                service_account_email: None,
+                quota_project_id: Some("billing-proj".to_owned()),
+                scopes: vec![],
+            },
+        );
+        let minter = TwoStageWifMinter::with_clock(
+            UpstreamKind::VertexCredential,
+            cfg,
+            subject,
+            transport.clone(),
+            Arc::new(|| 1_700_000_000),
+        )
+        .expect("valid azure_imds + google_sts config");
+
+        let subj = minter.fetch_stage1_subject().await.expect("stage 1");
+        let minted = minter
+            .exchange_stage2_subject(&subj)
+            .await
+            .expect("stage 2");
+        assert_eq!(minted.secret.as_str(), "sts-entra-token");
+
+        let reqs = transport.requests.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(reqs.len(), 1);
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].2).unwrap();
+        assert_eq!(body["audience"], wip);
     }
 }

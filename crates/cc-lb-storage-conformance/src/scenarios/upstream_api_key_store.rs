@@ -2302,19 +2302,18 @@ scenario!(
                 workspace_id: None,
                 vertex: None,
                 vertex_quota_project_id: None,
-                wif_config: cc_lb_domain::WifConfig {
-                    version: 1,
-                    subject_source: cc_lb_domain::WifSubjectSource::File {
+                wif_config: cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::File {
                         path: "/var/run/secrets/tokens/anthropic".to_owned(),
                     },
-                    exchange: cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                    cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
                         federation_rule_id: "fdrl_skip".to_owned(),
                         organization_id: "org_skip".to_owned(),
                         service_account_id: "svac_skip".to_owned(),
                         workspace_id: None,
                         expected_audience: "https://api.anthropic.com".to_owned(),
                     },
-                },
+                ),
             },
         )
         .await?;
@@ -2342,19 +2341,18 @@ scenario!(
             store_ref,
             secret_upstream.id,
             secret_upstream.revision,
-            cc_lb_domain::WifConfig {
-                version: 1,
-                subject_source: cc_lb_domain::WifSubjectSource::File {
+            cc_lb_domain::WifConfig::inline(
+                cc_lb_domain::WifSubjectSource::File {
                     path: "/var/run/secrets/tokens/anthropic".to_owned(),
                 },
-                exchange: cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
                     federation_rule_id: "fdrl_mig".to_owned(),
                     organization_id: "org_mig".to_owned(),
                     service_account_id: "svac_mig".to_owned(),
                     workspace_id: None,
                     expected_audience: "https://api.anthropic.com".to_owned(),
                 },
-            },
+            ),
         )
         .await?;
         let candidates_after = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(

@@ -1948,19 +1948,18 @@ async fn create_named_kind(
 }
 
 scenario!(wif_create_and_get_roundtrip, |store| async move {
-    let wif = cc_lb_domain::WifConfig {
-        version: 1,
-        subject_source: cc_lb_domain::WifSubjectSource::File {
+    let wif = cc_lb_domain::WifConfig::inline(
+        cc_lb_domain::WifSubjectSource::File {
             path: "/var/run/secrets/tokens/anthropic".to_owned(),
         },
-        exchange: cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+        cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             federation_rule_id: "fdrl_conformance".to_owned(),
             organization_id: "org_conformance".to_owned(),
             service_account_id: "svac_conformance".to_owned(),
             workspace_id: None,
             expected_audience: "https://api.anthropic.com".to_owned(),
         },
-    };
+    );
     let created = store
         .create_wif(cc_lb_storage_api::UpstreamWifCreate {
             id: Uuid::new_v4(),
@@ -1984,21 +1983,21 @@ scenario!(wif_create_and_get_roundtrip, |store| async move {
     let loaded = store.get_by_id(created.id).await?.expect("wif upstream");
     ensure!(loaded == created);
 
-    let vertex_wif = cc_lb_domain::WifConfig {
-        version: 1,
-        subject_source: cc_lb_domain::WifSubjectSource::K8sTokenRequest {
+    let vertex_wif = cc_lb_domain::WifConfig::inline(
+        cc_lb_domain::WifSubjectSource::K8sTokenRequest {
             namespace: "prod".to_owned(),
             service_account: "proxy".to_owned(),
             audience: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
             expiration_seconds: Some(3600),
         },
-        exchange: cc_lb_domain::WifExchangeConfig::GoogleSts {
+        cc_lb_domain::WifExchangeConfig::GoogleSts {
             workload_identity_provider: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
+            expected_audience: None,
             service_account_email: Some("runner@demo.iam.gserviceaccount.com".to_owned()),
             quota_project_id: Some("demo-project".to_owned()),
             scopes: vec![],
         },
-    };
+    );
     let vertex = store
         .create_wif(cc_lb_storage_api::UpstreamWifCreate {
             id: Uuid::new_v4(),
@@ -2055,18 +2054,17 @@ scenario!(
             .set_wif_credential(
                 initial.id,
                 initial.revision + 99,
-                cc_lb_domain::WifConfig {
-                    version: 1,
-                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::GcpMetadata {
                         service_account: None,
                         audience: String::new(),
                     },
-                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
                         service_account: None,
                         quota_project_id: None,
                         scopes: vec![],
                     },
-                },
+                ),
             )
             .await;
         ensure!(matches!(stale, Err(StorageError::Conflict { .. })));
@@ -2075,18 +2073,17 @@ scenario!(
             .set_wif_credential(
                 initial.id,
                 initial.revision,
-                cc_lb_domain::WifConfig {
-                    version: 1,
-                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::GcpMetadata {
                         service_account: None,
                         audience: String::new(),
                     },
-                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
                         service_account: Some("default".to_owned()),
                         quota_project_id: Some("billing-1".to_owned()),
                         scopes: vec![],
                     },
-                },
+                ),
             )
             .await?;
         ensure!(migrated.id == initial.id);
@@ -2133,18 +2130,17 @@ scenario!(
                 workspace_id: None,
                 vertex: None,
                 vertex_quota_project_id: Some("should-stay-null".to_owned()),
-                wif_config: cc_lb_domain::WifConfig {
-                    version: 1,
-                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                wif_config: cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::GcpMetadata {
                         service_account: None,
                         audience: String::new(),
                     },
-                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
                         service_account: None,
                         quota_project_id: Some("gcp-quota-proj".to_owned()),
                         scopes: vec![],
                     },
-                },
+                ),
             })
             .await?;
         ensure!(gemini.credential_mode == cc_lb_domain::CredentialMode::Wif);
@@ -2173,18 +2169,17 @@ scenario!(
                     api_version: VertexApiVersion::V1Beta1,
                 }),
                 vertex_quota_project_id: None,
-                wif_config: cc_lb_domain::WifConfig {
-                    version: 1,
-                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                wif_config: cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::GcpMetadata {
                         service_account: None,
                         audience: String::new(),
                     },
-                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
                         service_account: None,
                         quota_project_id: None,
                         scopes: vec![],
                     },
-                },
+                ),
             })
             .await?;
         store

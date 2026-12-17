@@ -1837,8 +1837,8 @@ fn build_vertex_sources(
                 )
                 .ok()?;
                 let wif_config = record.wif_config.as_ref()?;
-                let material_hash = record.wif_config_hash.as_deref()?.as_bytes();
-                let source = registry.get(&upstream_id, material_hash).or_else(|| {
+                let material_hash = resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
+                let source = registry.get(&upstream_id, material_hash.as_bytes()).or_else(|| {
                     let minter = cc_lb_wif_runtime::build_wif_minter(
                         record.kind,
                         wif_config,
@@ -1847,7 +1847,7 @@ fn build_vertex_sources(
                         Arc::clone(&runtime.wif_stage2_transport),
                     )
                     .ok()?;
-                    Some(registry.source_for(upstream_id, material_hash, minter, clock.clone()))
+                    Some(registry.source_for(upstream_id, material_hash.as_bytes(), minter, clock.clone()))
                 })?;
                 return Some((record.id, source));
             }
@@ -2148,6 +2148,20 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
     }
 }
 
+fn resolved_wif_material_hash(
+    record: &UpstreamRecord,
+    wif_config: &cc_lb_domain::WifConfig,
+    runtime_cfg: &cc_lb_config::UpstreamWifConfig,
+) -> Option<String> {
+    if let Ok(resolved) =
+        cc_lb_wif_runtime::resolve_wif_config(record.kind, wif_config, runtime_cfg)
+        && let Ok(hash) = cc_lb_domain::canonical_wif_config_hash(&resolved.effective_config)
+    {
+        return Some(hash);
+    }
+    record.wif_config_hash.clone()
+}
+
 fn build_wif_signer_for_record(
     record: &UpstreamRecord,
     vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
@@ -2175,7 +2189,11 @@ fn build_wif_signer_for_record(
         .get(&record.id)
         .cloned()
         .or_else(|| {
-            let hash = record.wif_config_hash.as_deref()?;
+            let hash = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| resolved_wif_material_hash(record, w, wif_config))
+                .or_else(|| record.wif_config_hash.clone())?;
             token_registry.get(&record.id.to_string(), hash.as_bytes())
         })
         .ok_or_else(|| SignerError::MissingCredentials {

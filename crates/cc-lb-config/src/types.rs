@@ -106,8 +106,8 @@ impl Default for Config {
     }
 }
 
-/// Deployment-owned feature gates and filesystem/host allowlists for two-stage
-/// upstream Workload Identity Federation (`[upstream_wif]`).
+/// Deployment-owned feature gates, filesystem/host allowlists, and named Stage 1 identities
+/// for two-stage upstream Workload Identity Federation (`[upstream_wif]`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct UpstreamWifConfig {
@@ -132,6 +132,128 @@ pub struct UpstreamWifConfig {
     /// Optional explicit SPIFFE Workload API Unix Domain Socket path override.
     #[serde(default)]
     pub spiffe_socket_path: Option<PathBuf>,
+    /// Named, deployment-owned Stage 1 workload identities (`[[upstream_wif.identities]]`).
+    #[serde(default)]
+    pub identities: Vec<UpstreamWifIdentityConfig>,
+}
+
+/// Stage 1 subject assertion source kind for a deployment-configured WIF identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamWifIdentityKind {
+    File,
+    K8sTokenRequest,
+    GcpMetadata,
+    AwsSts,
+    AzureImds,
+    SpiffeSocket,
+}
+
+impl UpstreamWifIdentityKind {
+    /// Canonical lowercase snake_case identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::K8sTokenRequest => "k8s_token_request",
+            Self::GcpMetadata => "gcp_metadata",
+            Self::AwsSts => "aws_sts",
+            Self::AzureImds => "azure_imds",
+            Self::SpiffeSocket => "spiffe_socket",
+        }
+    }
+
+    /// Returns whether this Stage 1 source kind supports the given target provider.
+    pub const fn supports_target_provider(self, provider: WifTargetProvider) -> bool {
+        match self {
+            Self::AwsSts => matches!(provider, WifTargetProvider::Gemini | WifTargetProvider::Vertex),
+            Self::File
+            | Self::K8sTokenRequest
+            | Self::GcpMetadata
+            | Self::AzureImds
+            | Self::SpiffeSocket => true,
+        }
+    }
+}
+
+/// WIF-capable target provider identifier used in identity `allowed_providers` allowlists and guides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WifTargetProvider {
+    Anthropic,
+    Openai,
+    Gemini,
+    Vertex,
+}
+
+impl WifTargetProvider {
+    /// All WIF-capable target providers in canonical order.
+    pub const ALL: [Self; 4] = [Self::Anthropic, Self::Openai, Self::Gemini, Self::Vertex];
+
+    /// Canonical lowercase identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Gemini => "gemini",
+            Self::Vertex => "vertex",
+        }
+    }
+}
+
+/// Deployment-owned Stage 1 workload identity entry declared under `[[upstream_wif.identities]]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamWifIdentityConfig {
+    /// Stable operator-chosen ID referenced by `WifConfig.identity_id` (e.g. `gke-prod-sa`).
+    pub id: String,
+    /// Human-readable display label for Admin UI (defaults to `id` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Stage 1 runtime source kind.
+    pub kind: UpstreamWifIdentityKind,
+    /// Optional allowlist of target providers (`anthropic`, `openai`, `gemini`, `vertex`).
+    /// Empty permits all providers compatible with `kind`.
+    #[serde(default)]
+    pub allowed_providers: Vec<WifTargetProvider>,
+    /// Optional fixed OIDC audience minted by this identity (typical for mounted `file` tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_audience: Option<String>,
+    /// Optional OIDC issuer URL hint displayed in Admin UI guidance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    /// Optional hint specifying whether the issuer's OIDC/JWKS discovery endpoint is publicly reachable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwks_public_hint: Option<bool>,
+    /// `kind = "file"`: Absolute token path inside `allowed_file_roots`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    /// `kind = "k8s_token_request"`: Kubernetes namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// `kind = "k8s_token_request"` or `"gcp_metadata"`: ServiceAccount name or GCP SA email / `"default"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account: Option<String>,
+    /// `kind = "k8s_token_request"`: Requested TokenRequest lifetime in seconds (`>= 600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiration_seconds: Option<u32>,
+    /// `kind = "aws_sts"`: Optional AWS STS regional endpoint region (e.g. `us-east-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// `kind = "azure_imds"`: Optional User-Assigned Managed Identity client ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    /// `kind = "azure_imds"`: Optional User-Assigned Managed Identity object ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_id: Option<String>,
+    /// `kind = "azure_imds"`: Optional Azure Resource Manager resource ID (`msi_res_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msi_res_id: Option<String>,
+    /// `kind = "spiffe_socket"`: Optional SPIFFE ID selector (`spiffe://...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spiffe_id: Option<String>,
+    /// `kind = "spiffe_socket"`: Optional SPIFFE Workload API Unix Domain Socket override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<PathBuf>,
 }
 
 /// Controls static proxy-key authentication and issuance (`[proxy_keys]`).
@@ -1782,5 +1904,130 @@ allow_k8s_token_request = true
             load_config("[upstream_wif]\nallowed_upstream_hosts = [\"127.0.0.1:8080\"]\n").is_err()
         );
         assert!(load_config("[upstream_wif]\nspiffe_socket_path = \"relative.sock\"\n").is_err());
+    }
+
+    #[test]
+    fn upstream_wif_identities_validate_all_kinds_and_reject_incompatible_configs() {
+        let valid = load_config(
+            r#"
+[upstream_wif]
+enabled = true
+allow_k8s_token_request = true
+allow_cloud_metadata = true
+allow_spiffe_socket = true
+allowed_file_roots = ["/var/run/secrets/wif"]
+
+[[upstream_wif.identities]]
+id = "gke-main"
+label = "GKE Metadata SA"
+kind = "gcp_metadata"
+service_account = "default"
+allowed_providers = ["anthropic", "openai", "gemini", "vertex"]
+
+[[upstream_wif.identities]]
+id = "k8s-prod"
+kind = "k8s_token_request"
+namespace = "cc-lb"
+service_account = "proxy"
+expiration_seconds = 900
+issuer_url = "https://kubernetes.default.svc.cluster.local"
+
+[[upstream_wif.identities]]
+id = "proj-file"
+kind = "file"
+path = "/var/run/secrets/wif/anthropic"
+fixed_audience = "https://api.anthropic.com"
+allowed_providers = ["anthropic"]
+
+[[upstream_wif.identities]]
+id = "aws-role"
+kind = "aws_sts"
+region = "us-east-1"
+allowed_providers = ["vertex", "gemini"]
+
+[[upstream_wif.identities]]
+id = "azure-mi"
+kind = "azure_imds"
+client_id = "00000000-0000-0000-0000-000000000001"
+issuer_url = "https://login.microsoftonline.com/tenant-1/v2.0"
+
+[[upstream_wif.identities]]
+id = "spire-mesh"
+kind = "spiffe_socket"
+spiffe_id = "spiffe://prod.mesh/ns/cc-lb/sa/proxy"
+socket_path = "/run/spire/agent.sock"
+jwks_public_hint = false
+"#,
+        )
+        .expect("all 6 identity kinds load cleanly");
+        assert_eq!(valid.upstream_wif.identities.len(), 6);
+
+        // Duplicate identity ID rejected.
+        assert!(
+            load_config(
+                r#"
+[[upstream_wif.identities]]
+id = "dup"
+kind = "gcp_metadata"
+
+[[upstream_wif.identities]]
+id = "dup"
+kind = "aws_sts"
+"#,
+            )
+            .is_err()
+        );
+
+        // aws_sts with anthropic or openai in allowed_providers must be rejected.
+        assert!(
+            load_config(
+                r#"
+[[upstream_wif.identities]]
+id = "aws-bad-ant"
+kind = "aws_sts"
+allowed_providers = ["anthropic"]
+"#,
+            )
+            .is_err()
+        );
+        assert!(
+            load_config(
+                r#"
+[[upstream_wif.identities]]
+id = "aws-bad-oa"
+kind = "aws_sts"
+allowed_providers = ["openai"]
+"#,
+            )
+            .is_err()
+        );
+
+        // Kind-specific unused field must be rejected.
+        assert!(
+            load_config(
+                r#"
+[[upstream_wif.identities]]
+id = "bad-field"
+kind = "gcp_metadata"
+namespace = "default"
+"#,
+            )
+            .is_err()
+        );
+
+        // Non-https issuer_url must be rejected.
+        assert!(
+            load_config(
+                r#"
+[[upstream_wif.identities]]
+id = "bad-iss"
+kind = "k8s_token_request"
+namespace = "default"
+service_account = "proxy"
+issuer_url = "http://cluster.local"
+"#,
+            )
+            .is_err()
+        );
     }
 }
