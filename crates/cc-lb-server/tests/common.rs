@@ -384,13 +384,20 @@ pub async fn spawn_test_server_with_extra_config(extra_toml: &str) -> TestServer
 /// Test server whose request budget fits realistic OpenAI request and
 /// response bodies (the default single-topology budget is 256 bytes).
 pub async fn spawn_test_server_with_openai_budget(extra_toml: &str) -> TestServer {
+    spawn_test_server_with_messages_cap(extra_toml, 1 << 20).await
+}
+
+pub async fn spawn_test_server_with_messages_cap(
+    extra_toml: &str,
+    messages_cap_bytes: u64,
+) -> TestServer {
     spawn_test_server_with_options(
         extra_toml,
         AppConfig::default(),
         Vec::new(),
         TestTopology::Single,
         &[],
-        Some(1 << 20),
+        Some(messages_cap_bytes),
     )
     .await
 }

@@ -958,6 +958,49 @@ struct Turn {
 }
 
 impl Turn {
+    fn shaped_frame_bytes(&self) -> usize {
+        self.plugin_request.as_ref().map_or(0, |(_, request)| {
+            distinct_frame_bytes(&self.frame, &request.frame)
+        })
+    }
+
+    fn release_bytes(&mut self, used: &mut usize, bytes: usize) {
+        let released = bytes.min(self.charged_bytes);
+        self.charged_bytes -= released;
+        *used = used.saturating_sub(released);
+    }
+
+    // The response hook outlives the send. A retry shapes a new request from
+    // the original wire bytes for the new credential.
+    fn finish_write(&mut self, used: &mut usize) {
+        let released = self.shaped_frame_bytes();
+        if let Some((_, request)) = self.plugin_request.as_mut() {
+            request.frame = Bytes::new();
+            request.headers = HeaderMap::new();
+            request.provenance_headers = HeaderMap::new();
+        }
+        self.release_bytes(used, released);
+    }
+
+    fn awaiting_steer_response(&self) -> bool {
+        self.steer_parent.is_some() && self.response_id.is_none()
+    }
+
+    fn can_replay(&self) -> bool {
+        self.response_id.is_none() && !self.response_created && !self.provider_frame_forwarded
+    }
+
+    fn finish_replay(&mut self, used: &mut usize) {
+        self.finish_write(used);
+        self.release_bytes(used, self.frame.len());
+        self.frame = Bytes::new();
+        self.unknown_reasoning_retry = None;
+        self.owner_failover_fallback = None;
+        self.live_failover_candidates = Vec::new();
+        self.prepared.deferred_limit_context = None;
+        self.prepared_signers.clear();
+    }
+
     #[cfg(test)]
     fn sent_service_tier(&self) -> Option<&str> {
         self.sent_service_tier.as_deref()
@@ -2203,9 +2246,7 @@ impl ResponsesWebSocketGateway {
                         .len()
                         .saturating_add(json_owned_bytes(&stripped_body));
                     let old_plugin_and_tier = turn
-                        .plugin_request
-                        .as_ref()
-                        .map_or(0, |(_, req)| req.frame.len())
+                        .shaped_frame_bytes()
                         .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
                     (
                         stripped_body,
@@ -2270,9 +2311,7 @@ impl ResponsesWebSocketGateway {
                     return Ok(None);
                 };
                 let old_plugin_and_tier = turn
-                    .plugin_request
-                    .as_ref()
-                    .map_or(0, |(_, req)| req.frame.len())
+                    .shaped_frame_bytes()
                     .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
                 let (stripped_extra, restored_tier) = turn
                     .deferred_unestablished
@@ -2787,7 +2826,7 @@ impl ResponsesWebSocketGateway {
         turn_id: u64,
         upstream_id: Uuid,
     ) -> Result<(), WebSocketError> {
-        let (auth, frame, request_id, observer, turn_body_tier, old_charge) = {
+        let (auth, frame, body, request_id, observer, turn_body_tier, old_charge) = {
             let turn = self.turns.get(&turn_id).ok_or_else(|| {
                 WebSocketError::new(
                     409,
@@ -2805,15 +2844,14 @@ impl ResponsesWebSocketGateway {
             (
                 turn.auth.clone(),
                 turn.frame.clone(),
+                Arc::clone(&turn.body),
                 turn.prepared.request_id.clone(),
                 turn.prepared.observer.clone(),
                 turn.body
                     .get("service_tier")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                turn.plugin_request
-                    .as_ref()
-                    .map_or(0, |(_, request)| request.frame.len())
+                turn.shaped_frame_bytes()
                     .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref())),
             )
         };
@@ -2832,6 +2870,7 @@ impl ResponsesWebSocketGateway {
             &request_id,
             observer.as_ref(),
             self.codex_backend,
+            &body,
         )?;
         let shape_ms = duration_to_ms(shape_started.elapsed());
         let next_sent_service_tier = match request.as_mut() {
@@ -2840,7 +2879,7 @@ impl ResponsesWebSocketGateway {
         };
         let new_charge = request
             .as_ref()
-            .map_or(0, |request| request.frame.len())
+            .map_or(0, |request| distinct_frame_bytes(&frame, &request.frame))
             .saturating_add(sent_service_tier_bytes(next_sent_service_tier.as_deref()));
         if new_charge
             > self
@@ -2867,8 +2906,8 @@ impl ResponsesWebSocketGateway {
             .saturating_add(new_charge);
         turn.prepared.oauth_compat = request.as_ref().is_some_and(|request| request.oauth_compat);
         turn.echo_metadata = request
-            .as_ref()
-            .and_then(|request| request.echo_metadata.clone());
+            .as_mut()
+            .and_then(|request| request.echo_metadata.take());
         turn.sent_service_tier = next_sent_service_tier;
         turn.plugin_request = request.map(|request| (upstream_id, request));
         Ok(())
@@ -3443,6 +3482,7 @@ impl ResponsesWebSocketGateway {
             return Vec::new();
         };
         turn.sent = true;
+        turn.finish_write(&mut self.used_bytes);
         let mut ready = Vec::with_capacity(turn.controls.len());
         while let Some(frame) = turn.controls.pop_front() {
             let charge = queued_control_bytes(&frame);
@@ -4498,9 +4538,7 @@ impl ResponsesWebSocketGateway {
         if kind == "error"
             && value.get("status").and_then(Value::as_u64) == Some(400)
             && transform_error.is_none()
-            && turn.response_id.is_none()
-            && !turn.response_created
-            && !turn.provider_frame_forwarded
+            && turn.can_replay()
             && !turn.unknown_reasoning_retried
             && turn.unknown_reasoning_retry.is_some()
             && is_openai_invalid_encrypted_content_error_value(&value)
@@ -4525,11 +4563,7 @@ impl ResponsesWebSocketGateway {
                     .frame
                     .len()
                     .saturating_add(json_owned_bytes(&turn.body))
-                    .saturating_add(
-                        turn.plugin_request
-                            .as_ref()
-                            .map_or(0, |(_, req)| req.frame.len()),
-                    )
+                    .saturating_add(turn.shaped_frame_bytes())
                     .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
                 let new_dynamic = stripped_frame
                     .len()
@@ -4614,22 +4648,20 @@ impl ResponsesWebSocketGateway {
             && transform_error.is_none()
             && turn.connection_id == Some(connection_id)
             && turn.sent
-            && turn.response_id.is_none()
-            && !turn.response_created
-            && !turn.provider_frame_forwarded)
-            .then(|| {
-                let upstream_id = turn.upstream_id?;
-                let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
-                let terminal_err = native_terminal_error_with_signer(&value, &lane, signer);
-                if terminal_err.status == 429 {
-                    Some((upstream_id, true, terminal_err.status))
-                } else if matches!(terminal_err.status, 503 | 529) {
-                    Some((upstream_id, false, terminal_err.status))
-                } else {
-                    None
-                }
-            })
-            .flatten();
+            && turn.can_replay())
+        .then(|| {
+            let upstream_id = turn.upstream_id?;
+            let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
+            let terminal_err = native_terminal_error_with_signer(&value, &lane, signer);
+            if terminal_err.status == 429 {
+                Some((upstream_id, true, terminal_err.status))
+            } else if matches!(terminal_err.status, 503 | 529) {
+                Some((upstream_id, false, terminal_err.status))
+            } else {
+                None
+            }
+        })
+        .flatten();
         if let Some((failed_upstream_id, is_rate_limit, failure_status)) = pre_output_failure {
             if is_rate_limit {
                 self.session_rate_limited_upstreams
@@ -4774,16 +4806,18 @@ impl ResponsesWebSocketGateway {
                         "Response identity has no response object",
                     )
                 })?;
+                // A response identity commits this attempt, even for queued or
+                // in-progress events. Reclaim the replay bytes before checking
+                // headroom for the owner, not after registering it.
+                let turn = self.turns.get_mut(&turn_id).expect("admitted turn");
+                turn.finish_replay(&mut self.used_bytes);
                 if !is_xai {
                     let principal_id = turn.auth.principal_id().to_owned();
                     let body = turn.body.clone();
                     let oauth_transport = turn.prepared.oauth_transport;
                     let oauth_compat = turn.prepared.oauth_compat;
                     let echo_metadata = turn.echo_metadata.clone();
-                    let previous = turn.previous_response_id.clone();
-                    if let Some(turn) = self.turns.get_mut(&turn_id) {
-                        turn.previous_response_id = None;
-                    }
+                    let previous = turn.previous_response_id.take();
                     self.collect_owner(previous.as_deref());
                     self.bind_owner(
                         id,
@@ -4943,12 +4977,18 @@ impl ResponsesWebSocketGateway {
         if kind == "response.created"
             && let Some(turn) = self.turns.get_mut(&turn_id)
         {
+            if turn.can_replay() {
+                turn.finish_replay(&mut self.used_bytes);
+            }
             turn.response_created = true;
         }
         if !terminal
             && transform_error.is_none()
             && let Some(turn) = self.turns.get_mut(&turn_id)
         {
+            if turn.can_replay() {
+                turn.finish_replay(&mut self.used_bytes);
+            }
             turn.provider_frame_forwarded = true;
             if !turn.output_recorded
                 && !(!is_xai && is_prewarm_body(&turn.body))
@@ -5081,7 +5121,7 @@ impl ResponsesWebSocketGateway {
     fn reclaimable_pending_owner_budget(&self) -> (usize, usize) {
         let mut slots = 0_usize;
         let mut bytes = 0_usize;
-        let mut seen_owners = HashSet::new();
+        let mut reclaimable = HashSet::new();
         for (id, pending) in &self.pending_error_terminals {
             bytes = bytes.saturating_add(pending.turn.charged_bytes);
             for candidate in [
@@ -5092,16 +5132,38 @@ impl ResponsesWebSocketGateway {
             .into_iter()
             .flatten()
             {
-                if !seen_owners.insert(candidate) {
-                    continue;
-                }
                 let still_pinned = self.turns.values().any(|turn| {
                     turn.response_id.as_deref() == Some(candidate)
                         || turn.previous_response_id.as_deref() == Some(candidate)
                 }) || self.recent.values().any(|recent| recent == candidate);
-                if !still_pinned && let Some(owner) = self.owners.get(candidate) {
-                    slots = slots.saturating_add(1);
-                    bytes = bytes.saturating_add(owner_bytes(candidate, owner));
+                if !still_pinned && self.owners.contains_key(candidate) {
+                    reclaimable.insert(candidate);
+                }
+            }
+        }
+        if reclaimable.is_empty() {
+            return (0, bytes);
+        }
+        // An unbound steer inherits the last owner's charge during eviction.
+        // Count the body only if no surviving owner or successor will hold it.
+        let mut retained: HashSet<_> = self
+            .owners
+            .iter()
+            .filter(|(id, _)| !reclaimable.contains(id.as_str()))
+            .map(|(_, owner)| Arc::as_ptr(&owner.body))
+            .chain(
+                self.turns
+                    .values()
+                    .filter(|turn| turn.awaiting_steer_response())
+                    .map(|turn| Arc::as_ptr(&turn.body)),
+            )
+            .collect();
+        for id in reclaimable {
+            if let Some(owner) = self.owners.get(id) {
+                slots += 1;
+                bytes = bytes.saturating_add(owner_metadata_bytes(id, owner));
+                if retained.insert(Arc::as_ptr(&owner.body)) {
+                    bytes = bytes.saturating_add(json_owned_bytes(&owner.body));
                 }
             }
         }
@@ -5128,7 +5190,9 @@ impl ResponsesWebSocketGateway {
         let recent_key = (owner.connection_id, lane.clone());
         let old = self.recent.remove(&recent_key);
         self.collect_owner(old.as_deref());
-        let cost = owner_bytes(id, &owner);
+        // The admitted turn already paid for the body. A steered response
+        // may instead share the charge with a still-live parent owner.
+        let cost = owner_metadata_bytes(id, &owner);
         let needed_slots = (self.owners.len() + 1).saturating_sub(self.slot_cap);
         let available_bytes = self.byte_cap.saturating_sub(self.used_bytes);
         let needed_bytes = cost.saturating_sub(available_bytes);
@@ -5165,6 +5229,21 @@ impl ResponsesWebSocketGateway {
             .with_stream(lane.clone())
             .with_turn_id(owner.turn_id));
         }
+        let turn = self
+            .turns
+            .get_mut(&owner.turn_id)
+            .expect("binding admitted turn");
+        if turn.steer_parent.is_none()
+            || !self
+                .owners
+                .values()
+                .any(|other| Arc::ptr_eq(&owner.body, &other.body))
+        {
+            // Transfer the charge without changing the session total.
+            turn.charged_bytes = turn
+                .charged_bytes
+                .saturating_sub(json_owned_bytes(&owner.body));
+        }
         self.used_bytes = self.used_bytes.saturating_add(cost);
         self.recent.insert(recent_key, id.to_owned());
         self.owners.insert(id.to_owned(), owner);
@@ -5179,7 +5258,28 @@ impl ResponsesWebSocketGateway {
         }) || self.recent.values().any(|recent| recent == id)
             || self.pending_error_terminals.contains_key(id);
         if !referenced && let Some(owner) = self.owners.remove(id) {
-            self.used_bytes = self.used_bytes.saturating_sub(owner_bytes(id, &owner));
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(owner_metadata_bytes(id, &owner));
+            if self
+                .owners
+                .values()
+                .any(|other| Arc::ptr_eq(&owner.body, &other.body))
+            {
+                return;
+            }
+            let body_bytes = json_owned_bytes(&owner.body);
+            // Replacing the last parent drops its id before the successor
+            // binds. Keep the body charged even if that bind fails.
+            if let Some(successor) = self
+                .turns
+                .values_mut()
+                .find(|turn| turn.awaiting_steer_response() && Arc::ptr_eq(&turn.body, &owner.body))
+            {
+                successor.charged_bytes = successor.charged_bytes.saturating_add(body_bytes);
+            } else {
+                self.used_bytes = self.used_bytes.saturating_sub(body_bytes);
+            }
         }
     }
 
@@ -5973,9 +6073,7 @@ impl ResponsesWebSocketGateway {
                 .map_or((&*turn.body, &turn.frame), |(body, frame)| (body, frame));
             let tier = body.get("service_tier").and_then(Value::as_str);
             let mut released = turn
-                .plugin_request
-                .as_ref()
-                .map_or(0, |(_, req)| req.frame.len())
+                .shaped_frame_bytes()
                 .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
             let mut charge = sent_service_tier_bytes(tier);
             if !preserve {
@@ -6183,9 +6281,7 @@ impl ResponsesWebSocketGateway {
             let requires_api_key =
                 turn.owner_failover_requires_api_key || (explicit_store_true && failed_is_api_key);
             let released_plugin = turn
-                .plugin_request
-                .as_ref()
-                .map_or(0, |(_, req)| req.frame.len())
+                .shaped_frame_bytes()
                 .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
             let next_tier_bytes =
                 sent_service_tier_bytes(turn.body.get("service_tier").and_then(Value::as_str));
@@ -6251,9 +6347,7 @@ impl ResponsesWebSocketGateway {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             let old_released = turn
-                .plugin_request
-                .as_ref()
-                .map_or(0, |(_, req)| req.frame.len())
+                .shaped_frame_bytes()
                 .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()))
                 .min(turn.charged_bytes);
             let new_tier_bytes = sent_service_tier_bytes(next_tier.as_deref());
@@ -6360,8 +6454,7 @@ impl ResponsesWebSocketGateway {
         if error.is_upstream_connect_failure()
             && let Some(turn) = self.turns.get(&turn_id)
             && !turn.sent
-            && !turn.response_created
-            && !turn.provider_frame_forwarded
+            && turn.can_replay()
             && turn.suppressed_failover_error.is_none()
             && let Some(failed_id) = failed_upstream_id
                 .or(turn.upstream_id)
@@ -6475,30 +6568,13 @@ impl ResponsesWebSocketGateway {
             self.settle_turn(turn, error.as_ref());
             return emitted;
         }
-        // Release bulky request payload bytes immediately so queued recovery
-        // turns are not throttled while awaiting a delayed `response.failed`,
-        // retaining only the transform hook context and settlement state.
-        let old_payload = turn
-            .frame
-            .len()
-            .saturating_add(json_owned_bytes(&turn.body))
-            .saturating_add(
-                turn.plugin_request
-                    .as_ref()
-                    .map_or(0, |(_, request)| request.frame.len()),
-            );
-        turn.frame = Bytes::new();
-        turn.body = Arc::new(Value::Null);
-        if let Some((_, ref mut request)) = turn.plugin_request {
-            request.frame = Bytes::new();
-            request.sent_service_tier = None;
+        // OpenAI retained the body charge on the owner at bind time. xAI
+        // has no connection-local response owner.
+        turn.finish_replay(&mut self.used_bytes);
+        if self.is_xai() {
+            turn.release_bytes(&mut self.used_bytes, json_owned_bytes(&turn.body));
         }
-        let new_payload = json_owned_bytes(&turn.body);
-        let freed = old_payload
-            .saturating_sub(new_payload)
-            .min(turn.charged_bytes);
-        self.used_bytes = self.used_bytes.saturating_sub(freed);
-        turn.charged_bytes = turn.charged_bytes.saturating_sub(freed);
+        turn.body = Arc::new(Value::Null);
         let mut emitted = Vec::new();
         while self.pending_error_terminals.len() >= self.slot_cap {
             let Some(evicted_error) = self.evict_oldest_pending_error_terminal() else {
@@ -7027,13 +7103,25 @@ fn lane_bytes(lane: &Option<String>) -> usize {
     std::mem::size_of::<Lane>().saturating_add(lane.as_ref().map_or(0, String::len))
 }
 
+fn distinct_frame_bytes(original: &Bytes, shaped: &Bytes) -> usize {
+    if original.as_ptr() == shaped.as_ptr() && original.len() == shaped.len() {
+        0
+    } else {
+        shaped.len()
+    }
+}
+
+#[cfg(test)]
 fn owner_bytes(id: &str, owner: &ResponseOwner) -> usize {
+    owner_metadata_bytes(id, owner).saturating_add(json_owned_bytes(&owner.body))
+}
+
+fn owner_metadata_bytes(id: &str, owner: &ResponseOwner) -> usize {
     std::mem::size_of::<ResponseOwner>()
         .saturating_add(owner.principal_id.len())
         .saturating_add(std::mem::size_of::<(u64, Option<String>)>())
         .saturating_add(id.len().saturating_mul(3))
         .saturating_add(owner.lane.as_ref().map_or(0, String::len).saturating_mul(2))
-        .saturating_add(json_owned_bytes(&owner.body))
         .saturating_add(owner.echo_metadata.as_ref().map_or(0, json_owned_bytes))
 }
 
@@ -9213,6 +9301,54 @@ pub(crate) mod tests {
             suppressed_failover_error: None,
             rate_limit_epoch: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn steering_cannot_evict_a_pending_parent_to_reclaim_its_shared_body() {
+        let fixture = DirectAccountingFixture::new().await;
+        let mut gw = terminal_fixture_gateway(&fixture, None);
+        gw.connections.insert(1, Uuid::nil());
+        gw.connection_lanes.insert(1, None);
+        let parent = gw.turns.get_mut(&1).unwrap();
+        parent.response_id = None;
+        parent.body = Arc::new(serde_json::json!({"input": "x".repeat(4096)}));
+        parent.charged_bytes = json_owned_bytes(&parent.body);
+        gw.used_bytes = parent.charged_bytes + lane_bytes(&None);
+        let created = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"parent","status":"in_progress"}}"#,
+        );
+        gw.provider_message(1, &created).await.unwrap();
+        gw.park_pending_error_terminal(1, "parent".to_owned(), None, true);
+        let mut child = make_synthetic_turn(&fixture, None, None, true, false, Some(false), None);
+        child.body = Arc::clone(&gw.owners["parent"].body);
+        child.steer_parent = Some("parent".to_owned());
+        child.previous_response_id = Some("parent".to_owned());
+        gw.turns.insert(2, child);
+        gw.lanes.get_mut(&None).unwrap().active = Some(2);
+        let before = gw.used_bytes;
+        gw.byte_cap = before;
+        let child_created = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"child_longer_than_parent","status":"in_progress"}}"#,
+        );
+        let Err(err) = gw.provider_message(1, &child_created).await else {
+            panic!("parent metadata alone cannot cover the larger child id");
+        };
+        assert_eq!(err.code, "overloaded_error");
+        assert!(gw.pending_error_terminals.contains_key("parent"));
+        assert_eq!(gw.used_bytes, before);
+        gw.byte_cap = 16_384;
+        gw.provider_message(1, &child_created).await.unwrap();
+        let child = &gw.owners["child_longer_than_parent"];
+        assert_eq!(
+            gw.used_bytes,
+            before + owner_metadata_bytes("child_longer_than_parent", child)
+        );
+        let retained = lane_bytes(&None) + owner_bytes("child_longer_than_parent", child);
+        gw.evict_oldest_pending_error_terminal()
+            .expect("parked parent");
+        assert_eq!(gw.used_bytes, retained);
+        gw.connection_closed(1, "done");
+        assert_eq!(gw.used_bytes, 0);
     }
 
     #[tokio::test]
@@ -15289,6 +15425,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn response_owner_transfers_the_body_charge_at_the_replay_boundary() {
+        let (lifecycle, auth, headers, a, b, quota_cache, _) = setup_codex_ws_quota_fixture(
+            cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover,
+        )
+        .await;
+        quota_cache.set_state(a, 0.05, "allowed");
+        quota_cache.set_state(b, 0.1, "allowed");
+        let frame = Bytes::from(
+            serde_json::json!({
+                "type":"response.create", "model":"gpt-5.4", "store":false,
+                "input":[{"role":"user", "content":"x".repeat(8192)}]
+            })
+            .to_string(),
+        );
+        let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, 1 << 20, 8);
+        let dispatch = gw
+            .client_message(auth.clone(), frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = dispatch.turn_id;
+        let upstream = dispatch.candidates[0].upstream_id;
+        gw.assign_connection(id, 1, upstream, "oauth");
+        gw.commit_send_attempt(id);
+        let before = gw.used_bytes;
+        let wire = gw.frame_for_send(&dispatch).unwrap();
+        assert_eq!(wire, frame);
+        assert_eq!(wire.as_ptr(), frame.as_ptr());
+        assert_eq!(gw.used_bytes, before);
+        assert_eq!(
+            distinct_frame_bytes(&frame, &Bytes::copy_from_slice(&frame)),
+            frame.len()
+        );
+        gw.sent(id);
+        assert_eq!(gw.turns[&id].frame, frame);
+        assert_eq!(gw.used_bytes, before);
+        assert!(
+            gw.turns[&id]
+                .plugin_request
+                .as_ref()
+                .unwrap()
+                .1
+                .frame
+                .is_empty()
+        );
+        let created = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_charge","status":"in_progress","store":false}}"#,
+        );
+        gw.byte_cap = before;
+        gw.provider_message(1, &created).await.unwrap();
+        let owner = &gw.owners["resp_charge"];
+        let turn = &gw.turns[&id];
+        assert!(turn.frame.is_empty());
+        assert!(Arc::ptr_eq(&owner.body, &turn.body));
+        assert_eq!(
+            gw.used_bytes,
+            before - frame.len() + owner_metadata_bytes("resp_charge", owner)
+        );
+        let retained = lane_bytes(&None) + owner_bytes("resp_charge", owner);
+        let complete = Bytes::from_static(
+            br#"{"type":"response.completed","response":{"id":"resp_charge","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        );
+        gw.provider_message(1, &complete).await.unwrap();
+        assert_eq!(gw.used_bytes, retained);
+        gw.byte_cap = retained + before - lane_bytes(&None) - 1;
+        let err = gw
+            .client_message(auth.clone(), frame.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(gw.used_bytes, retained);
+        gw.byte_cap += 1;
+        gw.client_message(auth, frame)
+            .await
+            .unwrap()
+            .expect("exact fit");
+        assert_eq!(gw.used_bytes, gw.byte_cap);
+        gw.connection_closed(1, "done");
+        gw.close();
+        assert_eq!(gw.used_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn ws_evict_upstream_releases_owner_bytes_and_preserves_pending_error_attribution() {
         let (lifecycle, auth, headers, upstream_a, upstream_b, quota_cache, _store) =
             setup_codex_ws_quota_fixture(
@@ -18878,7 +19097,9 @@ pub(crate) mod tests {
             turn.upstream_id = Some(upstream_id);
         }
         let _ = gw.frame_for_send(&dispatch).expect("send frame");
-        gw.turns.get_mut(&dispatch.turn_id).unwrap().sent = true;
+        gw.sent(dispatch.turn_id);
+        assert_eq!(gw.used_bytes, pre_shape_used + long_tier.len());
+        assert_eq!(gw.turns[&dispatch.turn_id].frame, dispatch.frame);
         gw.lanes.insert(
             None,
             Lane {
@@ -18910,8 +19131,8 @@ pub(crate) mod tests {
             .turn
             .charged_bytes;
         assert!(
-            parked_charged < pre_park_turn_charged && parked_charged >= long_tier.len(),
-            "retained tier string must remain charged while frame/body payload is freed on park (pre={pre_park_turn_charged}, parked={parked_charged})"
+            parked_charged == pre_park_turn_charged && parked_charged >= long_tier.len(),
+            "parking must retain the tier without refunding the shared body twice"
         );
         assert_eq!(
             gw.used_bytes,
@@ -19347,7 +19568,9 @@ pub(crate) mod tests {
             },
         );
         let pool = WsRelayPoolSnapshot::default();
-        let pre_usage_charged = gw.turns[&dispatch.turn_id].charged_bytes;
+        let initial = &gw.turns[&dispatch.turn_id];
+        let pre_usage_charged =
+            initial.charged_bytes - initial.frame.len() - json_owned_bytes(&initial.body);
         gw.provider_message_with_pool_and_opcode(1, &in_progress, false, &pool)
             .await
             .unwrap();
@@ -22960,6 +23183,38 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn codex_ws_replays_original_wire_on_pre_response_529() {
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        let mut gw = fixture.gateway(fixture.headers.clone());
+        let frame = Bytes::from_static(
+            br#"{ "type":"response.create", "model":"gpt-5.4", "store":false, "input":[{"role":"user","content":"hello"}] }"#,
+        );
+        let dispatch = gw
+            .client_message(fixture.auth.clone(), frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let selected = dispatch.candidates[0].upstream_id;
+        gw.assign_connection(dispatch.turn_id, 1, selected, "oauth");
+        gw.commit_send_attempt(dispatch.turn_id);
+        assert_eq!(gw.frame_for_send(&dispatch).unwrap(), frame);
+        gw.sent(dispatch.turn_id);
+        let overload = Bytes::from_static(
+            br#"{"type":"error","status":529,"error":{"code":"overloaded_error","message":"overloaded"}}"#,
+        );
+        let result = gw.provider_message(1, &overload).await.unwrap();
+        assert!(!result.forward);
+        assert_eq!(result.dispatches.len(), 1);
+        let retry = &result.dispatches[0];
+        assert_eq!(retry.frame, frame);
+        let replacement = retry.candidates[0].upstream_id;
+        assert_ne!(replacement, selected);
+        gw.assign_connection(retry.turn_id, 2, replacement, "replacement");
+        gw.commit_send_attempt(retry.turn_id);
+        assert_eq!(gw.frame_for_send(retry).unwrap(), frame);
+    }
+
+    #[tokio::test]
     async fn codex_ws_pre_created_503_records_lane_a_excludes_session_clears_hint_and_fails_over() {
         use crate::upstream_health::LaneAState;
 
@@ -23060,6 +23315,7 @@ pub(crate) mod tests {
             res.dispatches[0].candidates[0].upstream_id,
             fixture.upstream_b
         );
+        assert_eq!(res.dispatches[0].frame, d1.frame);
         assert!(
             gw.session_overloaded_upstreams
                 .contains(&fixture.upstream_a)

@@ -10,9 +10,19 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{
+    Error as TungsteniteError, Message, Utf8Bytes,
+    client::IntoClientRequest,
+    error::ProtocolError,
+    protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    },
+};
 
 #[tokio::test]
 async fn backend_codex_websocket_preserves_frames_query_and_authentication() {
@@ -87,6 +97,168 @@ async fn backend_codex_websocket_preserves_frames_query_and_authentication() {
         .await
         .unwrap();
     assert_eq!(unauthenticated.status(), 401);
+}
+
+async fn connect_oauth_fixture_websocket(
+    server: &common::TestServer,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut request = format!("ws://{}{path}", server.proxy_addr)
+        .into_client_request()
+        .expect("valid fixture WebSocket URI");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", server.managed_key.plaintext)
+            .parse()
+            .expect("valid fixture authorization header"),
+    );
+    let (socket, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .expect("OAuth fixture WebSocket handshake timed out")
+    .expect("OAuth fixture WebSocket handshake succeeds");
+    socket
+}
+
+fn large_oauth_websocket_create(extra_fields: &str) -> String {
+    const WIRE_LEN: usize = 7_886_828;
+    const TAIL: &str = r#""}]}]}"#;
+    let mut frame = String::with_capacity(WIRE_LEN);
+    write!(
+        frame,
+        r#"{{ "type":"response.create","model":"gpt-6.2-sol",{extra_fields}"input":["#
+    )
+    .expect("write request header");
+    for index in 0..3_000 {
+        write!(
+            frame,
+            r#"{{"type":"function_call","call_id":"call_{index}","name":"read_file","arguments":"{{\"path\":\"src/file_{index}.rs\"}}"}},{{"type":"function_call_output","call_id":"call_{index}","output":"file contents"}},"#
+        )
+        .expect("write synthetic tool call and result");
+    }
+    frame.push_str(r#"{"type":"message","role":"user","content":[{"type":"input_text","text":""#);
+    let padding = WIRE_LEN - frame.len() - TAIL.len();
+    frame.extend(std::iter::repeat_n('x', padding));
+    frame.push_str(TAIL);
+    assert_eq!(frame.len(), WIRE_LEN);
+    frame
+}
+
+#[tokio::test]
+async fn oauth_responses_websocket_large_create_preserves_or_normalizes_wire() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let fake = openai_oauth_public_media::spawn().await;
+    // Reproduce the deployed limits: a 32 MiB body cap and 100 bulkhead slots.
+    let server = common::spawn_test_server_with_messages_cap("", 32 << 20).await;
+    openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
+
+    for (path, extra_fields, normalize) in [
+        (
+            "/openai/backend-api/codex/responses",
+            r#""store":false,"#,
+            false,
+        ),
+        ("/openai/v1/responses", r#""stream_id":"lane-large","#, true),
+    ] {
+        let frame: Utf8Bytes = large_oauth_websocket_create(extra_fields).into();
+        let normalized_wire = normalize.then(|| {
+            let mut body: Value =
+                serde_json::from_str(frame.as_str()).expect("response.create JSON");
+            body.as_object_mut()
+                .expect("response.create object")
+                .remove("stream_id");
+            body["store"] = json!(false);
+            serde_json::to_vec(&body).expect("encode expected normalized request")
+        });
+        let mut socket = connect_oauth_fixture_websocket(&server, path).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.send(Message::Text(frame.clone())),
+        )
+        .await
+        .expect("large response.create write timed out")
+        .expect("send large response.create");
+        let created: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(created["type"], "response.created", "{path}: {created}");
+        let completed: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(
+            completed["type"], "response.completed",
+            "{path}: {completed}"
+        );
+        assert_eq!(completed["response"]["id"], "resp_tok");
+        assert_eq!(completed["response"]["status"], "completed");
+        if normalize {
+            assert_eq!(completed["stream_id"], "lane-large");
+        }
+
+        let records = fake.state.0.lock().unwrap();
+        let (_, _, _, body) = records
+            .iter()
+            .rfind(|(path, transport, _, _)| {
+                path == "/backend-api/codex/responses" && transport == "WS"
+            })
+            .expect("large request reached the OAuth backend");
+        let expected = normalized_wire
+            .as_deref()
+            .unwrap_or(frame.as_str().as_bytes());
+        assert!(
+            body.as_slice() == expected,
+            "{path}: unexpected upstream wire bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_responses_websocket_rejects_invalid_utf8_and_oversize_frames() {
+    const CAP: usize = 1 << 10;
+    const PATH: &str = "/openai/backend-api/codex/responses";
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let fake = openai_oauth_public_media::spawn().await;
+    let server = common::spawn_test_server_with_messages_cap("", CAP as u64).await;
+    openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
+
+    let invalid_utf8 = Message::Frame(Frame::message(
+        bytes::Bytes::from_static(b"\xff"),
+        OpCode::Data(Data::Text),
+        true,
+    ));
+    let oversize = Message::Text("x".repeat(CAP + 1).into());
+    for (case, frame) in [("invalid UTF-8", invalid_utf8), ("over cap", oversize)] {
+        let mut socket = connect_oauth_fixture_websocket(&server, PATH).await;
+        socket
+            .send(Message::Text("x".repeat(CAP).into()))
+            .await
+            .expect("send malformed JSON at the cap");
+        let error: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_json");
+
+        socket.send(frame).await.expect("send invalid frame");
+        let received = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("invalid frame must terminate the WebSocket");
+        assert!(
+            matches!(
+                received,
+                None | Some(Ok(Message::Close(_)))
+                    | Some(Err(TungsteniteError::Protocol(
+                        ProtocolError::ResetWithoutClosingHandshake
+                    )))
+            ),
+            "{case}: expected WebSocket termination, got {received:?}"
+        );
+    }
+    assert!(
+        !fake
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, transport, _, _)| transport == "WS"),
+        "rejected frames must not reach the OAuth backend"
+    );
 }
 
 #[tokio::test]
