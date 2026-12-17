@@ -3,6 +3,7 @@
 //! untouched, and neither logs nor metrics carry the key or the workspace.
 
 use std::io::Write;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
@@ -205,7 +206,7 @@ async fn sec_02_trace_logs_never_carry_the_key() {
                     .with_target("fake_anthropic", LevelFilter::OFF),
             ),
     );
-    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+    tracing::subscriber::set_global_default(subscriber).expect("install child trace subscriber");
     let harness = ProxyHarness::new().await;
     let upstream = harness
         .api_key_upstream("key", Some(WORKSPACE), None, harness.fake_url.clone())
@@ -220,9 +221,6 @@ async fn sec_02_trace_logs_never_carry_the_key() {
         .await
         .recording(harness.storage.clone());
     let managed_key = proxy.managed_key.clone();
-    // Callsites another test thread registered before this scoped subscriber
-    // existed may have cached "disabled"; recompute them against it.
-    tracing::callsite::rebuild_interest_cache();
 
     let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
     let (ok_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
