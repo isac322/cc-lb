@@ -43,10 +43,17 @@ use crate::UsdPerMillion;
 /// pricing rules apply on top of the dynamic network catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PricingContext {
-    /// API-key, Vertex, Gemini, Anthropic, or unspecified upstream: uses pure
-    /// dynamic catalog rates without OpenAI subscription overrides.
+    /// API-key, Anthropic, OpenAI API, or unspecified upstream: uses pure
+    /// dynamic catalog rates without subscription overrides.
     #[default]
     Api,
+    /// Gemini Developer API or Gemini OAuth upstream (`gemini_api_key`, `gemini_oauth`):
+    /// prefers `gemini/<model>` catalog entries when unqualified model keys are absent.
+    Gemini,
+    /// Vertex AI upstream (`vertex_api_key`, `vertex_credential`):
+    /// prefers `vertex_ai/<model>` catalog entries (falling back to `gemini/<model>`
+    /// and bare `<model>`).
+    Vertex,
     /// xAI upstream (`xai_api_key` or `xai_oauth`): uses dynamic catalog rates
     /// with unqualified `xai/<model>` lookup, strict missing-cache-read handling,
     /// and provider-reported `cost_in_usd_ticks` fallback on catalog miss.
@@ -77,6 +84,10 @@ impl PricingContext {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
             cc_lb_storage_api::UpstreamKind::XaiApiKey
             | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Xai,
+            cc_lb_storage_api::UpstreamKind::GeminiApiKey
+            | cc_lb_storage_api::UpstreamKind::GeminiOauth => Self::Gemini,
+            cc_lb_storage_api::UpstreamKind::VertexApiKey
+            | cc_lb_storage_api::UpstreamKind::VertexCredential => Self::Vertex,
             _ => Self::Api,
         }
     }
@@ -91,6 +102,18 @@ impl PricingContext {
                     || kind.eq_ignore_ascii_case("xai_oauth") =>
             {
                 Self::Xai
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("gemini_api_key")
+                    || kind.eq_ignore_ascii_case("gemini_oauth") =>
+            {
+                Self::Gemini
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("vertex_api_key")
+                    || kind.eq_ignore_ascii_case("vertex_credential") =>
+            {
+                Self::Vertex
             }
             _ => Self::Api,
         }
