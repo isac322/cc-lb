@@ -1014,3 +1014,155 @@ export function StepHeading({
     </div>
   );
 }
+
+export function StepRail({
+  steps,
+  activeIndex,
+}: {
+  steps: ReadonlyArray<{ title: string; hint: string }>;
+  activeIndex: number;
+}) {
+  return (
+    <ol aria-label="Steps" className="flex flex-col">
+      {steps.map((s, index) => {
+        const done = index < activeIndex;
+        const active = index === activeIndex;
+        return (
+          <li
+            key={s.title}
+            className="relative mt-4 first:mt-0"
+            aria-current={active ? 'step' : undefined}
+          >
+            {index < steps.length - 1 ? (
+              <span
+                aria-hidden="true"
+                className={cx(
+                  'absolute left-[9px] top-5 -bottom-4 w-px',
+                  done ? 'bg-ok/50' : 'bg-overlay-4',
+                )}
+              />
+            ) : null}
+            {/* Current place, like nav's aria-current fill: no hover response. */}
+            <div
+              className={cx(
+                'relative flex items-start gap-3 -ml-1.5 rounded-sm px-1.5 py-1.5 transition-colors duration-150',
+                active && 'bg-selected',
+              )}
+            >
+              {active ? (
+                <span
+                  aria-hidden="true"
+                  className="flash-in pointer-events-none absolute inset-0 rounded-sm"
+                />
+              ) : null}
+              <span
+                className={cx(
+                  'relative flex h-5 w-5 shrink-0 items-center justify-center rounded-full border bg-bg text-caption font-medium tabular-nums',
+                  done
+                    ? 'border-ok/50 bg-ok/15 text-traffic-success-text'
+                    : active
+                      ? 'border-text bg-text text-bg'
+                      : 'border-subtle-strong text-text-faint',
+                )}
+              >
+                {done ? (
+                  <Check className="w-3 h-3" strokeWidth={1.75} />
+                ) : (
+                  index + 1
+                )}
+              </span>
+              <span className="relative min-w-0">
+                <span
+                  className={cx(
+                    'block text-label leading-5',
+                    active
+                      ? 'text-text'
+                      : done
+                        ? 'text-text-muted'
+                        : 'text-text-faint',
+                  )}
+                >
+                  {s.title}
+                  <span className="sr-only">
+                    {done ? ' (done)' : active ? ' (current)' : ' (upcoming)'}
+                  </span>
+                </span>
+                <span className="block text-caption text-text-faint">
+                  {s.hint}
+                </span>
+              </span>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Narrow screens hide the rail: name the step, announced on change. */
+export function MobileStepLine({
+  steps,
+  activeIndex,
+}: {
+  steps: ReadonlyArray<{ title: string; hint: string }>;
+  activeIndex: number;
+}) {
+  return (
+    <div className="text-caption" aria-live="polite" aria-atomic="true">
+      <span className="text-text-muted">
+        Step {activeIndex + 1} of {steps.length}
+      </span>{' '}
+      ·{' '}
+      <span
+        key={steps[activeIndex]?.title ?? activeIndex}
+        className="flash-text-active text-text"
+      >
+        {steps[activeIndex]?.title}
+      </span>
+    </div>
+  );
+}
+
+/** Fixed-chrome split layout for multi-step wizard dialogs (`Modal layout="wizard"`). */
+export function WizardBody({
+  steps,
+  activeIndex,
+  stepKey,
+  children,
+}: {
+  steps: ReadonlyArray<{ title: string; hint: string }>;
+  activeIndex: number;
+  stepKey: string | number;
+  children: ReactNode;
+}) {
+  const paneRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    void stepKey;
+    if (paneRef.current) paneRef.current.scrollTop = 0;
+  }, [stepKey]);
+
+  return (
+    <>
+      <div
+        data-slot="wizard-rail"
+        className="hidden md:flex md:flex-col w-44 shrink-0 border-r border-subtle p-4 overflow-y-auto"
+      >
+        <StepRail steps={steps} activeIndex={activeIndex} />
+      </div>
+      <div className="min-w-0 min-h-0 flex-1 flex flex-col">
+        <div className="md:hidden shrink-0 border-b border-subtle px-4 py-2.5">
+          <MobileStepLine steps={steps} activeIndex={activeIndex} />
+        </div>
+        <div
+          ref={paneRef}
+          data-slot="wizard-step-body"
+          className="min-w-0 flex-1 overflow-y-auto p-4"
+        >
+          <div key={stepKey} className="flash-text-active min-w-0">
+            {children}
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}

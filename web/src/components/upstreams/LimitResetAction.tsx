@@ -721,146 +721,87 @@ export function LimitResetAction({
           size="md"
           preventDismiss={claimInFlight}
           footer={
-            <div className="flex w-full flex-col gap-3 text-body-sm text-text-muted">
-              {!pendingView && displayGrant ? (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="mr-auto"
+                disabled={claimInFlight}
+                onClick={() => {
+                  setClaimFeedback(null);
+                  setSurface('history');
+                }}
+              >
+                <History aria-hidden="true" />
+                History
+              </Button>
+              <Button
+                autoFocus
+                size="sm"
+                disabled={claimInFlight}
+                onClick={() => {
+                  setClaimFeedback(null);
+                  setDialogOpen(false);
+                }}
+              >
+                Cancel
+              </Button>
+              {pendingView ? (
                 <>
-                  <p className="text-caption text-text-faint">
-                    Uses 1 coupon. Cannot be undone.
-                  </p>
-                  {displayBlocking ? (
-                    <Notice tone="warning" title="Not usable now">
-                      {displayBlocking.text}
-                      {displayBlocking.surface ? (
-                        <a
-                          href={surfaceUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="ml-1 inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
-                        >
-                          Open {providerSurface}
-                          <ExternalLink className="size-3" aria-hidden="true" />
-                        </a>
-                      ) : null}
-                    </Notice>
-                  ) : cooldownActive && !inFlightView ? (
-                    <Notice tone="warning" title="Resets on cooldown">
-                      {ember?.cooldown_until ? (
-                        <>
-                          Available{' '}
-                          <ResetCountdown ts={new Date(ember.cooldown_until)} />
-                        </>
-                      ) : (
-                        'Try after the cooldown ends.'
-                      )}
-                    </Notice>
-                  ) : !selectedUsable && !inFlightView && eligible ? (
-                    <Notice tone="warning" title="Not usable now">
-                      The account identity or coupon availability is not
-                      confirmed.
-                    </Notice>
-                  ) : displayAdvice && !claimFeedback ? (
-                    <div role="group" aria-label="Coupon guidance">
-                      <Notice
-                        tone="warning"
-                        title={ADVICE_TITLES[displayAdvice.kind]}
-                        role="status"
-                      >
-                        {displayAdvice.message}
-                      </Notice>
-                    </div>
-                  ) : null}
-                </>
-              ) : null}
-              <div className="flex w-full flex-wrap items-center justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="mr-auto"
-                  disabled={claimInFlight}
-                  onClick={() => {
-                    setClaimFeedback(null);
-                    setSurface('history');
-                  }}
-                >
-                  <History aria-hidden="true" />
-                  History
-                </Button>
-                <Button
-                  autoFocus
-                  size="sm"
-                  disabled={claimInFlight}
-                  onClick={() => {
-                    setClaimFeedback(null);
-                    setDialogOpen(false);
-                  }}
-                >
-                  Cancel
-                </Button>
-                {pendingView ? (
-                  <>
-                    <Button
-                      size="sm"
-                      variant={dismissArmed ? 'danger' : 'secondary'}
-                      disabled={claimInFlight}
-                      onClick={() =>
-                        dismissArmed
-                          ? dismissPendingOp()
-                          : setDismissArmed(true)
-                      }
-                    >
-                      {dismissArmed ? 'Dismiss anyway' : 'Dismiss record'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={resetsQ.isFetching}
-                      disabled={claimInFlight}
-                      onClick={() => resetsQ.refetch()}
-                    >
-                      Refresh status
-                    </Button>
-                  </>
-                ) : (
                   <Button
-                    variant="primary"
                     size="sm"
-                    loading={claimInFlight}
-                    disabled={
-                      !canClaim || !selectedUsable || !data || queryError
+                    variant={dismissArmed ? 'danger' : 'secondary'}
+                    disabled={claimInFlight}
+                    onClick={() =>
+                      dismissArmed ? dismissPendingOp() : setDismissArmed(true)
                     }
-                    onClick={() => {
-                      if (!selected || !data || !selectedUsable || queryError)
-                        return;
-                      runClaim(
-                        { grant_id: selected.id, request_id: newUuid() },
-                        {
-                          grant: structuredClone(selected),
-                          presentation: presentCoupon(
-                            selected,
-                            quotaWindows,
-                            observationOptions,
-                          ),
-                          effects: presentCouponEffects(
-                            selected,
-                            quotaWindows,
-                            {
-                              ...observationOptions,
-                              provider,
-                              weeklyResetsAt: ember?.weekly_resets_at,
-                            },
-                          ),
-                          advice: selectedAdvice ? { ...selectedAdvice } : null,
-                          grants: structuredClone(selectableGrants),
-                          activeCount: ownedCount ?? 0,
-                        },
-                      );
-                    }}
                   >
-                    Use coupon
+                    {dismissArmed ? 'Dismiss anyway' : 'Dismiss record'}
                   </Button>
-                )}
-              </div>
-            </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={resetsQ.isFetching}
+                    disabled={claimInFlight}
+                    onClick={() => resetsQ.refetch()}
+                  >
+                    Refresh status
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={claimInFlight}
+                  disabled={!canClaim || !selectedUsable || !data || queryError}
+                  onClick={() => {
+                    if (!selected || !data || !selectedUsable || queryError)
+                      return;
+                    runClaim(
+                      { grant_id: selected.id, request_id: newUuid() },
+                      {
+                        grant: structuredClone(selected),
+                        presentation: presentCoupon(
+                          selected,
+                          quotaWindows,
+                          observationOptions,
+                        ),
+                        effects: presentCouponEffects(selected, quotaWindows, {
+                          ...observationOptions,
+                          provider,
+                          weeklyResetsAt: ember?.weekly_resets_at,
+                        }),
+                        advice: selectedAdvice ? { ...selectedAdvice } : null,
+                        grants: structuredClone(selectableGrants),
+                        activeCount: ownedCount ?? 0,
+                      },
+                    );
+                  }}
+                >
+                  Use coupon
+                </Button>
+              )}
+            </>
           }
         >
           <div className="flex flex-col gap-4 text-body-sm text-text-muted">
@@ -1111,6 +1052,60 @@ export function LimitResetAction({
                       </div>
                     </details>
                   </>
+                ) : null}
+                {!pendingView && displayGrant ? (
+                  <div className="flex flex-col gap-3 border-t border-subtle pt-3">
+                    <p className="text-caption text-text-faint">
+                      Uses 1 coupon. Cannot be undone.
+                    </p>
+                    {displayBlocking ? (
+                      <Notice tone="warning" title="Not usable now">
+                        {displayBlocking.text}
+                        {displayBlocking.surface ? (
+                          <a
+                            href={surfaceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ml-1 inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
+                          >
+                            Open {providerSurface}
+                            <ExternalLink
+                              className="size-3"
+                              aria-hidden="true"
+                            />
+                          </a>
+                        ) : null}
+                      </Notice>
+                    ) : cooldownActive && !inFlightView ? (
+                      <Notice tone="warning" title="Resets on cooldown">
+                        {ember?.cooldown_until ? (
+                          <>
+                            Available{' '}
+                            <ResetCountdown
+                              ts={new Date(ember.cooldown_until)}
+                            />
+                          </>
+                        ) : (
+                          'Try after the cooldown ends.'
+                        )}
+                      </Notice>
+                    ) : !selectedUsable && !inFlightView && eligible ? (
+                      <Notice tone="warning" title="Not usable now">
+                        The account identity or coupon availability is not
+                        confirmed.
+                      </Notice>
+                    ) : displayAdvice && !claimFeedback ? (
+                      <div role="group" aria-label="Coupon guidance">
+                        <Notice
+                          tone="warning"
+                          title={ADVICE_TITLES[displayAdvice.kind]}
+                          role="status"
+                        >
+                          {displayAdvice.message}
+                        </Notice>
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
               </>
             )}

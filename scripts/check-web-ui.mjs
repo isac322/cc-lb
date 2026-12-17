@@ -34,6 +34,11 @@ const ALLOW_TABS_TRAILING_FILES = new Set([
   'src/components/ui/PageFrame.tsx',
   'src/components/ui/Tabs.tsx',
 ]);
+const ALLOW_DIALOG_PRIMITIVE_FILES = new Set([
+  'src/components/ui/primitives.tsx',
+  'src/components/CommandPalette.tsx',
+  'src/components/layout/AppShell.tsx',
+]);
 const VALID_FRAME_KINDS = new Set(['document', 'console', 'split']);
 const REQUIRED_INVARIANT_IDS = [
   'FR1',
@@ -54,6 +59,12 @@ const REQUIRED_INVARIANT_IDS = [
   'S1',
   'S2',
   'N1',
+  'D1',
+  'D2',
+  'D3',
+  'D4',
+  'D5',
+  'D6',
 ];
 
 const IGNORE_COMMENT_RE = /(?:\/\/|\/\*)\s*ui-check-ignore:\s*\S/;
@@ -111,6 +122,16 @@ const BANNED_CLASS_RULES = [
     name: 'banned-hex-color',
     re: HEX_COLOR_RE,
     hint: 'Use semantic theme tokens from src/index.css instead of hex color literals in TSX/TS.',
+  },
+  {
+    name: 'banned-interpolate-size',
+    re: /\binterpolate-size\b/,
+    hint: 'Do not animate height/intrinsic sizing with interpolate-size (Invariant D5).',
+  },
+  {
+    name: 'banned-layout-transition',
+    re: /\btransition-\[[^\]]*(?:height|max-h|width|top|bottom|left|right)[^\]]*\]/,
+    hint: 'Animate only color, opacity, and transform; never layout geometry (Invariant D5).',
   },
 ];
 
@@ -606,6 +627,54 @@ function checkWebSourceStatic(rootDir, errors) {
           );
         }
       }
+    }
+
+    // D1: Prevent direct BaseDialog.Popup / BaseAlertDialog.Popup bypass outside primitives.
+    if (!ALLOW_DIALOG_PRIMITIVE_FILES.has(relPath)) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bjsx[A-Za-z0-9_]*\(\s*Base(?:Alert)?Dialog\.Popup\b/,
+        lineRe: /<Base(?:Alert)?Dialog\.Popup\b/,
+        relPath,
+        ruleName: 'dialog-primitive-owner',
+        hint: 'Use <Modal> or <ConfirmDialog> from src/components/ui/primitives.tsx. Invariant D1.',
+        errors,
+      });
+    }
+
+    // D2 / D3: Modal & ConfirmDialog in primitives must stay top-anchored with grid chrome slots.
+    if (relPath === 'src/components/ui/primitives.tsx') {
+      if (raw.includes('-translate-y-1/2')) {
+        errors.push(
+          `${relPath} [dialog-no-center-translate] Do not vertically center dialogs with -translate-y-1/2 (causes button jumping). Invariant D2.`,
+        );
+      }
+      for (const requiredToken of [
+        'data-slot="dialog-header"',
+        'data-slot="dialog-body"',
+        'data-slot="dialog-footer"',
+        'grid-rows-[auto_minmax(0,1fr)_auto]',
+      ]) {
+        if (!raw.includes(requiredToken)) {
+          errors.push(
+            `${relPath} [dialog-slots-required] Missing ${requiredToken} on Modal/ConfirmDialog. Invariant D3.`,
+          );
+        }
+      }
+    }
+
+    // D1 / D4: Connect wizard files must rely on Modal layout="wizard" rather than ad-hoc min-h-[Nrem] hacks.
+    if (relPath.startsWith('src/components/upstreams/connect/')) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bmin-h-\[\d+rem\]/,
+        relPath,
+        ruleName: 'wizard-no-adhoc-min-height',
+        hint: 'Use <Modal layout="wizard" size="lg"> with <WizardBody> instead of ad-hoc min-h-[Nrem] wrappers. Invariant D1/D4.',
+        errors,
+      });
     }
 
     // L2: Prevent height overrides on SECTION_LINK_CLASS across single- or multi-line

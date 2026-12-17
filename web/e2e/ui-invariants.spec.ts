@@ -293,6 +293,57 @@ async function installMockAdminApi(page: Page) {
       });
     }
     if (p === '/admin/v1/upstreams') return json({ upstreams });
+    if (p === '/admin/v1/upstreams/catalog') {
+      return json({
+        wif_runtime: {
+          enabled: true,
+          file_roots_configured: true,
+          k8s_token_request_enabled: true,
+          cloud_metadata_enabled: true,
+          spiffe_socket_enabled: true,
+          preflight_supported: true,
+        },
+        kinds: [
+          {
+            kind: 'anthropic_oauth',
+            provider: 'anthropic',
+            default_mode: 'oauth',
+            supported_modes: ['oauth'],
+            supports_wif: false,
+            supports_warmup: false,
+            wif_descriptors: [],
+          },
+          {
+            kind: 'anthropic_api_key',
+            provider: 'anthropic',
+            default_mode: 'stored_secret',
+            supported_modes: ['stored_secret', 'wif'],
+            supports_wif: true,
+            supports_warmup: false,
+            wif_descriptors: [
+              {
+                auth_kind_id: 'anthropic_rfc7523',
+                exchange_kinds: ['anthropic_rfc7523'],
+                token_endpoint: 'https://api.anthropic.com/v1/oauth/token',
+                default_audience: 'https://api.anthropic.com',
+                supports_live_websocket: false,
+                default_upstream_hosts: ['api.anthropic.com'],
+                summary: 'RFC 7523 JWT bearer assertion exchange',
+              },
+            ],
+          },
+          {
+            kind: 'vertex_api_key',
+            provider: 'gemini',
+            default_mode: 'stored_secret',
+            supported_modes: ['stored_secret', 'wif'],
+            supports_wif: true,
+            supports_warmup: false,
+            wif_descriptors: [],
+          },
+        ],
+      });
+    }
     if (p === '/admin/v1/upstreams/limit-resets') return json({ upstreams: [] });
     if (p === '/admin/v1/principals') return json({ principals });
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(p)) {
@@ -732,3 +783,137 @@ test('H3/L1/S1/S2/FR3: plugin detail gap (+32px), router trailing link, federati
   expect(wideRect.frameWidth, 'FR3 90rem max-width cap').toBe(1440);
   expect(Math.abs(wideRect.leftMargin - wideRect.rightMargin), 'FR3 centered').toBeLessThanOrEqual(2);
 });
+
+for (const vp of VIEWPORTS) {
+  test(`D2/D3/D4/D6: wizard and auto dialogs stay top-anchored, viewport-contained, and coordinate-stable at ${vp.width}x${vp.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await installMockAdminApi(page);
+
+    await page.goto('/upstreams', { waitUntil: 'domcontentloaded' });
+    const newBtn = page.getByRole('button', { name: 'Add upstream' }).first();
+    await expect(newBtn).toBeVisible({ timeout: 15_000 });
+    await newBtn.click();
+
+    const measureWizard = async () => {
+      const popup = page.locator('[role="dialog"]').last();
+      await expect(popup).toBeVisible();
+      return page.evaluate(() => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+        const dlg = dialogs[dialogs.length - 1] as HTMLElement;
+        const header = dlg.querySelector('[data-slot="dialog-header"]') as HTMLElement;
+        const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement;
+        const stepBody = dlg.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
+        const rail = dlg.querySelector('[data-slot="wizard-rail"]') as HTMLElement | null;
+        const closeBtn = dlg.querySelector('[aria-label="Close dialog"]') as HTMLElement;
+        const buttons = Array.from(footer.querySelectorAll('button')) as HTMLElement[];
+        const primaryBtn = buttons[buttons.length - 1];
+        const r = (el: HTMLElement | null) => {
+          if (!el) return null;
+          const b = el.getBoundingClientRect();
+          return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          overflowX: dlg.scrollWidth - dlg.clientWidth,
+          scrollTop: stepBody.scrollTop,
+          scrollHeight: stepBody.scrollHeight,
+          clientHeight: stepBody.clientHeight,
+          popup: r(dlg),
+          header: r(header),
+          footer: r(footer),
+          closeBtn: r(closeBtn),
+          primaryBtn: r(primaryBtn),
+          rail: rail ? r(rail) : null,
+        };
+      });
+    };
+
+    const assertWithin1px = (a: number, b: number, label: string) => {
+      expect(Math.abs(a - b), `${label} (${a} vs ${b})`).toBeLessThanOrEqual(1);
+    };
+
+    const assertContained = (m: Awaited<ReturnType<typeof measureWizard>>, stepLabel: string) => {
+      expect(m.popup, `${stepLabel} popup`).not.toBeNull();
+      const p = m.popup!;
+      expect(p.y, `D2 top>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
+      expect(p.bottom, `D2 bottom<=vh ${stepLabel}`).toBeLessThanOrEqual(m.innerHeight + 1);
+      expect(p.x, `D2 left>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
+      expect(p.right, `D2 right<=vw ${stepLabel}`).toBeLessThanOrEqual(m.innerWidth + 1);
+      expect(m.overflowX, `D2 overflowX ${stepLabel}`).toBeLessThanOrEqual(1);
+    };
+
+    // Step 0: Provider
+    const step0 = await measureWizard();
+    assertContained(step0, 'provider');
+
+    // Single-click Anthropic -> Step 1: Kind
+    const dlg = page.locator('[role="dialog"]').last();
+    await dlg.getByRole('button', { name: /Anthropic/i }).click();
+    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
+    const step1 = await measureWizard();
+    assertContained(step1, 'kind');
+    expect(step1.scrollTop, 'D4 step scrollTop reset on kind').toBe(0);
+
+    // Single-click Workload identity (WIF) -> Step 2: tall WIF form
+    await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic via WIF' })).toBeVisible();
+    const step2 = await measureWizard();
+    assertContained(step2, 'wif');
+    expect(step2.scrollTop, 'D4 step scrollTop reset on wif').toBe(0);
+
+    for (const [name, s] of [
+      ['kind', step1],
+      ['wif', step2],
+    ] as const) {
+      assertWithin1px(s.popup!.x, step0.popup!.x, `D4 popup.x (${name})`);
+      assertWithin1px(s.popup!.y, step0.popup!.y, `D4 popup.y (${name})`);
+      assertWithin1px(s.popup!.width, step0.popup!.width, `D4 popup.width (${name})`);
+      assertWithin1px(s.popup!.height, step0.popup!.height, `D4 popup.height (${name})`);
+      assertWithin1px(s.header!.bottom, step0.header!.bottom, `D4 header.bottom (${name})`);
+      assertWithin1px(s.closeBtn!.x, step0.closeBtn!.x, `D4 close.x (${name})`);
+      assertWithin1px(s.closeBtn!.y, step0.closeBtn!.y, `D4 close.y (${name})`);
+      assertWithin1px(s.footer!.y, step0.footer!.y, `D4 footer.y (${name})`);
+      assertWithin1px(s.footer!.bottom, step0.footer!.bottom, `D4 footer.bottom (${name})`);
+      assertWithin1px(s.primaryBtn!.bottom, step0.primaryBtn!.bottom, `D4 primary.bottom (${name})`);
+    }
+
+    // D3: scrolling tall WIF step body keeps header, footer, and desktop StepRail pinned
+    await page.evaluate(() => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+      const current = dialogs[dialogs.length - 1] as HTMLElement;
+      const body = current.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
+      body.scrollTop = 240;
+    });
+    const afterScroll = await measureWizard();
+    assertWithin1px(afterScroll.header!.y, step2.header!.y, 'D3 header pinned on body scroll');
+    assertWithin1px(afterScroll.footer!.y, step2.footer!.y, 'D3 footer pinned on body scroll');
+    if (vp.width >= 768) {
+      assertWithin1px(afterScroll.rail!.y, step2.rail!.y, 'D3 wizard rail pinned on body scroll');
+    }
+
+    // Back from WIF resets scrollTop to 0 and keeps coordinates pinned
+    await dlg.getByRole('button', { name: 'Back' }).click();
+    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
+    const backToKind = await measureWizard();
+    expect(backToKind.scrollTop, 'D4 scrollTop reset after Back').toBe(0);
+    assertWithin1px(backToKind.footer!.bottom, step0.footer!.bottom, 'D4 footer pinned after Back');
+
+    // Also verify D2 on auto modal with expandable accordion (/principals New principal)
+    await page.goto('/principals', { waitUntil: 'domcontentloaded' });
+    const newPrincipalBtn = page.locator('#btn-new-principal');
+    await expect(newPrincipalBtn).toBeVisible({ timeout: 15_000 });
+    await newPrincipalBtn.click();
+    const pDlg = page.locator('[role="dialog"]').last();
+    await expect(pDlg).toBeVisible();
+    const headerBefore = await pDlg.locator('[data-slot="dialog-header"]').boundingBox();
+    const limitsToggle = pDlg.getByText(/Default limits/i);
+    if (await limitsToggle.isVisible()) {
+      await limitsToggle.click();
+      const headerAfter = await pDlg.locator('[data-slot="dialog-header"]').boundingBox();
+      assertWithin1px(headerAfter!.y, headerBefore!.y, 'D2 auto modal header top stays fixed on accordion expand');
+    }
+  });
+}

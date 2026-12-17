@@ -31,6 +31,7 @@ export function PluginDeleteDialog({
   return (
     <ConfirmDialog
       open={pendingDelete !== null}
+      size="md"
       onOpenChange={(o) => {
         if (!o) onClose();
       }}

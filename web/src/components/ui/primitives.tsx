@@ -21,6 +21,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useContext,
+  useEffect,
   useId,
   useRef,
   useState,
@@ -350,6 +351,23 @@ export function EmptyState({
 }
 
 // ─── Modal (Base UI Dialog) ────────────────────────────────────────────────────
+const MODAL_AUTO_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+  lg: 'max-w-[44rem]',
+} as const;
+
+const MODAL_WIZARD_SIZE_CLASS = {
+  sm: 'md:max-w-[25rem]',
+  md: 'md:max-w-[32rem]',
+  lg: 'md:max-w-[44rem]',
+} as const;
+
+const CONFIRM_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+} as const;
+
 export function Modal({
   open,
   onOpenChange,
@@ -358,6 +376,8 @@ export function Modal({
   children,
   footer,
   size = 'md',
+  layout = 'auto',
+  scrollResetKey,
   preventDismiss = false,
   finalFocus,
 }: {
@@ -371,12 +391,32 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   size?: 'sm' | 'md' | 'lg';
+  layout?: 'auto' | 'wizard';
+  scrollResetKey?: string | number;
   preventDismiss?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: BaseDialog.Popup.Props['finalFocus'];
 }) {
-  const sizeClass =
-    size === 'sm' ? 'max-w-sm' : size === 'lg' ? 'max-w-2xl' : 'max-w-md';
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || scrollResetKey === undefined) return;
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [open, scrollResetKey]);
+
+  const positionClass =
+    layout === 'wizard'
+      ? cx(
+          'inset-0 left-0 translate-x-0 h-dvh w-full max-w-none rounded-none border-0',
+          'md:inset-auto md:left-1/2 md:-translate-x-1/2 md:top-[min(10dvh,5rem)]',
+          'md:w-[calc(100%-2rem)] md:h-[min(38rem,calc(100dvh-7rem))] md:rounded-md md:border',
+          MODAL_WIZARD_SIZE_CLASS[size],
+        )
+      : cx(
+          'left-1/2 -translate-x-1/2 top-4 w-[calc(100%-2rem)] max-h-[calc(100dvh-2rem)] rounded-md border',
+          'md:top-[min(10dvh,5rem)] md:max-h-[min(80dvh,44rem)]',
+          MODAL_AUTO_SIZE_CLASS[size],
+        );
+
   return (
     <BaseDialog.Root
       open={open}
@@ -388,17 +428,24 @@ export function Modal({
       }}
     >
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
         <BaseDialog.Popup
           finalFocus={finalFocus}
+          data-dialog-layout={layout}
+          data-dialog-size={size}
           className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh]',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
-            sizeClass,
+            'fixed z-50 outline-none bg-bg-sub border-subtle-strong shadow-overlay',
+            'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+            'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+            'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+            positionClass,
           )}
         >
-          <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
+          <div
+            data-slot="dialog-header"
+            className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle"
+          >
             <div className="min-w-0">
               <BaseDialog.Title className="text-title-section text-text">
                 {title}
@@ -423,9 +470,22 @@ export function Modal({
               <X className="w-4 h-4" />
             </BaseDialog.Close>
           </div>
-          <div className="flex-1 p-4 overflow-y-auto">{children}</div>
+          <div
+            ref={bodyRef}
+            data-slot="dialog-body"
+            className={
+              layout === 'wizard'
+                ? 'min-h-0 flex flex-col md:flex-row overflow-hidden'
+                : 'min-h-0 overflow-y-auto p-4'
+            }
+          >
+            {children}
+          </div>
           {footer ? (
-            <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
+            <div
+              data-slot="dialog-footer"
+              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+            >
               {footer}
             </div>
           ) : null}
@@ -442,6 +502,7 @@ export function ConfirmDialog({
   description,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
+  size = 'sm',
   destructive = false,
   onConfirm,
   confirmDisabled = false,
@@ -458,6 +519,7 @@ export function ConfirmDialog({
   children?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
+  size?: 'sm' | 'md';
   destructive?: boolean;
   onConfirm: () => void;
   confirmDisabled?: boolean;
@@ -480,21 +542,29 @@ export function ConfirmDialog({
       }}
     >
       <BaseAlertDialog.Portal>
-        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
         <BaseAlertDialog.Popup
           finalFocus={finalFocus}
+          data-dialog-size={size}
           className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh] max-w-sm',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
+            'fixed left-1/2 -translate-x-1/2 top-4 z-50 w-[calc(100%-2rem)] max-h-[calc(100dvh-2rem)] outline-none',
+            'md:top-[min(14dvh,7rem)] md:max-h-[min(76dvh,38rem)]',
+            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+            'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+            'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+            CONFIRM_SIZE_CLASS[size],
           )}
         >
-          <div className="px-4 pt-4">
+          <div data-slot="dialog-header" className="px-4 pt-4">
             <BaseAlertDialog.Title className="text-title-card text-text">
               {title}
             </BaseAlertDialog.Title>
           </div>
-          <div className="flex-1 px-4 pt-2 pb-4 overflow-y-auto">
+          <div
+            data-slot="dialog-body"
+            className="min-h-0 px-4 pt-2 pb-4 overflow-y-auto"
+          >
             {description ? (
               <BaseAlertDialog.Description className="text-body text-text-muted">
                 {description}
@@ -502,7 +572,10 @@ export function ConfirmDialog({
             ) : null}
             {children ? <div className="mt-3">{children}</div> : null}
           </div>
-          <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
+          <div
+            data-slot="dialog-footer"
+            className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+          >
             {/* A destructive confirm must not be one stray Enter away: focus
                 lands on Cancel, and on the confirm button otherwise. */}
             <Button
