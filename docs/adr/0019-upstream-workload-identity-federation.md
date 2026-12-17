@@ -17,10 +17,10 @@ Operators running `cc-lb` in Kubernetes (GKE, EKS, AKS, self-hosted clusters), c
 Preserve the wire-stable `UpstreamKind` enum (`cc-lb-plugin-wire` ABI stability) and introduce an orthogonal `credential_mode: StoredSecret | Oauth | Wif` plus non-secret `wif_config: Option<WifConfig>` (`upstream_wif_config_v1` + `upstream_spec_v1`):
 
 - **WIF-enabled combinations**:
-  - `(AnthropicApiKey, Wif)`: `live_eligible() == true`, uses `AnthropicRfc7523` (`POST https://api.anthropic.com/v1/oauth/token`, JSON RFC 7523 `jwt-bearer`), sending `Authorization: Bearer <token>` on `/v1/messages`.
-  - `(OpenaiApiKey, Wif)`: `live_eligible() == true`, uses `OpenaiRfc8693` (`POST https://auth.openai.com/oauth/token`, JSON RFC 8693), sending `Authorization: Bearer <token>` on `/v1/responses`, `/v1/chat/completions`, and Realtime WebSockets.
-  - `(VertexCredential, Wif)`: `live_eligible() == true`, uses `GoogleSts` (`POST https://sts.googleapis.com/v1/token` + optional IAM `:generateAccessToken`) or `GoogleDirectMetadata` (`169.254.169.254` `/token` without STS hop).
-  - `(GeminiApiKey, Wif)`: `live_eligible() == false` (Google STS/metadata access tokens do not carry static AI Studio API keys cleanly; reserved for explicit routing selection where enabled).
+  - `(AnthropicApiKey, Wif)`: uses `AnthropicRfc7523` (`POST https://api.anthropic.com/v1/oauth/token`, JSON RFC 7523 `jwt-bearer`), sending `Authorization: Bearer <token>` on `/v1/messages`.
+  - `(OpenaiApiKey, Wif)`: uses `OpenaiRfc8693` (`POST https://auth.openai.com/oauth/token`, JSON RFC 8693), sending `Authorization: Bearer <token>` on `/v1/responses`, `/v1/chat/completions`, and Realtime WebSockets.
+  - `(VertexCredential, Wif)`: `live_eligible() == true` (Gemini Live WebSocket eligible), uses `GoogleSts` (`POST https://sts.googleapis.com/v1/token` + optional IAM `:generateAccessToken`) or `GoogleDirectMetadata` (`169.254.169.254` `/token` without STS hop).
+  - `(GeminiApiKey, Wif)`: `live_eligible() == false` (Gemini Live WebSocket does not accept WIF OAuth bearer tokens cleanly on Gemini API key upstreams; standard Gemini REST paths use the bearer minter when enabled).
   - `xAI`: WIF is not offered (`wif_descriptors` empty).
 
 ### 2. Two-Stage Crate & Runtime Split
@@ -28,12 +28,12 @@ Preserve the wire-stable `UpstreamKind` enum (`cc-lb-plugin-wire` ABI stability)
 Split WIF into pure HTTP-less signing/protocol builders (`crates/cc-lb-wif`, runtime-agnostic types in `crates/cc-lb-domain/src/wif.rs` and `crates/cc-lb-provider-spi/src/wif.rs`) and sandboxed/local I/O runtime sources (`crates/cc-lb-wif-runtime`):
 
 - **Stage 1 (`WifSubjectSource` -> `SubjectProof`)**: Acquires a short-lived local workload proof:
-  - `file`: Root-jailed reader (`[upstream_wif.allowed_file_roots]`). On Unix uses `rustix::fs::openat` with `O_NOFOLLOW | O_CLOEXEC` per path segment to block symlink traversal; non-Unix checks symlink metadata per segment.
+  - `file`: Root-jailed reader (`[upstream_wif.allowed_file_roots]`). On Unix uses `rustix::fs::openat` with `O_NOFOLLOW | O_CLOEXEC` for final leaves and resolves symlinks strictly confined inside `allowed_file_roots` (up to 8 hops, supporting Kubernetes projected ServiceAccount volume symlinks) while blocking escaping symlinks; non-Unix verifies canonical containment within `allowed_file_roots`.
   - `k8s_token_request`: In-cluster Kubernetes ServiceAccount `TokenRequest` API (`/var/run/secrets/kubernetes.io/serviceaccount/token` + `ca.crt`).
   - `gcp_metadata`: Metadata server (`169.254.169.254`) `/identity` (for `GoogleSts` / Anthropic / OpenAI) or direct `/token` (`GoogleDirectMetadata`).
   - `aws_sts`: IMDSv2-only (`PUT /latest/api/token`, no IMDSv1 fallback) / IRSA / ECS / env credentials -> `ring::hmac` + `sha2` SigV4 presigned `GetCallerIdentity`.
   - `azure_imds`: Azure IMDS (`169.254.169.254/metadata/identity/oauth2/token`, `Metadata: true`).
-  - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over `[upstream_wif.spiffe_endpoint_socket]`.
+  - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over `[upstream_wif.spiffe_socket_path]`.
 - **Stage 2 (`WifExchangeConfig` -> cached token)**: Single-flight coalesced `TwoStageWifMinter` with `SecretString` / `Zeroizing`, TTL refresh before expiry, and `FailurePolicy::ReplicaLocalBackoffOnly` (transient Stage 1/2 errors back off per replica without writing terminal latches to shared DB).
 
 ### 3. Security Guardrails

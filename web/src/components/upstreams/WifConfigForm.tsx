@@ -37,7 +37,6 @@ export interface WifFormDraft {
   googleServiceAccountEmail: string;
   googleQuotaProjectId: string;
   googleScopes: string;
-  googleDirectServiceAccount: string;
   googleDirectQuotaProjectId: string;
   googleDirectScopes: string;
   baseUrlOpen: boolean;
@@ -46,7 +45,7 @@ export interface WifFormDraft {
 }
 
 const DEFAULT_ANTHROPIC_AUDIENCE = 'https://api.anthropic.com';
-const DEFAULT_OPENAI_AUDIENCE = 'https://auth.openai.com';
+const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
 const DEFAULT_CLOUD_PLATFORM_SCOPE =
   'https://www.googleapis.com/auth/cloud-platform';
 
@@ -89,7 +88,12 @@ export function initialWifDraft(
         ? String(src.expiration_seconds)
         : '',
     gcpServiceAccount:
-      src?.kind === 'gcp_metadata' ? (src.service_account ?? '') : '',
+      src?.kind === 'gcp_metadata'
+        ? (src.service_account ??
+          (ex?.kind === 'google_direct_metadata'
+            ? (ex.service_account ?? '')
+            : ''))
+        : '',
     gcpAudience: src?.kind === 'gcp_metadata' ? (src.audience ?? '') : '',
     exchangeKind,
     anthropicFederationRuleId:
@@ -124,8 +128,6 @@ export function initialWifDraft(
       ex?.kind === 'google_sts'
         ? ex.scopes.join(', ')
         : DEFAULT_CLOUD_PLATFORM_SCOPE,
-    googleDirectServiceAccount:
-      ex?.kind === 'google_direct_metadata' ? (ex.service_account ?? '') : '',
     googleDirectQuotaProjectId:
       ex?.kind === 'google_direct_metadata' ? (ex.quota_project_id ?? '') : '',
     googleDirectScopes:
@@ -309,8 +311,8 @@ export function buildWifConfig(
       }
       exchange = {
         kind: 'google_direct_metadata',
-        ...(optionalTrim(draft.googleDirectServiceAccount)
-          ? { service_account: optionalTrim(draft.googleDirectServiceAccount) }
+        ...(optionalTrim(draft.gcpServiceAccount)
+          ? { service_account: optionalTrim(draft.gcpServiceAccount) }
           : {}),
         ...(optionalTrim(draft.googleDirectQuotaProjectId)
           ? {
@@ -724,19 +726,6 @@ export function WifConfigForm({
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Metadata service account" hint="Optional">
-            <input
-              aria-label="Direct metadata service account"
-              className={INPUT_CLASS}
-              value={draft.googleDirectServiceAccount}
-              placeholder="default"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) =>
-                set('googleDirectServiceAccount', e.target.value)
-              }
-            />
-          </Field>
           <Field label="Quota project ID (optional)">
             <input
               aria-label="Quota project ID"

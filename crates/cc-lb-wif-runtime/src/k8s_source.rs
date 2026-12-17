@@ -84,6 +84,8 @@ impl K8sTokenRequestProvider {
     }
 
     fn resolve_request_url(&self) -> Result<Url, WifError> {
+        validate_k8s_path_segment("namespace", &self.namespace)?;
+        validate_k8s_path_segment("service_account", &self.service_account)?;
         let path = format!(
             "/apis/authentication.k8s.io/v1/namespaces/{}/serviceaccounts/{}/token",
             self.namespace, self.service_account
@@ -194,5 +196,72 @@ impl SubjectTokenProvider for K8sTokenRequestProvider {
             kind: SubjectTokenKind::Jwt,
             expires_at_unix_secs: None,
         })
+    }
+}
+
+fn validate_k8s_path_segment(field: &str, value: &str) -> Result<(), WifError> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('%')
+        || value
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(WifError::Config(format!(
+            "Kubernetes {field} must be a safe URL path segment"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_only_safe_k8s_path_segments() {
+        let transport = Arc::new(LocalPlatformTransport::new());
+        for bad in ["../admin", "a/b", "sa?x=1", "sa#frag", "sa%2f", ".", ".."] {
+            let ns_bad = K8sTokenRequestProvider::new(
+                bad,
+                "proxy",
+                "https://api.openai.com/v1",
+                Some(900),
+                transport.clone(),
+            );
+            assert!(ns_bad.resolve_request_url().is_err(), "ns `{bad}`");
+
+            let sa_bad = K8sTokenRequestProvider::new(
+                "prod",
+                bad,
+                "https://api.openai.com/v1",
+                Some(900),
+                transport.clone(),
+            );
+            assert!(sa_bad.resolve_request_url().is_err(), "sa `{bad}`");
+        }
+
+        let valid = K8sTokenRequestProvider::new(
+            "prod",
+            "cc-lb-proxy",
+            "https://api.openai.com/v1",
+            Some(900),
+            transport,
+        )
+        .with_overrides(
+            Url::parse("https://kubernetes.default.svc").expect("url"),
+            PathBuf::from("/var/run/token"),
+            None,
+        );
+        let url = valid.resolve_request_url().expect("valid url");
+        assert_eq!(
+            url.path(),
+            "/apis/authentication.k8s.io/v1/namespaces/prod/serviceaccounts/cc-lb-proxy/token"
+        );
     }
 }

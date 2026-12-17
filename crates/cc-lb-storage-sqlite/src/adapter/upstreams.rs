@@ -614,14 +614,18 @@ async fn set_split_wif_credential(
         Some(maybe_url) => (true, maybe_url.map(|u| u.to_string())),
         None => (false, None),
     };
-    let next_quota_project = match &wif_config.exchange {
-        cc_lb_domain::WifExchangeConfig::GoogleSts {
-            quota_project_id, ..
+    let next_quota_project = if kind == UpstreamKind::VertexCredential {
+        match &wif_config.exchange {
+            cc_lb_domain::WifExchangeConfig::GoogleSts {
+                quota_project_id, ..
+            }
+            | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                quota_project_id, ..
+            } => (true, quota_project_id.clone()),
+            _ => (false, None),
         }
-        | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
-            quota_project_id, ..
-        } => (true, quota_project_id.clone()),
-        _ => (false, None),
+    } else {
+        (false, None)
     };
 
     let updated = sqlx::query(

@@ -61,14 +61,24 @@ pub fn create_subject_provider(
             service_account,
             audience,
         } => {
-            let (mode, scopes) = match &config.exchange {
-                WifExchangeConfig::GoogleDirectMetadata { scopes, .. } => {
-                    (GcpMetadataMode::DirectAccessToken, scopes.clone())
-                }
-                _ => (GcpMetadataMode::IdentityJwt, Vec::new()),
+            let (mode, effective_sa, scopes) = match &config.exchange {
+                WifExchangeConfig::GoogleDirectMetadata {
+                    service_account: ex_sa,
+                    scopes,
+                    ..
+                } => (
+                    GcpMetadataMode::DirectAccessToken,
+                    ex_sa.as_deref().or(service_account.as_deref()),
+                    scopes.clone(),
+                ),
+                _ => (
+                    GcpMetadataMode::IdentityJwt,
+                    service_account.as_deref(),
+                    Vec::new(),
+                ),
             };
             let provider = GcpMetadataSubjectProvider::new(
-                service_account.as_deref(),
+                effective_sa,
                 audience,
                 scopes,
                 mode,

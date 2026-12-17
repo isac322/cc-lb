@@ -28,7 +28,7 @@ use super::api_key::preflight::{no_store, validate_base_url_input};
 use super::post_commit::{complete_after_commit, rebuild_after_audit_failure};
 use super::upstreams::{
     UpstreamError, api_key_details_after_commit, audit_upstream_action, destination_update,
-    etag_value, key_handling_response, respond_with_etag, stale_or_conflict, storage, storage_arc,
+    etag_value, key_handling_response, respond_with_etag, stale_or_conflict, storage_arc,
     upstream_for_write, upstream_response,
 };
 use crate::AdminState;
@@ -322,7 +322,7 @@ pub(super) async fn create_wif_upstream(
     identity: AdminIdentity,
     params: CreateWifParams,
 ) -> Result<Response, UpstreamError> {
-    let storage = storage(&state)?;
+    let storage = storage_arc(&state)?;
     let base_url = parse_optional_create_base_url(params.base_url.as_deref())?;
     validate_and_preflight_wif(
         &state,
@@ -333,43 +333,46 @@ pub(super) async fn create_wif_upstream(
     )
     .await?;
 
-    let vertex_quota_project_id = wif_quota_project(&params.wif_config);
-    let name = params.name.clone();
-    let record = match UpstreamStore::create_wif(
-        storage,
-        UpstreamWifCreate {
-            id: Uuid::new_v4(),
-            name: params.name,
-            kind: params.kind,
-            base_url,
-            warmup_enabled: params.warmup_enabled,
-            warmup_dialect_plugin: params.warmup_dialect_plugin,
-            workspace_id: params.workspace_id,
-            vertex: params.vertex,
-            vertex_quota_project_id,
-            wif_config: params.wif_config,
-        },
-    )
-    .await
-    {
-        Ok(record) => record,
-        Err(error @ StorageError::Conflict { .. }) => {
-            match UpstreamStore::get_by_name(storage, &name).await? {
-                Some(existing) => {
-                    return Err(UpstreamError::NameConflict {
-                        name,
-                        existing_id: existing.id,
-                    });
-                }
-                None => return Err(error.into()),
-            }
-        }
-        Err(error) => return Err(error.into()),
+    let vertex_quota_project_id = if params.kind == UpstreamKind::VertexCredential {
+        wif_quota_project(&params.wif_config)
+    } else {
+        None
     };
-
-    let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
+        let name = params.name.clone();
+        let record = match UpstreamStore::create_wif(
+            storage.as_ref(),
+            UpstreamWifCreate {
+                id: Uuid::new_v4(),
+                name: params.name,
+                kind: params.kind,
+                base_url,
+                warmup_enabled: params.warmup_enabled,
+                warmup_dialect_plugin: params.warmup_dialect_plugin,
+                workspace_id: params.workspace_id,
+                vertex: params.vertex,
+                vertex_quota_project_id,
+                wif_config: params.wif_config,
+            },
+        )
+        .await
+        {
+            Ok(record) => record,
+            Err(error @ StorageError::Conflict { .. }) => {
+                match UpstreamStore::get_by_name(storage.as_ref(), &name).await? {
+                    Some(existing) => {
+                        return Err(UpstreamError::NameConflict {
+                            name,
+                            existing_id: existing.id,
+                        });
+                    }
+                    None => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         let payload = AuditPayload::UpstreamCreate {
             upstream_id: record.id.to_string(),
             kind: record.kind.as_str().to_owned(),
@@ -469,25 +472,30 @@ async fn install_upstream_wif_credential(
     .await?;
 
     let storage = storage_arc(&state)?;
-    let updated = match UpstreamStore::set_wif_credential_with_destination(
-        storage.as_ref(),
-        current.id,
-        current.revision,
-        body.wif_config,
-        base_url_update,
-    )
-    .await
-    {
-        Ok(updated) => updated,
-        Err(StorageError::Conflict { message }) => {
-            return stale_or_conflict(&state, &current.id.to_string(), current.revision, message)
-                .await;
-        }
-        Err(error) => return Err(error.into()),
-    };
-
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
+        let updated = match UpstreamStore::set_wif_credential_with_destination(
+            storage.as_ref(),
+            current.id,
+            current.revision,
+            body.wif_config,
+            base_url_update,
+        )
+        .await
+        {
+            Ok(updated) => updated,
+            Err(StorageError::Conflict { message }) => {
+                return stale_or_conflict(
+                    &state,
+                    &current.id.to_string(),
+                    current.revision,
+                    message,
+                )
+                .await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         let mut fields_changed = vec!["credential_mode", "wif_config"];
         if updated.base_url != current.base_url {
             fields_changed.push("base_url");
