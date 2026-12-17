@@ -370,11 +370,7 @@ export function RequestEventIdentity({
         {reasoningText != null && (
           <KvRow
             label="Reasoning"
-            value={
-              <Badge tone="neutral" className="min-w-0 break-all">
-                {reasoningText}
-              </Badge>
-            }
+            value={<span className="break-all min-w-0">{reasoningText}</span>}
           />
         )}
         {serviceTier != null && (
