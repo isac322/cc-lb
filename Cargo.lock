@@ -852,6 +852,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc-lb-credential-runtime"
+version = "2.2.1"
+dependencies = [
+ "async-trait",
+ "cc-lb-clock",
+ "cc-lb-upstream",
+ "cc-lb-workspace-hack",
+ "chrono",
+ "http",
+ "metrics",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "cc-lb-domain"
 version = "2.2.1"
 dependencies = [
@@ -896,11 +915,11 @@ dependencies = [
  "cc-lb-routing-eval",
  "cc-lb-routing-trace",
  "cc-lb-runtime-sync",
- "cc-lb-signer-anthropic-key",
- "cc-lb-signer-vertex",
+ "cc-lb-signers",
  "cc-lb-storage-api",
  "cc-lb-storage-sqlite",
  "cc-lb-upstream",
+ "cc-lb-vertex-rewrite",
  "cc-lb-workspace-hack",
  "chrono",
  "dashmap",
@@ -1486,6 +1505,7 @@ dependencies = [
  "cc-lb-clock",
  "cc-lb-config",
  "cc-lb-control",
+ "cc-lb-credential-runtime",
  "cc-lb-domain",
  "cc-lb-engine",
  "cc-lb-event-pipeline",
@@ -1503,14 +1523,14 @@ dependencies = [
  "cc-lb-runtime-sync",
  "cc-lb-runtime-wasmtime",
  "cc-lb-scheduler",
- "cc-lb-signer-anthropic-key",
  "cc-lb-signer-anthropic-oauth",
- "cc-lb-signer-vertex",
+ "cc-lb-signers",
  "cc-lb-storage-api",
  "cc-lb-storage-postgres",
  "cc-lb-storage-sqlite",
  "cc-lb-upstream",
  "cc-lb-vertex-auth",
+ "cc-lb-vertex-rewrite",
  "cc-lb-workspace-hack",
  "chrono",
  "clap",
@@ -1563,28 +1583,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cc-lb-signer-anthropic-key"
-version = "2.2.1"
-dependencies = [
- "async-trait",
- "axum",
- "bytes",
- "cc-lb-clock",
- "cc-lb-domain",
- "cc-lb-oauth-protocol",
- "cc-lb-upstream",
- "cc-lb-workspace-hack",
- "fake-anthropic",
- "http",
- "secrecy",
- "serde_json",
- "tokio",
- "tower",
- "url",
- "uuid",
-]
-
-[[package]]
 name = "cc-lb-signer-anthropic-oauth"
 version = "2.2.1"
 dependencies = [
@@ -1608,20 +1606,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "cc-lb-signer-vertex"
+name = "cc-lb-signers"
 version = "2.2.1"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
+ "cc-lb-clock",
+ "cc-lb-credential-runtime",
  "cc-lb-domain",
+ "cc-lb-oauth-protocol",
  "cc-lb-upstream",
- "cc-lb-vertex-auth",
+ "cc-lb-vertex-rewrite",
  "cc-lb-workspace-hack",
+ "fake-anthropic",
  "http",
+ "secrecy",
  "serde_json",
- "sonic-rs",
  "tokio",
+ "tower",
  "url",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -1788,18 +1794,30 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "cc-lb-clock",
+ "cc-lb-credential-runtime",
  "cc-lb-domain",
+ "cc-lb-upstream",
  "cc-lb-workspace-hack",
- "chrono",
  "http",
- "metrics",
  "ring",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tokio",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "cc-lb-vertex-rewrite"
+version = "2.2.1"
+dependencies = [
+ "bytes",
+ "cc-lb-domain",
+ "cc-lb-upstream",
+ "cc-lb-workspace-hack",
+ "serde_json",
+ "sonic-rs",
+ "url",
 ]
 
 [[package]]

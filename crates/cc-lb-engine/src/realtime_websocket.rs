@@ -521,6 +521,13 @@ pub struct RealtimeConnectionTimings {
     pub connection_reused: Option<bool>,
 }
 
+pub(crate) struct RealtimeResignContext {
+    pub(crate) signer: Arc<dyn cc_lb_upstream::Signer>,
+    pub(crate) shaped: cc_lb_upstream::ShapedRequest,
+    pub(crate) add_alpha_header: bool,
+    pub(crate) retried: bool,
+}
+
 pub struct RealtimeWebSocketSession {
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
     pub candidate: WebSocketCandidate,
@@ -544,6 +551,7 @@ pub struct RealtimeWebSocketSession {
     pub(crate) connection_timings: RealtimeConnectionTimings,
     pub(crate) connected_at: Option<Instant>,
     pub(crate) first_frame_observed: bool,
+    pub(crate) resign: Option<RealtimeResignContext>,
 }
 
 impl RealtimeWebSocketSession {
@@ -552,6 +560,64 @@ impl RealtimeWebSocketSession {
     }
     pub fn vertex_config(&self) -> Option<&cc_lb_domain::VertexUpstreamConfig> {
         self.vertex_config.as_ref()
+    }
+
+    /// Attempts one credential refresh and re-sign after an upstream HTTP 401
+    /// during the realtime/live WebSocket handshake.
+    pub async fn refresh_after_unauthorized(
+        &mut self,
+    ) -> Result<bool, crate::responses_websocket::WebSocketError> {
+        let Some(ctx) = self.resign.as_mut() else {
+            return Ok(false);
+        };
+        if ctx.retried {
+            return Ok(false);
+        }
+        ctx.retried = true;
+        let cc_lb_upstream::RetryDecision::Refresh { new_signer } = ctx
+            .signer
+            .on_unauthorized(&cc_lb_upstream::UpstreamError::Unauthorized {
+                status: StatusCode::UNAUTHORIZED,
+                body: None,
+            })
+            .await
+        else {
+            return Ok(false);
+        };
+        let sign_started = Instant::now();
+        let signed = cc_lb_upstream::sign_request(new_signer.as_ref(), ctx.shaped.clone())
+            .await
+            .map_err(|_| {
+                crate::responses_websocket::WebSocketError::new(
+                    502,
+                    "upstream_signing_failed",
+                    "could not sign provider WebSocket request",
+                )
+            })?;
+        self.sign_ms = Some(sign_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        let mut signed_headers = signed.headers().clone();
+        crate::strip_hop_by_hop(&mut signed_headers);
+        if ctx.add_alpha_header {
+            let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
+            signed_headers
+                .entry(name)
+                .or_insert(http::HeaderValue::from_static(value));
+        }
+        self.headers = signed_headers;
+        ctx.signer = new_signer;
+        Ok(true)
+    }
+
+    /// Notifies the retried signer if the second handshake attempt also fails with HTTP 401.
+    pub async fn notify_retry_unauthorized(&self) {
+        if let Some(ctx) = self.resign.as_ref() {
+            ctx.signer
+                .on_retry_unauthorized(&cc_lb_upstream::UpstreamError::Unauthorized {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: None,
+                })
+                .await;
+        }
     }
 
     /// Transforms a provider WebSocket frame using the configured upstream hook.
@@ -1491,6 +1557,7 @@ mod tests {
                     connection_timings: Default::default(),
                     connected_at: None,
                     first_frame_observed: false,
+                    resign: None,
                 };
                 session.finish(
                     usage,
@@ -2027,6 +2094,7 @@ mod tests {
             connection_timings: Default::default(),
             connected_at: None,
             first_frame_observed: false,
+            resign: None,
         };
 
         session.connected_with_timings(

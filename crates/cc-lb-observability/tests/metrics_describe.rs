@@ -419,6 +419,33 @@ fn vertex_token_mint_runtime_metric_renders_expected_labels() {
 }
 
 #[test]
+fn upstream_token_mint_runtime_metric_renders_expected_labels() {
+    let exposition = render(|| {
+        metrics::counter!(
+            "cclb_upstream_token_mint_total",
+            "provider" => "anthropic",
+            "auth_kind" => "wif_rfc7523",
+            "outcome" => "success"
+        )
+        .increment(1);
+    });
+    let sample = exposition
+        .samples
+        .iter()
+        .find(|sample| sample.family == "cclb_upstream_token_mint_total")
+        .expect("fake mint emits an upstream token metric");
+    assert_eq!(
+        sample.labels,
+        BTreeMap::from([
+            ("auth_kind".to_owned(), "wif_rfc7523".to_owned()),
+            ("outcome".to_owned(), "success".to_owned()),
+            ("provider".to_owned(), "anthropic".to_owned()),
+        ])
+    );
+    assert_eq!(sample.value, 1.0);
+}
+
+#[test]
 fn zero_initialized_series_fabricate_no_attribution() {
     let exposition = render(register_metrics);
 

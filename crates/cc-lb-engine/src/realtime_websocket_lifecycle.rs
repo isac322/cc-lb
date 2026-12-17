@@ -360,7 +360,7 @@ impl Lifecycle {
             };
             let mut attempted_id = None;
             let mut last_signing_error = None;
-            let (routed, signed, url, prepare_signer_ms, sign_ms) = loop {
+            let (routed, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
                 let id = match attempted_id {
                     None => first_id,
                     Some(failed_id) => filtered
@@ -449,7 +449,7 @@ impl Lifecycle {
                 };
                 let prepare_signer_ms = signer_started.elapsed().as_secs_f64() * 1_000.0;
                 let sign_started = Instant::now();
-                let signed = match sign_request(signer.as_ref(), shaped).await {
+                let signed = match sign_request(signer.as_ref(), shaped.clone()).await {
                     Ok(signed) => signed,
                     Err(_) => {
                         let error = WebSocketError::new(
@@ -484,14 +484,10 @@ impl Lifecycle {
                             "Vertex upstream is missing target configuration",
                         )
                     })?;
-                    url = cc_lb_signer_vertex::vertex_live_target(cfg, record.base_url.as_ref())
+                    url = cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
                         .map_err(|_| {
-                            WebSocketError::new(
-                                502,
-                                "invalid_upstream_url",
-                                "invalid Vertex Live URL",
-                            )
-                        })?;
+                        WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL")
+                    })?;
                 } else {
                     if record.kind == StorageUpstreamKind::OpenaiOauth {
                         url = self.config.openai_realtime_origin.clone();
@@ -513,7 +509,15 @@ impl Lifecycle {
                         WebSocketError::new(502, "invalid_upstream_url", "invalid WebSocket URL")
                     })?;
                 }
-                break (routed, signed, url, prepare_signer_ms, sign_ms);
+                break (
+                    routed,
+                    signed,
+                    url,
+                    prepare_signer_ms,
+                    sign_ms,
+                    signer,
+                    shaped,
+                );
             };
             if let Some(observer) = observer.as_ref() {
                 let info = route_info_for_routed(&routed, model);
@@ -605,9 +609,9 @@ impl Lifecycle {
             // the live call, and subscription calls are created with the
             // quicksilver protocol. Public clients never send it; Codex does,
             // so a client-supplied value is kept.
-            if record.kind == StorageUpstreamKind::OpenaiOauth
-                && (call_id.is_some() || path == "/v1/live")
-            {
+            let add_alpha_header = record.kind == StorageUpstreamKind::OpenaiOauth
+                && (call_id.is_some() || path == "/v1/live");
+            if add_alpha_header {
                 let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
                 signed_headers
                     .entry(name)
@@ -680,6 +684,12 @@ impl Lifecycle {
                 connection_timings: Default::default(),
                 connected_at: None,
                 first_frame_observed: false,
+                resign: Some(crate::realtime_websocket::RealtimeResignContext {
+                    signer,
+                    shaped,
+                    add_alpha_header,
+                    retried: false,
+                }),
             })
         }
         .await;

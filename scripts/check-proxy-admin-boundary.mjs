@@ -32,6 +32,9 @@ const FORBIDDEN_CARGO_CRATES = [
   'cc-lb-storage-postgres',
   'cc-lb-proxy',
   'cc-lb-runtime-sync',
+  'cc-lb-credential-runtime',
+  'cc-lb-vertex-rewrite',
+  'cc-lb-signers',
 ];
 
 const SERVER_ADMIN_COMPOSITION_FILES = new Set([

@@ -244,8 +244,24 @@ pub(super) async fn connect_provider_websocket(
     Ok((stream, headers, bulkhead_guard, timings))
 }
 
+enum WsDialOutcome {
+    Connected {
+        stream: Box<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        headers: HeaderMap,
+        bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+        connect_timings: WsConnectTimings,
+        probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    },
+    UnauthorizedRetryable {
+        error: WebSocketError,
+        bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+        probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    },
+    Failed(WebSocketError),
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn connect_provider_websocket_with_permit(
+async fn connect_provider_websocket_attempt(
     upstream_id: uuid::Uuid,
     availability: &cc_lb_engine::UpstreamAvailability,
     probe_guard: Option<cc_lb_engine::ProbeGuard>,
@@ -254,19 +270,10 @@ async fn connect_provider_websocket_with_permit(
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
     connect_timeout: Duration,
-) -> Result<
-    (
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-        HeaderMap,
-        cc_lb_engine::OwnedBulkheadGuard,
-        WsConnectTimings,
-        Option<cc_lb_engine::ProbeGuard>,
-    ),
-    WebSocketError,
-> {
+) -> WsDialOutcome {
     let Some(host) = request.uri().host().map(str::to_owned) else {
         drop(probe_guard);
-        return Err(WebSocketError::new(
+        return WsDialOutcome::Failed(WebSocketError::new(
             502,
             "upstream_unavailable",
             "provider WebSocket connection failed",
@@ -282,7 +289,7 @@ async fn connect_provider_websocket_with_permit(
     let ws_config = responses_websocket_config(message_cap);
     let Some(dial_deadline) = tokio::time::Instant::now().checked_add(connect_timeout) else {
         drop(probe_guard);
-        return Err(WebSocketError::new(
+        return WsDialOutcome::Failed(WebSocketError::new(
             502,
             "upstream_unavailable",
             "provider WebSocket connect timeout exceeds representable deadline",
@@ -337,13 +344,13 @@ async fn connect_provider_websocket_with_permit(
     match result {
         Ok(Ok((stream, response, connect_timings))) => {
             let (response_parts, _) = response.into_parts();
-            Ok((
-                stream,
-                response_parts.headers,
+            WsDialOutcome::Connected {
+                stream: Box::new(stream),
+                headers: response_parts.headers,
                 bulkhead_guard,
                 connect_timings,
                 probe_guard,
-            ))
+            }
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
             let retry_after = cc_lb_engine::parse_retry_after_from_headers(
@@ -351,6 +358,13 @@ async fn connect_provider_websocket_with_permit(
                 cc_lb_clock::unix_secs(availability.clock().now()) as i64,
             );
             let error = provider_websocket_error_from_http(*response);
+            if error.status == 401 {
+                return WsDialOutcome::UnauthorizedRetryable {
+                    error,
+                    bulkhead_guard,
+                    probe_guard,
+                };
+            }
             if (500..=599).contains(&error.status) {
                 if let Some(guard) = probe_guard {
                     guard.record_overload(
@@ -367,11 +381,11 @@ async fn connect_provider_websocket_with_permit(
             } else {
                 drop(probe_guard);
             }
-            Err(error)
+            WsDialOutcome::Failed(error)
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Url(_))) => {
             drop(probe_guard);
-            Err(WebSocketError::new(
+            WsDialOutcome::Failed(WebSocketError::new(
                 502,
                 "upstream_unavailable",
                 "provider WebSocket connection failed",
@@ -387,7 +401,7 @@ async fn connect_provider_websocket_with_permit(
                     cc_lb_engine::HealthDegradationReason::ConnectFailed,
                 );
             }
-            Err(WebSocketError::new(
+            WsDialOutcome::Failed(WebSocketError::new(
                 502,
                 "upstream_unavailable",
                 "provider WebSocket connection failed",
@@ -406,11 +420,62 @@ async fn connect_provider_websocket_with_permit(
                     cc_lb_engine::HealthDegradationReason::WsHandshakeError,
                 );
             }
-            Err(WebSocketError::new(
+            WsDialOutcome::Failed(WebSocketError::new(
                 504,
                 "upstream_unavailable",
                 "provider WebSocket connection timed out",
             ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_provider_websocket_with_permit(
+    upstream_id: uuid::Uuid,
+    availability: &cc_lb_engine::UpstreamAvailability,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    message_cap: usize,
+    dns_resolver: cc_lb_engine::MetricDnsResolver,
+    request: http::Request<()>,
+    bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    connect_timeout: Duration,
+) -> Result<
+    (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        HeaderMap,
+        cc_lb_engine::OwnedBulkheadGuard,
+        WsConnectTimings,
+        Option<cc_lb_engine::ProbeGuard>,
+    ),
+    WebSocketError,
+> {
+    match connect_provider_websocket_attempt(
+        upstream_id,
+        availability,
+        probe_guard,
+        message_cap,
+        dns_resolver,
+        request,
+        bulkhead_guard,
+        connect_timeout,
+    )
+    .await
+    {
+        WsDialOutcome::Connected {
+            stream,
+            headers,
+            bulkhead_guard,
+            connect_timings,
+            probe_guard,
+        } => Ok((
+            *stream,
+            headers,
+            bulkhead_guard,
+            connect_timings,
+            probe_guard,
+        )),
+        WsDialOutcome::UnauthorizedRetryable { error, .. } | WsDialOutcome::Failed(error) => {
+            Err(error)
         }
     }
 }
@@ -1695,7 +1760,8 @@ async fn advance_one_dispatch(
                     };
                 }
             };
-            let request = match responses_websocket_request(signed.url, signed.headers) {
+            let request = match responses_websocket_request(signed.url.clone(), signed.headers.clone())
+            {
                 Ok(request) => request,
                 Err(error) => {
                     drop(bulkhead_guard);
@@ -1726,7 +1792,7 @@ async fn advance_one_dispatch(
                     }),
                 };
             }
-            let result = connect_provider_websocket_with_permit(
+            let dial = connect_provider_websocket_attempt(
                 upstream_id,
                 state.lifecycle.upstream_availability(),
                 permit,
@@ -1736,33 +1802,140 @@ async fn advance_one_dispatch(
                 bulkhead_guard,
                 remaining_attempt.min(state.upstream_connect_timeout),
             )
-            .await
-            .map_err(|error| ConnectAttemptError::Dial {
-                error,
-                contacted_upstream: true,
-            })
-            .map(
-                |(upstream, _headers, bulkhead_guard, connect_timings, probe_guard)| {
-                    ConnectedAttempt {
-                        upstream,
-                        bulkhead_guard,
-                        probe_guard,
-                        upstream_id,
-                        upstream_name,
-                        lane,
-                        signer: signed.signer,
-                        prepare_signer_ms: signed.prepare_signer_ms,
-                        sign_ms: signed.sign_ms,
-                        dispatch_timings:
-                            cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
-                                connection_reused: Some(false),
-                                bulkhead_wait_ms: Some(bulkhead_wait_ms),
-                                dns_ms: connect_timings.dns_ms,
-                                connect_ms: connect_timings.connect_ms,
-                            },
+            .await;
+            let result = match dial {
+                WsDialOutcome::Connected {
+                    stream,
+                    headers: _headers,
+                    bulkhead_guard,
+                    connect_timings,
+                    probe_guard,
+                } => Ok(ConnectedAttempt {
+                    upstream: *stream,
+                    bulkhead_guard,
+                    probe_guard,
+                    upstream_id,
+                    upstream_name,
+                    lane,
+                    signer: signed.signer,
+                    prepare_signer_ms: signed.prepare_signer_ms,
+                    sign_ms: signed.sign_ms,
+                    dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
+                        connection_reused: Some(false),
+                        bulkhead_wait_ms: Some(bulkhead_wait_ms),
+                        dns_ms: connect_timings.dns_ms,
+                        connect_ms: connect_timings.connect_ms,
+                    },
+                }),
+                WsDialOutcome::Failed(error) => Err(ConnectAttemptError::Dial {
+                    error,
+                    contacted_upstream: true,
+                }),
+                WsDialOutcome::UnauthorizedRetryable {
+                    error,
+                    bulkhead_guard,
+                    probe_guard,
+                } => {
+                    let retry_remaining =
+                        attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if retry_remaining.is_zero() {
+                        drop(bulkhead_guard);
+                        drop(probe_guard);
+                        Err(ConnectAttemptError::Dial {
+                            error,
+                            contacted_upstream: true,
+                        })
+                    } else {
+                        match signed.resign_after_unauthorized(error.status, None).await {
+                            Ok(Some(retry_signed)) => {
+                                match responses_websocket_request(
+                                    retry_signed.url.clone(),
+                                    retry_signed.headers.clone(),
+                                ) {
+                                    Ok(retry_request) => match connect_provider_websocket_with_permit(
+                                        upstream_id,
+                                        state.lifecycle.upstream_availability(),
+                                        probe_guard,
+                                        state.body_caps.messages,
+                                        state.dns_resolver.clone(),
+                                        retry_request,
+                                        bulkhead_guard,
+                                        retry_remaining.min(state.upstream_connect_timeout),
+                                    )
+                                    .await
+                                    {
+                                        Ok((
+                                            upstream,
+                                            _headers,
+                                            bulkhead_guard,
+                                            connect_timings,
+                                            probe_guard,
+                                        )) => Ok(ConnectedAttempt {
+                                            upstream,
+                                            bulkhead_guard,
+                                            probe_guard,
+                                            upstream_id,
+                                            upstream_name,
+                                            lane,
+                                            signer: retry_signed.signer,
+                                            prepare_signer_ms: retry_signed.prepare_signer_ms,
+                                            sign_ms: retry_signed.sign_ms,
+                                            dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
+                                                connection_reused: Some(false),
+                                                bulkhead_wait_ms: Some(bulkhead_wait_ms),
+                                                dns_ms: connect_timings.dns_ms,
+                                                connect_ms: connect_timings.connect_ms,
+                                            },
+                                        }),
+                                        Err(retry_error) => {
+                                            if retry_error.status == 401 {
+                                                retry_signed
+                                                    .signer
+                                                    .on_retry_unauthorized(
+                                                        &cc_lb_upstream::UpstreamError::Unauthorized {
+                                                            status: StatusCode::UNAUTHORIZED,
+                                                            body: None,
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                            Err(ConnectAttemptError::Dial {
+                                                error: retry_error,
+                                                contacted_upstream: true,
+                                            })
+                                        }
+                                    },
+                                    Err(req_error) => {
+                                        drop(bulkhead_guard);
+                                        drop(probe_guard);
+                                        Err(ConnectAttemptError::Dial {
+                                            error: WebSocketError::new(
+                                                502,
+                                                "upstream_unavailable",
+                                                req_error,
+                                            ),
+                                            contacted_upstream: false,
+                                        })
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                drop(bulkhead_guard);
+                                drop(probe_guard);
+                                Err(ConnectAttemptError::Dial {
+                                    error,
+                                    contacted_upstream: true,
+                                })
+                            }
+                            Err(prepare_err) => {
+                                drop(bulkhead_guard);
+                                drop(probe_guard);
+                                Err(ConnectAttemptError::Prepare(prepare_err))
+                            }
+                        }
                     }
-                },
-            );
+                }
+            };
             ConnectAttemptOutcome {
                 connection_id,
                 result,

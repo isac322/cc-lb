@@ -4458,7 +4458,7 @@ impl Lifecycle {
             ProviderCapability::OpenaiResponses,
         )
         .await
-        .map(|(url, headers, _, _, _)| (url, headers))
+        .map(|(url, headers, _, _, _, _)| (url, headers))
     }
 
     pub(crate) async fn sign_websocket_connection_with_signer(
@@ -4468,7 +4468,17 @@ impl Lifecycle {
         candidate: &WebSocketCandidate,
         query: Option<&str>,
         capability: ProviderCapability,
-    ) -> Result<(Url, HeaderMap, Arc<dyn Signer>, f64, u64), WebSocketError> {
+    ) -> Result<
+        (
+            Url,
+            HeaderMap,
+            Arc<dyn Signer>,
+            f64,
+            u64,
+            cc_lb_upstream::ShapedRequest,
+        ),
+        WebSocketError,
+    > {
         let view = self.dynamic_view.load();
         let record = view
             .upstreams_snapshot()
@@ -4543,7 +4553,7 @@ impl Lifecycle {
         })?;
         let prepare_signer_ms = signer_started.elapsed().as_secs_f64() * 1_000.0;
         let sign_started = Instant::now();
-        let signed = sign_request(signer.as_ref(), shaped)
+        let signed = sign_request(signer.as_ref(), shaped.clone())
             .await
             .map_err(|error| {
                 WebSocketError::new(502, "upstream_signing_failed", error.to_string())
@@ -4572,7 +4582,7 @@ impl Lifecycle {
         })?;
         let mut headers = signed.headers().clone();
         strip_hop_by_hop(&mut headers);
-        Ok((url, headers, signer, prepare_signer_ms, sign_ms))
+        Ok((url, headers, signer, prepare_signer_ms, sign_ms, shaped))
     }
 
     /// Persist recognized state before the gateway exposes it to another connection.

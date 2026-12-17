@@ -1019,6 +1019,14 @@ impl Turn {
     }
 }
 
+struct SignedWsResignContext {
+    lifecycle: Arc<Lifecycle>,
+    shaped: cc_lb_upstream::ShapedRequest,
+    provenance_headers: HeaderMap,
+    strip_proxy_headers: Arc<[http::HeaderName]>,
+    auth_strip_headers: Arc<[http::HeaderName]>,
+}
+
 /// Signed WebSocket connection metadata produced off the relay loop.
 pub struct SignedWsConnection {
     pub url: Url,
@@ -1026,6 +1034,72 @@ pub struct SignedWsConnection {
     pub signer: Arc<dyn Signer>,
     pub prepare_signer_ms: f64,
     pub sign_ms: u64,
+    resign_ctx: Option<SignedWsResignContext>,
+}
+
+impl SignedWsConnection {
+    /// Attempts a single credential refresh and request re-sign after an upstream HTTP 401
+    /// during the WebSocket upgrade handshake.
+    pub async fn resign_after_unauthorized(
+        &self,
+        status: u16,
+        body: Option<Bytes>,
+    ) -> Result<Option<SignedWsConnection>, WebSocketError> {
+        let Some(ctx) = &self.resign_ctx else {
+            return Ok(None);
+        };
+        let status = http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::UNAUTHORIZED);
+        let cc_lb_upstream::RetryDecision::Refresh { new_signer } = self
+            .signer
+            .on_unauthorized(&cc_lb_upstream::UpstreamError::Unauthorized { status, body })
+            .await
+        else {
+            return Ok(None);
+        };
+        let sign_started = std::time::Instant::now();
+        let signed = cc_lb_upstream::sign_request(new_signer.as_ref(), ctx.shaped.clone())
+            .await
+            .map_err(|error| {
+                WebSocketError::new(502, "upstream_signing_failed", error.to_string())
+            })?;
+        let sign_ms = duration_to_ms(sign_started.elapsed());
+        let mut url = signed.url().clone();
+        let scheme = match url.scheme() {
+            "https" | "wss" => "wss",
+            "http" | "ws" => "ws",
+            _ => {
+                return Err(WebSocketError::new(
+                    502,
+                    "invalid_upstream_url",
+                    "unsupported upstream WebSocket URL scheme",
+                ));
+            }
+        };
+        url.set_scheme(scheme).map_err(|_| {
+            WebSocketError::new(
+                502,
+                "invalid_upstream_url",
+                "invalid upstream WebSocket URL",
+            )
+        })?;
+        let mut headers = signed.headers().clone();
+        crate::strip_hop_by_hop(&mut headers);
+        let extra_sets: [&[http::HeaderName]; 2] =
+            [&ctx.strip_proxy_headers, &ctx.auth_strip_headers];
+        ctx.lifecycle.strip_configured_proxy_headers_from_ingress(
+            &mut headers,
+            &ctx.provenance_headers,
+            &extra_sets,
+        );
+        Ok(Some(SignedWsConnection {
+            url,
+            headers,
+            signer: new_signer,
+            prepare_signer_ms: self.prepare_signer_ms,
+            sign_ms,
+            resign_ctx: None,
+        }))
+    }
 }
 
 /// Self-contained connection preparation job executed inside a bounded connect
@@ -1122,7 +1196,7 @@ impl PreparedWsConnectJob {
             &self.provenance_headers,
             &extra_sets,
         );
-        let (url, mut headers, signer, prepare_signer_ms, sign_ms) = self
+        let (url, mut headers, signer, prepare_signer_ms, sign_ms, shaped) = self
             .lifecycle
             .sign_websocket_connection_with_signer(
                 &auth,
@@ -1143,6 +1217,13 @@ impl PreparedWsConnectJob {
             signer,
             prepare_signer_ms,
             sign_ms,
+            resign_ctx: Some(SignedWsResignContext {
+                lifecycle: Arc::clone(&self.lifecycle),
+                shaped,
+                provenance_headers: self.provenance_headers,
+                strip_proxy_headers: self.strip_proxy_headers,
+                auth_strip_headers: Arc::from(auth.strip_proxy_headers()),
+            }),
         })
     }
 }
@@ -7559,7 +7640,7 @@ pub(crate) mod tests {
 
     #[test]
     fn incomplete_reason_scrubs_exact_secret_before_redaction_and_truncation() {
-        use cc_lb_signer_anthropic_key::{ProviderKeyKind, ProviderKeySigner};
+        use cc_lb_signers::{ProviderKeyKind, ProviderKeySigner};
 
         let secret = "opaque_custom_cred_xyz987";
         let signer = ProviderKeySigner::new(ProviderKeyKind::Openai, secret).unwrap();
@@ -7588,7 +7669,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn assigned_connection_retains_signer_until_connection_or_session_closes() {
-        use cc_lb_signer_anthropic_key::{ProviderKeyKind, ProviderKeySigner};
+        use cc_lb_signers::{ProviderKeyKind, ProviderKeySigner};
 
         let fixture = DirectAccountingFixture::new().await;
         let bus = Arc::new(cc_lb_control::InMemoryBus::new());
@@ -9051,7 +9132,7 @@ pub(crate) mod tests {
 
     #[test]
     fn native_terminal_error_extracts_top_level_error_fields_and_scrubs_secrets() {
-        use cc_lb_signer_anthropic_key::{ProviderKeyKind, ProviderKeySigner};
+        use cc_lb_signers::{ProviderKeyKind, ProviderKeySigner};
 
         let overload = native_terminal_error_with_signer(
             &serde_json::json!({

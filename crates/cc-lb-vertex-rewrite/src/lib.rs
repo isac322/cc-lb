@@ -1,34 +1,10 @@
 #![forbid(unsafe_code)]
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use cc_lb_domain::{UpstreamKind, VertexTarget, VertexUpstreamConfig, vertex::origin};
-use cc_lb_upstream::{
-    RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SigningCapability,
-    UpstreamError, scrub_secret,
-};
-use cc_lb_vertex_auth::BearerSource;
-use http::header::{AUTHORIZATION, HeaderValue};
-use std::borrow::Cow;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use cc_lb_domain::{VertexTarget, VertexUpstreamConfig, vertex::origin};
 use url::Url;
-
-/// The configured credential used to authenticate a Vertex request.
-#[derive(Clone)]
-pub enum VertexCredentialSource {
-    /// A configured Vertex API key, sent as `x-goog-api-key`.
-    ApiKey(HeaderValue),
-    /// A process-local token source for a credential JSON upstream.
-    Bearer(Arc<dyn BearerSource>),
-}
-
-impl fmt::Debug for VertexCredentialSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("VertexCredentialSource([REDACTED])")
-    }
-}
 
 /// Error constructing a Vertex route or rewriting a request.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,118 +26,8 @@ impl fmt::Display for VertexRouteError {
 
 impl std::error::Error for VertexRouteError {}
 
-pub struct VertexSigner {
-    upstream_id: String,
-    kind: UpstreamKind,
-    cfg: VertexUpstreamConfig,
-    base_url: Option<Url>,
-    quota_project: Option<String>,
-    source: VertexCredentialSource,
-    scrubbed_secret: Option<String>,
-    attempted_token_id: Arc<AtomicU64>,
-}
-impl Clone for VertexSigner {
-    fn clone(&self) -> Self {
-        Self {
-            upstream_id: self.upstream_id.clone(),
-            kind: self.kind,
-            cfg: self.cfg.clone(),
-            base_url: self.base_url.clone(),
-            quota_project: self.quota_project.clone(),
-            source: self.source.clone(),
-            scrubbed_secret: self.scrubbed_secret.clone(),
-            attempted_token_id: Arc::new(AtomicU64::new(
-                self.attempted_token_id.load(Ordering::Relaxed),
-            )),
-        }
-    }
-}
-
-impl fmt::Debug for VertexSigner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VertexSigner")
-            .field("upstream_id", &self.upstream_id)
-            .field("kind", &self.kind)
-            .field("cfg", &self.cfg)
-            .field("credential", &"[REDACTED]")
-            .finish()
-    }
-}
-
-impl VertexSigner {
-    /// Constructs a signer from persisted Vertex configuration and credential source.
-    pub fn new(
-        upstream_id: &str,
-        kind: UpstreamKind,
-        cfg: VertexUpstreamConfig,
-        base_url: Option<Url>,
-        quota_project: Option<String>,
-        source: VertexCredentialSource,
-    ) -> Self {
-        let scrubbed_secret = match &source {
-            VertexCredentialSource::ApiKey(value) => value.to_str().ok().map(str::to_owned),
-            VertexCredentialSource::Bearer(_) => None,
-        };
-        Self {
-            upstream_id: upstream_id.to_owned(),
-            kind,
-            base_url,
-            cfg,
-            quota_project,
-            source,
-            scrubbed_secret,
-            attempted_token_id: Arc::new(AtomicU64::new(0)),
-        }
-    }
-}
-
-fn signing_error(reason: &'static str) -> SignerError {
-    SignerError::SigningFailed {
-        reason: reason.to_owned(),
-    }
-}
-
-fn strip_client_credentials(headers: &mut http::HeaderMap) {
-    for name in [
-        "authorization",
-        "x-api-key",
-        "x-goog-api-key",
-        "api-key",
-        "x-openai-actor-authorization",
-        "x-goog-user-project",
-        "x-goog-iam-authorization-token",
-        "x-goog-iam-authority-selector",
-        "x-vertex-ai-llm-request-type",
-        "x-vertex-ai-llm-shared-request-type",
-    ] {
-        headers.remove(name);
-    }
-}
-
-fn route_query(url: &Url, route: Route) -> String {
-    let mut pairs = Vec::new();
-    for (key, value) in url.query_pairs() {
-        let keep = match route {
-            Route::Generate | Route::Count | Route::Stream => key == "alt",
-            Route::Live | Route::CachedCreate => false,
-            Route::Models | Route::ModelGet => key == "pageSize" || key == "pageToken",
-        };
-        if keep {
-            pairs.push((key.into_owned(), value.into_owned()));
-        }
-    }
-    if matches!(route, Route::Stream) && !pairs.iter().any(|(key, _)| key == "alt") {
-        pairs.push(("alt".to_owned(), "sse".to_owned()));
-    }
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in pairs {
-        serializer.append_pair(&key, &value);
-    }
-    serializer.finish()
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Route {
+pub enum VertexRoute {
     Generate,
     Stream,
     Live,
@@ -171,7 +37,7 @@ enum Route {
     ModelGet,
 }
 
-fn model_id(value: &str) -> Result<&str, VertexRouteError> {
+pub fn model_id(value: &str) -> Result<&str, VertexRouteError> {
     let value = value.strip_prefix("models/").unwrap_or(value);
     if value.is_empty()
         || value.len() > 256
@@ -189,10 +55,10 @@ fn model_id(value: &str) -> Result<&str, VertexRouteError> {
     Ok(value)
 }
 
-fn ingress_path(path: &str) -> Result<(Route, Option<&str>), VertexRouteError> {
+pub fn ingress_path(path: &str) -> Result<(VertexRoute, Option<&str>), VertexRouteError> {
     let path = path.strip_prefix("/gemini").unwrap_or(path);
     if path.starts_with("/ws/") {
-        return Ok((Route::Live, None));
+        return Ok((VertexRoute::Live, None));
     }
     let rest = if let Some(rest) = path.strip_prefix("/v1beta/") {
         rest
@@ -202,27 +68,49 @@ fn ingress_path(path: &str) -> Result<(Route, Option<&str>), VertexRouteError> {
         return Err(VertexRouteError::InvalidRoute);
     };
     if rest == "cachedContents" {
-        return Ok((Route::CachedCreate, None));
+        return Ok((VertexRoute::CachedCreate, None));
     }
     if rest == "models" {
-        return Ok((Route::Models, None));
+        return Ok((VertexRoute::Models, None));
     }
     let rest = rest
         .strip_prefix("models/")
         .ok_or(VertexRouteError::InvalidRoute)?;
     if let Some((model, operation)) = rest.rsplit_once(':') {
         let operation = match operation {
-            "generateContent" => Route::Generate,
-            "streamGenerateContent" => Route::Stream,
-            "countTokens" => Route::Count,
+            "generateContent" => VertexRoute::Generate,
+            "streamGenerateContent" => VertexRoute::Stream,
+            "countTokens" => VertexRoute::Count,
             _ => return Err(VertexRouteError::InvalidRoute),
         };
         return Ok((operation, Some(model_id(model)?)));
     }
-    Ok((Route::ModelGet, Some(model_id(rest)?)))
+    Ok((VertexRoute::ModelGet, Some(model_id(rest)?)))
 }
 
-fn vertex_path(cfg: &VertexUpstreamConfig, route: Route, model: Option<&str>) -> String {
+pub fn route_query(url: &Url, route: VertexRoute) -> String {
+    let mut pairs = Vec::new();
+    for (key, value) in url.query_pairs() {
+        let keep = match route {
+            VertexRoute::Generate | VertexRoute::Count | VertexRoute::Stream => key == "alt",
+            VertexRoute::Live | VertexRoute::CachedCreate => false,
+            VertexRoute::Models | VertexRoute::ModelGet => key == "pageSize" || key == "pageToken",
+        };
+        if keep {
+            pairs.push((key.into_owned(), value.into_owned()));
+        }
+    }
+    if matches!(route, VertexRoute::Stream) && !pairs.iter().any(|(key, _)| key == "alt") {
+        pairs.push(("alt".to_owned(), "sse".to_owned()));
+    }
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for (key, value) in pairs {
+        serializer.append_pair(&key, &value);
+    }
+    serializer.finish()
+}
+
+pub fn vertex_path(cfg: &VertexUpstreamConfig, route: VertexRoute, model: Option<&str>) -> String {
     let version = cfg.api_version.as_str();
     let prefix = match &cfg.target {
         VertexTarget::Express => format!("/{version}/publishers/google"),
@@ -234,16 +122,18 @@ fn vertex_path(cfg: &VertexUpstreamConfig, route: Route, model: Option<&str>) ->
         }
     };
     match route {
-        Route::Generate => format!(
+        VertexRoute::Generate => format!(
             "{prefix}/models/{}:generateContent",
             model.unwrap_or_default()
         ),
-        Route::Stream => format!(
+        VertexRoute::Stream => format!(
             "{prefix}/models/{}:streamGenerateContent",
             model.unwrap_or_default()
         ),
-        Route::Count => format!("{prefix}/models/{}:countTokens", model.unwrap_or_default()),
-        Route::CachedCreate => match &cfg.target {
+        VertexRoute::Count => {
+            format!("{prefix}/models/{}:countTokens", model.unwrap_or_default())
+        }
+        VertexRoute::CachedCreate => match &cfg.target {
             VertexTarget::Regional {
                 project_id,
                 location,
@@ -255,12 +145,12 @@ fn vertex_path(cfg: &VertexUpstreamConfig, route: Route, model: Option<&str>) ->
         // The publisher model catalog (`publishers.models.list/get`) is a
         // projectless resource: Vertex returns 404 for the
         // `projects/{p}/locations/{l}/publishers/...` form, even on regional hosts.
-        Route::Models => format!("/{version}/publishers/google/models"),
-        Route::ModelGet => format!(
+        VertexRoute::Models => format!("/{version}/publishers/google/models"),
+        VertexRoute::ModelGet => format!(
             "/{version}/publishers/google/models/{}",
             model.unwrap_or_default()
         ),
-        Route::Live => format!("{prefix}/models"),
+        VertexRoute::Live => format!("{prefix}/models"),
     }
 }
 
@@ -274,10 +164,10 @@ fn endpoint_url(
         .ok_or(VertexRouteError::InvalidRoute)
 }
 
-fn build_url(
+pub fn build_url(
     cfg: &VertexUpstreamConfig,
     base_url: Option<&Url>,
-    route: Route,
+    route: VertexRoute,
     model: Option<&str>,
     query: &str,
 ) -> Result<Url, VertexRouteError> {
@@ -331,6 +221,45 @@ pub fn rewrite_live_setup_model(
     Ok(Some(Bytes::from(out)))
 }
 
+/// Result of rewriting a Vertex AI request body (possibly unchanged zero-copy `Bytes`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VertexBodyRewrite {
+    /// Outbound body bytes (shared with inbound `Bytes` when no mutation is needed).
+    pub body: Bytes,
+    /// Optional Vertex PayGo header derived from `serviceTier` / `service_tier` (`priority` or `flex`).
+    pub shared_request_type: Option<&'static str>,
+}
+
+pub fn rewrite_request_body_for_route(
+    body: &Bytes,
+    cfg: &VertexUpstreamConfig,
+    route: VertexRoute,
+) -> Result<Option<VertexBodyRewrite>, VertexRouteError> {
+    match route {
+        VertexRoute::CachedCreate => rewrite_cached_create(body, cfg).map(|body| {
+            Some(VertexBodyRewrite {
+                body,
+                shared_request_type: None,
+            })
+        }),
+        VertexRoute::Generate | VertexRoute::Stream | VertexRoute::Count => {
+            rewrite_request_body_inner(body, cfg, route)
+                .map(Some)
+                .map_err(|_| VertexRouteError::InvalidBody)
+        }
+        VertexRoute::Models | VertexRoute::ModelGet | VertexRoute::Live => Ok(None),
+    }
+}
+
+/// Rewrites `serviceTier`, missing content `role`, `model`, and `cachedContent` for generate/stream/count routes.
+pub fn rewrite_request_body(
+    body: &Bytes,
+    cfg: &VertexUpstreamConfig,
+    route: VertexRoute,
+) -> Result<VertexBodyRewrite, VertexRouteError> {
+    rewrite_request_body_inner(body, cfg, route).map_err(|_| VertexRouteError::InvalidBody)
+}
+
 fn live_model_name(cfg: &VertexUpstreamConfig, model: &str) -> String {
     match &cfg.target {
         VertexTarget::Express => format!("models/{model}"),
@@ -340,113 +269,6 @@ fn live_model_name(cfg: &VertexUpstreamConfig, model: &str) -> String {
         } => {
             format!("projects/{project_id}/locations/{location}/publishers/google/models/{model}")
         }
-    }
-}
-
-#[async_trait]
-impl Signer for VertexSigner {
-    async fn sign(
-        &self,
-        mut shaped: ShapedRequest,
-        capability: &mut SigningCapability,
-    ) -> Result<SignedRequest, SignerError> {
-        if !matches!(
-            self.kind,
-            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-        ) {
-            return Err(signing_error(
-                "Vertex signer used for a non-Vertex upstream",
-            ));
-        }
-        let (route, model) = ingress_path(shaped.url().path())
-            .map_err(|_| signing_error("invalid Vertex ingress route"))?;
-        if matches!(route, Route::CachedCreate) && matches!(self.cfg.target, VertexTarget::Express)
-        {
-            return Err(signing_error(
-                "cached contents are unavailable on Vertex Express",
-            ));
-        }
-        let query = route_query(shaped.url(), route);
-        let url = build_url(&self.cfg, self.base_url.as_ref(), route, model, &query)
-            .map_err(|_| signing_error("invalid Vertex route"))?;
-        let mut shared_request_type: Option<&'static str> = None;
-        let rewrite = match route {
-            Route::CachedCreate => {
-                Some(rewrite_cached_create(shaped.body(), &self.cfg).map(|body| {
-                    VertexBodyRewrite {
-                        body,
-                        shared_request_type: None,
-                    }
-                }))
-            }
-            Route::Generate | Route::Stream | Route::Count => {
-                Some(rewrite_request_body(shaped.body(), &self.cfg, route))
-            }
-            Route::Models | Route::ModelGet | Route::Live => None,
-        };
-        if let Some(result) = rewrite {
-            let rewritten = result.map_err(|_| signing_error("invalid Vertex request body"))?;
-            shared_request_type = rewritten.shared_request_type;
-            if rewritten.body.as_ref() != shaped.body().as_ref() {
-                shaped.set_body(rewritten.body);
-                shaped.headers_mut().remove("content-length");
-            }
-        }
-        shaped.set_url(url);
-        strip_client_credentials(shaped.headers_mut());
-        if let Some(request_type) = shared_request_type {
-            shaped.headers_mut().insert(
-                "x-vertex-ai-llm-shared-request-type",
-                HeaderValue::from_static(request_type),
-            );
-        }
-        match &self.source {
-            VertexCredentialSource::ApiKey(value) => {
-                shaped.headers_mut().insert("x-goog-api-key", value.clone());
-            }
-            VertexCredentialSource::Bearer(source) => {
-                let token = source.bearer().await.map_err(|error| {
-                    if let Some(reason) = error.terminal_reason() {
-                        SignerError::MissingCredentials {
-                            reason: reason.to_owned(),
-                        }
-                    } else {
-                        signing_error("could not mint Vertex access token")
-                    }
-                })?;
-                self.attempted_token_id.store(token.id, Ordering::Relaxed);
-                shaped.headers_mut().insert(AUTHORIZATION, token.header);
-                let quota = self
-                    .quota_project
-                    .as_deref()
-                    .or_else(|| source.quota_project());
-                if let Some(quota) = quota {
-                    let value = HeaderValue::from_str(quota)
-                        .map_err(|_| signing_error("invalid Vertex quota project"))?;
-                    shaped.headers_mut().insert("x-goog-user-project", value);
-                }
-            }
-        }
-        Ok(SignedRequest::from_shaped(shaped, capability))
-    }
-
-    async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
-        if let VertexCredentialSource::Bearer(source) = &self.source {
-            let token_id = self.attempted_token_id.load(Ordering::Relaxed);
-            if token_id != 0 && source.invalidate_if_current(token_id) {
-                return RetryDecision::Refresh {
-                    new_signer: Arc::new(self.clone()),
-                };
-            }
-        }
-        RetryDecision::Fail
-    }
-
-    fn scrub_secrets<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.scrubbed_secret
-            .as_deref()
-            .map(|secret| scrub_secret(secret, text))
-            .unwrap_or(Cow::Borrowed(text))
     }
 }
 
@@ -477,12 +299,6 @@ struct JsonField {
     key: JsonKey,
     key_start: usize,
     node: JsonNode,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct VertexBodyRewrite {
-    body: Bytes,
-    shared_request_type: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -770,6 +586,7 @@ fn scan_value(
         end,
     ))
 }
+
 fn replacement_model(cfg: &VertexUpstreamConfig, value: &str) -> Result<Vec<u8>, ()> {
     let model = model_id(value).map_err(|_| ())?;
     serde_json::to_vec(&live_model_name(cfg, model)).map_err(|_| ())
@@ -806,15 +623,20 @@ fn validate_json_object(input: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-fn rewrite_cached_create(body: &Bytes, cfg: &VertexUpstreamConfig) -> Result<Bytes, ()> {
-    let root = scan_json(body).map_err(|_| ())?;
-    validate_json_object(body)?;
-    let model = root.object_field(JsonKey::Model).ok_or(())?;
-    let value = string_value(body, &model.node).ok_or(())?;
+pub fn rewrite_cached_create(
+    body: &Bytes,
+    cfg: &VertexUpstreamConfig,
+) -> Result<Bytes, VertexRouteError> {
+    let root = scan_json(body).map_err(|_| VertexRouteError::InvalidBody)?;
+    validate_json_object(body).map_err(|_| VertexRouteError::InvalidBody)?;
+    let model = root
+        .object_field(JsonKey::Model)
+        .ok_or(VertexRouteError::InvalidBody)?;
+    let value = string_value(body, &model.node).ok_or(VertexRouteError::InvalidBody)?;
     if !value.starts_with("models/") {
-        return Err(());
+        return Err(VertexRouteError::InvalidBody);
     }
-    let replacement = replacement_model(cfg, &value)?;
+    let replacement = replacement_model(cfg, &value).map_err(|_| VertexRouteError::InvalidBody)?;
     Ok(Bytes::from(replace_spans(
         body.to_vec(),
         vec![(model.node.start, model.node.end, replacement)],
@@ -895,10 +717,10 @@ fn collect_object_rewrites(
     obj_node: &JsonNode,
     fields: &[JsonField],
     cfg: &VertexUpstreamConfig,
-    route: Route,
+    route: VertexRoute,
     spans: &mut Vec<(usize, usize, Vec<u8>)>,
 ) -> Result<Option<&'static str>, ()> {
-    if matches!(route, Route::Count)
+    if matches!(route, VertexRoute::Count)
         && let Some(model) = fields.iter().find(|field| field.key == JsonKey::Model)
         && let Some(value) = string_value(raw, &model.node)
     {
@@ -939,7 +761,7 @@ fn collect_object_rewrites(
         }
     }
 
-    if matches!(route, Route::Generate | Route::Stream) {
+    if matches!(route, VertexRoute::Generate | VertexRoute::Stream) {
         append_missing_content_role_spans(fields, spans);
     }
 
@@ -957,7 +779,7 @@ fn collect_object_rewrites(
         let action = classify_vertex_service_tier(raw, &fields[primary_idx].node);
         match action {
             VertexServiceTierAction::Header(header) => {
-                if matches!(route, Route::Generate | Route::Stream) {
+                if matches!(route, VertexRoute::Generate | VertexRoute::Stream) {
                     shared_request_type = Some(header);
                 }
                 let mut removed = vec![false; fields.len()];
@@ -985,10 +807,20 @@ fn collect_object_rewrites(
     Ok(shared_request_type)
 }
 
-fn rewrite_request_body(
+pub fn rewrite_cached_reference(
     body: &Bytes,
     cfg: &VertexUpstreamConfig,
-    route: Route,
+    route: VertexRoute,
+) -> Result<Bytes, VertexRouteError> {
+    rewrite_request_body_inner(body, cfg, route)
+        .map(|rewritten| rewritten.body)
+        .map_err(|_| VertexRouteError::InvalidBody)
+}
+
+fn rewrite_request_body_inner(
+    body: &Bytes,
+    cfg: &VertexUpstreamConfig,
+    route: VertexRoute,
 ) -> Result<VertexBodyRewrite, ()> {
     let raw = body.as_ref();
     let has_cache = raw
@@ -1004,15 +836,15 @@ fn rewrite_request_body(
         || raw
             .windows(b"generate_content_request".len())
             .any(|w| w == b"generate_content_request");
-    let has_count_model =
-        matches!(route, Route::Count) && raw.windows(b"\"model\"".len()).any(|w| w == b"\"model\"");
+    let has_count_model = matches!(route, VertexRoute::Count)
+        && raw.windows(b"\"model\"".len()).any(|w| w == b"\"model\"");
     let has_service_tier = raw
         .windows(b"serviceTier".len())
         .any(|w| w == b"serviceTier")
         || raw
             .windows(b"service_tier".len())
             .any(|w| w == b"service_tier");
-    let has_contents = matches!(route, Route::Generate | Route::Stream)
+    let has_contents = matches!(route, VertexRoute::Generate | VertexRoute::Stream)
         && raw.windows(b"contents".len()).any(|w| w == b"contents");
     let needs_strict_validation = has_cache
         || has_wrapper
@@ -1030,7 +862,7 @@ fn rewrite_request_body(
     if needs_strict_validation {
         validate_json_object(raw)?;
     }
-    let sole_wrapper = matches!(route, Route::Count)
+    let sole_wrapper = matches!(route, VertexRoute::Count)
         && root.object.as_ref().is_some_and(|fields| fields.len() == 1)
         && root.object_field(JsonKey::GenerateContentRequest).is_some();
     if sole_wrapper {
@@ -1083,18 +915,10 @@ fn rewrite_request_body(
 }
 
 #[cfg(test)]
-fn rewrite_cached_reference(
-    body: &Bytes,
-    cfg: &VertexUpstreamConfig,
-    route: Route,
-) -> Result<Bytes, ()> {
-    rewrite_request_body(body, cfg, route).map(|rewritten| rewritten.body)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use cc_lb_domain::VertexApiVersion;
+
     fn regional() -> VertexUpstreamConfig {
         VertexUpstreamConfig {
             target: VertexTarget::Regional {
@@ -1148,7 +972,7 @@ mod tests {
             rewrite_cached_reference(
                 &Bytes::from_static(br#"{"cached_content":"cachedContents/x"}"#),
                 &regional(),
-                Route::Generate
+                VertexRoute::Generate
             )
             .is_err()
         );
@@ -1158,7 +982,7 @@ mod tests {
     fn qa_body_2_cached_content_rewrites_and_rejects_duplicates() {
         let cfg = regional();
         let body = Bytes::from_static(br#"{"cachedContent":"cachedContents/abc","contents":[]}"#);
-        let rewritten = rewrite_cached_reference(&body, &cfg, Route::Generate).unwrap();
+        let rewritten = rewrite_cached_reference(&body, &cfg, VertexRoute::Generate).unwrap();
         assert_eq!(
             rewritten.as_ref(),
             br#"{"cachedContent":"projects/demo-project/locations/us-central1/cachedContents/abc","contents":[]}"#
@@ -1166,7 +990,7 @@ mod tests {
         let duplicate = Bytes::from_static(
             br#"{"cachedContent":"cachedContents/a","cachedContent":"cachedContents/b"}"#,
         );
-        assert!(rewrite_cached_reference(&duplicate, &cfg, Route::Generate).is_err());
+        assert!(rewrite_cached_reference(&duplicate, &cfg, VertexRoute::Generate).is_err());
     }
 
     #[test]
@@ -1175,7 +999,7 @@ mod tests {
         let body = Bytes::from_static(
             br#"{"generateContentRequest":{"model":"models/gemini","cachedContent":"cachedContents/abc"}}"#,
         );
-        let rewritten = rewrite_cached_reference(&body, &cfg, Route::Count).unwrap();
+        let rewritten = rewrite_cached_reference(&body, &cfg, VertexRoute::Count).unwrap();
         assert_eq!(
             rewritten.as_ref(),
             br#"{"model":"projects/demo-project/locations/us-central1/publishers/google/models/gemini","cachedContent":"projects/demo-project/locations/us-central1/cachedContents/abc"}"#
@@ -1184,7 +1008,7 @@ mod tests {
             br#"{"generateContentRequest":{"cachedContent":"cachedContents/abc"},"other":1}"#,
         );
         assert_eq!(
-            rewrite_cached_reference(&mixed, &cfg, Route::Count)
+            rewrite_cached_reference(&mixed, &cfg, VertexRoute::Count)
                 .unwrap()
                 .as_ref(),
             br#"{"generateContentRequest":{"cachedContent":"projects/demo-project/locations/us-central1/cachedContents/abc"},"other":1}"#
@@ -1207,6 +1031,7 @@ mod tests {
                 .is_none()
         );
     }
+
     #[test]
     fn qa_url_5_base_url_override_is_origin_only() {
         let base = Url::parse("https://proxy.example.test/prefix?secret=1").unwrap();
@@ -1222,6 +1047,7 @@ mod tests {
             "wss://proxy.example.test/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent"
         );
     }
+
     #[test]
     fn qa_body_2_cached_create_rejects_invalid_json_grammar() {
         assert!(
@@ -1285,7 +1111,7 @@ mod tests {
         let cfg = regional();
         let body =
             Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
-        let rewritten = rewrite_cached_reference(&body, &cfg, Route::Generate).unwrap();
+        let rewritten = rewrite_cached_reference(&body, &cfg, VertexRoute::Generate).unwrap();
         assert_eq!(rewritten.as_ref(), body.as_ref());
         assert_eq!(rewritten.as_ptr(), body.as_ptr());
     }
@@ -1350,23 +1176,9 @@ mod tests {
     }
 
     #[test]
-    fn qa_sec_2_forbidden_headers_are_removed_by_signer() {
-        let mut headers = http::HeaderMap::new();
-        for name in [
-            "authorization",
-            "x-api-key",
-            "x-goog-api-key",
-            "api-key",
-            "x-goog-user-project",
-            "x-goog-iam-authorization-token",
-            "x-goog-iam-authority-selector",
-            "x-vertex-ai-llm-request-type",
-            "x-vertex-ai-llm-shared-request-type",
-        ] {
-            headers.insert(name, HeaderValue::from_static("caller-secret"));
-        }
-        strip_client_credentials(&mut headers);
-        assert!(headers.is_empty());
+    fn qa_sec_4_invalid_resource_url_is_never_forwarded() {
+        assert!(ingress_path("/v1/models/gemini%2f..%2fsecret:generateContent").is_err());
+        assert!(ingress_path("/v1/models/gemini@evil:generateContent").is_err());
     }
 
     #[test]
@@ -1374,41 +1186,9 @@ mod tests {
         assert!(model_id("tunedModels/gemini").is_err());
         assert!(model_id("models/gemini/../other").is_err());
         let body = Bytes::from_static(br#"{"cachedContent":{"name":"cachedContents/x"}}"#);
-        assert!(rewrite_cached_reference(&body, &regional(), Route::Generate).is_err());
+        assert!(rewrite_cached_reference(&body, &regional(), VertexRoute::Generate).is_err());
     }
 
-    #[test]
-    fn qa_sec_3_debug_output_redacts_api_key() {
-        let signer = VertexSigner::new(
-            "upstream",
-            UpstreamKind::VertexApiKey,
-            regional(),
-            None,
-            None,
-            VertexCredentialSource::ApiKey(HeaderValue::from_static("secret-key")),
-        );
-        assert!(!format!("{signer:?}").contains("secret-key"));
-    }
-
-    #[test]
-    fn qa_sec_4_invalid_resource_url_is_never_forwarded() {
-        assert!(ingress_path("/v1/models/gemini%2f..%2fsecret:generateContent").is_err());
-        assert!(ingress_path("/v1/models/gemini@evil:generateContent").is_err());
-    }
-
-    #[test]
-    fn qa_sec_5_credential_material_is_not_in_debug_or_route() {
-        let signer = VertexSigner::new(
-            "upstream",
-            UpstreamKind::VertexApiKey,
-            regional(),
-            None,
-            None,
-            VertexCredentialSource::ApiKey(HeaderValue::from_static("private-key-material")),
-        );
-        assert!(!format!("{signer:?}").contains("private-key-material"));
-        assert!(!vertex_path(&regional(), Route::Generate, Some("gemini")).contains("private-key"));
-    }
     #[test]
     fn qa_sec_7_deep_json_bodies_fail_cleanly() {
         fn deeply_nested(prefix: &[u8], suffix: &[u8]) -> Bytes {
@@ -1428,7 +1208,7 @@ mod tests {
             br#"{"cachedContent":"cachedContents/cache","contents":"#,
             br#"}"#,
         );
-        assert!(rewrite_cached_reference(&reference, &cfg, Route::Generate).is_err());
+        assert!(rewrite_cached_reference(&reference, &cfg, VertexRoute::Generate).is_err());
 
         let live = deeply_nested(
             br#"{"setup":{"model":"models/gemini","generationConfig":"#,
@@ -1443,7 +1223,7 @@ mod tests {
             br#"{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"cached_content":"opaque"}}}]}]}"#,
         );
         assert_eq!(
-            rewrite_cached_reference(&body, &regional(), Route::Generate)
+            rewrite_cached_reference(&body, &regional(), VertexRoute::Generate)
                 .unwrap()
                 .as_ref(),
             body.as_ref()
@@ -1456,7 +1236,7 @@ mod tests {
         let body = Bytes::from_static(
             br#"{"contents":[{"parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{}]}"#,
         );
-        let rewritten = rewrite_request_body(&body, &cfg, Route::Generate).unwrap();
+        let rewritten = rewrite_request_body(&body, &cfg, VertexRoute::Generate).unwrap();
         assert_eq!(
             rewritten.body.as_ref(),
             br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{"role":"user"}]}"#
@@ -1502,7 +1282,7 @@ mod tests {
             ),
         ] {
             let rewritten =
-                rewrite_request_body(&Bytes::copy_from_slice(input), &cfg, Route::Generate)
+                rewrite_request_body(&Bytes::copy_from_slice(input), &cfg, VertexRoute::Generate)
                     .expect("serviceTier rewrite succeeds");
             assert_eq!(rewritten.shared_request_type, expected_header);
             let parsed: serde_json::Value =
@@ -1516,7 +1296,7 @@ mod tests {
         let unknown = Bytes::from_static(
             br#"{"serviceTier":"batch","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
         );
-        let rewritten = rewrite_request_body(&unknown, &cfg, Route::Generate).unwrap();
+        let rewritten = rewrite_request_body(&unknown, &cfg, VertexRoute::Generate).unwrap();
         assert_eq!(rewritten.shared_request_type, None);
         assert_eq!(rewritten.body.as_ref(), unknown.as_ref());
 
@@ -1524,7 +1304,7 @@ mod tests {
         let count_body = Bytes::from_static(
             br#"{"generateContentRequest":{"model":"models/gemini-4-neon","serviceTier":"priority","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#,
         );
-        let rewritten = rewrite_request_body(&count_body, &cfg, Route::Count).unwrap();
+        let rewritten = rewrite_request_body(&count_body, &cfg, VertexRoute::Count).unwrap();
         assert_eq!(rewritten.shared_request_type, None);
         let parsed: serde_json::Value = serde_json::from_slice(&rewritten.body).unwrap();
         assert!(parsed.get("serviceTier").is_none());
@@ -1534,84 +1314,5 @@ mod tests {
                 "projects/demo-project/locations/us-central1/publishers/google/models/gemini-4-neon"
             )
         );
-    }
-
-    #[tokio::test]
-    async fn qa_body_10_signer_attaches_shared_request_type_header_and_blocks_spoofing() {
-        use cc_lb_domain::Upstream;
-        use cc_lb_upstream::{
-            DialectError, DialectShapeContext, ShapedRequestBuilder, UpstreamDialect,
-            shape_request, sign_request,
-        };
-
-        struct PassthroughDialect;
-
-        impl UpstreamDialect for PassthroughDialect {
-            fn shape(
-                &self,
-                context: &DialectShapeContext,
-                _upstream: &Upstream,
-                _principal: &cc_lb_domain::Principal,
-                builder: &mut ShapedRequestBuilder,
-            ) -> Result<ShapedRequest, DialectError> {
-                let mut url = format!("http://proxy.test{}", context.path);
-                if let Some(query) = &context.query {
-                    url.push('?');
-                    url.push_str(query);
-                }
-                Ok(builder.shaped_request(
-                    Url::parse(&url).expect("url"),
-                    context.method.clone(),
-                    context.downstream_headers.clone(),
-                    context.body_bytes.clone(),
-                ))
-            }
-        }
-
-        let signer = VertexSigner::new(
-            "upstream",
-            UpstreamKind::VertexApiKey,
-            regional(),
-            None,
-            None,
-            VertexCredentialSource::ApiKey(HeaderValue::from_static("test-key")),
-        );
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            "x-vertex-ai-llm-shared-request-type",
-            HeaderValue::from_static("flex"),
-        );
-        let ctx = DialectShapeContext {
-            request_id: "req-vertex-tier".to_owned(),
-            downstream_headers: headers,
-            method: http::Method::POST,
-            path: "/gemini/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
-            query: Some("alt=sse".to_owned()),
-            body_bytes: Bytes::from_static(
-                br#"{"serviceTier":"priority","contents":[{"parts":[{"text":"hi"}]}]}"#,
-            ),
-        };
-        let principal = cc_lb_domain::Principal {
-            id: "principal".to_owned(),
-            kind: cc_lb_domain::PrincipalKind::ApiKey,
-        };
-        let shaped = shape_request(
-            &PassthroughDialect,
-            &ctx,
-            &Upstream::AnthropicDirect { base_url: None },
-            &principal,
-        )
-        .expect("shape request");
-        let signed = sign_request(&signer, shaped).await.unwrap();
-        assert_eq!(
-            signed
-                .headers()
-                .get("x-vertex-ai-llm-shared-request-type")
-                .and_then(|v| v.to_str().ok()),
-            Some("priority")
-        );
-        let parsed: serde_json::Value = serde_json::from_slice(signed.body()).unwrap();
-        assert!(parsed.get("serviceTier").is_none());
-        assert_eq!(parsed["contents"][0]["role"].as_str(), Some("user"));
     }
 }

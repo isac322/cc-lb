@@ -68,15 +68,16 @@ cc-lb-routing-eval.workspace = true
 cc-lb-runtime-sync = { workspace = true, default-features = false }
 cc-lb-quota.workspace = true
 cc-lb-pricing = { path = "../cc-lb-pricing" }
+cc-lb-credential-runtime.workspace = true
 cc-lb-providers.workspace = true
 cc-lb-runtime-wasmtime = { workspace = true }
 cc-lb-scheduler = { path = "../cc-lb-scheduler", optional = true, default-features = false }
-cc-lb-signer-anthropic-key = { path = "../cc-lb-signer-anthropic-key" }
+cc-lb-signers.workspace = true
 cc-lb-signer-anthropic-oauth = { path = "../cc-lb-signer-anthropic-oauth" }
-cc-lb-signer-vertex = { path = "../cc-lb-signer-vertex" }
 cc-lb-storage-api = { path = "../cc-lb-storage-api" }
 cc-lb-upstream.workspace = true
 cc-lb-vertex-auth.workspace = true
+cc-lb-vertex-rewrite.workspace = true
 clap = { workspace = true, features = ["derive"] }
 futures-util = "0.3"
 http.workspace = true

@@ -12,7 +12,7 @@ use cc_lb_domain::{Principal, Provider, TerminalStrategy, Upstream};
 use cc_lb_engine::{DispatchError, Lifecycle, LifecycleConfig, ProviderScope, UpstreamDispatch};
 use cc_lb_lifecycle::{LifecycleEvent, TerminationReason};
 use cc_lb_request_log::RequestEventUpdate;
-use cc_lb_signer_anthropic_key::GeminiSubscriptionSigner;
+use cc_lb_signers::GeminiSubscriptionSigner;
 use cc_lb_storage_api::{MetaStore, Storage};
 use cc_lb_storage_api::{principal::PrincipalRecord, upstream::UpstreamKind};
 use cc_lb_upstream::{
@@ -137,8 +137,8 @@ impl ApiKeyAwareSignerFactory for Factory {
 impl SignerFactory for Factory {
     async fn build(&self, upstream: &Upstream) -> Result<Arc<dyn Signer>, SignerError> {
         if self.api_key {
-            return cc_lb_signer_anthropic_key::ProviderKeySignerFactory::new(
-                cc_lb_signer_anthropic_key::ProviderKeyKind::Gemini,
+            return cc_lb_signers::ProviderKeySignerFactory::new(
+                cc_lb_signers::ProviderKeyKind::Gemini,
                 "stored-api-key",
             )?
             .build(upstream)

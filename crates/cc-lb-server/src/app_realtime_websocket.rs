@@ -88,7 +88,7 @@ pub(crate) fn rewrite_vertex_live_setup_message(
     match message {
         UpstreamMessage::Text(frame) => {
             let Some(payload) =
-                cc_lb_signer_vertex::rewrite_live_setup_model(frame.as_bytes(), cfg)
+                cc_lb_vertex_rewrite::rewrite_live_setup_model(frame.as_bytes(), cfg)
                     .map_err(|_| ())?
             else {
                 return Ok(UpstreamMessage::Text(frame));
@@ -99,7 +99,7 @@ pub(crate) fn rewrite_vertex_live_setup_message(
         }
         UpstreamMessage::Binary(frame) => {
             let Some(payload) =
-                cc_lb_signer_vertex::rewrite_live_setup_model(&frame, cfg).map_err(|_| ())?
+                cc_lb_vertex_rewrite::rewrite_live_setup_model(&frame, cfg).map_err(|_| ())?
             else {
                 return Ok(UpstreamMessage::Binary(frame));
             };
@@ -213,6 +213,39 @@ fn is_valid_live_call_id(call_id: &str) -> bool {
         && call_id.bytes().all(|byte| {
             byte.is_ascii_graphic() && !matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'%')
         })
+}
+
+async fn connect_realtime_provider_with_retry(
+    state: &ProxyState,
+    session: &mut RealtimeWebSocketSession,
+) -> Result<
+    (
+        RealtimeProvider,
+        HeaderMap,
+        cc_lb_engine::OwnedBulkheadGuard,
+        cc_lb_engine::realtime_websocket::RealtimeConnectionTimings,
+    ),
+    WebSocketError,
+> {
+    match connect_realtime_provider(state, session).await {
+        Ok(connection) => Ok(connection),
+        Err(error) if error.status == 401 => {
+            if session.refresh_after_unauthorized().await? {
+                match connect_realtime_provider(state, session).await {
+                    Ok(connection) => Ok(connection),
+                    Err(retry_error) => {
+                        if retry_error.status == 401 {
+                            session.notify_retry_unauthorized().await;
+                        }
+                        Err(retry_error)
+                    }
+                }
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn codex_backend_root_handler(
@@ -440,7 +473,7 @@ async fn openai_realtime_websocket_for_target(
             drop(guard);
             return websocket_http_error(&WebSocketError::new(503, "draining", "server is draining"));
         }
-        result = connect_realtime_provider(&state, &session) => result,
+        result = connect_realtime_provider_with_retry(&state, &mut session) => result,
     };
     let (mut upstream, response_headers, bulkhead, connect_timings) = match connect_result {
         Ok(connection) => connection,
@@ -632,7 +665,7 @@ pub(super) async fn gemini_live_websocket_handler(
                         session.finish_draining(StatusCode::SWITCHING_PROTOCOLS);
                         return;
                     }
-                    result = connect_realtime_provider(&state, &session) => result,
+                    result = connect_realtime_provider_with_retry(&state, &mut session) => result,
                 };
                 let (mut upstream, response_headers, _bulkhead, connect_timings) =
                     match connect_result {

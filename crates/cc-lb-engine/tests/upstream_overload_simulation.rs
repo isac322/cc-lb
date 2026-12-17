@@ -22,9 +22,7 @@ use cc_lb_engine::{
     ApiKeyAwareSignerFactory, Body, CodexBackendSurface, DispatchError, Lifecycle, LifecycleConfig,
     ProviderScope, UpstreamDispatch,
 };
-use cc_lb_signer_anthropic_key::{
-    AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory,
-};
+use cc_lb_signers::{AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory};
 use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStore};
 use cc_lb_storage_api::{SubscriptionQuotaSample, SubscriptionQuotaWindow, UpstreamAffinityStore};
 use cc_lb_upstream::{

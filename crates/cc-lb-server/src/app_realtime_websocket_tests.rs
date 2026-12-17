@@ -10,10 +10,10 @@ impl ApiKeyAwareSignerFactory for RealtimeKeySignerFactory {
 impl SignerFactory for RealtimeKeySignerFactory {
     async fn build(&self, upstream: &cc_lb_domain::Upstream) -> Result<Arc<dyn Signer>, SignerError> {
         let kind = match upstream {
-            cc_lb_domain::Upstream::GeminiDirect { .. } => cc_lb_signer_anthropic_key::ProviderKeyKind::Gemini,
-            _ => cc_lb_signer_anthropic_key::ProviderKeyKind::Openai,
+            cc_lb_domain::Upstream::GeminiDirect { .. } => cc_lb_signers::ProviderKeyKind::Gemini,
+            _ => cc_lb_signers::ProviderKeyKind::Openai,
         };
-        cc_lb_signer_anthropic_key::ProviderKeySignerFactory::new(kind, "provider-test-credential")?
+        cc_lb_signers::ProviderKeySignerFactory::new(kind, "provider-test-credential")?
             .build(upstream).await
     }
 }
@@ -3184,4 +3184,150 @@ async fn realtime_websocket_prepare_observes_drain_for_openai_and_gemini() {
     assert!(!drain_gemini.await_drained(Duration::from_secs(2)).await);
     assert_drain_terminated(&mut gemini_events, StatusCode::SWITCHING_PROTOCOLS.as_u16()).await;
     task.abort();
+}
+
+#[tokio::test]
+async fn realtime_websocket_handshake_401_refreshes_once_and_second_401_notifies() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    #[derive(Clone)]
+    struct RefreshRealtimeSigner {
+        token: &'static str,
+        on_unauth_calls: Arc<AtomicUsize>,
+        on_retry_unauth_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Signer for RefreshRealtimeSigner {
+        async fn sign(
+            &self,
+            mut shaped: ShapedRequest,
+            capability: &mut SigningCapability,
+        ) -> Result<SignedRequest, SignerError> {
+            shaped.headers_mut().insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", self.token)).unwrap(),
+            );
+            Ok(SignedRequest::from_shaped(shaped, capability))
+        }
+
+        async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+            self.on_unauth_calls.fetch_add(1, Ordering::SeqCst);
+            RetryDecision::Refresh {
+                new_signer: Arc::new(Self {
+                    token: "rt-token-2",
+                    on_unauth_calls: Arc::clone(&self.on_unauth_calls),
+                    on_retry_unauth_calls: Arc::clone(&self.on_retry_unauth_calls),
+                }),
+            }
+        }
+
+        async fn on_retry_unauthorized(&self, _err: &UpstreamError) {
+            self.on_retry_unauth_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Factory(Arc<AtomicUsize>, Arc<AtomicUsize>);
+    impl ApiKeyAwareSignerFactory for Factory {
+        fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+            Arc::new(Self(Arc::clone(&self.0), Arc::clone(&self.1)))
+        }
+    }
+    #[async_trait]
+    impl SignerFactory for Factory {
+        async fn build(&self, _upstream: &cc_lb_domain::Upstream) -> Result<Arc<dyn Signer>, SignerError> {
+            Ok(Arc::new(RefreshRealtimeSigner {
+                token: "rt-token-1",
+                on_unauth_calls: Arc::clone(&self.0),
+                on_retry_unauth_calls: Arc::clone(&self.1),
+            }))
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn spawn_rt_401_server(reject_second: bool) -> (SocketAddr, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let _ = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+                            hits_conn.fetch_add(1, Ordering::SeqCst);
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default();
+                            if !reject_second && auth == "Bearer rt-token-2" {
+                                Ok(res)
+                            } else {
+                                Err(http::Response::builder()
+                                    .status(401)
+                                    .body(Some("expired".to_owned()))
+                                    .unwrap())
+                            }
+                        },
+                    )
+                    .await;
+                });
+            }
+        });
+        (addr, hits, task)
+    }
+
+    let (addr_ok, hits_ok, srv_ok) = spawn_rt_401_server(false).await;
+    let on_unauth_ok = Arc::new(AtomicUsize::new(0));
+    let on_retry_ok = Arc::new(AtomicUsize::new(0));
+    let up_ok = websocket_upstream(1, "rt-ok", Url::parse(&format!("http://{addr_ok}/")).unwrap());
+    let state_ok = websocket_test_state(
+        vec![up_ok],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(Factory(Arc::clone(&on_unauth_ok), Arc::clone(&on_retry_ok))),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let (proxy_ok, proxy_task_ok) = spawn_proxy_router(proxy_router(state_ok, 30)).await;
+    let (_ws, _) = connect_async(realtime_request(proxy_ok, "/openai/v1/realtime?model=gpt-realtime"))
+        .await
+        .expect("realtime upgrade succeeds after 1 refresh retry");
+    assert_eq!(hits_ok.load(Ordering::SeqCst), 2);
+    assert_eq!(on_unauth_ok.load(Ordering::SeqCst), 1);
+    assert_eq!(on_retry_ok.load(Ordering::SeqCst), 0);
+    proxy_task_ok.abort();
+    srv_ok.abort();
+
+    let (addr_fail, hits_fail, srv_fail) = spawn_rt_401_server(true).await;
+    let on_unauth_fail = Arc::new(AtomicUsize::new(0));
+    let on_retry_fail = Arc::new(AtomicUsize::new(0));
+    let up_fail = websocket_upstream(2, "rt-fail", Url::parse(&format!("http://{addr_fail}/")).unwrap());
+    let state_fail = websocket_test_state(
+        vec![up_fail],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(Factory(Arc::clone(&on_unauth_fail), Arc::clone(&on_retry_fail))),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let (proxy_fail, proxy_task_fail) = spawn_proxy_router(proxy_router(state_fail, 30)).await;
+    let err = connect_async(realtime_request(proxy_fail, "/openai/v1/realtime?model=gpt-realtime"))
+        .await
+        .expect_err("second 401 fails closed");
+    assert!(matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status() == StatusCode::UNAUTHORIZED
+    ));
+    assert_eq!(hits_fail.load(Ordering::SeqCst), 2);
+    assert_eq!(on_unauth_fail.load(Ordering::SeqCst), 1);
+    assert_eq!(on_retry_fail.load(Ordering::SeqCst), 1);
+    proxy_task_fail.abort();
+    srv_fail.abort();
 }

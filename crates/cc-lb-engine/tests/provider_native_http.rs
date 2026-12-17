@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use bytes::Bytes;
 use cc_lb_domain::{Principal, PrincipalKind, Upstream};
 use cc_lb_engine::make_default_dispatcher;
-use cc_lb_signer_anthropic_key::{ProviderKeyKind, ProviderKeySigner};
+use cc_lb_signers::{ProviderKeyKind, ProviderKeySigner};
 use cc_lb_upstream::{
     DialectError, DialectShapeContext, ShapedRequest, ShapedRequestBuilder, SignedRequest,
     UpstreamDialect, shape_request, sign_request,

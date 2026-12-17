@@ -2,7 +2,7 @@ use metrics::Unit;
 
 use crate::{MetricDefinition, MetricKind};
 
-pub const PROMETHEUS14_METRIC_DEFINITIONS: [MetricDefinition; 33] = [
+pub const PROMETHEUS14_METRIC_DEFINITIONS: [MetricDefinition; 34] = [
     MetricDefinition {
         name: "cclb_api_key_requests_total",
         kind: MetricKind::Counter,
@@ -201,6 +201,12 @@ pub const PROMETHEUS14_METRIC_DEFINITIONS: [MetricDefinition; 33] = [
         description: "Vertex credential token mint outcomes by credential type.",
         labels: &["credential_type", "outcome"],
     },
+    MetricDefinition {
+        name: "cclb_upstream_token_mint_total",
+        kind: MetricKind::Counter,
+        description: "Upstream dynamic credential token mint outcomes by provider and auth kind.",
+        labels: &["provider", "auth_kind", "outcome"],
+    },
 ];
 
 pub(crate) fn register_prometheus14_metrics() {
@@ -369,6 +375,11 @@ pub(crate) fn register_prometheus14_metrics() {
         Unit::Count,
         "Vertex credential token mint outcomes by credential type."
     );
+    metrics::describe_counter!(
+        "cclb_upstream_token_mint_total",
+        Unit::Count,
+        "Upstream dynamic credential token mint outcomes by provider and auth kind."
+    );
 }
 
 pub fn prometheus14_metric_definitions() -> &'static [MetricDefinition] {
@@ -505,6 +516,13 @@ pub fn touch_prometheus14_metrics() {
         "outcome" => "success"
     )
     .increment(1);
+    metrics::counter!(
+        "cclb_upstream_token_mint_total",
+        "provider" => "vertex",
+        "auth_kind" => "service_account",
+        "outcome" => "success"
+    )
+    .increment(1);
 }
 
 /// Zero-initialize only label-free series and series whose labels come from a
@@ -557,6 +575,13 @@ pub(crate) fn touch_prometheus14_metric_handles() {
     metrics::counter!(
         "cclb_vertex_token_mint_total",
         "credential_type" => "service_account",
+        "outcome" => "success"
+    )
+    .increment(0);
+    metrics::counter!(
+        "cclb_upstream_token_mint_total",
+        "provider" => "vertex",
+        "auth_kind" => "service_account",
         "outcome" => "success"
     )
     .increment(0);

@@ -1309,7 +1309,7 @@ mod xai_bad_request_tests {
 
 #[cfg(test)]
 mod upstream_error_scrub_tests {
-    use cc_lb_signer_anthropic_key::AnthropicKeySigner;
+    use cc_lb_signers::AnthropicKeySigner;
 
     use super::*;
 
