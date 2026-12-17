@@ -468,10 +468,8 @@ pub(super) fn sse_bytes_may_carry_anthropic_provider_state(bytes: &[u8]) -> bool
         .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 
-/// Whether an SSE frame carries user-visible streamed content for its wire
-/// protocol. This is deliberately provider-aware: relay/usage/terminal
-/// processing still sees every parsed frame, while telemetry counts only
-/// semantic text frames.
+/// Whether an SSE frame carries semantic streamed output for its wire protocol.
+/// This includes reasoning deltas, but not empty starts or signature metadata.
 pub(super) fn is_semantic_content_frame(
     capability: ProviderCapability,
     event: &crate::sse_frame::ParsedSseFrame,
@@ -541,12 +539,8 @@ pub(super) fn is_semantic_content_frame(
                             .and_then(Value::as_array)
                             .is_some_and(|parts| {
                                 parts.iter().any(|part| {
-                                    !part
-                                        .get("thought")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                        && (non_empty_string(part.get("text"))
-                                            || part.get("functionCall").is_some())
+                                    non_empty_string(part.get("text"))
+                                        || part.get("functionCall").is_some_and(Value::is_object)
                                 })
                             })
                     })
@@ -1445,6 +1439,64 @@ mod upstream_error_scrub_tests {
                 assert!(stored.ends_with("..."), "offset {offset}");
                 assert_no_key_fragment(&stored);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gemini_thought_timing_tests {
+    use super::*;
+
+    #[test]
+    fn thought_text_counts_as_first_delta_like_anthropic_thinking() {
+        for (capability, frames) in [
+            (
+                ProviderCapability::AnthropicMessages,
+                [
+                    br#"{"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}"#.as_slice(),
+                    br#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"first"}}"#,
+                    br#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"second"}}"#,
+                ],
+            ),
+            (
+                ProviderCapability::GeminiGenerateContent,
+                [
+                    br#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"","thoughtSignature":"sig"}]}}]}"#.as_slice(),
+                    br#"{"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"first"}]}}]}}"#,
+                    br#"{"candidates":[{"content":{"parts":[{"text":"second"}]}}]}"#,
+                ],
+            ),
+        ] {
+            let mut message_start = None;
+            let mut block_start = None;
+            let mut first_delta = None;
+            let mut pings = 0;
+            let now = Instant::now();
+            for (index, raw) in frames.into_iter().enumerate() {
+                let name = match (capability, index) {
+                    (ProviderCapability::AnthropicMessages, 0) => "event: content_block_start\n",
+                    (ProviderCapability::AnthropicMessages, _) => "event: content_block_delta\n",
+                    _ => "",
+                };
+                let wire = format!("{name}data: {}\n\n", std::str::from_utf8(raw).expect("JSON"));
+                let event = crate::sse_frame::ParsedSseFrame::parse_raw_event(wire.as_bytes())
+                    .expect("dispatched SSE frame");
+                let at = now + Duration::from_millis(index as u64);
+                if is_semantic_content_frame(capability, &event) {
+                    first_delta.get_or_insert(at);
+                }
+                observe_sse_lifecycle_markers(
+                    capability,
+                    &event,
+                    &mut message_start,
+                    &mut block_start,
+                    &mut pings,
+                    None,
+                    at,
+                );
+            }
+            assert_eq!(block_start, Some(now));
+            assert_eq!(first_delta, Some(now + Duration::from_millis(1)));
         }
     }
 }

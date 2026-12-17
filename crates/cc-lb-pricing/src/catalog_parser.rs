@@ -13,6 +13,101 @@ use crate::{
 
 type RawTierCosts<'a> = BTreeMap<String, (&'a str, f64)>;
 
+#[derive(Default)]
+pub(crate) struct GeminiModelRates {
+    pub(crate) regional_endpoint_uplift_ppm: Option<u64>,
+    pub(crate) search_micros: Option<u64>,
+    pub(crate) search_per_query: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawGeminiCatalogEntry {
+    Model(RawGeminiModelRates),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct RawGeminiModelRates {
+    regional_endpoint_uplift_multiplier: Option<Value>,
+    regional_uplift: Option<Value>,
+    search_context_cost_per_query: Option<Value>,
+    web_search: Option<Value>,
+    web_search_billing_unit: Option<Value>,
+}
+
+pub(crate) fn parse_gemini_model_rates(
+    snapshot: &CatalogSnapshot,
+) -> HashMap<String, GeminiModelRates> {
+    let Ok(entries) =
+        serde_json::from_slice::<HashMap<String, RawGeminiCatalogEntry>>(&snapshot.raw_json)
+    else {
+        return HashMap::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(model, entry)| {
+            let RawGeminiCatalogEntry::Model(fields) = entry else {
+                return None;
+            };
+            let pricing = snapshot.models.get(&model)?;
+            let is_gemini = pricing
+                .native
+                .as_ref()
+                .is_some_and(|native| native.provider == NativePricingProvider::Gemini)
+                || model
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.starts_with("gemini-"));
+            if !is_gemini {
+                return None;
+            }
+            let regional_endpoint_uplift_ppm = fields
+                .regional_endpoint_uplift_multiplier
+                .or(fields.regional_uplift)
+                .as_ref()
+                .and_then(Value::as_f64)
+                .filter(|rate| *rate >= 1.0)
+                .and_then(to_micros);
+            let search_micros = fields
+                .search_context_cost_per_query
+                .or(fields.web_search)
+                .as_ref()
+                .and_then(|cost| {
+                    cost.as_f64()
+                        .or_else(|| cost.get("search_context_size_medium")?.as_f64())
+                })
+                .and_then(to_micros);
+            let search_per_query = match fields
+                .web_search_billing_unit
+                .as_ref()
+                .and_then(Value::as_str)
+            {
+                Some("per_query") => true,
+                Some(_) => false,
+                // The catalog omits the unit on Gemini 2.x grounded-request rates.
+                None => !model.rsplit('/').next().is_some_and(|name| {
+                    name.starts_with("gemini-2.") || name.starts_with("gemini-1.")
+                }),
+            };
+            (regional_endpoint_uplift_ppm.is_some() || search_micros.is_some()).then_some((
+                model,
+                GeminiModelRates {
+                    regional_endpoint_uplift_ppm,
+                    search_micros,
+                    search_per_query,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn to_micros(value: f64) -> Option<u64> {
+    let micros = (value * 1_000_000.0).round();
+    (micros.is_finite() && micros >= 0.0 && micros < u64::MAX as f64).then_some(micros as u64)
+}
+
 fn lookup_discovered_tier<'a, 'b>(
     map: &'a RawTierCosts<'b>,
     tier: &str,

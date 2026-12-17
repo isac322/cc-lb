@@ -91,7 +91,8 @@ impl RollupDelta {
         self.request_count = self.request_count.saturating_add(1);
         self.input_tokens = self
             .input_tokens
-            .saturating_add(event.input_tokens.unwrap_or(0));
+            .saturating_add(event.input_tokens.unwrap_or_default())
+            .saturating_add(event.tool_use_prompt_tokens.unwrap_or_default());
         self.output_tokens = self
             .output_tokens
             .saturating_add(event.output_tokens.unwrap_or(0));
@@ -1013,7 +1014,15 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     // assigned at INSERT, visible at COMMIT), so a seq high-water-mark would skip
     // it forever. xmin never advances past an in-flight txn, so tx_id order does not.
     let rows = sqlx::query(
-        "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code FROM request_events_v1 \
+        "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, \
+          source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, \
+          list_status, input_tokens, tool_use_prompt_tokens, output_tokens, cache_creation_input_tokens, \
+          cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, \
+          cache_write_input_tokens_12h, list_cost_usd_micros, list_cost_input_micros, \
+          list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, \
+          list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, \
+          duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code \
+          FROM request_events_v1 \
           WHERE (tx_id, seq) > ($1::xid8, $2) \
             AND tx_id < pg_snapshot_xmin(pg_current_snapshot()) \
           ORDER BY tx_id ASC, seq ASC LIMIT $3",
@@ -1074,6 +1083,11 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
                 .try_get::<Option<i64>, _>("input_tokens")
                 .map_err(map_sqlx_error)?
                 .map(|value| i64_to_u64(value, "request event input_tokens"))
+                .transpose()?,
+            tool_use_prompt_tokens: row
+                .try_get::<Option<i64>, _>("tool_use_prompt_tokens")
+                .map_err(map_sqlx_error)?
+                .map(|value| i64_to_u64(value, "request event tool_use_prompt_tokens"))
                 .transpose()?,
             output_tokens: row
                 .try_get::<Option<i64>, _>("output_tokens")
@@ -1735,8 +1749,30 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     })
 }
 
+#[cfg(test)]
+#[test]
+fn rollup_counts_tool_prompt_tokens_as_billable_input() {
+    let mut delta = RollupDelta::default();
+    delta.add_event(&RequestEvent {
+        input_tokens: Some(11),
+        output_tokens: Some(3),
+        tool_use_prompt_tokens: Some(7),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent {
+        tool_use_prompt_tokens: Some(5),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent::default());
+    assert_eq!(delta.input_tokens, 23);
+    assert_eq!(delta.output_tokens, 3);
+    assert_eq!(delta.unpriced_event_count, 2);
+    assert_eq!(delta.unmetered_event_count, 1);
+}
+
 fn event_has_positive_tokens(event: &RequestEvent) -> bool {
     event.input_tokens.unwrap_or(0) > 0
+        || event.tool_use_prompt_tokens.unwrap_or_default() > 0
         || event.output_tokens.unwrap_or(0) > 0
         || event.cache_creation_input_tokens.unwrap_or(0) > 0
         || event.cache_read_input_tokens.unwrap_or(0) > 0

@@ -1190,12 +1190,25 @@ impl RealtimeUsage {
 }
 
 /// Extract routing metadata only from the first authenticated Gemini setup frame.
-pub fn gemini_setup_model(_auth: &crate::Authenticated, frame: &[u8]) -> Option<String> {
-    let value: Value = sonic_rs::from_slice(frame).ok()?;
-    value
-        .pointer("/setup/model")
+pub fn gemini_setup_model(auth: &crate::Authenticated, frame: &[u8]) -> Option<String> {
+    parse_gemini_setup(auth, frame)
+        .as_ref()
+        .and_then(gemini_model_from_setup)
+        .map(str::to_owned)
+}
+
+pub(crate) fn parse_gemini_setup(_auth: &crate::Authenticated, frame: &[u8]) -> Option<Value> {
+    sonic_rs::from_slice::<Value>(frame)
+        .ok()?
+        .get_mut("setup")
+        .map(Value::take)
+}
+
+pub(crate) fn gemini_model_from_setup(setup: &Value) -> Option<&str> {
+    setup
+        .get("model")
         .and_then(Value::as_str)
-        .map(|model| model.strip_prefix("models/").unwrap_or(model).to_owned())
+        .map(|model| model.strip_prefix("models/").unwrap_or(model))
 }
 
 #[cfg(test)]

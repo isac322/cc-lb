@@ -15,7 +15,10 @@ import {
   providersForRequestEventKind,
 } from '../../lib/providers';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
-import { serviceTierBadgeText } from '../../lib/reasoningTier';
+import {
+  reasoningBadgeText,
+  serviceTierBadgeText,
+} from '../../lib/reasoningTier';
 import { CostCell } from './CostCell';
 import { LatencyCell } from './latency/LatencyCell';
 import { ProviderLogo } from './ProviderLogo';
@@ -477,7 +480,12 @@ const RequestEventRow = memo(function RequestEventRow({
   );
   const tone = requestOutcomeTone(outcome);
   const tierBadge = serviceTierBadgeText(event.service_tier);
-  const thinkingLevel = event.thinking_level?.trim() || null;
+  const reasoningBadge = reasoningBadgeText(
+    event.reasoning_effort,
+    event.thinking_budget_tokens,
+    event.thinking_tokens,
+    event.thinking_level,
+  );
   const modelName = event.model?.replace(CLAUDE_PREFIX_RE, '') ?? null;
   // Keep the model family and version visible before optional badges.
   const modelFloorCh = modelName == null ? 0 : Math.min(modelName.length, 11);
@@ -635,8 +643,7 @@ const RequestEventRow = memo(function RequestEventRow({
             // item even when it overflows, so a zero-width spacer leads the
             // visible line: a badge that doesn't fit beside it wraps onto the
             // clipped second line whole, never a partial pill. `-ml-2` cancels
-            // the spacer's gap. The drawer always shows thinking level and
-            // tier.
+            // the spacer's gap. The drawer shows metadata even when clipped here.
             <span
               className="min-w-0 shrink-[100] truncate font-mono text-data"
               style={{ minWidth: `${modelFloorCh}ch` }}
@@ -648,12 +655,12 @@ const RequestEventRow = memo(function RequestEventRow({
           ) : (
             <EmptyValue label="No model" />
           )}
-          {(thinkingLevel != null || tierBadge != null) && (
+          {(reasoningBadge != null || tierBadge != null) && (
             <span className="-ml-2 flex h-5 min-w-0 flex-wrap gap-x-2 overflow-hidden">
               <span aria-hidden="true" className="h-5 w-0" />
-              {thinkingLevel != null && (
+              {reasoningBadge != null && (
                 <Badge tone="neutral" className="shrink-0">
-                  {thinkingLevel}
+                  {reasoningBadge}
                 </Badge>
               )}
               {tierBadge != null && (

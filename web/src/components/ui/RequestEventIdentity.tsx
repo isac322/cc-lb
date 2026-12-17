@@ -146,12 +146,13 @@ export function RequestEventIdentity({
     event._phase === 'final' ? event.upstream_error_type : undefined,
     protocol,
   );
-  const thinkingLevel = event.thinking_level?.trim() || null;
   const reasoningText = reasoningBadgeText(
     event.reasoning_effort,
     event.thinking_budget_tokens,
     event.thinking_tokens,
+    event.thinking_level,
   );
+  const serviceTier = serviceTierBadgeText(event.service_tier);
   const requestKind = event.request_kind?.trim() || null;
 
   return (
@@ -366,26 +367,20 @@ export function RequestEventIdentity({
             </span>
           }
         />
-        {thinkingLevel != null && (
-          <KvRow
-            label="Thinking level"
-            value={<Badge tone="neutral">{thinkingLevel}</Badge>}
-          />
-        )}
         {reasoningText != null && (
           <KvRow
             label="Reasoning"
-            value={<span className="break-all min-w-0">{reasoningText}</span>}
+            value={
+              <Badge tone="neutral" className="min-w-0 break-all">
+                {reasoningText}
+              </Badge>
+            }
           />
         )}
-        {serviceTierBadgeText(event.service_tier) != null && (
+        {serviceTier != null && (
           <KvRow
             label="Service tier"
-            value={
-              <span className="break-all min-w-0">
-                {serviceTierBadgeText(event.service_tier)}
-              </span>
-            }
+            value={<span className="break-all min-w-0">{serviceTier}</span>}
           />
         )}
         {protocol != null ? (

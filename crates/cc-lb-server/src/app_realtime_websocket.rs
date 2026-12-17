@@ -590,7 +590,6 @@ pub(super) async fn gemini_live_websocket_handler(
                     UpstreamMessage::Binary(frame) => frame.clone(),
                     _ => unreachable!("first message is a data frame"),
                 };
-                let model = gemini_setup_model(&auth, &setup);
                 let drain_observation = observation.clone();
                 let prepare_result = tokio::select! {
                     biased;
@@ -607,7 +606,7 @@ pub(super) async fn gemini_live_websocket_handler(
                         RealtimeWebSocketTarget {
                             path: &path,
                             query: uri.query(),
-                            model: model.as_deref(),
+                            model: None,
                             codex_backend: false,
                         },
                         setup,

@@ -480,16 +480,50 @@ pub(super) fn request_session_identity_for_capability(
     value: Option<&Value>,
     capability: Option<ProviderCapability>,
 ) -> Option<(String, &'static str)> {
-    if capability.map(ProviderCapability::provider) == Some(Provider::Xai) {
-        return crate::xai::session::resolve_xai_session_identity(
+    match capability.map(ProviderCapability::provider) {
+        Some(Provider::Xai) => crate::xai::session::resolve_xai_session_identity(
             headers,
             metadata,
             value,
             shared_session_headers,
             shared_body_session_fallbacks,
-        );
+        ),
+        Some(Provider::Gemini) => shared_session_headers(headers)
+            .or_else(|| {
+                header_identity(headers, "x-client-session-id")
+                    .map(|session_id| (session_id, "x-client-session-id"))
+            })
+            .or_else(|| shared_body_session_fallbacks(headers, metadata, value))
+            .or_else(|| value.and_then(gemini_body_session_identity)),
+        _ => request_session_identity(headers, metadata, value),
     }
-    request_session_identity(headers, metadata, value)
+}
+
+fn gemini_body_session_identity(value: &Value) -> Option<(String, &'static str)> {
+    [
+        Some(value),
+        value.get("request"),
+        value.get("generateContentRequest"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|request| {
+        [
+            ("/labels/session_id", "labels.session_id"),
+            ("/labels/sessionId", "labels.sessionId"),
+            ("/metadata/session_id", "metadata.session_id"),
+            ("/session_id", "session_id"),
+        ]
+        .into_iter()
+        .find_map(|(pointer, source)| {
+            request
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .filter(|session_id| !session_id.trim().is_empty())
+                .and_then(bounded_identity)
+                .map(|session_id| (session_id, source))
+        })
+    })
 }
 
 pub(super) fn request_session_identity(
@@ -568,7 +602,9 @@ pub(super) fn request_identity_metadata(
         has_codex_turn_metadata: header_identity(headers, "x-codex-turn-metadata").is_some(),
     };
     let is_compact_endpoint = capability.is_some_and(ProviderCapability::is_compaction);
-    let request_kind =
+    let request_kind = if capability == Some(ProviderCapability::GeminiCountTokens) {
+        Some("count_tokens")
+    } else {
         crate::request_classification::classify_client_request_kind_with_endpoint_and_signals(
             value,
             observed_session_id.as_deref(),
@@ -578,7 +614,8 @@ pub(super) fn request_identity_metadata(
             is_compact_endpoint,
             Some(&codex_signals),
         )
-        .map(str::to_owned);
+    }
+    .map(str::to_owned);
 
     RequestIdentityMetadata {
         thread_id: observed_session_id.clone(),
@@ -615,6 +652,80 @@ pub(super) fn hermes_body_session_identity(value: &Value) -> Option<(String, &'s
                     .map(|session_id| (session_id, "tags.conversation"))
             })
         })
+}
+
+#[cfg(test)]
+mod gemini_request_identity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gemini_session_headers_keep_shared_precedence() {
+        let capability = Some(ProviderCapability::GeminiGenerateContent);
+        let body = json!({"labels": {"session_id": "body-id"}});
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("x-client-session-id", "client-id"),
+            ("session_id", "shared-id"),
+            ("x-session-id", "header-id"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+            let identity = request_identity_metadata(&headers, Some(&body), capability);
+            assert_eq!(identity.thread_id.as_deref(), Some(value));
+            assert_eq!(identity.session_id_source.as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn gemini_session_body_aliases_are_bounded_and_provider_specific() {
+        for (body, source) in [
+            (json!({"labels": {"session_id": "id"}}), "labels.session_id"),
+            (json!({"labels": {"sessionId": "id"}}), "labels.sessionId"),
+            (
+                json!({"metadata": {"session_id": "id"}}),
+                "metadata.session_id",
+            ),
+            (json!({"request": {"session_id": "id"}}), "session_id"),
+        ] {
+            let identity = request_identity_metadata(
+                &HeaderMap::new(),
+                Some(&body),
+                Some(ProviderCapability::GeminiGenerateContent),
+            );
+            assert_eq!(identity.observed_session_id.as_deref(), Some("id"));
+            assert_eq!(identity.session_id_source.as_deref(), Some(source));
+            for capability in [
+                ProviderCapability::AnthropicMessages,
+                ProviderCapability::OpenaiResponses,
+            ] {
+                let identity =
+                    request_identity_metadata(&HeaderMap::new(), Some(&body), Some(capability));
+                assert_eq!(identity.observed_session_id, None);
+            }
+        }
+
+        let body = json!({
+            "labels": {"session_id": "x".repeat(MAX_IDENTITY_VALUE_BYTES + 1), "sessionId": " "},
+            "metadata": {"session_id": false},
+        });
+        let identity = request_identity_metadata(
+            &HeaderMap::new(),
+            Some(&body),
+            Some(ProviderCapability::GeminiGenerateContent),
+        );
+        assert_eq!(identity.observed_session_id, None);
+        assert_eq!(identity.session_id_source, None);
+    }
+
+    #[test]
+    fn gemini_count_tokens_classifies_without_a_session_or_prompt() {
+        let identity = request_identity_metadata(
+            &HeaderMap::new(),
+            None,
+            Some(ProviderCapability::GeminiCountTokens),
+        );
+        assert_eq!(identity.request_kind.as_deref(), Some("count_tokens"));
+    }
 }
 
 pub(super) fn is_openai_prewarm_request(body: &Value) -> bool {

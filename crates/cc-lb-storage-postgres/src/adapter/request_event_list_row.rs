@@ -177,6 +177,10 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
             .cache_read_input_tokens
             .map(|value| i64_to_u64(value, "request event list cache_read_input_tokens"))
             .transpose()?,
+        tool_use_prompt_tokens: row
+            .tool_use_prompt_tokens
+            .map(|value| i64_to_u64(value, "request event list tool_use_prompt_tokens"))
+            .transpose()?,
         cache_write_input_tokens: row
             .cache_write_input_tokens
             .map(|value| i64_to_u64(value, "request event list cache_write_input_tokens"))

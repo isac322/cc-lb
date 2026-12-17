@@ -25,9 +25,22 @@ pub(crate) struct ClassifiedProviderError {
 
 pub(crate) fn is_overload_error_identifier(value: &str) -> bool {
     matches!(
-        value.to_ascii_lowercase().as_str(),
+        normalize_error_identifier(value).as_str(),
         "server_is_overloaded" | "service_unavailable_error" | "overloaded_error" | "unavailable"
     )
+}
+
+fn normalize_error_identifier(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch == '-' {
+                '_'
+            } else {
+                ch.to_ascii_lowercase()
+            }
+        })
+        .collect()
 }
 
 fn non_empty_pointer_str<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -109,7 +122,37 @@ pub(crate) fn parse_retry_after_from_event(event: &Value, now_unix_secs: i64) ->
             }
         }
     }
-    None
+    parse_google_retry_info(event)
+}
+
+pub(crate) fn parse_google_retry_info(event: &Value) -> Option<Duration> {
+    ["/error/details", "/response/error/details"]
+        .into_iter()
+        .filter_map(|pointer| event.pointer(pointer)?.as_array())
+        .flatten()
+        .filter(|detail| {
+            detail.get("@type").and_then(Value::as_str)
+                == Some("type.googleapis.com/google.rpc.RetryInfo")
+        })
+        .find_map(|detail| {
+            let raw = detail.get("retryDelay")?.as_str()?;
+            let secs = raw.strip_suffix('s')?.parse::<f64>().ok()?;
+            (secs.is_finite() && secs >= 0.0).then(|| {
+                Duration::from_secs(secs.ceil().min(MAX_RETRY_AFTER_DURATION.as_secs_f64()) as u64)
+            })
+        })
+}
+
+fn google_error_status(identifier: &str) -> Option<u16> {
+    match identifier {
+        "resource_exhausted" => Some(429),
+        "unavailable" => Some(503),
+        "deadline_exceeded" => Some(504),
+        "invalid_argument" => Some(400),
+        "permission_denied" => Some(403),
+        "unauthenticated" => Some(401),
+        _ => None,
+    }
 }
 
 pub(crate) fn classify_provider_error(
@@ -120,17 +163,22 @@ pub(crate) fn classify_provider_error(
     let error_type = non_empty_pointer_str(event, "/response/error/type")
         .or_else(|| non_empty_pointer_str(event, "/error/type"))
         .or_else(|| non_empty_pointer_str(event, "/code"));
+    let symbolic_status = non_empty_pointer_str(event, "/response/error/status")
+        .or_else(|| non_empty_pointer_str(event, "/error/status"));
     let native_code = non_empty_pointer_str(event, "/response/error/code")
         .or_else(|| non_empty_pointer_str(event, "/response/error/type"))
         .or_else(|| non_empty_pointer_str(event, "/error/code"))
         .or_else(|| non_empty_pointer_str(event, "/error/type"))
         .or_else(|| non_empty_pointer_str(event, "/code"))
-        .map(str::to_owned);
-    let code_lower = native_code
+        .or(symbolic_status);
+    let code_lower = normalize_error_identifier(native_code.unwrap_or_default());
+    let type_lower = normalize_error_identifier(error_type.unwrap_or_default());
+    let google_status = symbolic_status
+        .map(normalize_error_identifier)
         .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let type_lower = error_type.unwrap_or_default().to_ascii_lowercase();
+        .and_then(google_error_status)
+        .or_else(|| google_error_status(&code_lower))
+        .or_else(|| google_error_status(&type_lower));
 
     let explicit_status = event
         .get("status")
@@ -140,26 +188,27 @@ pub(crate) fn classify_provider_error(
         .and_then(|value| u16::try_from(value).ok())
         .filter(|&code| (400..=599).contains(&code));
 
-    let overload_identifier =
-        is_overload_error_identifier(&code_lower) || is_overload_error_identifier(&type_lower);
+    let overload_identifier = google_status == Some(503)
+        || error_type.is_some_and(is_overload_error_identifier)
+        || native_code.is_some_and(is_overload_error_identifier);
     let status = explicit_status.unwrap_or_else(|| {
         if overload_identifier {
             503
+        } else if let Some(status) = google_status {
+            status
         } else if matches!(
             code_lower.as_str(),
             "rate_limit_exceeded"
                 | "rate_limit_error"
                 | "usage_limit_reached"
                 | "usage_limit_exceeded"
-                | "resource-exhausted"
-                | "too-many-requests"
+                | "too_many_requests"
         ) || matches!(
             type_lower.as_str(),
             "rate_limit_error"
                 | "usage_limit_reached"
                 | "usage_limit_exceeded"
-                | "resource-exhausted"
-                | "too-many-requests"
+                | "too_many_requests"
         ) || code_lower.contains("rate_limit")
             || code_lower.contains("usage_limit")
             || code_lower.contains("quota")
@@ -167,19 +216,17 @@ pub(crate) fn classify_provider_error(
             429
         } else if matches!(
             code_lower.as_str(),
-            "spending-limit" | "personal-team-blocked:spending-limit"
+            "spending_limit" | "personal_team_blocked:spending_limit"
         ) || matches!(
             type_lower.as_str(),
-            "spending-limit" | "personal-team-blocked:spending-limit"
+            "spending_limit" | "personal_team_blocked:spending_limit"
         ) {
             403
         } else if matches!(
             code_lower.as_str(),
-            "context_length_exceeded" | "invalid_request_error" | "invalid-argument"
-        ) || matches!(
-            type_lower.as_str(),
-            "invalid_request_error" | "invalid-argument"
-        ) {
+            "context_length_exceeded" | "invalid_request_error"
+        ) || type_lower == "invalid_request_error"
+        {
             400
         } else {
             default_status
@@ -217,7 +264,7 @@ pub(crate) fn classify_provider_error(
     ClassifiedProviderError {
         status,
         public_type,
-        native_code,
+        native_code: native_code.map(str::to_owned),
         message,
         param,
         retry_after,
@@ -315,6 +362,58 @@ pub(crate) fn is_xai_spending_limit_body(body: &[u8]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn google_retry_info_rounds_up_and_caps_finite_seconds() {
+        for (raw, expected) in [
+            ("5s", Some(5)),
+            ("1.5s", Some(2)),
+            ("0.25s", Some(1)),
+            ("12.345s", Some(13)),
+            ("0s", Some(0)),
+            ("100000000000000000000s", Some(18_000)),
+            ("-0.5s", None),
+            ("NaNs", None),
+            ("infs", None),
+            ("12ms", None),
+        ] {
+            let event = json!({"error": {"details": [
+                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "retryDelay": "9s"},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": raw}
+            ]}});
+            assert_eq!(
+                parse_retry_after_from_event(&event, 0),
+                expected.map(Duration::from_secs),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn google_symbolic_status_classifies_with_or_without_type_or_code() {
+        for (status, expected) in [
+            ("RESOURCE_EXHAUSTED", 429),
+            ("Resource-Exhausted", 429),
+            ("UNAVAILABLE", 503),
+            ("DEADLINE_EXCEEDED", 504),
+            ("INVALID_ARGUMENT", 400),
+            ("PERMISSION_DENIED", 403),
+            ("UNAUTHENTICATED", 401),
+        ] {
+            let event = json!({"error": {"status": status, "type": "api_error", "code": expected}});
+            let classified = classify_provider_error(&event, 500, Some(0));
+            assert_eq!(classified.status, expected);
+            assert_eq!(classified.is_overload, expected == 503);
+        }
+
+        let event = json!({"error": {"status": "RESOURCE_EXHAUSTED"}});
+        let classified = classify_provider_error(&event, 500, Some(0));
+        assert_eq!(classified.public_type, "rate_limit_error");
+        assert_eq!(
+            classified.native_code.as_deref(),
+            Some("RESOURCE_EXHAUSTED")
+        );
+    }
 
     #[test]
     fn parses_flat_xai_and_nested_envelopes() {

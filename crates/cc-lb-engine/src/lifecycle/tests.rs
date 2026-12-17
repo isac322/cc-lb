@@ -352,6 +352,70 @@ fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model()
 }
 
 #[tokio::test]
+async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
+    for (header, cooldown_secs) in [(None, 2), (Some("5"), 5)] {
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
+        let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        let mut second = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        second.name = "alternate".to_owned();
+        let ids = [first.id, second.id];
+        let view = provenance_view(
+            failure_principal_view("principal-test", default_artifacts()),
+            Arc::new(TestSignerFactory),
+            vec![first, second],
+        );
+        let mut rejected = upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1.5s"}]}}"#,
+        );
+        if let Some(header) = header {
+            rejected
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static(header));
+        }
+        let dispatch = Arc::new(QueueDispatch::new(vec![
+            Ok(rejected),
+            Ok(upstream_response(StatusCode::OK, br#"{"candidates":[]}"#)),
+        ]));
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::new(DynamicViewHolder::new(view)),
+            dispatch.clone(),
+            LifecycleConfig::default(),
+            clock.clone(),
+        );
+        let mut request = failure_request(Bytes::from_static(br#"{"contents":[]}"#));
+        *request.uri_mut() = "/v1beta/models/gemini-2.5-flash:generateContent"
+            .parse()
+            .expect("generateContent URI");
+        request
+            .extensions_mut()
+            .insert(ProviderScope(Provider::Gemini));
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticated");
+        let response = lifecycle.handle(request, &auth).await.expect("forwarded");
+        let (status, body) = collect_response_body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, Bytes::from_static(br#"{"candidates":[]}"#));
+        assert_eq!(dispatch.call_count(), 2);
+        let availability = lifecycle.upstream_availability();
+        let limited = ids
+            .into_iter()
+            .filter(|id| availability.is_rate_limited(*id))
+            .collect::<Vec<_>>();
+        let [failed] = limited.as_slice() else {
+            panic!("exactly one upstream must cool down: {limited:?}");
+        };
+        clock.advance_secs(cooldown_secs - 1);
+        assert!(availability.is_rate_limited(*failed));
+        clock.advance_secs(1);
+        assert!(!availability.is_rate_limited(*failed));
+    }
+}
+
+#[tokio::test]
 async fn native_cache_gemini_url_model_reaches_lifecycle_observations() {
     for streaming in [false, true] {
         for conflicting_body_model in [false, true] {
@@ -3121,7 +3185,7 @@ fn gemini_request_aliases_preserve_tier_and_bounded_thinking_metadata() {
             );
             assert_eq!(metadata.requested_service_tier.as_deref(), Some(tier));
             assert_eq!(limit.service_tier.as_deref(), Some(tier));
-            assert_eq!(metadata.thinking_level.as_deref(), Some("LOW"));
+            assert_eq!(metadata.thinking_level.as_deref(), Some("low"));
             assert_eq!(metadata.thinking_budget_tokens, Some(1024));
             assert_eq!(metadata.reasoning_effort, None);
         }
@@ -3170,7 +3234,7 @@ fn review_1166_gemini_native_snake_case_thinking_aliases_preserve_metadata() {
         Some(ProviderCapability::GeminiGenerateContent),
         None,
     );
-    assert_eq!(metadata.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(metadata.thinking_level.as_deref(), Some("low"));
     assert_eq!(metadata.thinking_budget_tokens, Some(1024));
     assert_eq!(metadata.reasoning_effort, None);
 }
@@ -3196,7 +3260,7 @@ fn review_1166_gemini_thinking_alias_bounds_and_camel_precedence_are_conservativ
     assert_eq!(metadata.thinking_budget_tokens, Some(2048));
 
     for (camel_level, snake_level, expected_level) in [
-        ("CAMEL", "snake", Some("CAMEL")),
+        ("CAMEL", "snake", Some("camel")),
         ("", "snake", None),
         (&"x".repeat(65), "snake", None),
     ] {
@@ -3354,7 +3418,8 @@ fn gemini_thinking_level_ignores_malformed_and_unbounded_values() {
             Some(ProviderCapability::GeminiGenerateContent),
             None,
         );
-        assert_eq!(metadata.thinking_level.as_deref(), Some(level.as_str()));
+        let expected = level.to_ascii_lowercase();
+        assert_eq!(metadata.thinking_level.as_deref(), Some(expected.as_str()));
         assert_eq!(metadata.reasoning_effort, None);
     }
     for capability in [
@@ -6994,11 +7059,11 @@ fn semantic_content_classifier_matches_provider_wire_shapes() {
         ProviderCapability::GeminiGenerateContent,
         &gemini_oauth_text
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_oauth_thought
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_thought
     ));
@@ -7026,7 +7091,7 @@ fn semantic_content_classifier_matches_provider_wire_shapes() {
         ProviderCapability::GeminiGenerateContent,
         &gemini_fn_call
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_thought_fn_call
     ));

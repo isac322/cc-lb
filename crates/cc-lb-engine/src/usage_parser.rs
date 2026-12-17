@@ -11,7 +11,7 @@
 //! and `anthropic-sdk-typescript`/`MessageDeltaUsage` for the field schema.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::provider_capability::UsageShape;
 pub(crate) use crate::sse_frame::ParsedSseFrame;
@@ -70,17 +70,15 @@ pub(crate) struct UsageCounts {
     pub(crate) cache_write_input_tokens_30m: Option<u64>,
     pub(crate) cache_write_input_tokens_12h: Option<u64>,
     pub(crate) cache_write_evidence: CacheTokenEvidence,
-    /// Numeric OpenAI input image-token details, when reported.
+    /// Numeric input image-token details, when reported.
     pub(crate) input_image_tokens: Option<u64>,
-    /// Numeric OpenAI output image-token details, when reported.
+    /// Numeric output image-token details, when reported.
     pub(crate) output_image_tokens: Option<u64>,
     pub(crate) cache_read_evidence: CacheTokenEvidence,
     pub(crate) thinking_tokens: u64,
     /// Gemini's cumulative prompt tokens attributed to tool use, when reported.
     ///
-    /// This remains distinct from `input_tokens`: Gemini's `promptTokenCount`
-    /// continues to drive input accounting, while this optional component is
-    /// propagated for usage attribution.
+    /// This is disjoint from `input_tokens` and added for billing and rollups.
     pub(crate) tool_use_prompt_tokens: Option<u64>,
     /// Last Gemini candidates snapshot, kept separately from billable output
     /// so partial updates can retain it without adding cumulative counts.
@@ -98,6 +96,9 @@ pub(crate) struct UsageCounts {
     pub(crate) num_sources_used: Option<u64>,
     /// Per-tool server-side invocation counts (`server_side_tool_usage`).
     pub(crate) server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    // Search metadata can repeat across candidates and SSE frames. Retain only
+    // digests so query text is never exposed by usage observations or Debug.
+    pub(crate) gemini_search_query_digests: BTreeSet<[u8; 32]>,
     /// True when usage came from an operation priced via provider ticks rather
     /// than catalog text token rates (such as xAI `/v1/images/generations`).
     pub(crate) prefer_provider_cost_when_zero_token: bool,
@@ -374,6 +375,9 @@ fn accumulate_sse_usage_value(
         usage.thinking_progress_present = true;
         usage.present = true;
     }
+    if shape == Some(UsageShape::GeminiGenerateContent) {
+        merge_gemini_grounding(usage, value);
+    }
     let Some(reported) = usage_value_for_shape(value, shape).filter(|value| !value.is_null())
     else {
         if matches!(
@@ -387,7 +391,7 @@ fn accumulate_sse_usage_value(
         // carrying `"priority"`) without marking `usage.present` or storing `"auto"`/`"default"`
         // placeholders ahead of real usage frames.
         if shape != Some(UsageShape::None)
-            && let Some(tier) = service_tier_from_envelope(value)
+            && let Some(tier) = service_tier_from_envelope_for_shape(value, shape)
             && !is_placeholder_service_tier_for_merge(tier, policy)
         {
             apply_service_tier_with_source(usage, tier, ServiceTierSource::Envelope, policy);
@@ -409,7 +413,7 @@ fn accumulate_sse_usage_value(
     {
         usage.server_side_tool_usage = Some(tool_usage);
     }
-    if let Some(tier) = service_tier_from_envelope(value) {
+    if let Some(tier) = service_tier_from_envelope_for_shape(value, shape) {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Envelope, policy);
     }
 }
@@ -567,14 +571,16 @@ fn usage_from_value_for_shape_with_policy(
     {
         let mut usage = UsageCounts::default();
         for element in elements {
+            merge_gemini_grounding(&mut usage, element);
             let Some(usage_value) =
                 usage_value_for_shape(element, shape).filter(|value| value.is_object())
             else {
                 continue;
             };
             usage.present = true;
+            usage.billable_present = true;
             merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
-            if let Some(tier) = service_tier_from_envelope(element) {
+            if let Some(tier) = service_tier_from_envelope_for_shape(element, shape) {
                 apply_service_tier_with_source(
                     &mut usage,
                     tier,
@@ -601,7 +607,11 @@ fn usage_from_value_for_shape_with_policy(
                 ..UsageCounts::default()
             };
         }
-        return UsageCounts::default();
+        let mut usage = UsageCounts::default();
+        if shape == Some(UsageShape::GeminiGenerateContent) {
+            merge_gemini_grounding(&mut usage, value);
+        }
+        return usage;
     };
     let mut usage = UsageCounts {
         present: true,
@@ -609,6 +619,9 @@ fn usage_from_value_for_shape_with_policy(
         ..UsageCounts::default()
     };
     merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
+    if shape == Some(UsageShape::GeminiGenerateContent) {
+        merge_gemini_grounding(&mut usage, value);
+    }
     if matches!(
         shape,
         Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions | UsageShape::XaiImages)
@@ -617,7 +630,7 @@ fn usage_from_value_for_shape_with_policy(
     {
         usage.server_side_tool_usage = Some(tool_usage);
     }
-    if let Some(tier) = service_tier_from_envelope(value) {
+    if let Some(tier) = service_tier_from_envelope_for_shape(value, shape) {
         apply_service_tier_with_source(&mut usage, tier, ServiceTierSource::Envelope, policy);
     }
     usage
@@ -633,6 +646,26 @@ pub(crate) fn service_tier_from_object(value: &Value) -> Option<&str> {
         (_, Some(c)) => Some(c),
         (None, None) => None,
     }
+}
+
+fn service_tier_for_shape(tier: &str, shape: Option<UsageShape>) -> &str {
+    if matches!(
+        shape,
+        Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
+    ) {
+        for canonical in [
+            "priority",
+            "flex",
+            "standard",
+            "unspecified",
+            "service_tier_unspecified",
+        ] {
+            if tier.trim().eq_ignore_ascii_case(canonical) {
+                return canonical;
+            }
+        }
+    }
+    tier
 }
 
 fn vertex_traffic_type_service_tier(value: &Value) -> Option<&'static str> {
@@ -803,6 +836,10 @@ pub(crate) fn preserve_prior_openai_oauth_service_tier(
 pub(crate) fn service_tier_from_envelope(value: &Value) -> Option<&str> {
     service_tier_from_object(value)
         .or_else(|| value.get("response").and_then(service_tier_from_object))
+}
+
+fn service_tier_from_envelope_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&str> {
+    service_tier_from_envelope(value).map(|tier| service_tier_for_shape(tier, shape))
 }
 
 pub(crate) fn merge_usage_value(usage: &mut UsageCounts, reported: &Value) {
@@ -1030,6 +1067,18 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
             usage.output_image_tokens = Some(image_tokens);
         }
     }
+    if shape == Some(UsageShape::GeminiGenerateContent) {
+        if let Some(tokens) = gemini_image_tokens(reported.get("promptTokensDetails")) {
+            // Prompt modality counts include cached content; the regular image
+            // input rate applies only to uncached image tokens.
+            let cached =
+                gemini_image_tokens(reported.get("cacheTokensDetails")).unwrap_or_default();
+            usage.input_image_tokens = Some(tokens.saturating_sub(cached));
+        }
+        if let Some(tokens) = gemini_image_tokens(reported.get("candidatesTokensDetails")) {
+            usage.output_image_tokens = Some(tokens);
+        }
+    }
     let cached_tokens = reported
         .get("input_tokens_details")
         .and_then(|details| details.get("cached_tokens"))
@@ -1151,14 +1200,16 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.thinking_tokens = thinking;
     }
-    let usage_tier = service_tier_from_object(reported).or_else(|| {
-        matches!(
-            shape,
-            None | Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
-        )
-        .then(|| vertex_traffic_type_service_tier(reported))
-        .flatten()
-    });
+    let usage_tier = service_tier_from_object(reported)
+        .map(|tier| service_tier_for_shape(tier, shape))
+        .or_else(|| {
+            matches!(
+                shape,
+                None | Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
+            )
+            .then(|| vertex_traffic_type_service_tier(reported))
+            .flatten()
+        });
     if let Some(tier) = usage_tier {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Usage, policy);
     }
@@ -1190,6 +1241,74 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         {
             usage.server_side_tool_usage = Some(tool_usage);
         }
+    }
+}
+
+fn gemini_image_tokens(details: Option<&Value>) -> Option<u64> {
+    let mut tokens = None::<u64>;
+    for detail in details?.as_array()? {
+        if detail.get("modality").and_then(Value::as_str) == Some("IMAGE")
+            && let Some(count) = detail.get("tokenCount").and_then(Value::as_u64)
+        {
+            tokens = Some(tokens.unwrap_or_default().saturating_add(count));
+        }
+    }
+    tokens
+}
+
+fn gemini_candidates(value: &Value) -> Option<&[Value]> {
+    value
+        .get("candidates")
+        .or_else(|| value.get("response")?.get("candidates"))?
+        .as_array()
+        .map(Vec::as_slice)
+}
+
+fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
+    let Some(candidates) = gemini_candidates(value) else {
+        return;
+    };
+    let prior_query_count = usage.gemini_search_query_digests.len();
+    let mut query_list_present = false;
+    let mut grounded = false;
+    for metadata in candidates
+        .iter()
+        .filter_map(|candidate| candidate.get("groundingMetadata"))
+    {
+        if let Some(search_queries) = metadata.get("webSearchQueries").and_then(Value::as_array) {
+            query_list_present = true;
+            for query in search_queries
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|q| !q.trim().is_empty())
+            {
+                usage
+                    .gemini_search_query_digests
+                    .insert(*blake3::hash(query.as_bytes()).as_bytes());
+            }
+        } else if let Some(chunks) = metadata.get("groundingChunks").and_then(Value::as_array) {
+            // Sources show that a request was grounded, not how many searches
+            // were executed. Other grounding providers do not bill Google Search.
+            grounded |= chunks
+                .iter()
+                .any(|chunk| chunk.get("web").is_some_and(Value::is_object));
+        }
+    }
+    let query_count = usage.gemini_search_query_digests.len();
+    if query_count > prior_query_count {
+        let tools = usage
+            .server_side_tool_usage
+            .get_or_insert_with(BTreeMap::new);
+        tools.remove("google_search_grounded_request");
+        // Response metadata gives an estimate; intermediates the model does not
+        // cite can still be billed by Google.
+        let observed = tools.entry("web_search".to_owned()).or_default();
+        *observed = query_count as u64;
+    } else if !query_list_present && grounded && usage.server_side_tool_usage.is_none() {
+        usage.server_side_tool_usage = Some(BTreeMap::from([(
+            "google_search_grounded_request".to_owned(),
+            1,
+        )]));
     }
 }
 
@@ -1425,28 +1544,61 @@ fn detect_mid_stream_error_with(
     })
 }
 
-/// Detect an abnormal `stop_reason` on a `message_delta` SSE event. Returns
-/// `Some` only for `refusal` and `model_context_window_exceeded`; every other
-/// stop reason and every other event type returns `None`.
+/// Detect an abnormal Anthropic message delta or Gemini candidate finish.
 pub(crate) fn detect_abnormal_stop(event: &ParsedSseFrame) -> Option<AbnormalStop> {
     let value = event.value().ok().flatten()?;
     if value.get("type").and_then(Value::as_str) != Some("message_delta") {
-        return None;
+        return gemini_abnormal_stop(value);
     }
     let delta = value.get("delta")?;
     abnormal_stop_from_fields(delta.get("stop_reason"), delta.get("stop_details"))
 }
 
-/// Detect an abnormal `stop_reason` on a buffered non-streaming Messages
-/// response body. Same rule as [`detect_abnormal_stop`], reading the top-level
-/// `stop_reason` / `stop_details` fields. Only a Messages-shaped body
-/// (`type == "message"`) qualifies: the non-streaming path also serves
-/// passthrough routes whose bodies may carry an unrelated `stop_reason`.
+/// Detect a buffered Anthropic message stop or Gemini candidate finish.
 pub(crate) fn detect_abnormal_stop_non_stream(value: &Value) -> Option<AbnormalStop> {
     if value.get("type").and_then(Value::as_str) != Some("message") {
-        return None;
+        return gemini_abnormal_stop(value);
     }
     abnormal_stop_from_fields(value.get("stop_reason"), value.get("stop_details"))
+}
+
+fn gemini_abnormal_stop(value: &Value) -> Option<AbnormalStop> {
+    if let Some(elements) = value.as_array() {
+        return elements.iter().find_map(gemini_abnormal_stop);
+    }
+    gemini_candidates(value)?.iter().find_map(|candidate| {
+        let reason = candidate.get("finishReason")?.as_str()?;
+        if !matches!(
+            reason,
+            "MAX_TOKENS"
+                | "SAFETY"
+                | "RECITATION"
+                | "LANGUAGE"
+                | "OTHER"
+                | "BLOCKLIST"
+                | "PROHIBITED_CONTENT"
+                | "SPII"
+                | "MALFORMED_FUNCTION_CALL"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "IMAGE_RECITATION"
+                | "IMAGE_OTHER"
+                | "NO_IMAGE"
+                | "UNEXPECTED_TOOL_CALL"
+                | "TOO_MANY_TOOL_CALLS"
+                | "MISSING_THOUGHT_SIGNATURE"
+                | "MALFORMED_RESPONSE"
+                | "ESCALATION"
+                | "PUP_LIMITED_DISABLED"
+        ) {
+            return None;
+        }
+        Some(AbnormalStop {
+            stop_reason: reason.to_owned(),
+            category: None,
+            explanation: None,
+        })
+    })
 }
 
 fn abnormal_stop_from_fields(
@@ -2751,14 +2903,18 @@ mod tests {
     #[test]
     fn gemini_observed_tiers_survive_buffered_streaming_and_wrapped_usage() {
         for alias in ["serviceTier", "service_tier"] {
-            for tier in ["flex", "priority"] {
+            for (reported_tier, tier) in [
+                ("FLEX", "flex"),
+                ("PRIORITY", "priority"),
+                ("STANDARD", "standard"),
+            ] {
                 for wrapped in [false, true] {
                     let reported = serde_json::json!({
                         "promptTokenCount": 100,
                         "cachedContentTokenCount": 20,
                         "candidatesTokenCount": 6,
                         "thoughtsTokenCount": 4,
-                        (alias): tier
+                        (alias): reported_tier
                     });
                     let payload = if wrapped {
                         serde_json::json!({"response": {"usageMetadata": reported}})
@@ -2799,6 +2955,142 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gemini_multimodal_usage_prunes_cached_images_and_preserves_stream_totals() {
+        let body = serde_json::json!({
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "cachedContentTokenCount": 20,
+                "candidatesTokenCount": 15,
+                "thoughtsTokenCount": 5,
+                "promptTokensDetails": [
+                    {"modality": "IMAGE", "tokenCount": 14},
+                    {"modality": "IMAGE", "tokenCount": 6},
+                    {"modality": "AUDIO", "tokenCount": 7}
+                ],
+                "cacheTokensDetails": [{"modality": "IMAGE", "tokenCount": 4}],
+                "candidatesTokensDetails": [
+                    {"modality": "TEXT", "tokenCount": 6},
+                    {"modality": "IMAGE", "tokenCount": 9}
+                ]
+            }
+        });
+        let buffered =
+            observe_non_stream_json_value_for_shape(&body, UsageShape::GeminiGenerateContent).usage;
+        let mut streamed = UsageCounts::default();
+        let raw = format!("data: {body}\n\n");
+        accumulate_sse_usage_for_shape(
+            &parse_sse_event(raw.as_bytes()),
+            &mut streamed,
+            UsageShape::GeminiGenerateContent,
+        );
+        accumulate_sse_usage_for_shape(
+            &parse_sse_event(b"data: {\"usageMetadata\":{\"candidatesTokenCount\":15}}\n\n"),
+            &mut streamed,
+            UsageShape::GeminiGenerateContent,
+        );
+        for usage in [buffered, streamed] {
+            assert_eq!(usage.input_tokens, 80);
+            assert_eq!(usage.input_image_tokens, Some(16));
+            assert_eq!(usage.output_tokens, 20);
+            assert_eq!(usage.output_image_tokens, Some(9));
+        }
+    }
+
+    #[test]
+    fn gemini_grounding_counts_queries_once_across_stream_frames_and_buffered_arrays() {
+        let chunks_only = serde_json::json!({"candidates":[{"groundingMetadata":{
+            "groundingChunks":[{"web":{}},{"web":{}}]
+        }}]});
+        let search_partial = serde_json::json!({"candidates":[{"groundingMetadata":{
+            "webSearchQueries":["one","one"," ",null]
+        }}]});
+        let terminal = serde_json::json!({"response":{
+            "candidates":[{"groundingMetadata":{
+                "webSearchQueries":["two","three","two"],
+                "groundingChunks":[{"web":{}}]
+            }}],
+            "usageMetadata":{"promptTokenCount":50}
+        }});
+        let mut streamed = UsageCounts::default();
+        for body in [&chunks_only, &search_partial, &terminal, &terminal] {
+            let raw = format!("data: {body}\n\n");
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(raw.as_bytes()),
+                &mut streamed,
+                UsageShape::GeminiGenerateContent,
+            );
+        }
+        let buffered = observe_non_stream_json_value_for_shape(
+            &serde_json::json!([chunks_only, search_partial, terminal, terminal]),
+            UsageShape::GeminiGenerateContent,
+        )
+        .usage;
+        for usage in [streamed, buffered] {
+            assert!(usage.billable_present);
+            assert_eq!(
+                usage.server_side_tool_usage,
+                Some(BTreeMap::from([("web_search".to_owned(), 3)]))
+            );
+        }
+
+        for (metadata, expected) in [
+            (
+                serde_json::json!({"groundingChunks":[{"web":{}},{"web":{}}]}),
+                Some(1),
+            ),
+            (
+                serde_json::json!({"webSearchQueries":[],"groundingChunks":[{"web":{}}]}),
+                None,
+            ),
+            (
+                serde_json::json!({"groundingChunks":[{"retrievedContext":{}}]}),
+                None,
+            ),
+        ] {
+            let usage = observe_non_stream_json_value_for_shape(
+                &serde_json::json!({"usageMetadata":{},"candidates":[{"groundingMetadata":metadata}]}),
+                UsageShape::GeminiGenerateContent,
+            ).usage;
+            assert_eq!(
+                usage.server_side_tool_usage,
+                expected.map(|count| BTreeMap::from([(
+                    "google_search_grounded_request".to_owned(),
+                    count
+                )])),
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_candidate_finishes_classify_buffered_and_streamed_abnormal_stops() {
+        for (reason, abnormal) in [
+            ("STOP", false),
+            ("FINISH_REASON_UNSPECIFIED", false),
+            ("CONTINUATION", false),
+            ("MAX_TOKENS", true),
+            ("SAFETY", true),
+            ("RECITATION", true),
+            ("IMAGE_PROHIBITED_CONTENT", true),
+            ("UNEXPECTED_TOOL_CALL", true),
+            ("MALFORMED_RESPONSE", true),
+        ] {
+            let body = serde_json::json!({"response":{"candidates":[{},{"finishReason":reason}]}});
+            let raw = format!("data: {body}\n\n");
+            let expected = abnormal.then_some(reason);
+            let stream_stop = detect_abnormal_stop(&parse_sse_event(raw.as_bytes()));
+            assert_eq!(
+                stream_stop.as_ref().map(|s| s.stop_reason.as_str()),
+                expected
+            );
+            let buffered_stop = detect_abnormal_stop_non_stream(&serde_json::json!([body]));
+            assert_eq!(
+                buffered_stop.as_ref().map(|s| s.stop_reason.as_str()),
+                expected
+            );
         }
     }
 
@@ -4434,11 +4726,11 @@ mod tests {
 "#,
         );
         accumulate_sse_usage_for_shape(&chunk1, &mut sse_usage, UsageShape::GeminiGenerateContent);
-        assert_eq!(sse_usage.service_tier.as_deref(), Some("FLEX"));
+        assert_eq!(sse_usage.service_tier.as_deref(), Some("flex"));
         accumulate_sse_usage_for_shape(&chunk2, &mut sse_usage, UsageShape::GeminiGenerateContent);
         assert_eq!(
             sse_usage.service_tier.as_deref(),
-            Some("FLEX"),
+            Some("flex"),
             "later envelope fallback UNSPECIFIED must not clobber explicit nested FLEX tier"
         );
 
@@ -4451,7 +4743,7 @@ mod tests {
             UsageShape::GeminiGenerateContent,
         )
         .usage;
-        assert_eq!(array_usage.service_tier.as_deref(), Some("FLEX"));
+        assert_eq!(array_usage.service_tier.as_deref(), Some("flex"));
 
         let mut upgrade_usage = UsageCounts::default();
         let placeholder_chunk = parse_sse_event(
@@ -4474,7 +4766,7 @@ mod tests {
             &mut upgrade_usage,
             UsageShape::GeminiGenerateContent,
         );
-        assert_eq!(upgrade_usage.service_tier.as_deref(), Some("FLEX"));
+        assert_eq!(upgrade_usage.service_tier.as_deref(), Some("flex"));
     }
 
     #[test]
@@ -4496,7 +4788,7 @@ mod tests {
             .usage
             .service_tier
             .as_deref(),
-            Some("FLEX")
+            Some("flex")
         );
 
         let nonstream_envelope = serde_json::json!({
@@ -4515,7 +4807,7 @@ mod tests {
             .usage
             .service_tier
             .as_deref(),
-            Some("FLEX")
+            Some("flex")
         );
 
         let same_chunk_placeholder_nested = serde_json::json!({
@@ -4535,7 +4827,7 @@ mod tests {
             .usage
             .service_tier
             .as_deref(),
-            Some("FLEX")
+            Some("flex")
         );
 
         let mut sse_usage = UsageCounts::default();
@@ -4559,7 +4851,7 @@ mod tests {
             &mut sse_usage,
             UsageShape::GeminiGenerateContent,
         );
-        assert_eq!(sse_usage.service_tier.as_deref(), Some("FLEX"));
+        assert_eq!(sse_usage.service_tier.as_deref(), Some("flex"));
     }
 
     #[test]

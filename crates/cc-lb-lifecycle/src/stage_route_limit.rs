@@ -54,6 +54,8 @@ pub struct RouteInfo {
     pub quota_urgency_combined: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_warning_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertex_regional_endpoint: bool,
 }
 
 /// Reason routing failed.

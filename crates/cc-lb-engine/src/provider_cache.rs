@@ -1,9 +1,9 @@
 //! Provider-native prompt-cache boundaries and evidence.
 //!
 //! This module deliberately does not produce Anthropic breakpoint objects. It
-//! only records facts that are explicit in an OpenAI Responses or Gemini
-//! request. Provider-managed cache identities remain opaque and are represented
-//! by bounded hashes rather than raw keys or resource names.
+//! extracts native cache hints from OpenAI Responses and Gemini requests.
+//! Cache identities remain opaque: we store hashes rather than prompt text,
+//! provider cache keys, or resource names.
 
 use std::time::Instant;
 
@@ -178,7 +178,11 @@ fn analyze_gemini(body: &Value, model: &str) -> RequestNativeCacheObservation {
         .or_else(|| body.pointer("/request/cachedContent"))
         .and_then(Value::as_str)
         .filter(|resource| !resource.is_empty());
-    let supported_model = supports_gemini_cache(model);
+    let supported_model = if explicit_resource.is_some() {
+        supports_gemini_cache(model)
+    } else {
+        gemini_supports_implicit_cache(model)
+    };
     let mode = if explicit_resource.is_some() {
         "explicit"
     } else {
@@ -202,7 +206,7 @@ fn analyze_gemini(body: &Value, model: &str) -> RequestNativeCacheObservation {
                 .map(|project| truncate(project, MAX_SCOPE_BYTES));
             (project, Some(hash_identity(resource)))
         })
-        .unwrap_or((None, None));
+        .unwrap_or_else(|| (None, gemini_implicit_prefix_hash(body)));
     RequestNativeCacheObservation {
         provider: "gemini".to_owned(),
         mode: mode.to_owned(),
@@ -237,6 +241,56 @@ pub(crate) fn supports_modern_openai_cache(model: &str) -> bool {
 fn supports_gemini_cache(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     (lower.contains("gemini-2.5") || lower.contains("gemini-3")) && !lower.contains("argon")
+}
+
+fn gemini_supports_implicit_cache(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let family = lower.rsplit('/').next().unwrap_or(&lower);
+    family == "gemini-4" || family.starts_with("gemini-4-") || supports_gemini_cache(model)
+}
+
+fn gemini_implicit_prefix_hash(body: &Value) -> Option<String> {
+    let request = body
+        .get("request")
+        .filter(|request| request.is_object())
+        .unwrap_or(body);
+    let system = request
+        .get("systemInstruction")
+        .or_else(|| request.get("system_instruction"))
+        .filter(|value| !value.is_null());
+    let tools = request
+        .get("tools")
+        .and_then(Value::as_array)
+        .filter(|tools| !tools.is_empty());
+    let leading_content = request
+        .get("contents")
+        .and_then(Value::as_array)
+        .and_then(|contents| {
+            // A lone user turn without an explicit fixed prefix is not a reliable
+            // affinity anchor. Once history exists, use its first turn so suffix
+            // edits and appended turns do not disturb affinity.
+            (contents.len() > 1).then(|| contents.first()).flatten()
+        });
+    if system.is_none() && tools.is_none() && leading_content.is_none() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"cc-lb-gemini-implicit-prefix-v1\0");
+    serde_json::to_writer(DigestWriter(&mut digest), &(system, tools, leading_content)).ok()?;
+    Some(encode_identity(digest))
+}
+
+struct DigestWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn supports_older_openai_cache(model: &str) -> bool {
@@ -310,6 +364,10 @@ fn hash_identity(value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(b"cc-lb-provider-cache-identity-v1\0");
     digest.update(value.as_bytes());
+    encode_identity(digest)
+}
+
+fn encode_identity(digest: Sha256) -> String {
     let digest = digest.finalize();
     let mut encoded = String::with_capacity(digest.len() * 2);
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -539,6 +597,67 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn gemini_implicit_cache_hash_tracks_the_leading_prefix_not_the_tail() {
+        let original: Value = serde_json::from_str(
+            r#"{"systemInstruction":{"parts":[{"text":"system"}]},"tools":[{"a":1,"b":2}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"parts":[{"text":"old tail"}]}]}"#,
+        )
+        .unwrap();
+        let extended: Value = serde_json::from_str(
+            r#"{"contents":[{"parts":[{"text":"first"}],"role":"user"},{"parts":[{"text":"new tail"}]},{"parts":[{"text":"appended turn"}]}],"tools":[{"b":2,"a":1}],"system_instruction":{"parts":[{"text":"system"}]}}"#,
+        )
+        .unwrap();
+        for model in [
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-4",
+            "gemini-4-argon",
+        ] {
+            let observed = analyze_gemini(&original, model);
+            let hash = observed.identity_hash.expect("implicit prefix hash");
+            assert_eq!(hash.len(), 71);
+            assert_eq!(observed.mode, "implicit");
+            assert_eq!(observed.retention_secs, None);
+            assert_eq!(observed.evidence, RequestCacheEvidence::Unreported);
+            let wrapped = json!({"request": &extended});
+            assert_eq!(
+                analyze_gemini(&wrapped, model).identity_hash.as_deref(),
+                Some(hash.as_str())
+            );
+
+            for (pointer, changed) in [
+                ("/systemInstruction/parts/0/text", json!("new system")),
+                ("/tools/0/a", json!(3)),
+                ("/contents/0/parts/0/text", json!("new first")),
+            ] {
+                let mut modified = original.clone();
+                *modified.pointer_mut(pointer).unwrap() = changed;
+                assert_ne!(
+                    analyze_gemini(&modified, model).identity_hash.as_deref(),
+                    Some(hash.as_str())
+                );
+            }
+        }
+        for model in ["gemini-1.5-pro", "gemini-40"] {
+            assert_eq!(analyze_gemini(&original, model).identity_hash, None);
+        }
+    }
+
+    #[test]
+    fn gemini_explicit_resource_keeps_its_identity_when_prompt_changes() {
+        let resource = "projects/p1/locations/us/cachedContents/abc";
+        let baseline = analyze_gemini(&json!({"cachedContent": resource}), "gemini-2.5-pro");
+        let supplied = analyze_gemini(
+            &json!({"request": {"cachedContent": resource, "system_instruction": {"parts": [
+                {"text": "does not enter the explicit identity"}
+            ]}}}),
+            "gemini-2.5-pro",
+        );
+        assert_eq!(supplied.identity_hash, baseline.identity_hash);
+        assert_eq!(supplied.mode, "explicit");
+        assert_eq!(supplied.scope.as_deref(), Some("p1"));
     }
 
     #[test]

@@ -185,6 +185,7 @@ async fn send_renewal_pricing_inputs(tx: &mpsc::Sender<LifecycleEvent>, event_id
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         }),
         routing_trace: None,
     })

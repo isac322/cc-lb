@@ -262,6 +262,11 @@ fn route_info(upstream: &UpstreamRecord, model: &str) -> RouteInfo {
         quota_urgency_7d: None,
         quota_urgency_combined: None,
         quota_warning_multiplier: None,
+        vertex_regional_endpoint: matches!(
+            upstream.vertex.as_ref().map(|v| &v.target),
+            Some(cc_lb_domain::VertexTarget::Regional { location, .. })
+                if !location.eq_ignore_ascii_case("global")
+        ),
     }
 }
 

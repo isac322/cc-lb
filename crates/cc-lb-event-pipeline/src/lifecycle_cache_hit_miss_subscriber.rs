@@ -531,6 +531,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         }

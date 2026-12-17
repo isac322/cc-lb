@@ -93,8 +93,13 @@ impl<'a> RequestView<'a> {
         let system = value
             .get("system")
             .or_else(|| value.get("instructions"))
-            .or_else(|| value.get("systemInstruction"))
-            .or_else(|| value.pointer("/generateContentRequest/systemInstruction"));
+            .or_else(|| {
+                gemini_payloads(value).find_map(|request| {
+                    request
+                        .get("systemInstruction")
+                        .or_else(|| request.get("system_instruction"))
+                })
+            });
         Self {
             value,
             leading_system: leading_system_content(value),
@@ -241,15 +246,9 @@ impl<'a> RequestView<'a> {
     }
 
     pub(crate) fn has_tools(&self) -> bool {
-        self.value
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty())
-            || self
-                .value
-                .pointer("/generateContentRequest/tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| !tools.is_empty())
+        gemini_payloads(self.value)
+            .filter_map(|request| request.get("tools").and_then(Value::as_array))
+            .any(|tools| !tools.is_empty())
     }
 
     pub(crate) fn pointer(&self, path: &str) -> Option<&'a Value> {
@@ -518,17 +517,20 @@ fn last_user_content(value: &Value) -> Option<&Value> {
     last_gemini_user_content(value)
 }
 
+fn gemini_payloads(value: &Value) -> impl Iterator<Item = &Value> {
+    [
+        Some(value),
+        value.get("generateContentRequest"),
+        value.get("request"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn gemini_contents(value: &Value) -> Option<&[Value]> {
-    value
-        .get("contents")
-        .and_then(Value::as_array)
+    gemini_payloads(value)
+        .find_map(|request| request.get("contents").and_then(Value::as_array))
         .map(Vec::as_slice)
-        .or_else(|| {
-            value
-                .pointer("/generateContentRequest/contents")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-        })
 }
 
 fn first_gemini_user_content(value: &Value) -> Option<&Value> {
@@ -799,6 +801,38 @@ mod tests {
         assert!(view.system_starts_with("NESTED SYSTEM"));
         assert!(view.first_user_starts_with("NESTED USER"));
         assert!(view.last_user_starts_with("NESTED USER"));
+    }
+
+    #[test]
+    fn gemini_request_kind_uses_system_and_user_parts() {
+        let cases = [
+            (
+                json!({"system_instruction": {"parts": [
+                    {"text": "You are a helpful AI assistant tasked with summarizing conversations."}
+                ]}}),
+                "compaction",
+            ),
+            (
+                json!({"request": {"contents": [
+                    {"role": "model", "parts": [{"text": "Prior response"}]},
+                    {"role": "user", "parts": [{"text": SHARED_RECAP_PROMPT_PREFIX}]}
+                ]}}),
+                "recap",
+            ),
+            (
+                json!({"contents": [
+                    {"role": "model", "parts": [{"text": SHARED_RECAP_PROMPT_PREFIX}]},
+                    {"role": "user", "parts": [{"text": "Continue"}]}
+                ]}),
+                "unknown",
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(
+                classify_client_request_kind(Some(&body), Some("gemini-session"), None, false),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

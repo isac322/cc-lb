@@ -75,38 +75,23 @@ pub(crate) fn estimate_provider_input(
         bytes: 0,
         images: 0,
     };
-    for key in [
-        "tools",
-        "system",
-        "messages",
-        "instructions",
-        "input",
-        "systemInstruction",
-        "contents",
-    ] {
+    for key in ["tools", "system", "messages", "instructions", "input"] {
         let position = match key {
             "messages" if chat => Position::Messages,
             "input" if responses => Position::Responses,
-            "contents" if gemini => Position::GeminiContents,
-            "systemInstruction" if gemini => Position::GeminiContent,
             _ => Position::Generic,
         };
         if let Some(selected) = value.get(key) {
             estimator.walk(selected, position);
         }
     }
+    estimator.walk_system_and_contents(value, gemini);
     if let Some(request) = value.get("generateContentRequest") {
         estimator.resolution = request_resolution(request).or(estimator.resolution);
-        for key in ["tools", "contents", "systemInstruction"] {
-            let position = match key {
-                "contents" if gemini => Position::GeminiContents,
-                "systemInstruction" if gemini => Position::GeminiContent,
-                _ => Position::Generic,
-            };
-            if let Some(selected) = request.get(key) {
-                estimator.walk(selected, position);
-            }
+        if let Some(tools) = request.get("tools") {
+            estimator.walk(tools, Position::Generic);
         }
+        estimator.walk_system_and_contents(request, gemini);
     }
     let tokens = (estimator.bytes as u64 / 4).saturating_add(estimator.images);
     Some(
@@ -114,6 +99,34 @@ pub(crate) fn estimate_provider_input(
             .unwrap_or(i64::MAX)
             .max(DEFAULT_MAX_INPUT_ESTIMATE),
     )
+}
+
+impl Estimator<'_> {
+    fn walk_system_and_contents(&mut self, value: &Value, gemini: bool) {
+        let system = value
+            .get("systemInstruction")
+            .or_else(|| gemini.then(|| value.get("system_instruction")).flatten());
+        if let Some(system) = system {
+            self.walk(
+                system,
+                if gemini {
+                    Position::GeminiContent
+                } else {
+                    Position::Generic
+                },
+            );
+        }
+        if let Some(contents) = value.get("contents") {
+            self.walk(
+                contents,
+                if gemini {
+                    Position::GeminiContents
+                } else {
+                    Position::Generic
+                },
+            );
+        }
+    }
 }
 
 fn request_resolution(value: &Value) -> Option<&Value> {
@@ -402,6 +415,20 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn gemini_nested_snake_case_system_instruction_keeps_native_vision_estimate() {
+        let system = json!({"parts": [
+            {"text": "x".repeat(20_000)},
+            {"inline_data": {"mime_type":"image/heic", "data":"x".repeat(40_000)}},
+        ]});
+        let camel = json!({"generateContentRequest": {"systemInstruction": &system}});
+        let snake = json!({"generateContentRequest": {"system_instruction": &system}});
+        let capability = ProviderCapability::GeminiCountTokens;
+        let canonical = estimate(&camel, "gemini-4", capability);
+        assert!((5_000..10_000).contains(&canonical));
+        assert_eq!(estimate(&snake, "gemini-4", capability), canonical);
     }
 
     #[test]

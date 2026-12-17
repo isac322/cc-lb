@@ -82,6 +82,8 @@ pub async fn request_event_list_projects_rows_and_preserves_detail<B: Conformanc
         assert_legacy_io_timings(&default_page[1]);
         assert_eq!(default_page[0].thinking_level.as_deref(), Some("LOW"));
         assert_eq!(default_page[1].thinking_level, None);
+        assert_eq!(default_page[0].tool_use_prompt_tokens, Some(18_000));
+        assert_eq!(default_page[1].tool_use_prompt_tokens, None);
 
         let first_page = storage
             .list_request_events(&list_query(filters.clone(), Some("all"), 2, None, None))
@@ -1054,6 +1056,7 @@ fn request_event(
         stream_last_content_delta_ms: Some(19),
         inter_token_avg_ms: Some(20),
         input_tokens: Some(21),
+        tool_use_prompt_tokens: Some(18_000),
         output_tokens: Some(22),
         cache_creation_input_tokens: Some(23),
         cache_creation_input_tokens_5m: Some(24),
@@ -1214,6 +1217,7 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         stream_last_content_delta_ms: event.stream_last_content_delta_ms,
         inter_token_avg_ms: event.inter_token_avg_ms,
         input_tokens: event.input_tokens,
+        tool_use_prompt_tokens: event.tool_use_prompt_tokens,
         output_tokens: event.output_tokens,
         cache_creation_input_tokens: event.cache_creation_input_tokens,
         cache_creation_input_tokens_5m: event.cache_creation_input_tokens_5m,

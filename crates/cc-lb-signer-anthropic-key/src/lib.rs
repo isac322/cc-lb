@@ -742,7 +742,12 @@ fn ensure_gemini_stream_alt_sse(shaped: &mut ShapedRequest) {
 }
 
 fn antigravity_thinking_tier(request: &Value) -> Option<&'static str> {
-    let thinking = request.get("generationConfig")?.get("thinkingConfig")?;
+    let generation = request
+        .get("generationConfig")
+        .or_else(|| request.get("generation_config"))?;
+    let thinking = generation
+        .get("thinkingConfig")
+        .or_else(|| generation.get("thinking_config"))?;
     let level = thinking
         .get("thinkingLevel")
         .or_else(|| thinking.get("thinking_level"))?
@@ -2210,6 +2215,26 @@ mod tests {
             );
         }
 
+        let original = json!({
+            "contents": [],
+            "generation_config": {"thinking_config": {
+                "thinking_level": "HIGH",
+                "thinking_budget": 1024
+            }}
+        });
+        let signed = sign_request(
+            &signer,
+            gemini_generation_request(
+                "/v1beta/models/gemini-4-hydrogen:generateContent",
+                &original,
+            ),
+        )
+        .await
+        .expect("signed snake_case Gemini request");
+        let body: Value = serde_json::from_slice(signed.body()).expect("envelope");
+        assert_eq!(body["model"], "gemini-4-hydrogen-high");
+        assert_eq!(body["request"], original);
+
         for (case, path, envelope_model, thinking, expected) in [
             (
                 "stream",
@@ -2333,6 +2358,10 @@ mod tests {
             (
                 "thinkingBudget only",
                 json!({"contents": [], "generationConfig": {"thinkingConfig": {"thinkingBudget": 1024}}}),
+            ),
+            (
+                "thinking_budget only",
+                json!({"contents": [], "generation_config": {"thinking_config": {"thinking_budget": 1024}}}),
             ),
             (
                 "null shadows snake case",

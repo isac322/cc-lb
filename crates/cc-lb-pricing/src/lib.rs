@@ -22,8 +22,7 @@ pub use cost::{
     virtual_cost_micros_full_with_context_and_provider_writes_for_context,
 };
 use cost::{
-    record_missing_price_field, resolved_cache_creation_1h_price,
-    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot,
+    record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
@@ -64,13 +63,14 @@ fn compute_usage_fields_cost_in_snapshot(
     service_tier: Option<&str>,
     usage_present: bool,
     pricing_context: PricingContext,
+    gemini: cost::GeminiCostOptions<'_>,
 ) -> ComputedCostBreakdown {
     if !usage_present
         || cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
         return ComputedCostBreakdown::unknown();
     }
-    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+    virtual_cost_with_gemini_rates(
         snapshot,
         model,
         input_tokens,
@@ -86,6 +86,7 @@ fn compute_usage_fields_cost_in_snapshot(
         cache_write_input_tokens_12h,
         service_tier,
         pricing_context,
+        gemini,
     )
     .unwrap_or_else(ComputedCostBreakdown::unknown)
 }
@@ -171,6 +172,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             slice.service_tier.as_deref(),
             true,
             slice_context,
+            cost::GeminiCostOptions::default(),
         );
         if slice_cost.pricing_status == PricingStatus::Unknown {
             all_slices_catalog_priced = false;
@@ -259,15 +261,26 @@ pub fn compute_usage_snapshot_cost_with_context(
     usage_present: bool,
     pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
+    compute_usage_snapshot_cost_for_endpoint(model, usage, usage_present, pricing_context, false)
+}
+
+pub fn compute_usage_snapshot_cost_for_endpoint(
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    pricing_context: PricingContext,
+    vertex_regional_endpoint: bool,
+) -> ComputedCostBreakdown {
     if !usage_present
         || usage.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
         return ComputedCostBreakdown::unknown();
     }
-    let snapshot = global_catalog().current();
+    let installed = global_catalog().snapshot.load();
+    let snapshot = &installed.catalog;
     if !usage.pricing_slices.is_empty() {
         return compute_usage_slices_cost_in_snapshot(
-            &snapshot,
+            snapshot,
             model,
             &usage.pricing_slices,
             pricing_context,
@@ -284,11 +297,15 @@ pub fn compute_usage_snapshot_cost_with_context(
     }
     let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
     let breakdown = compute_usage_fields_cost_in_snapshot(
-        &snapshot,
+        snapshot,
         model,
-        usage.input_tokens,
+        usage
+            .input_tokens
+            .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
         usage.output_tokens,
-        usage.input_image_tokens,
+        usage
+            .input_image_tokens
+            .map(|tokens| tokens.min(usage.input_tokens)),
         usage.output_image_tokens,
         usage.cache_creation_input_tokens,
         usage.cache_creation_input_tokens_5m,
@@ -301,6 +318,11 @@ pub fn compute_usage_snapshot_cost_with_context(
         usage.service_tier.as_deref(),
         usage_present,
         pricing_context,
+        cost::GeminiCostOptions {
+            model_rates: Some(&installed.gemini_rates),
+            regional_vertex: vertex_regional_endpoint,
+            tools: usage.server_side_tool_usage.as_ref(),
+        },
     );
     if breakdown.pricing_status == PricingStatus::Known {
         if is_derived_variant && let Some(ticks) = usage.provider_cost_usd_ticks {
@@ -1396,14 +1418,22 @@ fn select_keepalive_write_and_read_rates(
     Some((write_per_million_usd, cache_read_per_million_usd?))
 }
 
+// Publish Gemini charges with the same generation as token pricing. Keep the
+// public catalog snapshot and its existing persisted schema unchanged.
+struct InstalledPricing {
+    catalog: Arc<CatalogSnapshot>,
+    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
+}
+
 struct PriceCatalogLayers {
     base: Arc<CatalogSnapshot>,
+    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
     overlay: Option<Arc<XaiCatalogOverlay>>,
     revision: u64,
 }
 
 pub struct PriceCatalog {
-    snapshot: ArcSwap<CatalogSnapshot>,
+    snapshot: ArcSwap<InstalledPricing>,
     layers: Mutex<PriceCatalogLayers>,
 }
 
@@ -1415,10 +1445,15 @@ pub const OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS: u64 = 1_048_576;
 impl PriceCatalog {
     pub fn new_empty() -> Arc<Self> {
         let base = Arc::new(CatalogSnapshot::empty_cost_disabled());
+        let gemini_rates = Arc::new(HashMap::new());
         Arc::new(Self {
-            snapshot: ArcSwap::from(Arc::clone(&base)),
+            snapshot: ArcSwap::from_pointee(InstalledPricing {
+                catalog: Arc::clone(&base),
+                gemini_rates: Arc::clone(&gemini_rates),
+            }),
             layers: Mutex::new(PriceCatalogLayers {
                 base,
+                gemini_rates,
                 overlay: None,
                 revision: 0,
             }),
@@ -1426,11 +1461,16 @@ impl PriceCatalog {
     }
 
     pub fn install_snapshot(&self, snap: CatalogSnapshot) {
+        let gemini_rates = Arc::new(catalog_parser::parse_gemini_model_rates(&snap));
         let mut layers = self.layers.lock().expect("price catalog layers lock");
         layers.base = Arc::new(snap);
+        layers.gemini_rates = gemini_rates;
         layers.revision = layers.revision.saturating_add(1);
         let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
-        self.snapshot.store(merged);
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
     }
 
     pub fn install_xai_overlay(&self, overlay: XaiCatalogOverlay) {
@@ -1438,7 +1478,10 @@ impl PriceCatalog {
         layers.overlay = Some(Arc::new(overlay));
         layers.revision = layers.revision.saturating_add(1);
         let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
-        self.snapshot.store(merged);
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
     }
 
     #[cfg(test)]
@@ -1447,7 +1490,10 @@ impl PriceCatalog {
         layers.overlay = None;
         layers.revision = layers.revision.saturating_add(1);
         let merged = rebuild_merged_snapshot(&layers.base, None);
-        self.snapshot.store(merged);
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
     }
 
     pub fn base_snapshot(&self) -> Arc<CatalogSnapshot> {
@@ -1472,7 +1518,7 @@ impl PriceCatalog {
     }
 
     pub fn current(&self) -> Arc<CatalogSnapshot> {
-        self.snapshot.load_full()
+        Arc::clone(&self.snapshot.load().catalog)
     }
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {

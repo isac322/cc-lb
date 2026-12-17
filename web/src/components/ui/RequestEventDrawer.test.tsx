@@ -152,9 +152,9 @@ describe('RequestEventDrawer', () => {
     expect(pendingTimeline.querySelectorAll('.skeleton')).toHaveLength(0);
     expect(screen.getByText('Internal pre')).toBeDefined();
     expect(pendingTimeline.textContent).toContain('Upstream');
-    expect(
-      screen.getByText('Thinking level').parentElement?.textContent,
-    ).toContain('low');
+    expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
+      'low',
+    );
 
     await waitFor(() => expect(resolveDetail).toBeDefined());
     const resolvePendingDetail = resolveDetail;
@@ -187,9 +187,7 @@ describe('RequestEventDrawer', () => {
     const bodyRow = screen.getByText('Body bytes').parentElement;
     expect(bodyRow?.querySelectorAll('.skeleton')).toHaveLength(0);
     expect(bodyRow?.textContent).toContain('2.0 KB');
-    expect(
-      screen.getByText('Thinking level').parentElement?.textContent,
-    ).toContain('high');
+    expect(screen.queryByText('Thinking level')).toBeNull();
     expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
       'high · 8.2k',
     );
@@ -1080,7 +1078,7 @@ describe('RequestEventDrawer', () => {
 
       expect(screen.getByText('high · 8.2k')).toBeDefined();
     });
-    it('renders Gemini thinking level separately from budget and observed service tier', () => {
+    it('shows Gemini thinking level as the only reasoning tier and normalizes flex', () => {
       const event = {
         event_id: 'evt_gemini_metadata',
         request_id: 'req_gemini_metadata',
@@ -1089,10 +1087,10 @@ describe('RequestEventDrawer', () => {
         status: 200,
         duration_ms: 100,
         model: 'gemini-2.5-pro',
-        thinking_level: 'high',
+        thinking_level: 'MINIMAL',
         thinking_budget_tokens: 18000,
         thinking_tokens: 8200,
-        service_tier: 'priority',
+        service_tier: 'FLEX',
         _phase: 'final',
       } satisfies RequestEventWithPhase;
 
@@ -1104,15 +1102,13 @@ describe('RequestEventDrawer', () => {
         />,
       );
 
-      expect(
-        screen.getByText('Thinking level').parentElement?.textContent,
-      ).toContain('high');
+      expect(screen.queryByText('Thinking level')).toBeNull();
       expect(
         screen.getByText('Reasoning').parentElement?.textContent,
-      ).toContain('high · 8.2k');
+      ).toContain('minimal · 8.2k');
       expect(
         screen.getByText('Service tier').parentElement?.textContent,
-      ).toContain('priority');
+      ).toContain('flex');
     });
     it.each([
       ['claude-sonnet-4-5', 'max', undefined],
@@ -1435,7 +1431,9 @@ describe('RequestEventDrawer', () => {
       expect(screen.queryByText('101')).toBeNull();
       expect(screen.queryByText('HTTP status')).toBeNull();
     });
+  });
 
+  describe('Provider and usage', () => {
     it('falls back to providerScope for /providers/xai without model or upstream_id and displays upstream_error_code', () => {
       const event = {
         event_id: 'evt_xai_scope',
@@ -1467,6 +1465,66 @@ describe('RequestEventDrawer', () => {
       expect(screen.getByText('upstream_error')).toBeDefined();
       expect(screen.getByText('resource-exhausted')).toBeDefined();
       expect(screen.getByText('Rate limit exceeded')).toBeDefined();
+    });
+
+    it.each([
+      { event_kind: 'gemini_predict' },
+      { event_kind: 'imagen_predict' },
+      { event_kind: 'veo_predict_long_running' },
+      { provider: 'google', event_kind: 'images' },
+      { provider: 'gemini', event_kind: 'embeddings' },
+    ] as const)(
+      'recognizes Gemini without upstream inventory: %j',
+      async (fields) => {
+        render(
+          <RequestEventDrawer
+            event={
+              {
+                request_id: 'req_google',
+                ts: 1718553120,
+                status: 200,
+                duration_ms: 120,
+                shape_ms: 25,
+                upstream_name: 'google-upstream',
+                _phase: 'final',
+                ...fields,
+              } as RequestEventWithPhase
+            }
+            principalName={null}
+            onClose={() => {}}
+          />,
+        );
+
+        expect(
+          screen.getByRole('img', { name: 'Gemini provider' }),
+        ).toBeDefined();
+        fireEvent.click(screen.getByRole('button', { name: /^Shape 25 ms$/ }));
+        expect(
+          await screen.findByText(/shape the outbound body for Gemini/i),
+        ).toBeDefined();
+      },
+    );
+
+    it('shows tool-use prompt tokens and includes them in the total', () => {
+      render(
+        <RequestEventDrawer
+          event={{
+            request_id: 'req_tool_prompt',
+            ts: 1718553120,
+            status: 200,
+            duration_ms: 120,
+            tool_use_prompt_tokens: 42,
+            _phase: 'final',
+          }}
+          principalName={null}
+          onClose={() => {}}
+        />,
+      );
+
+      expect(
+        screen.getByRole('row', { name: /Tool-use prompt 42/ }),
+      ).toBeDefined();
+      expect(screen.getByRole('row', { name: /Total 42/ })).toBeDefined();
     });
 
     it('renders Cost without Tokens for zero-token xAI image/TTS calls and shows provider_total + server_side_tool_usage', () => {
