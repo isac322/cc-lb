@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
   buildPoolQuotaChartData,
   POOL_QUOTA_HEARTBEAT_CARRY_SECS,
-  recordedPoolQuotaChartData,
 } from '../../../routes/-overviewPoolQuota';
 import type { PoolHistoryResponse, SeriesResponse } from '../../api';
 import {
@@ -300,6 +299,51 @@ describe('pool history persisted predecessor lookback', () => {
     { provider: 'gemini', window: 'gemini_5h' },
   ] as const;
 
+  test('does not request Overview history for a provider without subscriptions', () => {
+    const requests = installDeferredFetch();
+    const client = makeClient();
+    const { result, unmount } = renderHook(
+      () =>
+        useSubscriptionQuotaPoolHistory({
+          provider: 'openai',
+          rangeSecs: 604800,
+          projection: 'overview',
+          enabled: false,
+        }),
+      { wrapper: makeWrapper(client) },
+    );
+    expect(result.current.fetchStatus).toBe('idle');
+    expect(requests).toEqual([]);
+    unmount();
+    client.clear();
+  });
+
+  test.each(['anthropic', 'openai', 'gemini', 'xai'] as const)(
+    'requests exact 7d Overview history against the server clock for %s',
+    async (provider) => {
+      const requests = installDeferredFetch();
+      const client = makeClient();
+      const { unmount } = renderHook(
+        () =>
+          useSubscriptionQuotaPoolHistory({
+            provider,
+            rangeSecs: 604800,
+            projection: 'overview',
+          }),
+        { wrapper: makeWrapper(client) },
+      );
+      await waitFor(() => expect(requests).toHaveLength(1));
+      expect(Object.fromEntries(requests[0].url.searchParams)).toEqual({
+        provider,
+        relative_range_secs: '604800',
+        window_quantum_secs: '60',
+        series_projection: 'overview',
+      });
+      unmount();
+      client.clear();
+    },
+  );
+
   function serverRequestBounds(request: PendingRequest) {
     const params = request.url.searchParams;
     const range = params.get('relative_range_secs');
@@ -377,19 +421,18 @@ describe('pool history persisted predecessor lookback', () => {
                 provider,
                 windows: window,
                 rangeSecs: 3600,
-                windowQuantumSecs: 1800,
-                maxPointsPerSeries: 1000,
+                projection: 'overview',
               });
               const now = query.data?.now_unix_secs ?? serverNow;
               const range = query.data?.range_secs ?? 3600;
               return {
                 data: query.data,
                 domain: [now - range, now],
-                rows: recordedPoolQuotaChartData(
-                  buildPoolQuotaChartData(query.data?.windows),
-                  now - range,
-                  now,
-                ),
+                rows: buildPoolQuotaChartData(query.data?.windows, {
+                  windows: [window],
+                  rangeStartUnix: now - range,
+                  rangeEndUnix: now,
+                }),
               };
             },
             { wrapper: makeWrapper(client) },
@@ -412,25 +455,10 @@ describe('pool history persisted predecessor lookback', () => {
               : []),
             { snapshot_at_unix_secs: base + 3600, utilization_percent: 40 },
           ];
-          // Mirror storage: select the requested range, clamp the nearest
-          // older sample to `since`, then floor timestamps to chart buckets.
+          // The overview projection returns true timestamps, including a predecessor.
           const series = persisted.filter(
-            (point) =>
-              point.snapshot_at_unix_secs >= bounds.since &&
-              point.snapshot_at_unix_secs <= bounds.until,
+            (point) => point.snapshot_at_unix_secs <= bounds.until,
           );
-          let anchor: (typeof persisted)[number] | undefined;
-          for (let index = persisted.length - 1; index >= 0; index -= 1) {
-            const point = persisted[index];
-            if (point && point.snapshot_at_unix_secs < bounds.since) {
-              anchor = point;
-              break;
-            }
-          }
-          if (anchor) {
-            series.unshift({ ...anchor, snapshot_at_unix_secs: bounds.since });
-          }
-          const bucketSecs = Math.ceil((bounds.until - bounds.since) / 999);
           const payload: PoolHistoryResponse = {
             now_unix_secs: serverNow,
             windows: [
@@ -445,12 +473,7 @@ describe('pool history persisted predecessor lookback', () => {
                   stale_upstreams: 0,
                   max_observed_at_unix_millis: serverNow * 1000,
                 },
-                series: series.map((point) => ({
-                  ...point,
-                  snapshot_at_unix_secs:
-                    Math.floor(point.snapshot_at_unix_secs / bucketSecs) *
-                    bucketSecs,
-                })),
+                series,
               },
             ],
           };
@@ -464,6 +487,7 @@ describe('pool history persisted predecessor lookback', () => {
               ? [
                   { unix: base + 1800, [window]: 40 },
                   { unix: base + 3600, [window]: 40 },
+                  { unix: base + 3601, [window]: null },
                 ]
               : [
                   {
@@ -471,6 +495,7 @@ describe('pool history persisted predecessor lookback', () => {
                     [window]: predecessor === 'null' ? null : 40,
                   },
                   { unix: base + 3600, [window]: 40 },
+                  { unix: base + 3601, [window]: null },
                 ],
           );
           unmount();

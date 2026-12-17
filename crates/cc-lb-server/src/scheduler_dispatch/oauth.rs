@@ -28,6 +28,7 @@ use cc_lb_storage_api::{
     SubscriptionQuotaSampleKind, SubscriptionQuotaWindow, UpstreamRecord, UpstreamStatusUpdate,
     UpstreamStore,
 };
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -56,6 +57,42 @@ use crate::scheduler_dispatch::time::now_unix_millis;
 use crate::scheduler_dispatch::usage::parse_usage_body;
 
 use super::SchedulerDispatch;
+
+/// Shared only by the polls within one execution of the usage job.
+#[derive(Default)]
+pub(super) struct OAuthUsagePollBatch {
+    claude_user_agent: OnceCell<Result<String, StorageError>>,
+}
+
+impl OAuthUsagePollBatch {
+    async fn claude_code_user_agent(
+        &self,
+        store: &dyn AnthropicCompatibilityKvStore,
+    ) -> SchedulerResult<&str> {
+        // Cache failures too: all eligible Anthropic polls use the same lookup.
+        match self
+            .claude_user_agent
+            .get_or_init(|| async {
+                let record = store
+                    .get_compatibility_kv(CLAUDE_CODE_LATEST_VERSION_KEY)
+                    .await?;
+                let version = record
+                    .as_ref()
+                    .map_or(CLAUDE_CODE_LATEST_VERSION_FALLBACK, |row| {
+                        row.value.as_str()
+                    });
+                Ok(claude_code_user_agent(version))
+            })
+            .await
+        {
+            Ok(user_agent) => Ok(user_agent.as_str()),
+            Err(StorageError::Conflict { message }) => {
+                Err(SchedulerError::Conflict(message.clone()))
+            }
+            Err(error) => Err(SchedulerError::Job(error.to_string())),
+        }
+    }
+}
 
 const TOKEN_REFRESH_LOOKAHEAD_SECS: u64 = 60;
 
@@ -818,7 +855,18 @@ impl SchedulerDispatch {
         upstream_id: uuid::Uuid,
         traceparent: Option<&str>,
     ) -> SchedulerResult<OAuthUsagePollObservation> {
-        self.poll_usage_into(upstream_id, traceparent, None).await
+        self.poll_usage_in_batch(upstream_id, traceparent, &OAuthUsagePollBatch::default())
+            .await
+    }
+
+    pub(super) async fn poll_usage_in_batch(
+        &self,
+        upstream_id: uuid::Uuid,
+        traceparent: Option<&str>,
+        batch: &OAuthUsagePollBatch,
+    ) -> SchedulerResult<OAuthUsagePollObservation> {
+        self.poll_usage_into(upstream_id, traceparent, batch, None)
+            .await
     }
 
     /// Polls like [`Self::poll_usage`] and also returns the quota samples this
@@ -831,7 +879,12 @@ impl SchedulerDispatch {
     ) -> SchedulerResult<(OAuthUsagePollObservation, Vec<SubscriptionQuotaSample>)> {
         let mut records = Vec::new();
         let observation = self
-            .poll_usage_into(upstream_id, None, Some(&mut records))
+            .poll_usage_into(
+                upstream_id,
+                None,
+                &OAuthUsagePollBatch::default(),
+                Some(&mut records),
+            )
             .await?;
         Ok((observation, records))
     }
@@ -840,6 +893,7 @@ impl SchedulerDispatch {
         &self,
         upstream_id: uuid::Uuid,
         traceparent: Option<&str>,
+        batch: &OAuthUsagePollBatch,
         records_out: Option<&mut Vec<SubscriptionQuotaSample>>,
     ) -> SchedulerResult<OAuthUsagePollObservation> {
         let Some(mut upstream) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream_id)
@@ -864,17 +918,19 @@ impl SchedulerDispatch {
                 .ok()
                 .is_some_and(|bundle| bundle.oauth_profile == GeminiOAuthProfile::Antigravity);
         let user_agent = if is_anthropic {
-            self.claude_code_user_agent().await?
+            batch
+                .claude_code_user_agent(self.stores.anthropic_compatibility_kv.as_ref())
+                .await?
         } else if is_antigravity {
-            ANTIGRAVITY_OAUTH_USER_AGENT.to_owned()
+            ANTIGRAVITY_OAUTH_USER_AGENT
         } else {
-            String::new()
+            ""
         };
         let fence = self.capture_usage_poll_fence(&upstream).await?;
         let poll_sequence = self.subscription_quota_cache.begin_poll();
         let observed_at_unix_secs = unix_secs(self.clock.now());
         let first_response = match self
-            .fetch_usage_with_current_token(&upstream, &user_agent)
+            .fetch_usage_with_current_token(&upstream, user_agent)
             .await
         {
             FetchOutcome::Response(response) => response,
@@ -889,7 +945,7 @@ impl SchedulerDispatch {
         let response = if first_response.status == http::StatusCode::UNAUTHORIZED {
             match self.force_refresh_usage_token(&mut upstream).await {
                 Ok(true) => match self
-                    .fetch_usage_with_current_token(&upstream, &user_agent)
+                    .fetch_usage_with_current_token(&upstream, user_agent)
                     .await
                 {
                     FetchOutcome::Response(retry_response) => {
@@ -1041,7 +1097,7 @@ impl SchedulerDispatch {
                     &bundle,
                     &fence,
                     &response.body,
-                    observed_at_unix_secs,
+                    observed_at_unix_millis,
                 )
                 .await;
             }
@@ -1062,7 +1118,7 @@ impl SchedulerDispatch {
             )
             .await;
             if cedar_ember.is_some() {
-                self.ensure_cedar_ember_identity(&upstream, fingerprint, &user_agent)
+                self.ensure_cedar_ember_identity(&upstream, fingerprint, user_agent)
                     .await;
             }
         }
@@ -1547,8 +1603,9 @@ impl SchedulerDispatch {
         bundle: &OAuthTokenBundle,
         fence: &super::limit_resets::UsagePollFence,
         usage_body: &[u8],
-        now_unix_secs: u64,
+        observed_at_unix_millis: u64,
     ) {
+        let now_unix_secs = observed_at_unix_millis / 1000;
         let base_url = match upstream_base_url(upstream) {
             Ok(url) => url,
             Err(error) => {
@@ -1560,23 +1617,33 @@ impl SchedulerDispatch {
             .ok()
             .and_then(|val| metadata_text(val.get("plan_type")))
             .or_else(|| openai_identity_from_token(&bundle.access_token).plan);
-        let cache = Arc::clone(&self.dynamic_view.load().codex_model_catalog_cache);
-        if let Some(plan_value) = plan.clone() {
-            cache.write().set_plan(upstream.id, Some(plan_value));
+        {
+            let view = self.dynamic_view.load();
+            let mut cache = view.codex_model_catalog_cache.write();
+            if let Some(plan_value) = plan.clone() {
+                cache.set_plan_for_fence(
+                    upstream.id,
+                    bundle.account_id.as_deref(),
+                    base_url.as_str(),
+                    plan_value,
+                );
+            }
+            if !cache.should_refresh(
+                upstream.id,
+                bundle.account_id.as_deref(),
+                base_url.as_str(),
+                now_unix_secs,
+                cc_lb_control::DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS,
+            ) {
+                return;
+            }
+            cache.record_refresh_attempt(
+                upstream.id,
+                bundle.account_id.as_deref(),
+                base_url.as_str(),
+                now_unix_secs,
+            );
         }
-        let due = cache.read().should_refresh(
-            upstream.id,
-            bundle.account_id.as_deref(),
-            base_url.as_str(),
-            now_unix_secs,
-            cc_lb_control::DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS,
-        );
-        if !due {
-            return;
-        }
-        cache
-            .write()
-            .record_refresh_attempt(upstream.id, now_unix_secs);
         let user_agent = "codex-cli";
         let response = match fetch_codex_models(
             &self.http,
@@ -1611,16 +1678,17 @@ impl SchedulerDispatch {
         }
         // Fence against destination (`base_url`) or upstream deletion landing
         // while the `/codex/models` fetch was in flight.
-        let current_view = self.dynamic_view.load();
-        let live_base_matches = current_view
-            .upstreams_snapshot()
-            .iter()
-            .find(|u| u.id == upstream.id)
-            .and_then(|live| upstream_base_url(live).ok())
-            .is_some_and(|live_url| {
-                live_url.as_str().trim_end_matches('/') == base_url.as_str().trim_end_matches('/')
-            });
-        if !live_base_matches {
+        let live_base_matches = |view: &cc_lb_control::DynamicView| {
+            view.upstreams_snapshot()
+                .iter()
+                .find(|u| u.id == upstream.id)
+                .and_then(|live| upstream_base_url(live).ok())
+                .is_some_and(|live_url| {
+                    live_url.as_str().trim_end_matches('/')
+                        == base_url.as_str().trim_end_matches('/')
+                })
+        };
+        if !live_base_matches(&self.dynamic_view.load()) {
             return;
         }
         let value = match sonic_rs::from_slice::<serde_json::Value>(&response.body) {
@@ -1630,7 +1698,7 @@ impl SchedulerDispatch {
                 return;
             }
         };
-        let Some(snapshot) = cc_lb_control::parse_codex_models_snapshot(
+        let Some(mut snapshot) = cc_lb_control::parse_codex_models_snapshot(
             upstream.id,
             bundle.account_id.clone(),
             base_url.as_str().to_owned(),
@@ -1640,6 +1708,7 @@ impl SchedulerDispatch {
             tracing::warn!(upstream_id = %upstream.id, "codex model catalog body had no valid models");
             return;
         };
+        snapshot.observed_at_unix_millis = Some(observed_at_unix_millis);
         for drift in cc_lb_control::detect_plan_seed_drift(plan.as_deref(), &snapshot) {
             metrics::counter!(
                 "cc_lb_codex_plan_seed_drift_total",
@@ -1663,45 +1732,42 @@ impl SchedulerDispatch {
                 return;
             }
         };
-        if let Err(error) = self
-            .storage
-            .put_compatibility_kv_value(
-                &cc_lb_control::codex_model_catalog_meta_key(upstream.id),
-                &serialized,
-                now_unix_secs,
-                Some(base_url.as_str()),
-            )
-            .await
-        {
-            tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog persist failed");
+        let _guard = tokio::select! {
+            _ = self.cancel.cancelled() => return,
+            guard = self.dynamic_view.lock_rebuild() => guard,
+        };
+        let view = self.dynamic_view.load();
+        if !live_base_matches(&view) {
             return;
         }
-        // Re-verify fence after the awaited storage write before updating the
-        // live DynamicView cache so an account/destination replacement during
-        // the write cannot be overwritten with a stale snapshot.
-        if self
-            .validate_usage_poll_fence(upstream, fence)
-            .await
-            .is_err()
-        {
-            return;
+        let epoch_key =
+            cc_lb_control::openai_limit_resets::openai_limit_reset_epoch_meta_key(upstream.id);
+        let write = cc_lb_storage_api::CodexCatalogWrite {
+            upstream,
+            reset_epoch_key: &epoch_key,
+            reset_epoch: fence.epoch(),
+            account_id: bundle.account_id.as_deref(),
+            source_url: base_url.as_str(),
+            observed_at_unix_millis,
+            value: &serialized,
+        };
+        match self.storage.put_codex_catalog(&write).await {
+            Ok(true) => {
+                // Read the committed slot, not the in-flight observation. A
+                // slower local publisher must not race a newer replica read.
+                let ids = std::collections::HashSet::from([upstream.id]);
+                crate::dynamic_view_builder::refresh_codex_catalog_from_store(
+                    self.storage.as_ref(),
+                    &view.codex_model_catalog_cache,
+                    Some(&ids),
+                )
+                .await;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog persist failed");
+            }
         }
-        let post_write_view = self.dynamic_view.load();
-        let still_matches = post_write_view
-            .upstreams_snapshot()
-            .iter()
-            .find(|u| u.id == upstream.id)
-            .and_then(|live| upstream_base_url(live).ok())
-            .is_some_and(|live_url| {
-                live_url.as_str().trim_end_matches('/') == base_url.as_str().trim_end_matches('/')
-            });
-        if !still_matches {
-            return;
-        }
-        post_write_view
-            .codex_model_catalog_cache
-            .write()
-            .upsert_snapshot(snapshot);
     }
 
     /// Persists the polled `cedar_ember` block so every replica — not just
@@ -1817,21 +1883,6 @@ impl SchedulerDispatch {
         if let Err(error) = self.storage.put_meta_value(&key, &value).await {
             tracing::warn!(%upstream_id, %error, "cedar_ember identity write failed");
         }
-    }
-
-    /// Mirrors the metadata-refresh runner but reads the latest channel: the
-    /// daily compat-refreshed Claude Code latest version, or the pinned
-    /// latest-release fallback before the first refresh.
-    async fn claude_code_user_agent(&self) -> SchedulerResult<String> {
-        let version = AnthropicCompatibilityKvStore::get_compatibility_kv(
-            self.storage.as_ref(),
-            CLAUDE_CODE_LATEST_VERSION_KEY,
-        )
-        .await
-        .map_err(storage_scheduler_error)?
-        .map(|record| record.value)
-        .unwrap_or_else(|| CLAUDE_CODE_LATEST_VERSION_FALLBACK.to_owned());
-        Ok(claude_code_user_agent(&version))
     }
 
     async fn fetch_usage_with_current_token(

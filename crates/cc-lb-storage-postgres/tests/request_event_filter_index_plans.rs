@@ -112,6 +112,151 @@ fn request_event_filter_indexes_match_p1_2_gate_outcome() {
         .expect("postgres request-event filter index P1-2 gate");
 }
 
+#[tokio::test]
+async fn request_event_provider_scope_uses_ordered_cursor_probes() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: isolated Postgres URL not set");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = check_provider_scope(&fixture.pool).await;
+    fixture.drop_schema().await?;
+    result
+}
+
+async fn check_provider_scope(pool: &PgPool) -> Result<()> {
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+    storage.initialize().await?;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, upstream_id, list_status, source_kind, event_kind) \
+         SELECT to_timestamp(1700000000 + g / 4), lpad(g::text, 6, '0'), \
+                1700000000000 + (g / 4) * 1000, lpad(g::text, 6, '0'), \
+                CASE WHEN g % 55 = 0 THEN NULL \
+                     WHEN g % 193 = 0 THEN md5('1')::uuid \
+                     WHEN g % 197 = 0 THEN md5('2')::uuid \
+                     ELSE md5('3')::uuid END, \
+                503, 'proxy', CASE WHEN g % 110 = 0 THEN 'models' ELSE 'messages' END \
+         FROM generate_series(1, 20000) g",
+    )
+    .execute(pool)
+    .await?;
+    let tie_ms = 1_700_009_000_000_u64;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, upstream_id, list_status, source_kind, event_kind) \
+         SELECT to_timestamp($1::bigint / 1000.0), item.id, $1, item.id, item.upstream_id, 503, 'proxy', 'messages' \
+         FROM (VALUES ('z-tied', md5('1')::uuid), ('a-tied', NULL), ('', md5('2')::uuid)) \
+              AS item(id, upstream_id)",
+    )
+    .bind(i64::try_from(tie_ms)?)
+    .execute(pool)
+    .await?;
+    sqlx::query("ANALYZE request_events_v1")
+        .execute(pool)
+        .await?;
+    let first_id = "c4ca4238-a0b9-2382-0dcc-509a6f75849b".parse()?;
+    let second_id = "c81e728d-9d4c-2f63-6f06-7f89cc14862c".parse()?;
+    let scoped_ids = vec![first_id, second_id, first_id];
+    let mut query = RequestEventListQuery {
+        since_unix_secs: 1_700_000_000,
+        until_unix_secs: 1_700_010_000,
+        source_kind: Some("proxy".into()),
+        limit: 50,
+        filters: RequestEventStreamFilters {
+            provider_upstream_ids: Some(scoped_ids.clone()),
+            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
+            event_kinds: Some(vec![RequestEventKind::Messages]),
+            errors_only: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Use one independent global sort as the oracle, including ties and NULL.
+    let expected = sqlx::query_scalar::<_, String>(
+        "SELECT event_id FROM request_events_v1 \
+         WHERE (upstream_id = ANY($1) OR upstream_id IS NULL) \
+           AND source_kind = 'proxy' AND event_kind = 'messages' AND list_status >= 400 \
+         ORDER BY list_ts_ms DESC, list_event_key DESC",
+    )
+    .bind(&scoped_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut actual = Vec::new();
+    loop {
+        let page = storage.list_request_events(&query).await?;
+        actual.extend(page.iter().filter_map(|event| event.event_id.clone()));
+        if page.len() < query.limit {
+            break;
+        }
+        let tail = page.last().context("nonempty request page")?;
+        query.until_ts_ms = tail.ts_ms;
+        query.until_event_id = tail.event_id.clone();
+        ensure!(actual.len() <= expected.len(), "cursor repeated rows");
+    }
+    ensure!(
+        actual == expected,
+        "cursor walk must match the global order"
+    );
+    ensure!(expected.starts_with(&["z-tied".into(), "a-tied".into(), String::new()]));
+
+    query.until_ts_ms = Some(tie_ms);
+    query.until_event_id = Some("a-tied".into());
+    let from_tied = storage.list_request_events(&query).await?;
+    ensure!(
+        from_tied.first().and_then(|row| row.event_id.as_deref()) == Some(""),
+        "a NULL-upstream cursor must resume at the next tied routed event"
+    );
+
+    let plan = explain_request_event_list(&storage, &query)
+        .await?
+        .context("provider cursor plan")?;
+    let plan_text = plan.to_string();
+    ensure!(
+        plan_text.contains("Merge Append")
+            && plan_text.contains("request_events_v1_upstream_list_order_idx")
+            && plan_text.contains("ROW(list_ts_ms, list_event_key)")
+            && plan_text.contains("(upstream_id IS NULL)"),
+        "routed and unrouted cursor probes must constrain the list order index: {plan}"
+    );
+
+    query.until_event_id = None;
+    let timestamp_only = storage.list_request_events(&query).await?;
+    ensure!(timestamp_only.len() == 50);
+    ensure!(timestamp_only.iter().all(|row| row.ts_ms < Some(tie_ms)));
+    query.until_event_id = Some(String::new());
+    ensure!(
+        storage.list_request_events(&query).await? == timestamp_only,
+        "an empty key sorts below every other key at the same timestamp"
+    );
+
+    // Large scopes may use a different plan, but still return exactly the
+    // same global page when their additional upstreams have no events.
+    if let Some(ids) = query.filters.provider_upstream_ids.as_mut() {
+        ids.extend((1..=32_u128).map(uuid::Uuid::from_u128));
+    }
+    ensure!(storage.list_request_events(&query).await? == timestamp_only);
+
+    query.filters.upstream_id = Some(first_id);
+    let single_upstream = storage.list_request_events(&query).await?;
+    ensure!(!single_upstream.is_empty());
+    ensure!(
+        single_upstream
+            .iter()
+            .all(|row| row.upstream_id == Some(first_id))
+    );
+
+    query.filters.upstream_id = None;
+    query.filters.provider_upstream_ids = Some(Vec::new());
+    let unrouted = storage.list_request_events(&query).await?;
+    ensure!(!unrouted.is_empty());
+    ensure!(unrouted.iter().all(|row| row.upstream_id.is_none()));
+    query.filters.provider_unrouted_event_kinds = None;
+    ensure!(storage.list_request_events(&query).await?.is_empty());
+    Ok(())
+}
+
 async fn run_renewal_conjunctive_checks(pool: &PgPool, storage: &PostgresStorage) -> Result<()> {
     sqlx::query(
         "INSERT INTO request_events_v1 \

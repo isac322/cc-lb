@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, test } from '@playwright/test';
 import type { AuthSession, ConfigEditorResponse, ConfigValidationReport } from '../src/lib/api';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const DOWNLOAD_PATH = '/admin/v1/config/draft/download';
 const SAVED_AT = 1_790_000_000;
@@ -24,6 +25,7 @@ async function mockSettingsApi(page: Page) {
     switch (`${request.method()} ${path}`) {
       case 'GET /admin/v1/auth/session':
         return json({
+          ...ENROLLED_SESSION_POLICY,
           authority: 'e2e',
           subject: 'test',
           kind: 'human',

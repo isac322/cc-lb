@@ -11,14 +11,13 @@ use cc_lb_storage_api::{
     SubscriptionQuotaSource, SubscriptionQuotaSourceMerge, SubscriptionQuotaStatus,
     SubscriptionQuotaWindow, UpstreamCreate, UpstreamKind, UpstreamStore,
     UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore, UsageRollupStore,
-    UsageTokenInterval, UsageTokenIntervalStore,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 #[tokio::test]
-async fn quota_aggregates_preserve_anchor_ties_and_inclusive_token_boundaries() -> Result<()> {
+async fn quota_aggregates_preserve_anchor_ties_and_reset_boundaries() -> Result<()> {
     let Some(url) = std::env::var("CI_POSTGRES_URL").ok() else {
         eprintln!("skip: CI_POSTGRES_URL not set; requires isolated local/test postgres DSN");
         return Ok(());
@@ -78,39 +77,6 @@ async fn quota_aggregates_preserve_anchor_ties_and_inclusive_token_boundaries() 
     assert_eq!(lots[1].utilization, 0.1);
     assert_eq!(lots[1].evaluation_unix_secs, 180);
 
-    insert_rollup(&fixture.pool, upstream_id, 100, [1, 2, 3, 4]).await?;
-    insert_rollup(&fixture.pool, upstream_id, 200, [5, 6, 7, 8]).await?;
-    insert_rollup(&fixture.pool, upstream_id, 201, [25, 25, 25, 25]).await?;
-    let interval_sums = storage
-        .sum_usage_tokens_for_intervals(&[
-            UsageTokenInterval {
-                interval_id: 10,
-                upstream_id,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 11,
-                upstream_id,
-                start_unix_secs: 200,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 12,
-                upstream_id: Uuid::from_u128(99),
-                start_unix_secs: 0,
-                end_unix_secs: 1_000,
-            },
-        ])
-        .await?;
-    assert_eq!(
-        interval_sums
-            .iter()
-            .map(|sum| (sum.interval_id, sum.tokens))
-            .collect::<Vec<_>>(),
-        vec![(10, 36), (11, 26), (12, 0)],
-        "both interval boundaries must be inclusive and empty intervals must return zero",
-    );
     fixture.drop_schema().await
 }
 

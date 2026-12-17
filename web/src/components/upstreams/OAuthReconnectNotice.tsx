@@ -4,7 +4,6 @@
 
 import { useNavigate } from '@tanstack/react-router';
 import { useMemo } from 'react';
-import { isPermissionDenied } from '../../lib/api';
 import {
   isTerminalOAuthReconnectReason,
   type OAuthReconnectNudge,
@@ -69,12 +68,10 @@ export function OAuthReconnectSummary({
           ),
     [provider, upstreams.data],
   );
-  const { nudges, isError: nudgeError } =
-    useOAuthReconnectNudges(scopedUpstreams);
-  // A permission denial is not a failed check: the viewer cannot act on the
-  // banner, and the page's own sections already say "Permission required".
-  const isError =
-    (upstreams.isError && !isPermissionDenied(upstreams.error)) || nudgeError;
+  const { nudges, isError } = useOAuthReconnectNudges(
+    scopedUpstreams,
+    upstreams.error,
+  );
 
   const entries = useMemo(() => {
     const list: { id: string; name: string; nudge: OAuthReconnectNudge }[] = [];

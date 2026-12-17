@@ -125,10 +125,6 @@ export async function installFixtures(
           windows: windows.filter((window) => !requested || requested.includes(window.window)) }],
       });
     }
-    if (path === '/admin/v1/subscription-quotas/aggregate') return json({
-      now_unix_secs: NOW, window_anchor_unix_secs: NOW - 86400, max_staleness_secs: 300,
-      upstream_count: 1, windows: [], caveats: [],
-    });
     if (path === '/admin/v1/subscription-quotas/pool-history') {
       const latest = (window: string) => ({
         window,

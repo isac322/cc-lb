@@ -96,6 +96,87 @@ struct UpstreamOAuthStatusResponse {
     #[serde(flatten)]
     account_identity: OAuthAccountIdentity,
 }
+
+/// Inventory fields used by the reconnect classifier, without scopes or identity.
+#[derive(Debug, Serialize)]
+pub(super) struct OAuthReconnectProjection {
+    has_credentials: bool,
+    status: &'static str,
+    expires_at_unix_secs: Option<u64>,
+    refresh_token_present: bool,
+    refresh_token_expires_at_unix_secs: Option<u64>,
+    mode: Option<OAuthTokenMode>,
+    can_refresh: bool,
+}
+
+impl OAuthReconnectProjection {
+    fn unavailable(status: &'static str, has_credentials: bool) -> Self {
+        Self {
+            has_credentials,
+            status,
+            expires_at_unix_secs: None,
+            refresh_token_present: false,
+            refresh_token_expires_at_unix_secs: None,
+            mode: None,
+            can_refresh: false,
+        }
+    }
+
+    fn from_bundle(bundle: &OAuthTokenBundle, now: u64) -> Self {
+        Self {
+            has_credentials: true,
+            status: if bundle.expires_at_unix_secs <= now {
+                "expired"
+            } else {
+                "active"
+            },
+            expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
+            refresh_token_present: !bundle.refresh_token.is_empty(),
+            // A stored refresh deadline cannot drive warnings for access-only grants.
+            refresh_token_expires_at_unix_secs: if bundle.never_refresh {
+                None
+            } else {
+                bundle.refresh_token_expires_at_unix_secs
+            },
+            mode: Some(OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
+            can_refresh: !bundle.never_refresh,
+        }
+    }
+}
+
+fn read_oauth_bundle(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+) -> Result<OAuthTokenBundle, OAuthReconnectProjection> {
+    let Some(encrypted) = upstream.oauth_credentials.as_ref() else {
+        return Err(OAuthReconnectProjection::unavailable("missing", false));
+    };
+    encrypted
+        .decrypt(state.aead.as_ref(), upstream.id.as_bytes())
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                upstream_id = %upstream.id,
+                "upstream oauth credential decrypt failed"
+            );
+            OAuthReconnectProjection::unavailable("corrupted", true)
+        })
+}
+
+pub(super) fn oauth_reconnect_projection(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+    now: u64,
+) -> Option<OAuthReconnectProjection> {
+    if upstream.kind.credential_kind() != cc_lb_domain::CredentialKind::Oauth {
+        return None;
+    }
+    Some(match read_oauth_bundle(state, upstream) {
+        Ok(bundle) => OAuthReconnectProjection::from_bundle(&bundle, now),
+        Err(projection) => projection,
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum OAuthProvider {
@@ -1923,99 +2004,37 @@ async fn get_oauth_status(
         Err(error) => return storage_error_response(&error),
     };
 
-    if !matches!(
-        upstream.kind,
-        UpstreamKind::AnthropicOauth
-            | UpstreamKind::OpenaiOauth
-            | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth
-    ) {
-        return Json(UpstreamOAuthStatusResponse {
-            upstream_id: upstream.id.to_string(),
-            kind: upstream.kind,
-            has_credentials: false,
-            status: "wrong_kind",
-            expires_at_unix_secs: None,
-            refresh_token_present: false,
-            refresh_token_expires_at_unix_secs: None,
-            scopes: Vec::new(),
-            mode: None,
-            can_refresh: false,
-            account_identity: OAuthAccountIdentity::default(),
-        })
-        .into_response();
-    }
-
-    let Some(encrypted) = upstream.oauth_credentials.as_ref() else {
-        return Json(UpstreamOAuthStatusResponse {
-            upstream_id: upstream.id.to_string(),
-            kind: upstream.kind,
-            has_credentials: false,
-            status: "missing",
-            expires_at_unix_secs: None,
-            refresh_token_present: false,
-            refresh_token_expires_at_unix_secs: None,
-            scopes: Vec::new(),
-            mode: None,
-            can_refresh: false,
-            account_identity: OAuthAccountIdentity::default(),
-        })
-        .into_response();
+    let credentials = if upstream.kind.credential_kind() == cc_lb_domain::CredentialKind::Oauth {
+        read_oauth_bundle(&state, &upstream)
+    } else {
+        Err(OAuthReconnectProjection::unavailable("wrong_kind", false))
     };
-
-    match encrypted.decrypt(state.aead.as_ref(), upstream.id.as_bytes()) {
+    let (projection, scopes, account_identity) = match credentials {
         Ok(bundle) => {
             let account_identity =
                 provider_account_identity(storage.as_ref(), &upstream, &bundle).await;
-            let now = cc_lb_clock::unix_secs(state.clock.now());
-            let status = if bundle.expires_at_unix_secs <= now {
-                "expired"
-            } else {
-                "active"
-            };
-            Json(UpstreamOAuthStatusResponse {
-                upstream_id: upstream.id.to_string(),
-                kind: upstream.kind,
-                has_credentials: true,
-                status,
-                expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
-                refresh_token_present: !bundle.refresh_token.is_empty(),
-                // The 30-day refresh-token clock is meaningless for a
-                // long-lived credential and must not drive a UI warning.
-                refresh_token_expires_at_unix_secs: if bundle.never_refresh {
-                    None
-                } else {
-                    bundle.refresh_token_expires_at_unix_secs
-                },
-                scopes: bundle.scopes,
-                mode: Some(OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
-                can_refresh: !bundle.never_refresh,
-                account_identity,
-            })
-            .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                %upstream_id,
-                "upstream oauth credential decrypt failed"
+            let projection = OAuthReconnectProjection::from_bundle(
+                &bundle,
+                cc_lb_clock::unix_secs(state.clock.now()),
             );
-            Json(UpstreamOAuthStatusResponse {
-                upstream_id: upstream.id.to_string(),
-                kind: upstream.kind,
-                has_credentials: true,
-                status: "corrupted",
-                expires_at_unix_secs: None,
-                refresh_token_present: false,
-                refresh_token_expires_at_unix_secs: None,
-                scopes: Vec::new(),
-                mode: None,
-                can_refresh: false,
-                account_identity: OAuthAccountIdentity::default(),
-            })
-            .into_response()
+            (projection, bundle.scopes, account_identity)
         }
-    }
+        Err(projection) => (projection, Vec::new(), OAuthAccountIdentity::default()),
+    };
+    Json(UpstreamOAuthStatusResponse {
+        upstream_id: upstream.id.to_string(),
+        kind: upstream.kind,
+        has_credentials: projection.has_credentials,
+        status: projection.status,
+        expires_at_unix_secs: projection.expires_at_unix_secs,
+        refresh_token_present: projection.refresh_token_present,
+        refresh_token_expires_at_unix_secs: projection.refresh_token_expires_at_unix_secs,
+        scopes,
+        mode: projection.mode,
+        can_refresh: projection.can_refresh,
+        account_identity,
+    })
+    .into_response()
 }
 
 fn provider_metadata_records(

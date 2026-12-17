@@ -427,7 +427,7 @@ test.describe('WarmupCard', () => {
     const card = page.getByTestId('warmup-card');
     await expect(card).not.toContainText(fiveHourWording);
     await card.getByLabel('Warm-up help', { exact: true }).hover();
-    const help = page.getByRole('dialog');
+    const help = page.getByRole('tooltip');
     await expect(help).toBeVisible();
     await expect(help).toContainText('the next quota window');
     await expect(help).not.toContainText(fiveHourWording);

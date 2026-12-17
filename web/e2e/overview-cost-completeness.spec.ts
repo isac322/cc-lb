@@ -74,16 +74,24 @@ async function installPricingFixtures(
       totals: { ...counts, request_count: buckets.reduce((sum, bucket) => sum + bucket.request_count, 0), input_tokens: buckets.reduce((sum, bucket) => sum + bucket.input_tokens, 0), output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, error_count: 0, error_rate: 0, virtual_cost_micros: amount, avg_latency_ms: 10 },
       sparkline: { buckets },
     });
-    if (path === '/admin/v1/dashboard/usage') return json({
-      range: '24h', step: 'hour', group_by: url.searchParams.get('group_by') ?? 'principal',
-      window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW, observed: true,
-      series: [{ key: PRINCIPAL, buckets }],
-    });
+    if (path === '/admin/v1/dashboard/usage') {
+      const data = {
+        range: '24h', step: 'hour', group_by: url.searchParams.get('group_by') ?? 'principal',
+        window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW, observed: true,
+        series: [{ key: PRINCIPAL, buckets }],
+      };
+      if (url.searchParams.get('by_provider') === 'true') {
+        const providers = url.searchParams.get('providers')?.split(',') ?? [];
+        return json({
+          providers: Object.fromEntries(providers.map((provider) => [provider, { data }])),
+        });
+      }
+      return json(data);
+    }
     if (path === '/admin/v1/events/recent') return json({ events: [event], observed: true, count: 1, limit: 200 });
     if (path === '/admin/v1/events/detail') return json(event);
     if (path === '/admin/v1/events/stream') return route.fulfill({ status: 200, contentType: 'text/event-stream', body: ': connected\n\n' });
     if (path === '/admin/v1/subscription-quotas/latest') return json({ now_unix_secs: NOW, max_staleness_secs: 300, upstreams: [] });
-    if (path === '/admin/v1/subscription-quotas/aggregate') return json({ now_unix_secs: NOW, window_anchor_unix_secs: NOW, max_staleness_secs: 300, upstream_count: 0, windows: [], caveats: [] });
     if (path === '/admin/v1/subscription-quotas/pool-history') return json({ now_unix_secs: NOW, range_secs: 86400, windows: [] });
     if (path === '/admin/v1/upstreams/limit-resets') return json({ upstreams: [] });
     if (path.includes('/cache-keepalive')) return json({ sessions: [], tasks: [], enabled: false });
@@ -91,6 +99,76 @@ async function installPricingFixtures(
   });
   return amount;
 }
+
+test('batches enabled providers and recovers from partial and total usage failures', async ({ page }) => {
+  await page.clock.install({ time: new Date(NOW * 1000) });
+  await installPricingFixtures(page, 'priced', 'dark');
+  let failure: 'partial' | 'total' | null = 'partial';
+  const batches: URL[] = [];
+  page.on('response', (response) => {
+    const url = new URL(response.url());
+    if (
+      url.pathname === '/admin/v1/dashboard/usage' &&
+      url.searchParams.get('by_provider') === 'true'
+    ) batches.push(url);
+  });
+  await page.route('**/admin/v1/dashboard/usage?**', (route) => {
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('by_provider') !== 'true') return route.fallback();
+    if (failure === 'total') {
+      return route.fulfill({ status: 500, json: { error: 'storage_error' } });
+    }
+    if (failure === 'partial') {
+      const data = {
+        range: '24h', step: 'hour', group_by: 'principal',
+        window_start_unix_secs: NOW - 86400, window_end_unix_secs: NOW, observed: true,
+        series: [{ key: PRINCIPAL, buckets: scenarioBuckets('priced') }],
+      };
+      return route.fulfill({
+        json: {
+          providers: {
+            anthropic: { data },
+            openai: { status: 500, error: 'storage_error' },
+          },
+        },
+      });
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/?range=24h');
+  const error = page.getByText('Principal usage could not be loaded. Refresh to try again.');
+  const row = page.getByTestId('multi-provider-principal-row');
+  await expect(error).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(batches).toHaveLength(1);
+  expect(batches[0]?.searchParams.get('group_by')).toBe('principal');
+  expect(batches[0]?.searchParams.get('providers')).toBe('anthropic,openai');
+
+  failure = null;
+  await page.clock.runFor(5_500);
+  await expect(row).toContainText('Pricing principal');
+  await expect(row.locator('td').nth(1)).toContainText('$5.00');
+
+  failure = 'total';
+  const beforeFailure = batches.length;
+  await page.clock.runFor(5_500);
+  await expect.poll(() => batches.length).toBeGreaterThan(beforeFailure);
+  await page.clock.runFor(2_000);
+  await expect(error).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(batches.length).toBeGreaterThanOrEqual(beforeFailure + 2);
+
+  failure = null;
+  await page.clock.runFor(5_500);
+  await expect(row).toContainText('Pricing principal');
+  await expect(error).toHaveCount(0);
+
+  await page.goto('/?range=24h&provider=anthropic');
+  await expect(row.locator('td').nth(1)).toContainText('$2.50');
+  await expect(page.getByRole('columnheader', { name: 'OpenAI' })).toHaveCount(0);
+  expect(batches.at(-1)?.searchParams.get('providers')).toBe('anthropic');
+});
 
 async function expectFits(page: Page, surface: Locator) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);

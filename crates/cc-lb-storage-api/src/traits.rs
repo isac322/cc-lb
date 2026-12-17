@@ -7,8 +7,7 @@ use crate::{
     RequestEventHistogramQuery, RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery,
     RequestEventListItem, RequestEventListQuery, RequestEventProjections,
     RequestEventStreamFilters, RuntimeChangeNotifier, StorageError, StorageResult,
-    StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun, UsageTokenInterval,
-    UsageTokenIntervalSum,
+    StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
@@ -219,6 +218,30 @@ pub trait UsageRollupStore: Send + Sync {
         window_end_unix_secs: u64,
     ) -> StorageResult<Vec<UsageRollup>>;
 
+    /// Filters rollups before projection. `None` means all upstreams;
+    /// `Some(&[])` means none. Backends with indexed reads should apply
+    /// these predicates before loading rows.
+    async fn query_usage_rollups_filtered(
+        &self,
+        resolution: UsageRollupResolution,
+        window_start_unix_secs: u64,
+        window_end_unix_secs: u64,
+        upstream_ids: Option<&[uuid::Uuid]>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Vec<UsageRollup>> {
+        if upstream_ids.is_some_and(<[_]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut rows = self
+            .query_usage_rollups_in_range(resolution, window_start_unix_secs, window_end_unix_secs)
+            .await?;
+        rows.retain(|row| {
+            upstream_ids.is_none_or(|ids| ids.contains(&row.upstream_id))
+                && principal_id.is_none_or(|id| id == row.principal)
+        });
+        Ok(rows)
+    }
+
     async fn query_overview_excluded_error_buckets_in_range(
         &self,
         resolution: UsageRollupResolution,
@@ -335,16 +358,6 @@ pub trait ApiKeyConcurrencyHoldStore: Send + Sync {
         cap: u32,
         max_age_secs: u64,
     ) -> StorageResult<bool>;
-}
-
-#[async_trait]
-pub trait UsageTokenIntervalStore: Send + Sync {
-    /// Sums all token columns for each interval. Both boundaries are inclusive:
-    /// `bucket_start >= start_unix_secs AND bucket_start <= end_unix_secs`.
-    async fn sum_usage_tokens_for_intervals(
-        &self,
-        intervals: &[UsageTokenInterval],
-    ) -> StorageResult<Vec<UsageTokenIntervalSum>>;
 }
 
 #[async_trait]
@@ -539,7 +552,6 @@ pub trait Storage:
     + UsageRollupStore
     + ApiKeyUsageBucketStore
     + ApiKeyConcurrencyHoldStore
-    + UsageTokenIntervalStore
     + PriceCatalogCache
     + ConfigStore
     + MetaStore
@@ -576,7 +588,6 @@ impl<T> Storage for T where
         + CacheKeepaliveSessionStore
         + CacheKeepaliveSessionReadStore
         + UsageRollupStore
-        + UsageTokenIntervalStore
         + ApiKeyUsageBucketStore
         + ApiKeyConcurrencyHoldStore
         + PriceCatalogCache

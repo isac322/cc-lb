@@ -63,6 +63,7 @@ use super::api_key::preflight::{
     gate_key, no_store, normalize_key_input, prepare_api_key_update, validate_base_url_input,
     validate_workspace_input, vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
 };
+use super::oauth::{OAuthReconnectProjection, oauth_reconnect_projection};
 use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after_audit_failure};
 use super::upstream_warmup::WarmupDialectPluginResponse;
 use crate::ports::{WarmupAttemptInput, WarmupAttemptResult};
@@ -70,7 +71,7 @@ use crate::{
     AdminState, WarmupDialectDispatchErrorKind, WarmupNativeDispatchOutcome,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
-    rbac::routes::ProtectedRouter,
+    rbac::routes::{GrantedProjection, ProtectedRouter, UPSTREAM_ACCOUNT_READ},
 };
 
 const DEFAULT_LIMIT: usize = 100;
@@ -436,6 +437,8 @@ pub(super) struct UpstreamResponse {
     warmup_dialect_plugin: Option<WarmupDialectPluginResponse>,
     spec_revision: u64,
     status: UpstreamStatusResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oauth_reconnect: Option<OAuthReconnectProjection>,
     /// API-key upstreams with a details row only.
     #[serde(skip_serializing_if = "Option::is_none")]
     api_key_access: Option<ApiKeyAccessResponse>,
@@ -1139,6 +1142,7 @@ async fn create_upstream(
 
 async fn list_upstreams(
     State(state): State<AdminState>,
+    projection: Option<Extension<GrantedProjection>>,
     Query(query): Query<ListQuery>,
 ) -> Result<Response, UpstreamError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
@@ -1189,13 +1193,19 @@ async fn list_upstreams(
     } else {
         UpstreamApiKeyStore::list_api_key_details(storage(&state)?, &api_key_ids).await?
     };
+    let projection_now = projection
+        .filter(|Extension(GrantedProjection(permission))| *permission == UPSTREAM_ACCOUNT_READ)
+        .map(|_| cc_lb_clock::unix_secs(state.clock.now()));
     let page = page
         .iter()
         .map(|record| {
             let details = details
                 .iter()
                 .find(|details| details.upstream_id == record.id);
-            upstream_response(record, details)
+            let mut response = upstream_response(record, details);
+            response.oauth_reconnect =
+                projection_now.and_then(|now| oauth_reconnect_projection(&state, record, now));
+            response
         })
         .collect::<Vec<_>>();
 
@@ -1207,7 +1217,7 @@ async fn list_upstreams(
             detail: error.to_string(),
         })?,
     );
-    Ok(response)
+    Ok(no_store(response))
 }
 
 async fn get_upstream(
@@ -3881,6 +3891,7 @@ pub(super) fn upstream_response(
             last_apply_at_unix_secs: record.last_apply_at_unix_secs,
             last_warmup_at_unix_secs: record.last_warmup_at_unix_secs,
         },
+        oauth_reconnect: None,
         api_key_access,
         key_hint,
         vertex,

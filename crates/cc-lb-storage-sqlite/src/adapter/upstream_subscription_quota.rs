@@ -101,6 +101,42 @@ impl UpstreamSubscriptionQuotaAggregateStore for SqliteStorage {
         list_slim_checkpoints_for_query(self, &query).await
     }
 
+    async fn list_latest_subscription_quota_checkpoints(
+        &self,
+        upstream_ids: &[Uuid],
+        windows: &[SubscriptionQuotaWindow],
+        at_unix_millis: u64,
+    ) -> StorageResult<Vec<SubscriptionQuotaSlimCheckpoint>> {
+        if upstream_ids.is_empty() || windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let windows = windows
+            .iter()
+            .map(|window| window.as_str())
+            .collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "WITH sources(name) AS (VALUES ('header'), ('api')) \
+             SELECT checkpoint.upstream_id, checkpoint.window, checkpoint.source, \
+                    checkpoint.changed_at_unix_millis, checkpoint.sample_id, checkpoint.utilization, \
+                    checkpoint.status, checkpoint.resets_at_unix_secs, checkpoint.sample_kind, checkpoint.credits_json \
+             FROM json_each(?1) AS upstream \
+             CROSS JOIN json_each(?2) AS windows \
+             CROSS JOIN sources \
+             JOIN upstream_subscription_quota_checkpoints_v1 checkpoint ON checkpoint.rowid = ( \
+                 SELECT rowid FROM upstream_subscription_quota_checkpoints_v1 \
+                 WHERE upstream_id = upstream.value AND window = windows.value AND source = sources.name \
+                   AND changed_at_unix_millis <= ?3 \
+                 ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1 \
+             )",
+        )
+        .bind(sqlx::types::Json(upstream_ids))
+        .bind(sqlx::types::Json(windows))
+        .bind(u64_to_i64(at_unix_millis, "quota checkpoint cutoff")?)
+        .fetch_all(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter().map(row_to_slim_checkpoint).collect()
+    }
     async fn list_subscription_quota_provider_lots(
         &self,
         query: SubscriptionQuotaProviderLotQuery,

@@ -8,15 +8,15 @@
 //! fenced snapshots in `meta_kv`, while [`CodexModelCatalogCache`] serves
 //! zero-I/O routing classification and catalog union reads on the hot path.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
+pub use cc_lb_storage_api::{CODEX_MODEL_CATALOG_META_PREFIX, codex_model_catalog_meta_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-
-/// Prefix for `meta_kv` entries storing per-upstream Codex model catalog
-/// snapshots.
-pub const CODEX_MODEL_CATALOG_META_PREFIX: &str = "codex_model_catalog_v1:";
 
 /// Default interval between background `/codex/models` refreshes per upstream.
 pub const DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS: u64 = 15 * 60;
@@ -24,11 +24,6 @@ pub const DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS: u64 = 15 * 60;
 /// Maximum age after which a cached snapshot is treated as stale for routing
 /// classification (falls back to cold-start plan seed until refreshed).
 pub const CODEX_MODEL_CATALOG_MAX_STALENESS_SECS: u64 = 24 * 60 * 60;
-
-/// Returns the `meta_kv` key for one upstream's Codex model catalog snapshot.
-pub fn codex_model_catalog_meta_key(upstream_id: Uuid) -> String {
-    format!("{CODEX_MODEL_CATALOG_META_PREFIX}{upstream_id}")
-}
 
 /// Parses an upstream UUID from a `codex_model_catalog_v1:<uuid>` meta key.
 pub fn upstream_id_from_codex_model_catalog_meta_key(key: &str) -> Option<Uuid> {
@@ -79,6 +74,10 @@ pub struct CodexModelCatalogSnapshot {
     /// stale capability data.
     pub base_url: String,
     pub observed_at_unix_secs: u64,
+    /// Old writers only record seconds. Retain their encoding and accept
+    /// their rows, while ordering current writers within the same second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_unix_millis: Option<u64>,
     pub models: Vec<CodexCatalogModelEntry>,
 }
 
@@ -142,6 +141,7 @@ pub fn parse_codex_models_snapshot(
         account_id: normalize_opt_str(account_id.as_deref()),
         base_url: normalize_base_url(&base_url),
         observed_at_unix_secs,
+        observed_at_unix_millis: None,
         models,
     })
 }
@@ -234,9 +234,18 @@ pub fn detect_plan_seed_drift(
 /// background scheduler.
 #[derive(Clone, Debug, Default)]
 pub struct CodexModelCatalogCache {
-    snapshots: HashMap<Uuid, CodexModelCatalogSnapshot>,
+    snapshots: HashMap<Uuid, Arc<CodexModelCatalogSnapshot>>,
     plans: HashMap<Uuid, String>,
-    last_attempt_unix_secs: HashMap<Uuid, u64>,
+    live_fences: HashMap<Uuid, (Option<String>, String)>,
+    revisions: HashMap<Uuid, String>,
+    last_attempts: HashMap<Uuid, CatalogRefreshAttempt>,
+}
+
+#[derive(Clone, Debug)]
+struct CatalogRefreshAttempt {
+    account_id: Option<String>,
+    base_url: String,
+    unix_secs: u64,
 }
 
 impl CodexModelCatalogCache {
@@ -249,11 +258,17 @@ impl CodexModelCatalogCache {
         if let Some(existing) = self.snapshots.get(&snapshot.upstream_id)
             && existing.account_id == snapshot.account_id
             && existing.base_url == snapshot.base_url
-            && snapshot.observed_at_unix_secs < existing.observed_at_unix_secs
+            && (snapshot.observed_at_unix_secs < existing.observed_at_unix_secs
+                || (snapshot.observed_at_unix_secs == existing.observed_at_unix_secs
+                    && snapshot
+                        .observed_at_unix_millis
+                        .zip(existing.observed_at_unix_millis)
+                        .is_some_and(|(incoming, cached)| incoming < cached)))
         {
             return false;
         }
-        self.snapshots.insert(snapshot.upstream_id, snapshot);
+        self.snapshots
+            .insert(snapshot.upstream_id, Arc::new(snapshot));
         true
     }
 
@@ -269,6 +284,24 @@ impl CodexModelCatalogCache {
         }
     }
 
+    pub fn set_plan_for_fence(
+        &mut self,
+        upstream_id: Uuid,
+        account: Option<&str>,
+        base_url: &str,
+        plan: String,
+    ) {
+        if self
+            .live_fences
+            .get(&upstream_id)
+            .is_some_and(|(live_account, live_base)| {
+                matches_fence(account, base_url, live_account.as_deref(), live_base)
+            })
+        {
+            self.set_plan(upstream_id, Some(plan));
+        }
+    }
+
     /// Returns the cached `plan_type` hint for an upstream, if known.
     pub fn plan_for(&self, upstream_id: Uuid) -> Option<&str> {
         self.plans.get(&upstream_id).map(String::as_str)
@@ -276,23 +309,46 @@ impl CodexModelCatalogCache {
 
     /// Returns the cached snapshot for an upstream, if present.
     pub fn snapshot_for(&self, upstream_id: Uuid) -> Option<&CodexModelCatalogSnapshot> {
-        self.snapshots.get(&upstream_id)
+        self.snapshots.get(&upstream_id).map(Arc::as_ref)
     }
 
     /// Removes all cached catalog state for a deleted or disabled upstream.
     pub fn remove_upstream(&mut self, upstream_id: Uuid) {
         self.snapshots.remove(&upstream_id);
         self.plans.remove(&upstream_id);
-        self.last_attempt_unix_secs.remove(&upstream_id);
+        self.live_fences.remove(&upstream_id);
+        self.revisions.remove(&upstream_id);
+        self.last_attempts.remove(&upstream_id);
     }
 
     /// Records a background refresh attempt timestamp so repeated failures or
     /// non-catalog responses back off for `refresh_interval_secs`.
-    pub fn record_refresh_attempt(&mut self, upstream_id: Uuid, now_unix_secs: u64) {
-        self.last_attempt_unix_secs
-            .entry(upstream_id)
-            .and_modify(|ts| *ts = (*ts).max(now_unix_secs))
-            .or_insert(now_unix_secs);
+    pub fn record_refresh_attempt(
+        &mut self,
+        upstream_id: Uuid,
+        account_id: Option<&str>,
+        base_url: &str,
+        now_unix_secs: u64,
+    ) {
+        if let Some(attempt) = self.last_attempts.get_mut(&upstream_id)
+            && matches_fence(
+                attempt.account_id.as_deref(),
+                &attempt.base_url,
+                account_id,
+                base_url,
+            )
+        {
+            attempt.unix_secs = attempt.unix_secs.max(now_unix_secs);
+            return;
+        }
+        self.last_attempts.insert(
+            upstream_id,
+            CatalogRefreshAttempt {
+                account_id: normalize_opt_str(account_id),
+                base_url: normalize_base_url(base_url),
+                unix_secs: now_unix_secs,
+            },
+        );
     }
 
     /// Returns `true` when `upstream_id` currently has a fresh snapshot.
@@ -300,14 +356,12 @@ impl CodexModelCatalogCache {
         self.fresh_snapshot(upstream_id, now_unix_secs).is_some()
     }
 
-    /// Hydrates the cache from durable `meta_kv` snapshots and OAuth plans,
-    /// dropping snapshots for deleted upstreams or mismatched
-    /// `(account_id, base_url)` fences.
-    pub fn hydrate(
+    /// Installs the live fences for a new view. A slot belonging to an older
+    /// account or endpoint must not take its snapshot or revision with it.
+    pub fn configure_catalog_slots(
         &mut self,
-        snapshots: Vec<CodexModelCatalogSnapshot>,
         plans: HashMap<Uuid, String>,
-        live_fences: &HashMap<Uuid, (Option<String>, String)>,
+        live_fences: HashMap<Uuid, (Option<String>, String)>,
     ) {
         self.plans = plans
             .into_iter()
@@ -318,27 +372,81 @@ impl CodexModelCatalogCache {
                 normalize_opt_str(Some(&plan)).map(|clean| (id, clean))
             })
             .collect();
-
         self.snapshots.retain(|id, snap| {
-            live_fences.get(id).is_some_and(|(account_id, base_url)| {
-                snap.account_id == normalize_opt_str(account_id.as_deref())
-                    && snap.base_url == normalize_base_url(base_url)
+            live_fences.get(id).is_some_and(|(account, base)| {
+                matches_fence(
+                    snap.account_id.as_deref(),
+                    &snap.base_url,
+                    account.as_deref(),
+                    base,
+                )
             })
         });
+        self.revisions.retain(|id, _| {
+            live_fences.get(id).is_some_and(|(account, base)| {
+                self.live_fences
+                    .get(id)
+                    .is_some_and(|(old_account, old_base)| {
+                        matches_fence(old_account.as_deref(), old_base, account.as_deref(), base)
+                    })
+            })
+        });
+        self.last_attempts.retain(|id, attempt| {
+            live_fences.get(id).is_some_and(|(account, base)| {
+                matches_fence(
+                    attempt.account_id.as_deref(),
+                    &attempt.base_url,
+                    account.as_deref(),
+                    base,
+                )
+            })
+        });
+        self.live_fences = live_fences;
+    }
 
-        for snapshot in snapshots {
-            let Some((expected_account, expected_base)) = live_fences.get(&snapshot.upstream_id)
-            else {
-                continue;
-            };
-            if normalize_opt_str(snapshot.account_id.as_deref())
-                != normalize_opt_str(expected_account.as_deref())
-                || normalize_base_url(&snapshot.base_url) != normalize_base_url(expected_base)
-            {
-                continue;
-            }
+    pub fn catalog_revisions(&self, ids: Option<&HashSet<Uuid>>) -> Vec<(Uuid, Option<String>)> {
+        let revision = |id: &Uuid| (*id, self.revisions.get(id).cloned());
+        match ids {
+            Some(ids) => ids
+                .iter()
+                .filter(|id| self.live_fences.contains_key(id))
+                .map(revision)
+                .collect(),
+            None => self.live_fences.keys().map(revision).collect(),
+        }
+    }
+
+    /// Applies the result of a serialized durable read. A deleted row
+    /// invalidates its slot; unreadable data keeps any previously valid snapshot.
+    pub fn apply_catalog_change(
+        &mut self,
+        upstream_id: Uuid,
+        revision: Option<String>,
+        snapshot: Option<CodexModelCatalogSnapshot>,
+    ) {
+        let Some((account, base)) = self.live_fences.get(&upstream_id) else {
+            return;
+        };
+        let Some(revision) = revision else {
+            self.revisions.remove(&upstream_id);
+            self.snapshots.remove(&upstream_id);
+            self.last_attempts.remove(&upstream_id);
+            return;
+        };
+
+        if let Some(snapshot) = snapshot
+            && snapshot.upstream_id == upstream_id
+            && !snapshot.models.is_empty()
+            && matches_fence(
+                snapshot.account_id.as_deref(),
+                &snapshot.base_url,
+                account.as_deref(),
+                base,
+            )
+        {
             self.upsert_snapshot(snapshot);
         }
+        self.revisions.insert(upstream_id, revision);
     }
 
     /// Returns `true` when this upstream has no valid snapshot for its current
@@ -352,17 +460,26 @@ impl CodexModelCatalogCache {
         now_unix_secs: u64,
         refresh_interval_secs: u64,
     ) -> bool {
-        if let Some(&last_attempt) = self.last_attempt_unix_secs.get(&upstream_id)
-            && now_unix_secs.saturating_sub(last_attempt) < refresh_interval_secs
+        if let Some(attempt) = self.last_attempts.get(&upstream_id)
+            && matches_fence(
+                attempt.account_id.as_deref(),
+                &attempt.base_url,
+                account_id,
+                base_url,
+            )
+            && now_unix_secs.saturating_sub(attempt.unix_secs) < refresh_interval_secs
         {
             return false;
         }
         let Some(existing) = self.snapshots.get(&upstream_id) else {
             return true;
         };
-        if existing.account_id != normalize_opt_str(account_id)
-            || existing.base_url != normalize_base_url(base_url)
-        {
+        if !matches_fence(
+            existing.account_id.as_deref(),
+            &existing.base_url,
+            account_id,
+            base_url,
+        ) {
             return true;
         }
         now_unix_secs.saturating_sub(existing.observed_at_unix_secs) >= refresh_interval_secs
@@ -537,7 +654,7 @@ impl CodexModelCatalogCache {
         upstream_id: Uuid,
         now_unix_secs: u64,
     ) -> Option<&CodexModelCatalogSnapshot> {
-        let snapshot = self.snapshots.get(&upstream_id)?;
+        let snapshot = self.snapshot_for(upstream_id)?;
         if now_unix_secs.saturating_sub(snapshot.observed_at_unix_secs)
             > CODEX_MODEL_CATALOG_MAX_STALENESS_SECS
         {
@@ -566,6 +683,14 @@ fn normalize_requested_tier(requested: Option<&str>) -> Option<&str> {
         return None;
     }
     Some(tier)
+}
+
+fn matches_fence(a: Option<&str>, a_base: &str, b: Option<&str>, b_base: &str) -> bool {
+    fn clean(account: Option<&str>) -> Option<&str> {
+        account.map(str::trim).filter(|account| !account.is_empty())
+    }
+    clean(a) == clean(b)
+        && a_base.trim().trim_end_matches('/') == b_base.trim().trim_end_matches('/')
 }
 
 fn normalize_opt_str(value: Option<&str>) -> Option<String> {
@@ -724,6 +849,131 @@ mod tests {
             &body,
         )
         .expect("valid snapshot")
+    }
+
+    #[test]
+    fn codex_catalog_new_fence_is_not_delayed_by_old_attempt() {
+        let id = Uuid::new_v4();
+        let mut cache = CodexModelCatalogCache::default();
+        cache.upsert_snapshot(snapshot_from(
+            id,
+            Some("account-a"),
+            "https://example.test/codex",
+            1_000,
+            json!({"models": [{"slug": "test"}]}),
+        ));
+        cache.record_refresh_attempt(id, Some("account-a"), "https://example.test/codex", 1_001);
+        assert!(!cache.should_refresh(
+            id,
+            Some("account-a"),
+            "https://example.test/codex",
+            1_002,
+            900
+        ));
+        assert!(cache.should_refresh(
+            id,
+            Some("account-b"),
+            "https://example.test/codex",
+            1_002,
+            900
+        ));
+        assert!(cache.should_refresh(
+            id,
+            Some("account-a"),
+            "https://elsewhere.test/codex",
+            1_002,
+            900
+        ));
+    }
+
+    #[test]
+    fn codex_catalog_changed_slots_keep_fences_and_warm_data() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let base = "https://example.test/codex";
+        let mut cache = CodexModelCatalogCache::default();
+        let fences = HashMap::from([
+            (a, (Some("one".to_owned()), base.to_owned())),
+            (b, (Some("two".to_owned()), base.to_owned())),
+        ]);
+        cache.configure_catalog_slots(HashMap::new(), fences.clone());
+        let snapshot = |id, account, observed, model| {
+            snapshot_from(
+                id,
+                Some(account),
+                base,
+                observed,
+                json!({"models": [{"slug": model}]}),
+            )
+        };
+        cache.apply_catalog_change(
+            a,
+            Some("r1".to_owned()),
+            Some(snapshot(a, "one", 100, "model-a")),
+        );
+        cache.apply_catalog_change(
+            b,
+            Some("r2".to_owned()),
+            Some(snapshot(b, "two", 100, "model-b")),
+        );
+        assert_eq!(
+            cache.classify_candidate(b, "model-b", None, 100),
+            CodexCapabilityTier::ModelAndTierSupported
+        );
+        let union = cache.union_codex_catalog(&[a, b], 100).expect("both warm");
+        assert!(union.to_string().contains("model-a"));
+        assert!(union.to_string().contains("model-b"));
+        let pinned = cache.union_codex_catalog(&[a], 100).expect("pinned warm");
+        assert!(!pinned.to_string().contains("model-b"));
+
+        let mut fresh = snapshot(a, "one", 100, "model-fresher");
+        fresh.observed_at_unix_millis = Some(100_020);
+        cache.apply_catalog_change(a, Some("r3".to_owned()), Some(fresh));
+        let mut late = snapshot(a, "one", 100, "model-older");
+        late.observed_at_unix_millis = Some(100_010);
+        cache.apply_catalog_change(a, Some("r4".to_owned()), Some(late));
+        cache.apply_catalog_change(a, Some("r5".to_owned()), None);
+        let mut empty = snapshot(a, "one", 101, "discarded");
+        empty.models.clear();
+        cache.apply_catalog_change(a, Some("empty".to_owned()), Some(empty));
+        cache.apply_catalog_change(
+            a,
+            Some("r6".to_owned()),
+            Some(snapshot(b, "two", 101, "wrong-key")),
+        );
+        cache.apply_catalog_change(
+            a,
+            Some("r7".to_owned()),
+            Some(snapshot(a, "changed", 101, "wrong-account")),
+        );
+        assert_eq!(
+            cache.classify_candidate(a, "model-fresher", None, 101),
+            CodexCapabilityTier::ModelAndTierSupported
+        );
+
+        let mut rebuilt = cache.clone();
+        rebuilt.configure_catalog_slots(HashMap::new(), fences);
+        assert!(rebuilt.snapshot_for(a).is_some());
+        rebuilt.configure_catalog_slots(
+            HashMap::new(),
+            HashMap::from([(
+                a,
+                (
+                    Some("one".to_owned()),
+                    "https://different.test/codex".to_owned(),
+                ),
+            )]),
+        );
+        assert!(rebuilt.snapshot_for(a).is_none());
+        assert!(rebuilt.snapshot_for(b).is_none());
+        assert_eq!(rebuilt.catalog_revisions(None), vec![(a, None)]);
+
+        cache.apply_catalog_change(a, None, None);
+        assert_eq!(
+            cache.classify_candidate(a, "model-fresher", None, 101),
+            CodexCapabilityTier::Unknown
+        );
+        assert!(cache.snapshot_for(b).is_some());
     }
 
     #[test]

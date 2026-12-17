@@ -1,8 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { qk, useOAuthComplete, useOAuthStart } from '../../queries';
+import type { Upstream } from '../../api';
+import { useOAuthReconnectNudges } from '../../oauthReconnect';
+import {
+  qk,
+  useOAuthComplete,
+  useOAuthStart,
+  useUpstreamOAuthStatus,
+  useUpstreams,
+} from '../../queries';
 
 const UPSTREAM_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -80,6 +88,93 @@ describe('OAuth invalidation contract', () => {
         qk.upstreamSubscriptionMetadata(UPSTREAM_ID),
       ]),
     );
+  });
+
+  test('successful reconnect refreshes both inventory nudges and selected account detail without waiting for polling', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let connected = false;
+    const requests: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        requests.push(url);
+        if (url.endsWith('/oauth/complete')) {
+          connected = true;
+          return jsonResponse({ upstream_id: UPSTREAM_ID });
+        }
+        const oauth = {
+          status: connected ? 'active' : 'missing',
+          has_credentials: connected,
+          expires_at_unix_secs: null,
+          refresh_token_present: connected,
+          refresh_token_expires_at_unix_secs: null,
+          mode: connected ? 'refreshing' : null,
+          can_refresh: connected,
+        } satisfies NonNullable<Upstream['oauth_reconnect']>;
+        if (url.endsWith('/oauth/status')) {
+          return jsonResponse({
+            ...oauth,
+            upstream_id: UPSTREAM_ID,
+            kind: 'anthropic_oauth',
+            scopes: [],
+            account_email: connected ? 'connected@example.test' : null,
+          });
+        }
+        return jsonResponse({
+          upstreams: [
+            {
+              id: UPSTREAM_ID,
+              kind: 'anthropic_oauth',
+              status: { last_apply_error: null },
+              oauth_reconnect: oauth,
+            },
+          ],
+        });
+      }),
+    );
+    const { result, unmount } = renderHook(
+      () => {
+        const inventory = useUpstreams();
+        const detail = useUpstreamOAuthStatus(UPSTREAM_ID);
+        const complete = useOAuthComplete();
+        const { nudges } = useOAuthReconnectNudges(inventory.data?.upstreams);
+        return { detail, complete, nudges };
+      },
+      { wrapper: makeWrapper(client) },
+    );
+    await waitFor(() => {
+      expect(result.current.nudges.get(UPSTREAM_ID)?.reason).toBe(
+        'not_connected',
+      );
+      expect(result.current.detail.data?.account_email).toBeNull();
+    });
+    expect(
+      requests.filter((url) => url.endsWith('/oauth/status')),
+    ).toHaveLength(1);
+
+    await act(() =>
+      result.current.complete.mutateAsync({
+        id: UPSTREAM_ID,
+        state_token: 'state',
+        code: 'code',
+      }),
+    );
+    await waitFor(() => {
+      expect(result.current.nudges.size).toBe(0);
+      expect(result.current.detail.data?.account_email).toBe(
+        'connected@example.test',
+      );
+    });
+    expect(
+      requests.filter((url) => url.endsWith('/admin/v1/upstreams')),
+    ).toHaveLength(2);
+    expect(
+      requests.filter((url) => url.endsWith('/oauth/status')),
+    ).toHaveLength(2);
+    unmount();
+    client.clear();
   });
 
   test('useOAuthStart success invalidates nothing - reconnect alone must not flip OAuth Status', async () => {

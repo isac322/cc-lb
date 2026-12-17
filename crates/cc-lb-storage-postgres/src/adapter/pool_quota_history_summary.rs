@@ -124,6 +124,60 @@ pub(super) async fn list_range(
         .collect()
 }
 
+pub(super) async fn list_exact_range(
+    storage: &PostgresStorage,
+    provider: Provider,
+    windows: &[SubscriptionQuotaWindow],
+    since_unix_secs: i64,
+    until_unix_secs: i64,
+) -> StorageResult<Vec<PoolQuotaChartPointRecord>> {
+    if windows.is_empty() || since_unix_secs > until_unix_secs {
+        return Ok(Vec::new());
+    }
+    let windows = windows
+        .iter()
+        .map(|window| window.as_str())
+        .collect::<Vec<_>>();
+    macro_rules! query {
+        ($table:literal) => {
+            concat!(
+                r#"SELECT snapshot_at_unix_secs, quota_window, utilization
+                   FROM "#,
+                $table,
+                r#"
+                   WHERE provider = $4 AND quota_window = ANY($1)
+                     AND snapshot_at_unix_secs BETWEEN $2 AND $3
+                   UNION ALL
+                   SELECT anchor.snapshot_at_unix_secs, w.quota_window, anchor.utilization
+                   FROM UNNEST($1::text[]) AS w(quota_window)
+                   CROSS JOIN LATERAL (
+                       SELECT snapshot_at_unix_secs, utilization
+                       FROM "#,
+                $table,
+                r#"
+                       WHERE provider = $4 AND quota_window = w.quota_window
+                         AND snapshot_at_unix_secs <= $2
+                       ORDER BY snapshot_at_unix_secs DESC
+                       LIMIT 1
+                   ) anchor
+                   WHERE anchor.snapshot_at_unix_secs < $2
+                   ORDER BY snapshot_at_unix_secs ASC"#,
+            )
+        };
+    }
+    sqlx::query(history_read!(provider, query))
+        .bind(&windows)
+        .bind(since_unix_secs)
+        .bind(until_unix_secs)
+        .bind(provider_key(provider))
+        .fetch_all(storage.pool())
+        .await
+        .map_err(map_sqlx_error)?
+        .into_iter()
+        .map(|row| row_to_chart_point(row, provider))
+        .collect()
+}
+
 pub(super) async fn list_chart_range(
     storage: &PostgresStorage,
     provider: Provider,

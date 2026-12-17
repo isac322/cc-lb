@@ -7,8 +7,8 @@ use cc_lb_storage_api::{
     SubscriptionQuotaProviderLotQuery, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
     SubscriptionQuotaSlimCheckpoint, SubscriptionQuotaSource, SubscriptionQuotaSourceMerge,
     SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamCreate, UpstreamStore,
-    UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore, UsageTokenInterval,
-    UsageTokenIntervalStore, UsageTokenIntervalSum, upstream::UpstreamKind,
+    UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore,
+    upstream::UpstreamKind,
 };
 use cc_lb_storage_sqlite::SqliteStorage;
 use sqlx::Row;
@@ -748,65 +748,9 @@ async fn quota_provider_lots_preserve_reset_cycles_without_full_records() {
 }
 
 #[tokio::test]
-async fn quota_usage_token_intervals_include_both_boundaries_and_use_range_indexes() {
-    let (_temp_dir, storage) = quota_storage("token-intervals.sqlite").await;
+async fn quota_slim_checkpoints_use_covering_range_index() {
+    let (_temp_dir, storage) = quota_storage("quota-checkpoint-plan.sqlite").await;
     let upstream_id = Uuid::from_u128(0x300);
-    for (resolution, bucket, tokens) in [
-        ("minute", 99_i64, [100_i64, 0, 0, 0]),
-        ("minute", 100, [1, 2, 3, 4]),
-        ("minute", 200, [5, 6, 7, 8]),
-        ("minute", 201, [100, 0, 0, 0]),
-        ("hour", 100, [1_000, 0, 0, 0]),
-    ] {
-        sqlx::query(
-            "INSERT INTO usage_rollups_v2 \
-             (resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
-              input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, updated_at) \
-             VALUES (?, ?, 'principal', ?, 'upstream', 'model', ?, ?, ?, ?, 0)",
-        )
-        .bind(resolution)
-        .bind(bucket)
-        .bind(upstream_id.to_string())
-        .bind(tokens[0])
-        .bind(tokens[1])
-        .bind(tokens[2])
-        .bind(tokens[3])
-        .execute(storage.pool())
-        .await
-        .expect("seed usage rollup");
-    }
-
-    let sums = storage
-        .sum_usage_tokens_for_intervals(&[
-            UsageTokenInterval {
-                interval_id: 7,
-                upstream_id,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 8,
-                upstream_id: Uuid::from_u128(0x301),
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-        ])
-        .await
-        .expect("sum quota usage tokens");
-    assert_eq!(
-        sums,
-        vec![
-            UsageTokenIntervalSum {
-                interval_id: 7,
-                tokens: 36,
-            },
-            UsageTokenIntervalSum {
-                interval_id: 8,
-                tokens: 0,
-            },
-        ]
-    );
-
     let checkpoint_plan = sqlx::query(
         "EXPLAIN QUERY PLAN \
          SELECT utilization, status, resets_at_unix_secs \
@@ -829,39 +773,6 @@ async fn quota_usage_token_intervals_include_both_boundaries_and_use_range_index
     assert!(checkpoint_details.iter().any(|detail| {
         detail.contains("USING COVERING INDEX upstream_subscription_quota_checkpoints_slim_idx")
     }));
-
-    let token_plan = sqlx::query(
-        "EXPLAIN QUERY PLAN \
-         WITH intervals(ordinal, interval_id, upstream_id, start_unix_secs, end_unix_secs) \
-         AS (VALUES (0, 7, ?, 100, 200)) \
-         SELECT intervals.interval_id, \
-                COALESCE(SUM(rollup.input_tokens + rollup.output_tokens + \
-                             rollup.cache_creation_input_tokens + rollup.cache_read_input_tokens), 0) \
-         FROM intervals \
-         LEFT JOIN usage_rollups_v2 rollup \
-           ON rollup.upstream_id = intervals.upstream_id \
-          AND rollup.resolution = 'minute' \
-          AND rollup.bucket_start_unix_secs >= intervals.start_unix_secs \
-          AND rollup.bucket_start_unix_secs <= intervals.end_unix_secs \
-         GROUP BY intervals.ordinal, intervals.interval_id",
-    )
-    .bind(upstream_id.to_string())
-    .fetch_all(storage.pool())
-    .await
-    .expect("explain quota token interval query");
-    let token_details = token_plan
-        .into_iter()
-        .map(|row| {
-            row.try_get::<String, _>("detail")
-                .expect("token plan detail")
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        token_details.iter().any(|detail| {
-            detail.contains("USING INDEX usage_rollups_v2_upstream_resolution_bucket_idx")
-        }),
-        "token intervals retain the upstream/resolution/bucket range index: {token_details:?}"
-    );
 }
 
 /// 0098 drops `range_idx`/`anchor_idx`: the primary key

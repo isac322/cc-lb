@@ -293,24 +293,53 @@ function metadataData(target: Upstream, plan: string, accountEmail: string) {
   };
 }
 
-function oauthStatusData(
-  target: Upstream,
-  scope: string,
-  overrides: Record<string, unknown> = {},
-) {
+function oauthProjection(
+  overrides: Partial<api.OAuthReconnectProjection> = {},
+): api.OAuthReconnectProjection {
   return {
-    upstream_id: target.id,
-    kind: target.kind,
     has_credentials: true,
-    status: 'valid',
+    status: 'active',
     expires_at_unix_secs: 2_000_000_000,
     refresh_token_present: true,
     refresh_token_expires_at_unix_secs: 2_100_000_000,
     mode: 'refreshing',
     can_refresh: true,
+    ...overrides,
+  };
+}
+
+function oauthStatusData(
+  target: Upstream,
+  scope: string,
+  overrides: Partial<api.UpstreamOAuthStatusResponse> = {},
+): api.UpstreamOAuthStatusResponse {
+  return {
+    ...oauthProjection(),
+    upstream_id: target.id,
+    kind: target.kind,
     scopes: [scope],
     ...overrides,
   };
+}
+
+function mockOAuthCredential(
+  target: Upstream,
+  scope: string,
+  overrides: Partial<api.OAuthReconnectProjection> = {},
+  otherUpstreams: readonly Upstream[] = [apiKeyUpstream],
+) {
+  const projection = oauthProjection(overrides);
+  vi.mocked(queries.useUpstreams).mockReturnValue(
+    queryResult({
+      upstreams: [
+        { ...target, oauth_reconnect: projection },
+        ...otherUpstreams,
+      ],
+    }),
+  );
+  vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
+    queryResult(oauthStatusData(target, scope, projection)),
+  );
 }
 
 function usageData(key: string, bucketTokens: number, costMicros: number) {
@@ -386,7 +415,8 @@ function renderRoute() {
 }
 
 function statusNoticeNamed(title: string): HTMLElement {
-  const titleNode = screen.getByText(title, { exact: true });
+  const detail = screen.getByTestId('upstream-detail-pane');
+  const titleNode = within(detail).getByText(title, { exact: true });
   const notice = titleNode.closest('[role="status"]');
   if (!(notice instanceof HTMLElement)) {
     throw new Error(`Status notice not found: ${title}`);
@@ -2276,23 +2306,15 @@ describe('/upstreams mutation pending UX', () => {
   });
 
   test('OAuth start shows progress and completion locks the authorization modal', async () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: {
-        upstream_id: upstream.id,
-        kind: upstream.kind,
-        has_credentials: false,
-        status: 'missing',
-        expires_at_unix_secs: null,
-        refresh_token_present: false,
-        refresh_token_expires_at_unix_secs: null,
-        mode: null,
-        can_refresh: false,
-        scopes: [],
-      },
-      isLoading: false,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
+    mockOAuthCredential(upstream, 'user:inference', {
+      has_credentials: false,
+      status: 'missing',
+      expires_at_unix_secs: null,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+      mode: null,
+      can_refresh: false,
+    });
     // The session auto-starts when the dialog opens, so deferred promises let
     // the test observe the in-flight phases deterministically.
     const startResolution = Promise.withResolvers<{
@@ -2484,23 +2506,9 @@ describe('/upstreams mutation pending UX', () => {
 
 describe('/upstreams OAuth card', () => {
   function mockOAuthStatus(refreshTokenExpiresAt: number | null) {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: {
-        upstream_id: upstream.id,
-        kind: upstream.kind,
-        has_credentials: true,
-        status: 'valid',
-        expires_at_unix_secs: 2_000_000_000,
-        refresh_token_present: true,
-        refresh_token_expires_at_unix_secs: refreshTokenExpiresAt,
-        mode: 'refreshing',
-        can_refresh: true,
-        scopes: ['user:inference'],
-      },
-      isLoading: false,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
+    mockOAuthCredential(upstream, 'user:inference', {
+      refresh_token_expires_at_unix_secs: refreshTokenExpiresAt,
+    });
   }
 
   test('shows the refresh-token expiry as a relative time when known', () => {
@@ -2532,17 +2540,9 @@ describe('/upstreams OAuth card', () => {
   ])(
     'shows an observed non-terminal renewal failure %s as retrying',
     (last_apply_error) => {
-      mockOAuthStatus(2_100_000_000);
-      vi.mocked(queries.useUpstreams).mockReturnValue(
-        queryResult({
-          upstreams: [
-            {
-              ...upstream,
-              status: { ...upstream.status, last_apply_error },
-            },
-            apiKeyUpstream,
-          ],
-        }),
+      mockOAuthCredential(
+        { ...upstream, status: { ...upstream.status, last_apply_error } },
+        'user:inference',
       );
 
       renderRoute();
@@ -2572,16 +2572,12 @@ describe('/upstreams OAuth card', () => {
   });
 
   test('an expired access token without renewal is an expired login', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          status: 'expired',
-          expires_at_unix_secs: Math.floor(Date.now() / 1000) - 1,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      status: 'expired',
+      expires_at_unix_secs: Math.floor(Date.now() / 1000) - 1,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+    });
     renderRoute();
 
     expect(screen.getByTestId('oauth-current-status').textContent).toBe(
@@ -2621,18 +2617,14 @@ describe('/upstreams OAuth card', () => {
   });
 
   test('unreadable stored credentials remain a reconnect error', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          status: 'corrupted',
-          expires_at_unix_secs: null,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-          mode: null,
-          can_refresh: false,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      status: 'corrupted',
+      expires_at_unix_secs: null,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+      mode: null,
+      can_refresh: false,
+    });
     renderRoute();
 
     expect(screen.getByTestId('oauth-current-status').textContent).toBe(
@@ -2645,39 +2637,44 @@ describe('/upstreams OAuth card', () => {
     ).toBeDefined();
   });
 
-  test('a known terminal failure outranks a failed credential recheck', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: oauthStatusData(upstream, 'user:inference'),
-      isPending: false,
-      isError: true,
-    } as never);
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      queryResult({
-        upstreams: [
+  test.each([true, false])(
+    'a known terminal failure outranks a failed credential read (cached detail: %s)',
+    (cached) => {
+      mockOAuthCredential(
+        {
+          ...upstream,
+          status: { ...upstream.status, last_apply_error: 'status_401' },
+        },
+        'user:inference',
+      );
+      vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
+        queryResult(
+          cached ? oauthStatusData(upstream, 'user:inference') : undefined,
           {
-            ...upstream,
-            status: { ...upstream.status, last_apply_error: 'status_401' },
+            isError: true,
+            error: new api.ApiError(500, 'internal', null, 'Unavailable'),
           },
-          apiKeyUpstream,
-        ],
-      }),
-    );
-    renderRoute();
+        ),
+      );
+      renderRoute();
 
-    expect(screen.getByTestId('oauth-current-status').textContent).toBe(
-      'Reconnect required',
-    );
-    expect(
-      within(screen.getByRole('alert')).getByRole('button', {
-        name: 'Reconnect',
-      }),
-    ).toBeDefined();
-  });
+      expect(screen.getByTestId('oauth-current-status').textContent).toBe(
+        'Reconnect required',
+      );
+      expect(
+        within(screen.getByRole('alert')).getByRole('button', {
+          name: 'Reconnect',
+        }),
+      ).toBeDefined();
+      expect(
+        screen.getByText(/Credential status could not be loaded/),
+      ).toBeDefined();
+    },
+  );
 
   test.each(['status_400', 'status_401', 'refresh_token_expired'])(
     'a terminal renewal failure %s stays actionable until the live record clears',
     (last_apply_error) => {
-      mockOAuthStatus(2_100_000_000);
       // The runtime /status snapshot reports no error; only the upstream
       // record's live last_apply_error drives the classifier.
       vi.mocked(queries.useStatus).mockReturnValue({
@@ -2700,12 +2697,7 @@ describe('/upstreams OAuth card', () => {
         ...upstream,
         status: { ...upstream.status, last_apply_error },
       };
-      vi.mocked(queries.useUpstreams).mockReturnValue({
-        data: { upstreams: [failingUpstream, apiKeyUpstream] },
-        isLoading: false,
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
+      mockOAuthCredential(failingUpstream, 'user:inference');
 
       const view = renderRoute();
 
@@ -2719,12 +2711,7 @@ describe('/upstreams OAuth card', () => {
           : 'Reconnect required',
       );
 
-      vi.mocked(queries.useUpstreams).mockReturnValue({
-        data: { upstreams: [upstream, apiKeyUpstream] },
-        isLoading: false,
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
+      mockOAuthCredential(upstream, 'user:inference');
       view.rerender(routeElement());
 
       expect(screen.queryByRole('alert')).toBeNull();
@@ -2738,7 +2725,7 @@ describe('/upstreams OAuth card', () => {
 describe('/upstreams essential provider connection facts', () => {
   function mockProviderCredential(
     kind: 'openai_oauth' | 'gemini_oauth',
-    overrides: Record<string, unknown> = {},
+    overrides: Partial<api.OAuthReconnectProjection> = {},
     lastApplyError: string | null = null,
   ) {
     const subscription: Upstream = {
@@ -2746,9 +2733,6 @@ describe('/upstreams essential provider connection facts', () => {
       kind,
       status: { ...upstream.status, last_apply_error: lastApplyError },
     };
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      queryResult({ upstreams: [subscription] }),
-    );
     vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
       queryResult({
         organization_metadata: null,
@@ -2759,14 +2743,15 @@ describe('/upstreams essential provider connection facts', () => {
         plan: kind === 'openai_oauth' ? 'team' : 'standard-tier',
       }),
     );
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(subscription, 'openid profile email', {
-          expires_at_unix_secs: NOW_UNIX_SECS + 3600,
-          refresh_token_expires_at_unix_secs: null,
-          ...overrides,
-        }),
-      ),
+    mockOAuthCredential(
+      subscription,
+      'openid profile email',
+      {
+        expires_at_unix_secs: NOW_UNIX_SECS + 3600,
+        refresh_token_expires_at_unix_secs: null,
+        ...overrides,
+      },
+      [],
     );
   }
 
@@ -3044,16 +3029,12 @@ describe('/upstreams long-lived OAuth credential', () => {
 
   test('keeps the healthy Long-lived badge when the stored refresh-token clock has lapsed', () => {
     const now = Math.floor(Date.now() / 1000);
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 330 * 24 * 60 * 60,
-          refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 330 * 24 * 60 * 60,
+      refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
+    });
 
     renderRoute();
 
@@ -3227,17 +3208,13 @@ describe('/upstreams long-lived OAuth credential', () => {
 
   test('nudges reconnect on the access-token clock and ignores the stored refresh token', () => {
     const now = Math.floor(Date.now() / 1000);
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 10 * 24 * 60 * 60,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 10 * 24 * 60 * 60,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+    });
 
     renderRoute();
 
@@ -3255,16 +3232,12 @@ describe('/upstreams long-lived OAuth credential', () => {
     );
 
     cleanup();
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 330 * 24 * 60 * 60,
-          refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 330 * 24 * 60 * 60,
+      refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
+    });
 
     renderRoute();
 

@@ -2,7 +2,13 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook, waitFor } from '@testing-library/react';
 import { createElement, type ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { qk, useSummary, useUsage } from '../../queries';
+import type { ProviderFamily } from '../../providers';
+import {
+  qk,
+  usePrincipalTotalsByProvider,
+  useSummary,
+  useUsage,
+} from '../../queries';
 
 function makeClient() {
   return new QueryClient({
@@ -43,6 +49,49 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+test('batches principal totals and drops old data when the provider scope changes', async () => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const params = new URL(String(input), 'https://test.invalid').searchParams;
+    const selected = params.get('providers')?.split(',') ?? [];
+    const data = await emptyUsageResponse().json();
+    return Response.json({
+      providers: Object.fromEntries(
+        selected.map((provider) => [provider, { data }]),
+      ),
+    });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const { result, rerender } = renderHook(
+    ({ providers }: { providers: ProviderFamily[] }) =>
+      usePrincipalTotalsByProvider('6h', 'minute', providers),
+    {
+      initialProps: { providers: ['anthropic', 'openai', 'gemini'] },
+      wrapper: makeWrapper(makeClient()),
+    },
+  );
+
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+    '/admin/v1/dashboard/usage?range=6h&step=minute&group_by=principal&projection=totals&by_provider=true&providers=anthropic%2Copenai%2Cgemini',
+  );
+  expect(result.current.data?.providers.openai).toMatchObject({
+    data: { observed: false, series: [] },
+  });
+
+  rerender({ providers: ['anthropic'] });
+  expect(result.current.data).toBeUndefined();
+  await waitFor(() => expect(result.current.isSuccess).toBe(true));
+  expect(Object.keys(result.current.data?.providers ?? {})).toEqual([
+    'anthropic',
+  ]);
+
+  rerender({ providers: [] });
+  expect(result.current.fetchStatus).toBe('idle');
+  expect(result.current.data).toBeUndefined();
+  expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
 describe('useUsage', () => {

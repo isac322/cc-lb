@@ -154,34 +154,27 @@ pub(crate) async fn resolve_provider_scope(
         kinds
     });
     let mut after = None;
-    let mut records = Vec::new();
-    loop {
-        let page = UpstreamStore::list(storage, after, 1_000).await?;
-        if page.is_empty() {
-            break;
-        }
-        after = page.last().map(|record| record.id);
-        let page_len = page.len();
-        records.extend(page);
-        if page_len < 1_000 {
-            break;
-        }
-    }
     let mut upstream_ids = families.map(|_| Vec::new());
     let mut family_by_upstream = HashMap::new();
-    for record in records {
-        if record.deleted_at_unix_secs.is_some() {
-            continue;
-        }
-        let family = ProviderFamily::from(record.kind.provider());
-        if families.is_some_and(|families| !families.contains(&family)) {
-            continue;
-        }
-        if let Some(ids) = upstream_ids.as_mut() {
-            ids.push(record.id);
-        }
-        if include_all || families.is_some() {
+    loop {
+        let page = UpstreamStore::list(storage, after, 1_000).await?;
+        after = page.last().map(|record| record.id);
+        let has_more = page.len() == 1_000;
+        for record in page {
+            if record.deleted_at_unix_secs.is_some() {
+                continue;
+            }
+            let family = ProviderFamily::from(record.kind.provider());
+            if families.is_some_and(|families| !families.contains(&family)) {
+                continue;
+            }
+            if let Some(ids) = upstream_ids.as_mut() {
+                ids.push(record.id);
+            }
             family_by_upstream.insert(record.id, family);
+        }
+        if !has_more {
+            break;
         }
     }
     Ok(ProviderScope {
@@ -198,6 +191,16 @@ pub(crate) struct UsageFilter {
     pub(crate) principal_id: Option<String>,
     pub(crate) projection: UsageProjection,
     pub(crate) provider_scope: ProviderScope,
+}
+
+impl UsageFilter {
+    pub(crate) fn upstream_ids(&self) -> Option<&[Uuid]> {
+        match self.upstream_id.as_ref() {
+            Some(id) if self.provider_scope.matches_upstream(*id) => Some(std::slice::from_ref(id)),
+            Some(_) => Some(&[]),
+            None => self.provider_scope.upstream_ids.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,25 +441,19 @@ pub fn validate_step_for_range(
     Ok(())
 }
 
-pub(crate) async fn build_dashboard_summary_filtered(
+pub(crate) async fn project_dashboard_summary(
     storage: &dyn Storage,
     range: DashboardRange,
-    now_unix_secs: u64,
+    window: (u64, u64),
     provider_scope: &ProviderScope,
+    rollups: &[UsageRollup],
 ) -> Result<DashboardSummaryResponse, StorageError> {
     let step = auto_step(range);
-    let (window_start_unix_secs, window_end_unix_secs) = build_window(range, now_unix_secs);
+    let (window_start_unix_secs, window_end_unix_secs) = window;
     let mut buckets = zero_filled_buckets(window_start_unix_secs, window_end_unix_secs, step);
 
-    let rollups = storage
-        .query_usage_rollups_in_range(step, window_start_unix_secs, window_end_unix_secs)
-        .await?;
-    let rollups = rollups
-        .into_iter()
-        .filter(|rollup| provider_scope.matches_upstream(rollup.upstream_id))
-        .collect::<Vec<_>>();
     let observed = !rollups.is_empty();
-    for rollup in &rollups {
+    for rollup in rollups {
         add_rollup_to_buckets(&mut buckets, rollup, window_start_unix_secs, step, false);
     }
     let excluded_errors = storage
@@ -498,37 +495,25 @@ pub(crate) async fn build_dashboard_summary_filtered(
     })
 }
 
-async fn build_dashboard_usage_with_projection(
-    storage: &dyn Storage,
+pub(crate) fn project_dashboard_usage<'a>(
     range: DashboardRange,
     step: UsageRollupResolution,
+    window: (u64, u64),
     filter: &UsageFilter,
-    now_unix_secs: u64,
-) -> Result<DashboardUsageResponse, StorageError> {
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
+) -> DashboardUsageResponse {
     let group_by = filter.group_by;
-    let upstream_id = filter.upstream_id;
     let principal_id = filter.principal_id.as_deref();
     let projection = filter.projection;
     let provider_scope = &filter.provider_scope;
-    let (window_start_unix_secs, window_end_unix_secs) =
-        build_window_for_step(range, step, now_unix_secs);
-    let rollups = storage
-        .query_usage_rollups_in_range(step, window_start_unix_secs, window_end_unix_secs)
-        .await?;
-    let rollups = rollups
-        .into_iter()
-        .filter(|rollup| {
-            upstream_id.is_none_or(|id| rollup.upstream_id == id)
-                && provider_scope.matches_upstream(rollup.upstream_id)
-                && principal_id.is_none_or(|id| rollup.principal == id)
-        })
-        .collect::<Vec<_>>();
-    let observed = !rollups.is_empty();
+    let (window_start_unix_secs, window_end_unix_secs) = window;
+    let mut rollups = rollups.into_iter().peekable();
+    let observed = rollups.peek().is_some();
     let (series, truncated_series_count) = match projection {
         _ if principal_id.is_some() && !observed => (Vec::new(), None),
         UsageProjection::Full => build_usage_series_with_provider(
             group_by,
-            &rollups,
+            rollups,
             window_start_unix_secs,
             window_end_unix_secs,
             step,
@@ -536,13 +521,13 @@ async fn build_dashboard_usage_with_projection(
         ),
         UsageProjection::Totals => build_usage_totals_series(
             group_by,
-            &rollups,
+            rollups,
             window_start_unix_secs,
             &provider_scope.family_by_upstream,
         ),
     };
 
-    Ok(DashboardUsageResponse {
+    DashboardUsageResponse {
         range: range.as_str(),
         step: step.as_str(),
         group_by: group_by.as_str(),
@@ -551,7 +536,7 @@ async fn build_dashboard_usage_with_projection(
         series,
         truncated_series_count,
         observed,
-    })
+    }
 }
 
 pub(crate) async fn build_dashboard_usage_projected_checked(
@@ -562,9 +547,19 @@ pub(crate) async fn build_dashboard_usage_projected_checked(
     now_unix_secs: u64,
 ) -> Result<DashboardUsageResponse, DashboardBuildError> {
     validate_step_for_range(range, step)?;
-    build_dashboard_usage_with_projection(storage, range, step, filter, now_unix_secs)
-        .await
-        .map_err(Into::into)
+    let window = build_window_for_step(range, step, now_unix_secs);
+    let rollups = storage
+        .query_usage_rollups_filtered(
+            step,
+            window.0,
+            window.1,
+            filter.upstream_ids(),
+            filter.principal_id.as_deref(),
+        )
+        .await?;
+    Ok(project_dashboard_usage(
+        range, step, window, filter, &rollups,
+    ))
 }
 
 #[derive(Debug)]
@@ -930,9 +925,9 @@ fn safe_avg(sum: u64, count: u64) -> f64 {
     }
 }
 
-fn build_usage_series_with_provider(
+fn build_usage_series_with_provider<'a>(
     group_by: UsageGroupBy,
-    rollups: &[UsageRollup],
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
     window_start_unix_secs: u64,
     window_end_unix_secs: u64,
     step: UsageRollupResolution,
@@ -1008,9 +1003,9 @@ fn build_usage_series_with_provider(
     (series, truncated_series_count)
 }
 
-fn build_usage_totals_series(
+fn build_usage_totals_series<'a>(
     group_by: UsageGroupBy,
-    rollups: &[UsageRollup],
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
     window_start_unix_secs: u64,
     family_by_upstream: &HashMap<Uuid, ProviderFamily>,
 ) -> (Vec<UsageSeries>, Option<u64>) {

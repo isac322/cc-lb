@@ -14,7 +14,9 @@ use cc_lb_admin::{
 use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_config::Config;
-use cc_lb_control::{DynamicView, PromptCacheObservationSinkLike, UpstreamRateLimitCache};
+use cc_lb_control::{
+    DynamicView, DynamicViewHolder, PromptCacheObservationSinkLike, UpstreamRateLimitCache,
+};
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
 use cc_lb_signer_anthropic_oauth::LazyRefreshHandle as _;
 use cc_lb_storage_api::{ManagedKeyStore, Storage};
@@ -219,6 +221,7 @@ async fn build_app_with_storage_inner(
     .await?;
 
     let admin_rebinder: Arc<dyn DynamicViewRebinder> = Arc::new(ServerDynamicViewRebinder {
+        holder: core.dynamic_view.clone(),
         stores: core.stores.clone(),
         runtime: core.runtime.clone(),
         aead: core.aead.clone(),
@@ -491,6 +494,7 @@ fn map_warmup_dialect_error(
 }
 
 struct ServerDynamicViewRebinder {
+    holder: Arc<DynamicViewHolder>,
     stores: Arc<DynamicStores>,
     runtime: Arc<WasmtimeRuntime>,
     aead: Arc<AeadService>,
@@ -512,6 +516,7 @@ impl DynamicViewRebinder for ServerDynamicViewRebinder {
         &self,
         current_generation: u64,
     ) -> anyhow::Result<Arc<DynamicView>> {
+        let resident = self.holder.load();
         Ok(build_dynamic_view_with_rate_limit_cache(
             &self.stores,
             self.gemini_config.as_ref(),
@@ -527,6 +532,7 @@ impl DynamicViewRebinder for ServerDynamicViewRebinder {
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
             Arc::clone(&self.upstream_rate_limit_cache),
+            &resident.codex_model_catalog_cache,
         )
         .await?)
     }

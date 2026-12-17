@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
-import type { AggregateResponse, PoolHistoryResponse } from '../src/lib/api';
+import type { PoolHistoryResponse } from '../src/lib/api';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../src/lib/timePresets';
 import { installFixtures, NOW } from './codexCreditsFixture';
 
@@ -53,53 +53,9 @@ async function installPoolFixtures(page: Page, state: PoolState) {
       })),
     },
   }));
-  await page.route('**/admin/v1/subscription-quotas/aggregate?**', (route) => {
-    const provider = new URL(route.request().url()).searchParams.get('provider') as Provider;
-    const response: AggregateResponse & { weighting: 'plan' | 'equal' } = {
-      now_unix_secs: NOW,
-      window_anchor_unix_secs: NOW,
-      max_staleness_secs: 300,
-      upstream_count: 2,
-      caveats: [],
-      weighting: provider === 'anthropic' ? 'plan' : 'equal',
-      windows: (windows[provider] ?? []).map((window) => ({
-        window,
-        cc_window_start_unix_secs: NOW - 3600,
-        cc_window_reset_unix_secs: NOW + 3600,
-        used_tokens: 100,
-        utilization: 0.8,
-        utilization_percent: 80,
-        capacity_to_now_tokens_estimate: 500,
-        projected_capacity_tokens_estimate: 1000,
-        remaining_to_now_tokens_estimate: 400,
-        confidence: 'high',
-        contributing_upstreams: 2,
-        stale_upstreams: 0,
-        missing_capacity_upstreams: 0,
-        provider_lots: [{
-          upstream_id: `${provider}-pool-fixture`,
-          upstream_name: `${provider} pool`,
-          window,
-          source: 'api',
-          state: 'fresh',
-          provider_start_unix_secs: NOW - 3600,
-          provider_reset_unix_secs: NOW + 3600,
-          observed_at_unix_millis: NOW * 1000,
-          utilization: 0.8,
-          capacity_estimate_tokens: 1000,
-          used_before_cc_window_tokens: 0,
-          capacity_to_now_tokens_estimate: 500,
-          projected_capacity_tokens_estimate: 1000,
-          confidence: 'high',
-          capacity_ratio: 1,
-        }],
-        caveats: [],
-      })),
-    };
-    return route.fulfill({ json: response });
-  });
   await page.route('**/admin/v1/subscription-quotas/pool-history?**', (route) => {
-    const provider = new URL(route.request().url()).searchParams.get('provider') as Provider;
+    const params = new URL(route.request().url()).searchParams;
+    const provider = (params.get('provider') ?? 'anthropic') as Provider;
     const anthropic = provider === 'anthropic';
     const stale = !anthropic && state === 'stale';
     const mixed = !anthropic && state === 'mixed';
@@ -108,22 +64,24 @@ async function installPoolFixtures(page: Page, state: PoolState) {
     const value = anthropic ? 25 : stale ? null : mixed ? 31 : tail ? 40 : 64;
     const response: PoolHistoryResponse & { weighting: 'plan' | 'equal' } = {
       now_unix_secs: NOW,
+      range_secs: Number(params.get('relative_range_secs') ?? '86400'),
       weighting: anthropic ? 'plan' : 'equal',
       windows: (windows[provider] ?? []).map((window) => ({
         window,
-        latest: {
+        latest: null,
+        current: {
           snapshot_at_unix_secs: NOW,
+          next_reset_unix_secs: NOW + 3600,
+          pool_pace_fraction: null,
           utilization: value == null ? null : value / 100,
           utilization_percent: value,
           contributing_upstreams: stale ? 0 : 1,
           eligible_upstreams: 2,
           stale_upstreams: stale ? 2 : mixed || numericStale ? 1 : 0,
           max_observed_at_unix_millis: stale ? null : NOW * 1000,
-          ...(!anthropic ? {
-            oldest_observed_at_unix_millis: (NOW - (stale || mixed || numericStale ? 600 : 30)) * 1000,
-            max_staleness_secs: 300,
-            missing_observation_upstreams: 0,
-          } : {}),
+          oldest_observed_at_unix_millis: (NOW - (stale || mixed || numericStale ? 600 : 30)) * 1000,
+          max_staleness_secs: 300,
+          missing_observation_upstreams: 0,
         },
         series: !anthropic && state === 'first-read' ? [] : tail ? (
           state === 'gap-extended' ? [
@@ -175,17 +133,24 @@ for (const width of [390, 768, 1440]) {
         const visibleProviders = surface === 'overview' ? providers : [surface];
         // Initial unscoped requests belong to the loading installation view.
         // Wait for the actual provider cards' data before checking their DOM.
-        const poolResponses = Promise.all(visibleProviders.flatMap((provider) =>
-          ['aggregate', 'pool-history'].map((endpoint) =>
-            page.waitForResponse((response) => {
-              const url = new URL(response.url());
-              return url.pathname === `/admin/v1/subscription-quotas/${endpoint}` &&
-                url.searchParams.get('provider') === provider && response.ok();
-            }).then((response) => response.finished()),
-          ),
+        const aggregateRequests: string[] = [];
+        page.on('request', (request) => {
+          if (new URL(request.url()).pathname === '/admin/v1/subscription-quotas/aggregate') aggregateRequests.push(request.url());
+        });
+        const poolResponses = Promise.all(visibleProviders.map((provider) =>
+          page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return url.pathname === '/admin/v1/subscription-quotas/pool-history' &&
+              url.searchParams.get('provider') === provider &&
+              url.searchParams.get('series_projection') === 'overview' &&
+              url.searchParams.get('window_quantum_secs') === '60' &&
+              !url.searchParams.has('max_points_per_series') &&
+              response.ok();
+          }).then((response) => response.finished()),
         ));
         await page.goto(surface === 'overview' ? '/' : `/providers/${surface}`);
-        expect(await poolResponses).toEqual(visibleProviders.flatMap(() => [null, null]));
+        expect(await poolResponses).toEqual(visibleProviders.map(() => null));
+        expect(aggregateRequests).toEqual([]);
 
         for (const provider of visibleProviders) {
           const card = page.getByTestId(
@@ -307,7 +272,7 @@ async function expectTailGeometry(card: Locator, state: TailState | 'recovered',
   for (const stroke of geometry) {
     const plotWidth = stroke.right - stroke.left;
     expect(plotWidth).toBeGreaterThan(0);
-    const tailFraction = state === 'numeric-stale' ? 0.25 : state === 'recovered' ? 3480 / 3600 : 1;
+    const tailFraction = state === 'numeric-stale' ? 0.25 : state === 'recovered' ? 3539 / 3600 : 1;
     expect(Math.abs(stroke.end - (stroke.left + plotWidth * tailFraction))).toBeLessThan(1);
     expect(stroke.segments).toHaveLength(state === 'gap-extended' ? 2 : 1);
     if (state === 'gap-extended') {
@@ -410,55 +375,106 @@ for (const width of [390, 768, 1440]) {
   }
 }
 
-// Rule A: weekly 100% while every account's Gemini 5h is absent keeps a
-// neutral 5h legend row; the chart never plots the 5h window. As the server
-// does, `/aggregate` omits all-absent windows and the live `/pool-history`
-// keeps them with no eligible upstream.
-async function installGeminiWeeklyExhaustedPool(page: Page) {
-  const reported = (window: string) => window === 'gemini_7d';
-  await page.route('**/admin/v1/subscription-quotas/aggregate?**', (route) => {
-    if (new URL(route.request().url()).searchParams.get('provider') !== 'gemini') return route.fallback();
-    const response: AggregateResponse & { weighting: 'equal' } = {
-      now_unix_secs: NOW, window_anchor_unix_secs: NOW, max_staleness_secs: 300,
-      upstream_count: 1, caveats: [], weighting: 'equal',
-      windows: windows.gemini.filter(reported).map((window) => ({
-        window,
-        cc_window_start_unix_secs: NOW - 3600,
-        cc_window_reset_unix_secs: NOW + 3600,
-        pool_pace_fraction: 0.5,
-        next_reset_unix_secs: NOW + 86400,
-        used_tokens: 100,
-        utilization: 1,
-        utilization_percent: 100,
-        capacity_to_now_tokens_estimate: 500,
-        projected_capacity_tokens_estimate: 1000,
-        remaining_to_now_tokens_estimate: 0,
-        confidence: 'high',
-        contributing_upstreams: 1,
-        stale_upstreams: 0,
-        missing_capacity_upstreams: 0,
-        provider_lots: [{
-          upstream_id: 'gemini-pool-fixture', upstream_name: 'gemini pool', window, source: 'api',
-          state: 'fresh',
-          provider_start_unix_secs: null, provider_reset_unix_secs: NOW + 86400,
-          observed_at_unix_millis: NOW * 1000, utilization: 1,
-          capacity_estimate_tokens: 1000, used_before_cc_window_tokens: 0,
-          capacity_to_now_tokens_estimate: 500, projected_capacity_tokens_estimate: 1000,
-          confidence: 'high', capacity_ratio: 1,
-        }],
-        caveats: [],
-      })),
+for (const width of [390, 768, 1440]) {
+test(`7d pool tooltip follows exact minutes through changes and outages at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 900 });
+  await installPoolFixtures(page, 'recovered');
+  const start = NOW - TIME_PRESET_SECONDS['7d'];
+  const aggregateRequests: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/admin/v1/subscription-quotas/aggregate') {
+      aggregateRequests.push(request.url());
+    }
+  });
+  await page.route('**/admin/v1/subscription-quotas/pool-history?**', (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('provider') !== 'openai') return route.fallback();
+    expect(params.get('series_projection')).toBe('overview');
+    const range = Number(params.get('relative_range_secs'));
+    expect([3600, 604800]).toContain(range);
+    const response: PoolHistoryResponse = {
+      now_unix_secs: NOW,
+      range_secs: range,
+      weighting: 'equal',
+      windows: [{
+        window: '7d',
+        latest: null,
+        current: {
+          snapshot_at_unix_secs: NOW,
+          utilization: 0.64,
+          utilization_percent: 64,
+          eligible_upstreams: 1,
+          contributing_upstreams: 1,
+          stale_upstreams: 0,
+          max_observed_at_unix_millis: NOW * 1000,
+          next_reset_unix_secs: NOW + 3600,
+          pool_pace_fraction: 0.4,
+        },
+        series: [
+          ...(range === 604800 ? [{ snapshot_at_unix_secs: start + 60, utilization_percent: 20 }] : []),
+          { snapshot_at_unix_secs: start + 120, utilization_percent: 40 },
+          { snapshot_at_unix_secs: NOW - 180, utilization_percent: 31 },
+          { snapshot_at_unix_secs: NOW - 120, utilization_percent: null },
+          { snapshot_at_unix_secs: NOW - 60, utilization_percent: 44 },
+        ],
+      }],
     };
     return route.fulfill({ json: response });
   });
+  await page.goto('/providers/openai?range=7d');
+  const card = page.getByTestId('pool-quota-card');
+  const control = card.getByRole('slider', { name: 'Pool quota history minute' });
+  const tooltip = card.getByTestId('pool-quota-tooltip');
+  await control.hover();
+  await expect(tooltip).toContainText('—');
+  await control.press('Home');
+  await expect(tooltip).toContainText('—');
+  await control.press('ArrowRight');
+  await expect(control).toHaveAttribute('aria-valuenow', String((start + 60) / 60));
+  await expect(tooltip).toContainText('20% used');
+  await control.press('ArrowRight');
+  await expect(control).toHaveAttribute('aria-valuenow', String((start + 120) / 60));
+  await expect(tooltip).toContainText('40% used');
+  await control.press('End');
+  await expect(tooltip).toContainText('—');
+  await control.press('ArrowLeft');
+  await expect(tooltip).toContainText('44% used');
+  await control.press('ArrowLeft');
+  await expect(tooltip).toContainText('—');
+  await control.press('ArrowLeft');
+  await expect(tooltip).toContainText('31% used');
+  await expect(card.locator('[data-slot="pool-quota-legend-used"]')).toHaveText('64%');
+
+  await page.getByRole('radio', { name: '1h' }).click();
+  await expect(control).toHaveAttribute('aria-valuemin', String((NOW - 3600) / 60));
+  await control.press('Home');
+  await expect(tooltip).toContainText('—');
+  await control.press('End');
+  await control.press('ArrowLeft');
+  await expect(tooltip).toContainText('44% used');
+  await expect(card.locator('[data-slot="pool-quota-legend-used"]')).toHaveText('64%');
+  expect(aggregateRequests).toEqual([]);
+  expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+});
+}
+
+// Rule A: weekly 100% while every account's Gemini 5h is absent keeps a
+// neutral 5h legend row; the chart never plots the absent window.
+async function installGeminiWeeklyExhaustedPool(page: Page) {
+  const reported = (window: string) => window === 'gemini_7d';
   await page.route('**/admin/v1/subscription-quotas/pool-history?**', (route) => {
-    if (new URL(route.request().url()).searchParams.get('provider') !== 'gemini') return route.fallback();
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('provider') !== 'gemini') return route.fallback();
     const response: PoolHistoryResponse & { weighting: 'equal' } = {
       now_unix_secs: NOW,
+      range_secs: Number(params.get('relative_range_secs') ?? '86400'),
       weighting: 'equal',
       windows: windows.gemini.map((window) => ({
         window,
-        latest: {
+        latest: null,
+        current: {
+          pool_pace_fraction: reported(window) ? 0.5 : null,
+          next_reset_unix_secs: reported(window) ? NOW + 86400 : null,
           snapshot_at_unix_secs: NOW,
           utilization: reported(window) ? 1 : null,
           utilization_percent: reported(window) ? 100 : null,

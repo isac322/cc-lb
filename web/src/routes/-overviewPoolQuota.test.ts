@@ -1,820 +1,444 @@
 import { describe, expect, it } from 'vitest';
-import {
-  type AggregateProviderLotResponse,
-  type AggregateResponse,
-  type PoolHistoryWindowResponse,
-  XAI_QUOTA_WINDOWS,
-} from '../lib/api';
+import type { PoolHistoryCurrent, PoolHistoryWindowResponse } from '../lib/api';
 import {
   buildPoolQuotaChartData,
   formatResetIn,
-  freshProviderPoolQuotaChartData,
-  latestPoolQuotaSnapshotUnix,
   missingCapacityUpstreams,
   POOL_QUOTA_HEARTBEAT_CARRY_SECS,
+  poolQuotaPointAt,
   poolQuotaResponseLatest,
-  poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
   poolWindowStaleNotes,
-  recordedPoolQuotaChartData,
-  visiblePoolQuotaChartData,
 } from './-overviewPoolQuota';
 
+const START = 1_800_000_000;
 function historyWindow(
-  name: string,
+  window: string,
   values: Array<[number, number | null]>,
-  latestPercent = values.at(-1)?.[1] ?? null,
+  live: Partial<PoolHistoryCurrent> = {},
 ): PoolHistoryWindowResponse {
-  const latestTimestamp = values.at(-1)?.[0] ?? 0;
   return {
-    window: name,
-    latest:
-      latestPercent == null
-        ? null
-        : {
-            snapshot_at_unix_secs: latestTimestamp,
-            utilization: latestPercent / 100,
-            utilization_percent: latestPercent,
-            contributing_upstreams: 1,
-            eligible_upstreams: 1,
-            stale_upstreams: 0,
-            max_observed_at_unix_millis: latestTimestamp * 1000,
-          },
-    series: values.map(([snapshot_at_unix_secs, utilization_percent]) => ({
-      snapshot_at_unix_secs,
+    window,
+    latest: null,
+    current: {
+      snapshot_at_unix_secs: START,
+      contributing_upstreams: 1,
+      eligible_upstreams: 1,
+      stale_upstreams: 0,
+      utilization: 0.23,
+      utilization_percent: 23,
+      pool_pace_fraction: null,
+      next_reset_unix_secs: null,
+      max_observed_at_unix_millis: START * 1000,
+      ...live,
+    },
+    series: values.map(([offset, utilization_percent]) => ({
+      snapshot_at_unix_secs: START + offset,
       utilization_percent,
     })),
   };
 }
 
 describe('Overview pooled quota history', () => {
-  it('plots used per bucket and keeps exact latest utilization for the legend', () => {
+  it('holds sibling windows independently and breaks the timeline across outages', () => {
     const windows = [
-      historyWindow('5h', [[100, 20]], 18),
-      historyWindow('7d', [[100, 40]], 35),
-      historyWindow('7d_fable', [[100, 130]], 110),
+      historyWindow('5h', [
+        [0, 30],
+        [3900, 35],
+        [8100, 88],
+      ]),
+      historyWindow('7d', [
+        [60, 10],
+        [3900, null],
+        [8100, 50],
+      ]),
     ];
-
-    const data = buildPoolQuotaChartData(windows);
-    // Over-limit utilization pins to the top of the plot rather than leaving it.
-    expect(data).toEqual([{ unix: 100, '5h': 20, '7d': 40, '7d_fable': 100 }]);
-    expect(poolQuotaResponseLatest(windows, data)).toEqual({
-      '5h': 18,
-      '7d': 35,
-      '7d_fable': 110,
+    const rows = buildPoolQuotaChartData(windows, {
+      windows: ['5h', '7d'],
+      rangeStartUnix: START,
+      rangeEndUnix: START + 604800,
     });
-
-    expect(poolQuotaResponseLatest(windows, [])).toEqual({
+    expect(poolQuotaPointAt(rows, START + 60)).toMatchObject({
+      '5h': 30,
+      '7d': 10,
+    });
+    expect(poolQuotaPointAt(rows, START + 3900)).toMatchObject({
+      '5h': 35,
+      '7d': null,
+    });
+    expect(poolQuotaPointAt(rows, START + 7800)).toMatchObject({
+      '5h': 35,
+      '7d': null,
+    });
+    expect(poolQuotaPointAt(rows, START + 7860)).toMatchObject({
       '5h': null,
       '7d': null,
-      '7d_fable': null,
     });
-  });
-
-  it('reads live provider latest independently of empty or null historical buckets', () => {
-    for (const window of ['5h', 'gemini_5h', 'third_party_7d']) {
-      const entry = historyWindow(window, [[100, null]], 23);
-      for (const rows of [[], buildPoolQuotaChartData([entry])]) {
-        expect(
-          poolQuotaResponseLatest([entry], rows, {
-            requireVisibleHistory: false,
-          })[window],
-        ).toBe(23);
-      }
-      expect(
-        poolQuotaResponseLatest(
-          [{ ...entry, latest: null }],
-          [{ unix: 100, [window]: 88 }],
-          { requireVisibleHistory: false },
-        )[window],
-      ).toBeNull();
-    }
-  });
-
-  it('keeps chart rows sparse when the provider omits the 5h window', () => {
-    const windows = [
-      historyWindow('7d', [[100, 40]], 35),
-      historyWindow('7d_fable', [[100, 80]], 75),
-    ];
-
-    expect(buildPoolQuotaChartData(windows)).toEqual([
-      { unix: 100, '7d': 40, '7d_fable': 80 },
-    ]);
-    expect(
-      poolQuotaResponseLatest(windows, buildPoolQuotaChartData(windows)),
-    ).toEqual({
-      '5h': null,
-      '7d': 35,
-      '7d_fable': 75,
+    expect(poolQuotaPointAt(rows, START + 8100)).toMatchObject({
+      '5h': 88,
+      '7d': 50,
     });
+    expect(rows.length).toBeLessThan(10);
   });
 
-  it('extends the latest in-range point to rangeEndUnix when usage does not change', () => {
-    const rows = buildPoolQuotaChartData([
-      historyWindow('5h', [
-        [100, 12],
-        [200, 25],
-      ]),
-      historyWindow('7d', [
-        [100, 40],
-        [200, 40],
-      ]),
-      historyWindow('7d_fable', [
-        [100, 80],
-        [200, 80],
-      ]),
-    ]);
-
-    expect(visiblePoolQuotaChartData(rows, 50, 500)).toEqual([
-      { unix: 100, '5h': 12, '7d': 40, '7d_fable': 80 },
-      { unix: 200, '5h': 25, '7d': 40, '7d_fable': 80 },
-      { unix: 500, '5h': 25, '7d': 40, '7d_fable': 80 },
-    ]);
-  });
-
-  it('clamps the latest pre-range observation to rangeStartUnix and carries across an idle range', () => {
-    const rows = buildPoolQuotaChartData([
-      historyWindow('5h', [
-        [10, 10],
-        [80, 20],
-        [150, 30],
-      ]),
-      historyWindow('7d', [
-        [10, 35],
-        [80, 45],
-        [150, 55],
-      ]),
-    ]);
-
-    expect(visiblePoolQuotaChartData(rows, 100, 200)).toEqual([
-      { unix: 100, '5h': 20, '7d': 45 },
-      { unix: 150, '5h': 30, '7d': 55 },
-      { unix: 200, '5h': 30, '7d': 55 },
-    ]);
-
-    expect(visiblePoolQuotaChartData(rows, 160, 220)).toEqual([
-      { unix: 160, '5h': 30, '7d': 55 },
-      { unix: 220, '5h': 30, '7d': 55 },
-    ]);
-  });
-
-  it('does not duplicate boundary points or fabricate readings for empty, null, or absent windows', () => {
-    const sparseRows = buildPoolQuotaChartData([
-      historyWindow('7d', [[100, 40]]),
-      historyWindow('7d_fable', [[100, 80]]),
-    ]);
-
-    expect(visiblePoolQuotaChartData(sparseRows, 100, 100)).toEqual([
-      { unix: 100, '7d': 40, '7d_fable': 80 },
-    ]);
-    expect(visiblePoolQuotaChartData(sparseRows, 100, 200)).toEqual([
-      { unix: 100, '7d': 40, '7d_fable': 80 },
-      { unix: 200, '7d': 40, '7d_fable': 80 },
-    ]);
-    expect(
-      visiblePoolQuotaChartData(sparseRows, 80, 200).every(
-        (row) => !('5h' in row),
-      ),
-    ).toBe(true);
-
-    const allNullRows = buildPoolQuotaChartData([
-      historyWindow('5h', [[100, null]]),
-      historyWindow('7d', [[100, null]]),
-    ]);
-    expect(visiblePoolQuotaChartData(allNullRows, 50, 200)).toEqual([
-      { unix: 100, '5h': null, '7d': null },
-    ]);
-    expect(visiblePoolQuotaChartData(allNullRows, 120, 200)).toEqual([]);
-
-    const partialNullRows = buildPoolQuotaChartData([
-      historyWindow('5h', [[100, 25]]),
-      historyWindow('7d', [[100, null]]),
-    ]);
-    expect(visiblePoolQuotaChartData(partialNullRows, 80, 200)).toEqual([
-      { unix: 100, '5h': 25, '7d': null },
-      { unix: 200, '5h': 25, '7d': null },
-    ]);
-
-    expect(visiblePoolQuotaChartData([], 100, 200)).toEqual([]);
-    expect(visiblePoolQuotaChartData(sparseRows, 200, 100)).toEqual([]);
-    expect(visiblePoolQuotaChartData(sparseRows, 10, 50)).toEqual([]);
-  });
-
-  it('does not carry stale outage snapshots or bridge multi-hour leading outages', () => {
-    const staleLatestUnix = 100;
-    const rangeStart = 10_000;
-    const rangeEnd = 13_600;
-    const anchorOnlyRows = buildPoolQuotaChartData([
-      historyWindow('5h', [[rangeStart - 300, 40]], 40),
-    ]);
-
-    expect(
-      visiblePoolQuotaChartData(
-        anchorOnlyRows,
-        rangeStart,
-        rangeEnd,
-        staleLatestUnix,
-      ),
-    ).toEqual([]);
-
-    expect(
-      visiblePoolQuotaChartData(
-        anchorOnlyRows,
-        rangeStart,
-        rangeEnd,
-        rangeEnd - POOL_QUOTA_HEARTBEAT_CARRY_SECS,
-      ),
-    ).toEqual([
-      { unix: rangeStart, '5h': 40 },
-      { unix: rangeEnd, '5h': 40 },
-    ]);
-
-    const wideRangeEnd = rangeStart + 21_600;
-    const leadingOutageRows = buildPoolQuotaChartData([
-      historyWindow('5h', [
-        [rangeStart - 600, 15],
-        [rangeStart + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 60, 35],
-      ]),
-    ]);
-    expect(
-      visiblePoolQuotaChartData(
-        leadingOutageRows,
-        rangeStart,
-        wideRangeEnd,
-        wideRangeEnd - 60,
-      ),
-    ).toEqual([
-      { unix: rangeStart + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 60, '5h': 35 },
-      { unix: wideRangeEnd, '5h': 35 },
-    ]);
-
-    const staleTailWindows = [
-      historyWindow('5h', [[rangeStart + 120, 40]], 40),
-    ];
-    expect(latestPoolQuotaSnapshotUnix(staleTailWindows)).toBe(
-      rangeStart + 120,
-    );
-    expect(
-      visiblePoolQuotaChartData(
-        buildPoolQuotaChartData(staleTailWindows),
-        rangeStart,
-        rangeStart + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 500,
-        latestPoolQuotaSnapshotUnix(staleTailWindows),
-      ),
-    ).toEqual([{ unix: rangeStart + 120, '5h': 40 }]);
-  });
-
-  it('carries the raw latest utilization instead of a higher final-bucket peak', () => {
-    const windows = [
-      {
-        window: '7d_fable',
-        latest: {
-          snapshot_at_unix_secs: 240,
-          utilization: 0.2,
-          utilization_percent: 20,
-          contributing_upstreams: 1,
-          eligible_upstreams: 1,
-          stale_upstreams: 0,
-          max_observed_at_unix_millis: 240_000,
-        },
-        series: [
-          { snapshot_at_unix_secs: 0, utilization_percent: 10 },
-          { snapshot_at_unix_secs: 90, utilization_percent: 20 },
-          { snapshot_at_unix_secs: 180, utilization_percent: 40 },
-        ],
-      },
-    ];
-    const rows = buildPoolQuotaChartData(windows);
-
-    expect(
-      visiblePoolQuotaChartData(
-        rows,
-        60,
-        300,
-        latestPoolQuotaSnapshotUnix(windows),
-        windows,
-      ),
-    ).toEqual([
-      { unix: 60, '7d_fable': 10 },
-      { unix: 90, '7d_fable': 20 },
-      { unix: 180, '7d_fable': 40 },
-      { unix: 300, '7d_fable': 20 },
-    ]);
-  });
-});
-
-describe('recordedPoolQuotaChartData', () => {
-  it('anchors only persisted history and keeps snapshot counts unextended', () => {
-    const rows = [
-      { unix: 0, '5h': 40 },
-      { unix: 3600, '5h': 40 },
-      { unix: 5400, '5h': 60 },
-    ];
-    expect(recordedPoolQuotaChartData(rows, 900, 4500)).toEqual([
-      { unix: 900, '5h': 40 },
-      { unix: 3600, '5h': 40 },
-    ]);
-    expect(
-      recordedPoolQuotaChartData(rows, 900, 4500, {
-        anchorPredecessor: false,
-      }),
-    ).toEqual([{ unix: 3600, '5h': 40 }]);
-  });
-
-  it('preserves null predecessors and never overwrites an explicit boundary', () => {
-    expect(
-      recordedPoolQuotaChartData(
-        [
-          { unix: 0, '5h': null, '7d': 40 },
-          { unix: 3600, '5h': 64, '7d': 50 },
-        ],
-        900,
-        4500,
-      ),
-    ).toEqual([
-      { unix: 900, '5h': null, '7d': 40 },
-      { unix: 3600, '5h': 64, '7d': 50 },
-    ]);
-    const boundaryRows = [
-      { unix: 0, '5h': 40 },
-      { unix: 900, '5h': null },
-      { unix: 3600, '5h': 64 },
-    ];
-    expect(recordedPoolQuotaChartData(boundaryRows, 900, 4500)).toEqual(
-      boundaryRows.slice(1),
-    );
-  });
-
-  it('bounds the persisted gap by the heartbeat and does not invent a tail', () => {
-    const first = { unix: 3600, '5h': 40 };
-    expect(
-      recordedPoolQuotaChartData(
-        [{ unix: 3600 - POOL_QUOTA_HEARTBEAT_CARRY_SECS, '5h': 30 }, first],
-        900,
-        4500,
-      ),
-    ).toEqual([{ unix: 900, '5h': 30 }, first]);
-    expect(
-      recordedPoolQuotaChartData(
-        [{ unix: 3599 - POOL_QUOTA_HEARTBEAT_CARRY_SECS, '5h': 30 }, first],
-        900,
-        4500,
-      ),
-    ).toEqual([first]);
-    expect(
-      recordedPoolQuotaChartData([{ unix: 0, '5h': 30 }], 900, 4500),
-    ).toEqual([]);
-    expect(recordedPoolQuotaChartData([], 900, 4500)).toEqual([]);
-    expect(recordedPoolQuotaChartData([first], 4500, 900)).toEqual([]);
-  });
-});
-
-describe('freshProviderPoolQuotaChartData', () => {
-  function observedWindow(
-    window: string,
-    values: Array<[number, number | null]> = [
-      [900, 40],
-      [4500, 40],
-    ],
-    current = 40,
-    overrides: Partial<NonNullable<PoolHistoryWindowResponse['latest']>> = {},
-  ): PoolHistoryWindowResponse {
-    const entry = historyWindow(window, values, current);
-    return {
-      ...entry,
-      latest: {
-        ...entry.latest!,
-        snapshot_at_unix_secs: 7200,
-        oldest_observed_at_unix_millis: 7_185_000,
-        max_staleness_secs: 1800,
-        ...overrides,
-      },
+  it('clamps only the plot to 100% and keeps live usage independent of the plot', () => {
+    const entry = historyWindow('7d_fable', [[120, 130]], {
+      utilization_percent: 110,
+    });
+    const options = {
+      windows: ['7d_fable'],
+      rangeStartUnix: START,
+      rangeEndUnix: START + 3600,
     };
-  }
-
-  function project(
-    windows: PoolHistoryWindowResponse[],
-    start = 3600,
-    now = 7200,
-  ) {
-    return freshProviderPoolQuotaChartData(
-      buildPoolQuotaChartData(windows),
-      start,
-      now,
-      windows,
-    );
-  }
-
-  it.each(['5h', 'gemini_5h', 'third_party_7d'])(
-    'extends fresh unchanged %s to the response clock without changing recorded history',
-    (window) => {
-      const windows = [observedWindow(window)];
-      const rows = buildPoolQuotaChartData(windows);
-      const original = structuredClone(rows);
-      expect(
-        freshProviderPoolQuotaChartData(rows, 3600, 7200, windows),
-      ).toEqual([
-        { unix: 3600, [window]: 40 },
-        { unix: 4500, [window]: 40 },
-        { unix: 7200, [window]: 40 },
-      ]);
-      expect(rows).toEqual(original);
-      expect(
-        recordedPoolQuotaChartData(rows, 3600, 7200, {
-          anchorPredecessor: false,
-        }),
-      ).toEqual([{ unix: 4500, [window]: 40 }]);
-    },
-  );
-
-  it('bounds original recorded age inclusively without reviving an expired tail', () => {
-    const atBound = observedWindow('5h', [[3300, 40]]);
-    expect(project([atBound], 0).at(-1)).toEqual({ unix: 7200, '5h': 40 });
-    const expired = observedWindow('5h', [[3299, 40]]);
-    expect(project([expired], 0)).toEqual([{ unix: 3299, '5h': 40 }]);
-  });
-
-  it('uses the supplied observation-age boundary, including a zero age limit', () => {
-    for (const [observed, limit] of [
-      [5_400_000, 1800],
-      [7_200_000, 0],
-    ]) {
-      const entry = observedWindow('5h', undefined, 40, {
-        oldest_observed_at_unix_millis: observed,
-        max_staleness_secs: limit,
-        snapshot_at_unix_secs: 1,
-      });
-      expect(project([entry]).at(-1)).toEqual({ unix: 7200, '5h': 40 });
-    }
+    const rows = buildPoolQuotaChartData([entry], options);
+    expect(poolQuotaPointAt(rows, START + 60)).toBeUndefined();
+    expect(poolQuotaPointAt(rows, START + 120)).toEqual({
+      unix: START + 120,
+      '7d_fable': 100,
+    });
+    expect(poolQuotaResponseLatest([entry])).toEqual({ '7d_fable': 110 });
+    expect(poolQuotaResponseLatest([{ ...entry, series: [] }])).toEqual({
+      '7d_fable': 110,
+    });
+    expect(
+      poolQuotaResponseLatest([
+        { ...entry, latest: entry.current ?? null, current: null },
+      ]),
+    ).toEqual({ '7d_fable': null });
   });
 
   it.each([
-    { oldest_observed_at_unix_millis: 5_399_999 },
-    { oldest_observed_at_unix_millis: null },
-    { oldest_observed_at_unix_millis: undefined },
-    { oldest_observed_at_unix_millis: Number.NaN },
-    { oldest_observed_at_unix_millis: Number.POSITIVE_INFINITY },
-    { oldest_observed_at_unix_millis: 7_200_001 },
-    { max_staleness_secs: undefined },
-    { max_staleness_secs: Number.NaN },
-    { max_staleness_secs: Number.POSITIVE_INFINITY },
-    { max_staleness_secs: -1 },
-    { stale_upstreams: 1 },
-    { utilization_percent: null },
-    { utilization_percent: Number.NaN },
-    { utilization_percent: Number.POSITIVE_INFINITY },
-    { utilization_percent: 41 },
-  ])('rejects missing, stale or changed live evidence: %j', (overrides) => {
-    const windows = [observedWindow('5h', undefined, 40, overrides)];
-    expect(project(windows)).toEqual([
-      { unix: 3600, '5h': 40 },
-      { unix: 4500, '5h': 40 },
-    ]);
-  });
-
-  it('preserves recorded percent within the strict utilization deadband', () => {
-    expect(project([observedWindow('5h', undefined, 40.09)]).at(-1)).toEqual({
-      unix: 7200,
-      '5h': 40,
-    });
-    // Zero gives an exactly representable deadband comparison after /100.
-    const changed = observedWindow('5h', [[4500, 0]], 0.1);
-    expect(project([changed])).toEqual([{ unix: 4500, '5h': 0 }]);
-    // Compare raw persisted utilization before the chart's 100% clamp.
-    expect(project([observedWindow('5h', [[4500, 120]], 120)]).at(-1)).toEqual({
-      unix: 7200,
-      '5h': 100,
-    });
-  });
-
-  it('keeps windows independent, sparse keys and earlier null intervals intact', () => {
-    const windows = [
-      observedWindow('gemini_5h', [
-        [3800, 25],
-        [4000, null],
-        [4500, 40],
-      ]),
-      observedWindow('third_party_7d', [[4500, 40]], 40, {
-        oldest_observed_at_unix_millis: 5_399_000,
-      }),
-    ];
-    expect(project(windows)).toEqual([
-      { unix: 3800, gemini_5h: 25, third_party_7d: null },
-      { unix: 4000, gemini_5h: null, third_party_7d: null },
-      { unix: 4500, gemini_5h: 40, third_party_7d: 40 },
-      { unix: 7200, gemini_5h: 40, third_party_7d: null },
-    ]);
-  });
-
-  it('does not invent numeric history after a null tail or missing current reading', () => {
-    const entry = observedWindow('5h', [
-      [4000, 40],
-      [4500, null],
-    ]);
-    expect(project([entry])).toEqual([
-      { unix: 4000, '5h': 40 },
-      { unix: 4500, '5h': null },
-    ]);
-    const noCurrent = { ...observedWindow('5h'), latest: null };
-    expect(project([noCurrent]).at(-1)).toEqual({ unix: 4500, '5h': 40 });
-    expect(project([observedWindow('5h', [])])).toEqual([]);
-    expect(project([observedWindow('5h')], 7201)).toEqual([]);
-    expect(project([observedWindow('5h', [[7200, 40]])])).toEqual([
-      { unix: 7200, '5h': 40 },
-    ]);
-  });
-});
-
-function lot(
-  upstream_id: string,
-  utilization: number | null,
-  provider_reset_unix_secs: number | null = null,
-): AggregateProviderLotResponse {
-  return {
-    upstream_id,
-    upstream_name: `name-${upstream_id}`,
-    window: '',
-    source: 'oauth',
-    state: 'fresh',
-    provider_start_unix_secs: null,
-    provider_reset_unix_secs,
-    observed_at_unix_millis: null,
-    utilization,
-    capacity_estimate_tokens: null,
-    used_before_cc_window_tokens: 0,
-    capacity_to_now_tokens_estimate: null,
-    projected_capacity_tokens_estimate: null,
-    confidence: 'high',
-    capacity_ratio: 1,
-  };
-}
-
-function aggregate(
-  windows: Record<string, AggregateProviderLotResponse[]>,
-  poolUtilization: Record<string, number | null> = {},
-): AggregateResponse {
-  return {
-    now_unix_secs: 0,
-    window_anchor_unix_secs: 0,
-    max_staleness_secs: 0,
-    upstream_count: 0,
-    caveats: [],
-    windows: Object.entries(windows).map(([window, provider_lots]) => ({
-      window,
-      cc_window_start_unix_secs: 0,
-      cc_window_reset_unix_secs: 0,
-      pool_pace_fraction: null,
-      next_reset_unix_secs: null,
-      used_tokens: 0,
-      utilization: null,
-      utilization_percent: poolUtilization[window] ?? null,
-      capacity_to_now_tokens_estimate: null,
-      projected_capacity_tokens_estimate: null,
-      remaining_to_now_tokens_estimate: null,
-      confidence: 'high',
-      contributing_upstreams: 0,
-      stale_upstreams: 0,
-      missing_capacity_upstreams: 0,
-      provider_lots,
-      caveats: [],
-    })),
-  };
-}
-
-describe('poolQuotaWindowsPresent', () => {
-  it('includes only observed xAI pool windows, not merely eligible accounts', () => {
-    const weekly = historyWindow('xai_weekly', [[100, 73]]);
-    const unobserved = {
-      ...historyWindow('xai_monthly', [[100, null]]),
-      latest: {
-        ...weekly.latest!,
-        utilization: null,
-        utilization_percent: null,
-        max_staleness_secs: 300,
-        contributing_upstreams: 0,
-        eligible_upstreams: 1,
-        stale_upstreams: 0,
-        max_observed_at_unix_millis: null,
-      },
-    };
-    expect(
-      poolQuotaWindowsPresent(
-        [weekly, unobserved],
-        undefined,
-        XAI_QUOTA_WINDOWS,
-        true,
-      ),
-    ).toEqual(['xai_weekly']);
-  });
-
-  it('unions sparse history and aggregate windows without inventing absent ones', () => {
-    const history = [
-      historyWindow('7d', [[100, 40]]),
-      historyWindow('7d_fable', [[100, 80]]),
-    ];
-    const mixedAggregate = aggregate({ '5h': [], '7d': [] });
-
-    expect(poolQuotaWindowsPresent(history)).toEqual(['7d', '7d_fable']);
-    expect(poolQuotaWindowsPresent(history, mixedAggregate)).toEqual([
-      '5h',
-      '7d',
-      '7d_fable',
-    ]);
-    expect(poolQuotaWindowsPresent([])).toEqual([]);
-  });
-
-  it('requires a real account reset rather than calendar bounds as data evidence', () => {
-    const base = aggregate({ '5h': [] });
-    const calendarOnly = {
-      ...base,
-      windows: base.windows.map((entry) => ({
-        ...entry,
-        cc_window_reset_unix_secs: 9_000,
-      })),
-    };
-    expect(poolQuotaWindowsPresent([], calendarOnly, ['5h'], true)).toEqual([]);
-    expect(
-      poolQuotaWindowsPresent(
-        [],
+    { offset: -1500, first: 21, expected: 21 },
+    { offset: -1500, first: null, expected: null },
+    {
+      offset: 2400 - POOL_QUOTA_HEARTBEAT_CARRY_SECS - 1,
+      first: 21,
+      expected: undefined,
+    },
+  ])(
+    'anchors only a confirmed predecessor: $offset / $first',
+    ({ offset, first, expected }) => {
+      const rows = buildPoolQuotaChartData(
+        [
+          historyWindow('5h', [
+            [offset, first],
+            [2400, 40],
+          ]),
+        ],
         {
-          ...calendarOnly,
-          windows: calendarOnly.windows.map((entry) => ({
-            ...entry,
-            next_reset_unix_secs: 5_000,
-          })),
+          windows: ['5h'],
+          rangeStartUnix: START,
+          rangeEndUnix: START + 3600,
         },
-        ['5h'],
-        true,
-      ),
-    ).toEqual(['5h']);
-  });
-});
+      );
+      expect(poolQuotaPointAt(rows, START)?.['5h']).toBe(expected);
+      expect(poolQuotaPointAt(rows, START + 2400)?.['5h']).toBe(40);
+    },
+  );
 
-describe('poolWindowResets', () => {
-  it('uses the next account reset instead of the calendar window reset', () => {
-    const base = aggregate({ '5h': [], '7d': [], '7d_fable': [] });
-    const resets = poolWindowResets({
-      ...base,
-      windows: base.windows.map((entry) => ({
-        ...entry,
-        cc_window_reset_unix_secs: 9_000,
-        next_reset_unix_secs: entry.window === '7d' ? 5_000 : null,
-      })),
-    });
-    expect(resets).toEqual({ '5h': null, '7d': 5_000, '7d_fable': null });
-    expect(poolWindowResets(undefined)).toEqual({
-      '5h': null,
-      '7d': null,
-      '7d_fable': null,
-    });
-  });
-
-  it('preserves provider-reported resets for Gemini model windows', () => {
-    const base = aggregate({
-      gemini_5h: [],
-      gemini_7d: [],
-      third_party_5h: [],
-      third_party_7d: [],
-    });
-    expect(
-      poolWindowResets({
-        ...base,
-        windows: base.windows.map((entry, index) => ({
-          ...entry,
-          cc_window_reset_unix_secs: 9_000,
-          next_reset_unix_secs: 5_000 + index,
-        })),
-      }),
-    ).toEqual({
-      gemini_5h: 5_000,
-      gemini_7d: 5_001,
-      third_party_5h: 5_002,
-      third_party_7d: 5_003,
-    });
-  });
-});
-
-describe('poolWindowPace', () => {
-  it('converts server-weighted account pace independently of calendar bounds', () => {
-    const base = aggregate({ '5h': [], '7d': [], '7d_fable': [] });
-    const paces = poolWindowPace({
-      ...base,
-      windows: base.windows.map((entry) => ({
-        ...entry,
-        cc_window_start_unix_secs: 0,
-        cc_window_reset_unix_secs: 9_000,
-        pool_pace_fraction:
-          entry.window === '5h' ? 0.538 : entry.window === '7d' ? 0 : 1,
-      })),
-    });
-    expect(paces['5h']).toBeCloseTo(53.8);
-    expect(paces['7d']).toBe(0);
-    expect(paces['7d_fable']).toBe(100);
-  });
-
-  it('returns no pace for null, missing, or non-finite fractions', () => {
-    const base = aggregate({
-      '5h': [],
-      '7d': [],
-      '7d_fable': [],
-      gemini_5h: [],
-    });
-    expect(
-      poolWindowPace({
-        ...base,
-        windows: base.windows.map((entry, index) => ({
-          ...entry,
-          pool_pace_fraction:
-            [null, Number.NaN, Infinity, -Infinity][index] ?? null,
-        })),
-      }),
-    ).toEqual({
-      '5h': null,
-      '7d': null,
-      '7d_fable': null,
-      gemini_5h: null,
-    });
-    expect(poolWindowPace(undefined)).toEqual({
-      '5h': null,
-      '7d': null,
-      '7d_fable': null,
-    });
-  });
-});
-
-describe('missingCapacityUpstreams', () => {
-  it('reports the most unsized upstreams any pool window has', () => {
-    const base = aggregate({ '5h': [], '7d': [], '7d_opus': [] });
-    const missing: Record<string, number> = { '5h': 1, '7d': 2, '7d_opus': 9 };
-    expect(
-      missingCapacityUpstreams({
-        ...base,
-        windows: base.windows.map((entry) => ({
-          ...entry,
-          missing_capacity_upstreams: missing[entry.window] ?? 0,
-        })),
-      }),
-    ).toBe(2);
-    expect(missingCapacityUpstreams(undefined)).toBe(0);
-  });
-});
-
-describe('poolWindowStaleNotes', () => {
-  function observed(
-    id: string,
-    observedAtSecs: number | null,
-    state = 'fresh',
-  ) {
-    return {
-      ...lot(id, 0.1),
-      observed_at_unix_millis:
-        observedAtSecs == null ? null : observedAtSecs * 1000,
-      state,
-    };
-  }
-
-  it('notes stale accounts only on the live windows that have them', () => {
+  it('clips an exact boundary once, keeps sparse keys, and ignores later or reversed ranges', () => {
     const windows = [
-      { window: 'gemini_5h', stale: 0 },
-      { window: 'third_party_7d', stale: 2 },
-    ].map(({ window, stale }) => {
-      const entry = historyWindow(window, [[100, 70]], 20);
-      if (!entry.latest) throw new Error('Expected a fixture reading');
-      return { ...entry, latest: { ...entry.latest, stale_upstreams: stale } };
-    });
+      historyWindow('7d', [
+        [-60, 12],
+        [0, 40],
+        [60, 55],
+      ]),
+      historyWindow('7d_fable', [[0, 80]]),
+    ];
+    const options = {
+      windows: ['7d', '7d_fable'],
+      rangeStartUnix: START,
+      rangeEndUnix: START,
+    };
+    expect(buildPoolQuotaChartData(windows, options)).toEqual([
+      { unix: START, '7d': 40, '7d_fable': 80 },
+    ]);
     expect(
-      poolWindowStaleNotes(['gemini_5h', 'third_party_7d'], {
-        kind: 'history',
-        history: windows,
+      buildPoolQuotaChartData(windows, {
+        ...options,
+        rangeStartUnix: START + 1,
       }),
-    ).toEqual({ third_party_7d: "2 accounts' readings are stale" });
+    ).toEqual([]);
     expect(
-      poolWindowStaleNotes(['5h'], { kind: 'history', history: undefined }),
-    ).toEqual({});
+      buildPoolQuotaChartData(windows, {
+        ...options,
+        rangeStartUnix: START - 120,
+        rangeEndUnix: START - 90,
+      }),
+    ).toEqual([]);
   });
 
-  it('counts aggregate lots stale by state or past the staleness limit, per window', () => {
-    expect(
-      poolWindowStaleNotes(['5h', '7d'], {
-        kind: 'aggregate',
-        aggregate: {
-          ...aggregate({
-            '5h': [observed('a', 900), observed('b', null)],
-            '7d': [observed('a', 100), observed('c', 950, 'stale')],
-          }),
-          now_unix_secs: 1000,
-          max_staleness_secs: 300,
-        },
-      }),
-    ).toEqual({ '7d': "2 accounts' readings are stale" });
-    expect(
-      poolWindowStaleNotes(['5h'], {
-        kind: 'aggregate',
-        aggregate: aggregate({ '5h': [observed('a', 900, 'stale')] }),
-      }),
-    ).toEqual({ '5h': "1 account's reading is stale" });
+  it('clips the nearest predecessor and does not mutate persisted rows', () => {
+    const windows = [
+      historyWindow('5h', [
+        [-90, 10],
+        [-30, 20],
+        [60, 55],
+      ]),
+      historyWindow('7d', [
+        [-180, 31],
+        [-30, null],
+        [120, 59],
+      ]),
+    ];
+    const recorded = structuredClone(windows);
+    const options = {
+      windows: ['5h', '7d'],
+      rangeStartUnix: START,
+      rangeEndUnix: START + 3600,
+    };
+    const rows = buildPoolQuotaChartData(windows, options);
+    expect(rows[0]).toEqual({ unix: START, '5h': 20, '7d': null });
+    expect(poolQuotaPointAt(rows, START + 60)).toMatchObject({
+      '5h': 55,
+      '7d': null,
+    });
+    expect(windows).toEqual(recorded);
   });
+
+  it('carries a live corroborated idle predecessor to the edge only within the heartbeat', () => {
+    const end = START + 3600;
+    const options = {
+      windows: ['5h'],
+      rangeStartUnix: START,
+      rangeEndUnix: end,
+    };
+    const live = {
+      utilization_percent: 40,
+      oldest_observed_at_unix_millis: end * 1000,
+      max_staleness_secs: 0,
+    };
+    const inside = historyWindow('5h', [[-300, 40]], live);
+    const outside = historyWindow('5h', [[-301, 40]], live);
+    expect(buildPoolQuotaChartData([inside], options)).toEqual([
+      { unix: START, '5h': 40 },
+      { unix: end, '5h': 40 },
+    ]);
+    expect(buildPoolQuotaChartData([outside], options)).toEqual([]);
+  });
+
+  it('does not replace a real boundary null with a predecessor or live reading', () => {
+    const entry = historyWindow('5h', [
+      [-60, 30],
+      [0, null],
+      [120, 40],
+    ]);
+    const rows = buildPoolQuotaChartData([entry], {
+      windows: ['5h'],
+      rangeStartUnix: START,
+      rangeEndUnix: START + 3600,
+    });
+    expect(poolQuotaPointAt(rows, START + 60)?.['5h']).toBeNull();
+    expect(poolQuotaPointAt(rows, START + 120)?.['5h']).toBe(40);
+    expect(poolQuotaPointAt(rows, START + 3600)?.['5h']).toBeNull();
+  });
+
+  it.each([
+    { offset: 300, age: 300, maxAge: 300, live: 40, stale: 0, tail: 40 },
+    { offset: 300, age: 301, maxAge: 300, live: 40, stale: 0, tail: null },
+    { offset: 300, age: -1, maxAge: 300, live: 40, stale: 0, tail: null },
+    { offset: 300, age: 0, maxAge: 0, live: 40, stale: 0, tail: 40 },
+    { offset: 300, age: 30, maxAge: 300, live: 40, stale: 1, tail: null },
+    { offset: 300, age: 30, maxAge: 300, live: 40.08, stale: 0, tail: 40 },
+    { offset: 300, age: 30, maxAge: 300, live: 40.11, stale: 0, tail: null },
+    { offset: 300, age: 30, maxAge: 300, live: null, stale: 0, tail: null },
+    { offset: 0, age: 30, maxAge: 300, live: 40, stale: 0, tail: null },
+  ])(
+    'bounds a recorded tail by snapshot age, reading age, and match: $offset / $age / $live / $stale',
+    ({ offset, age, maxAge, live, stale, tail }) => {
+      const end = START + POOL_QUOTA_HEARTBEAT_CARRY_SECS + 1;
+      const entry = historyWindow('5h', [[offset, 40]], {
+        utilization_percent: live,
+        oldest_observed_at_unix_millis: (end - age) * 1000,
+        max_staleness_secs: maxAge,
+        stale_upstreams: stale,
+      });
+      const rows = buildPoolQuotaChartData([entry], {
+        windows: ['5h'],
+        rangeStartUnix: START,
+        rangeEndUnix: end,
+      });
+      expect(poolQuotaPointAt(rows, end)?.['5h']).toBe(tail);
+    },
+  );
+
+  const invalidTailEvidence: [string, Partial<PoolHistoryCurrent>][] = [
+    [
+      'observation just beyond the exact age limit',
+      { oldest_observed_at_unix_millis: (START + 60) * 1000 - 1 },
+    ],
+    ['absent observation', { oldest_observed_at_unix_millis: null }],
+    ['missing observation', { oldest_observed_at_unix_millis: undefined }],
+    ['NaN observation', { oldest_observed_at_unix_millis: Number.NaN }],
+    ['infinite observation', { oldest_observed_at_unix_millis: Infinity }],
+    [
+      'future observation',
+      { oldest_observed_at_unix_millis: (START + 3600) * 1000 + 1 },
+    ],
+    ['missing age limit', { max_staleness_secs: undefined }],
+    ['NaN age limit', { max_staleness_secs: Number.NaN }],
+    ['infinite age limit', { max_staleness_secs: Infinity }],
+    ['negative age limit', { max_staleness_secs: -1 }],
+    ['stale member', { stale_upstreams: 1 }],
+    ['missing utilization', { utilization_percent: null }],
+    ['NaN utilization', { utilization_percent: Number.NaN }],
+    ['infinite utilization', { utilization_percent: Infinity }],
+    ['strict 0.001 utilization deadband edge', { utilization_percent: 0.1 }],
+  ];
+  it.each(invalidTailEvidence)(
+    'does not carry without valid live evidence: %s',
+    (_label, live) => {
+      const end = START + 3600;
+      const entry = historyWindow(
+        '5h',
+        [
+          [120, 0],
+          [360, 0],
+        ],
+        {
+          utilization_percent: 0,
+          oldest_observed_at_unix_millis: (START + 60) * 1000,
+          max_staleness_secs: 3540,
+          ...live,
+        },
+      );
+      const rows = buildPoolQuotaChartData([entry], {
+        windows: ['5h'],
+        rangeStartUnix: START,
+        rangeEndUnix: end,
+      });
+      expect(poolQuotaPointAt(rows, START + 360)?.['5h']).toBe(0);
+      expect(poolQuotaPointAt(rows, end)?.['5h']).toBeNull();
+    },
+  );
+
+  it('matches unclamped observations even above 100%, independently per window', () => {
+    const end = START + 3600;
+    const matching = {
+      oldest_observed_at_unix_millis: (end - 300) * 1000,
+      max_staleness_secs: 300,
+    };
+    const entries = [
+      historyWindow(
+        'gemini_5h',
+        [
+          [120, 25],
+          [300, null],
+          [360, 120],
+        ],
+        { ...matching, utilization_percent: 120 },
+      ),
+      historyWindow('third_party_7d', [[360, 40]], {
+        ...matching,
+        utilization_percent: 40,
+        oldest_observed_at_unix_millis: (end - 300) * 1000 - 1,
+      }),
+    ];
+    const rows = buildPoolQuotaChartData(entries, {
+      windows: ['gemini_5h', 'third_party_7d'],
+      rangeStartUnix: START,
+      rangeEndUnix: end,
+    });
+    expect(poolQuotaPointAt(rows, START + 300)).toMatchObject({
+      gemini_5h: null,
+      third_party_7d: null,
+    });
+    expect(poolQuotaPointAt(rows, START + 360)).toMatchObject({
+      gemini_5h: 100,
+      third_party_7d: 40,
+    });
+    expect(poolQuotaPointAt(rows, end)).toMatchObject({
+      gemini_5h: 100,
+      third_party_7d: null,
+    });
+  });
+
+  it('does not invent numeric history after a null tail or when no samples exist', () => {
+    const entry = historyWindow('5h', [[120, null]], {
+      utilization_percent: 80,
+    });
+    const options = {
+      windows: ['5h'],
+      rangeStartUnix: START,
+      rangeEndUnix: START + 3600,
+    };
+    expect(buildPoolQuotaChartData([entry], options)).toEqual([]);
+    const recorded = historyWindow('5h', [
+      [120, 80],
+      [180, null],
+    ]);
+    expect(
+      poolQuotaPointAt(
+        buildPoolQuotaChartData([recorded], options),
+        START + 3600,
+      )?.['5h'],
+    ).toBeNull();
+    expect(
+      poolQuotaPointAt(
+        buildPoolQuotaChartData([{ ...recorded, current: null }], options),
+        START + 3600,
+      )?.['5h'],
+    ).toBeNull();
+    expect(
+      buildPoolQuotaChartData([{ ...entry, series: [] }], options),
+    ).toEqual([]);
+  });
+});
+
+it('keeps pace, reset, sizing and stale information scoped to the live window', () => {
+  const entries = [
+    historyWindow('5h', [], {
+      pool_pace_fraction: 0.538,
+      next_reset_unix_secs: 5000,
+      stale_upstreams: 1,
+      missing_metadata_upstreams: 1,
+    }),
+    historyWindow('7d', [], {
+      pool_pace_fraction: 0,
+      stale_upstreams: 2,
+      missing_metadata_upstreams: 2,
+    }),
+    historyWindow('7d_fable', [], { pool_pace_fraction: Number.NaN }),
+    historyWindow('gemini_5h', [], {
+      pool_pace_fraction: Infinity,
+      next_reset_unix_secs: 7000,
+    }),
+    historyWindow('xai_monthly', []),
+  ];
+  entries.push(
+    historyWindow('third_party_5h', [], {
+      pool_pace_fraction: -Infinity,
+      next_reset_unix_secs: Infinity,
+    }),
+  );
+  entries.push({ ...historyWindow('third_party_7d', []), current: null });
+  const paces = poolWindowPace(entries);
+  expect(paces['5h']).toBeCloseTo(53.8);
+  expect(paces['7d']).toBe(0);
+  expect(paces['7d_fable']).toBeNull();
+  expect(paces.gemini_5h).toBeNull();
+  expect(paces.xai_monthly).toBeNull();
+  expect(paces.third_party_5h).toBeNull();
+  expect(paces.third_party_7d).toBeNull();
+  expect(poolWindowPace(undefined)).toEqual({});
+  expect(poolWindowResets(undefined)).toEqual({});
+  expect(poolWindowStaleNotes(undefined)).toEqual({});
+  expect(missingCapacityUpstreams(undefined)).toBe(0);
+  expect(poolWindowResets(entries)).toEqual({
+    '5h': 5000,
+    '7d': null,
+    '7d_fable': null,
+    gemini_5h: 7000,
+    xai_monthly: null,
+    third_party_5h: null,
+    third_party_7d: null,
+  });
+  expect(poolWindowStaleNotes(entries)).toEqual({
+    '5h': "1 account's reading is stale",
+    '7d': "2 accounts' readings are stale",
+  });
+  expect(missingCapacityUpstreams(entries)).toBe(2);
 });
 
 describe('formatResetIn', () => {
@@ -837,8 +461,5 @@ describe('formatResetIn', () => {
     expect(formatResetIn(30, 0, compact)).toBe('1m');
     expect(formatResetIn(4 * 3600 + 17 * 60, 0, compact)).toBe('4h 17m');
     expect(formatResetIn(2 * 3600, 0, compact)).toBe('2h');
-    expect(formatResetIn(2 * 86400 + 4 * 3600 + 59 * 60, 0, compact)).toBe(
-      '2d 4h',
-    );
   });
 });

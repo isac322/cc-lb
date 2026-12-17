@@ -20,12 +20,13 @@ pub enum ChangeChannel {
     UpstreamRateLimit,
     UpstreamHealth,
     SubscriptionQuota,
+    CodexModelCatalog,
     Federation,
     FederationSigningKey,
 }
 
 impl ChangeChannel {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Upstream,
         Self::Principal,
         Self::ManagedKey,
@@ -34,6 +35,7 @@ impl ChangeChannel {
         Self::UpstreamRateLimit,
         Self::UpstreamHealth,
         Self::SubscriptionQuota,
+        Self::CodexModelCatalog,
         Self::Federation,
         Self::FederationSigningKey,
     ];
@@ -48,6 +50,7 @@ impl ChangeChannel {
             Self::UpstreamRateLimit => "cclb_upstream_rate_limit_changed",
             Self::UpstreamHealth => "cclb_upstream_health_changed",
             Self::SubscriptionQuota => "cclb_subscription_quota_changed",
+            Self::CodexModelCatalog => "cclb_codex_model_catalog_changed",
             Self::Federation => "cclb_federation_changed",
             Self::FederationSigningKey => "cclb_federation_signing_key_changed",
         }
@@ -63,6 +66,7 @@ impl ChangeChannel {
             "cclb_upstream_rate_limit_changed" => Some(Self::UpstreamRateLimit),
             "cclb_upstream_health_changed" => Some(Self::UpstreamHealth),
             "cclb_subscription_quota_changed" => Some(Self::SubscriptionQuota),
+            "cclb_codex_model_catalog_changed" => Some(Self::CodexModelCatalog),
             "cclb_federation_changed" => Some(Self::Federation),
             "cclb_federation_signing_key_changed" => Some(Self::FederationSigningKey),
             _ => None,

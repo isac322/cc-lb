@@ -1663,26 +1663,23 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
     .into_iter()
     .enumerate()
     {
-        for (case, offset_ms) in [
+        for (case_index, (case, offset_ms)) in [
             ("within", within_ms),
             ("boundary", ttl_ms),
             ("beyond", ttl_ms + 1),
-        ] {
-            let cycle = Uuid::from_u128(
-                100 + index as u128 * 3
-                    + match case {
-                        "within" => 0,
-                        "boundary" => 1,
-                        _ => 2,
-                    },
-            );
+            ("equal-start", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cycle = Uuid::from_u128(100 + index as u128 * 4 + case_index as u128);
             let prefix_a = format!("{ttl}-{case}-a");
             let prefix_b = format!("{ttl}-{case}-b");
             for (suffix, kind, at, prefix) in [
                 ("renewal-a", "renewal", start_ms, &prefix_a),
                 ("renewal-b", "renewal", start_ms, &prefix_b),
-                ("a-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
-                ("z-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("2-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("10-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
             ] {
                 let id = format!("{ttl}-{case}-{suffix}");
                 sqlx::query(
@@ -1707,7 +1704,9 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
                 .execute(storage.pool())
                 .await
                 .expect("seed retained TTL matching and deduplication evidence");
-                if kind == "renewal" || (suffix == "a-earliest" && case != "beyond") {
+                if kind == "renewal"
+                    || (suffix == "10-earliest" && matches!(case, "within" | "boundary"))
+                {
                     expected.push(id);
                 }
             }
@@ -1737,6 +1736,62 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
         actual, expected,
         "inclusive TTL windows retain only the earliest matching proof per cycle"
     );
+}
+
+#[tokio::test]
+async fn purge_expired_preserves_nullable_evidence_id_ties() {
+    let (_dir, storage) = storage("cache-keepalive-null-evidence-id.sqlite").await;
+    // A SQLite TEXT PRIMARY KEY accepts multiple NULLs. NULL never wins or loses the
+    // evidence-id comparison at equal timestamps, but an earlier timestamp still claims.
+    sqlx::query(
+        "INSERT INTO cache_keepalive_evidence
+         (evidence_id, evidence_kind, cycle_id, request_start_ms, prefix_hash,
+          prefix_policy_version, prefix_schema_version, principal_id, upstream_id,
+          model, ttl, cache_read_input_tokens, request_ref, created_at_ms)
+         VALUES ('renewal', 'renewal', 'cycle', 1000, 'prefix', 'policy', 'schema',
+                 'principal', 'upstream', 'model', '5m', 10, 'renewal', 1000)",
+    )
+    .execute(storage.pool())
+    .await
+    .expect("seed renewal");
+    for (id, request_ref, start) in [
+        (None, "null-a", 1100_i64),
+        (Some("2"), "later-id", 1100),
+        (None, "null-b", 1100),
+        (Some("10"), "earlier-id", 1100),
+        (None, "later-time", 1101),
+    ] {
+        sqlx::query(
+            "INSERT INTO cache_keepalive_evidence
+             (evidence_id, evidence_kind, request_start_ms, prefix_hash, principal_id,
+              upstream_id, model, ttl, cache_read_input_tokens, request_ref, created_at_ms)
+             VALUES (?, 'follow_up', ?, 'prefix', 'principal', 'upstream', 'model',
+                     '5m', 1, ?, ?)",
+        )
+        .bind(id)
+        .bind(start)
+        .bind(request_ref)
+        .bind(start)
+        .execute(storage.pool())
+        .await
+        .expect("seed follow-up");
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            storage
+                .purge_cache_keepalive_expired(1)
+                .await
+                .expect("purge"),
+            0
+        );
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT request_ref FROM cache_keepalive_evidence ORDER BY request_ref",
+        )
+        .fetch_all(storage.pool())
+        .await
+        .expect("read retained evidence");
+        assert_eq!(ids, ["earlier-id", "null-a", "null-b", "renewal"]);
+    }
 }
 
 #[tokio::test]
@@ -1851,6 +1906,18 @@ async fn purge_expired_prunes_unmatched_and_invalid_follow_ups_without_changing_
         .await
         .expect("seed evidence");
     }
+    assert_eq!(
+        storage
+            .purge_cache_keepalive_expired(50)
+            .await
+            .expect("purge with running session at cutoff"),
+        0
+    );
+    let protected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_keepalive_evidence")
+        .fetch_one(storage.pool())
+        .await
+        .expect("count protected evidence");
+    assert_eq!(protected, 8);
     assert_eq!(
         storage
             .purge_cache_keepalive_expired(100)
@@ -2024,6 +2091,7 @@ async fn purge_expired_preserves_follow_up_earliest_for_one_matching_cycle() {
             2_000,
         ),
         ("multi-cycle-later-proof", None, "follow_up", 2_500),
+        ("multi-cycle-claimed", None, "follow_up", 2_501),
     ] {
         sqlx::query(
             "INSERT INTO cache_keepalive_evidence

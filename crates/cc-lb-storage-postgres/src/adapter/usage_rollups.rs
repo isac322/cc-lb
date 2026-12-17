@@ -256,11 +256,31 @@ impl UsageRollupStore for PostgresStorage {
         window_start_unix_secs: u64,
         window_end_unix_secs: u64,
     ) -> StorageResult<Vec<UsageRollup>> {
-        if window_end_unix_secs < window_start_unix_secs {
+        self.query_usage_rollups_filtered(
+            resolution,
+            window_start_unix_secs,
+            window_end_unix_secs,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn query_usage_rollups_filtered(
+        &self,
+        resolution: UsageRollupResolution,
+        window_start_unix_secs: u64,
+        window_end_unix_secs: u64,
+        upstream_ids: Option<&[Uuid]>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Vec<UsageRollup>> {
+        if window_end_unix_secs < window_start_unix_secs
+            || upstream_ids.is_some_and(<[_]>::is_empty)
+        {
             return Ok(Vec::new());
         }
 
-        let rows = sqlx::query(
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "SELECT resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
               request_count, input_tokens, output_tokens, cache_creation_input_tokens, \
               cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, \
@@ -275,17 +295,47 @@ impl UsageRollupStore for PostgresStorage {
               cost_components_event_count, priced_event_count, unpriced_event_count, unmetered_event_count, \
               rollup.effective_cache_write_input_tokens \
               FROM usage_rollups_v2 AS rollup \
-              WHERE rollup.resolution = $1 AND rollup.bucket_start_unix_secs >= $2 AND rollup.bucket_start_unix_secs < $3 \
-              ORDER BY bucket_start_unix_secs ASC",
-        )
-        .bind(resolution.as_str())
-        .bind(u64_to_i64(window_start_unix_secs, "usage rollup range start")?)
-        .bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+              WHERE rollup.resolution = ",
+        );
+        query.push_bind(resolution.as_str());
+        query
+            .push(" AND rollup.bucket_start_unix_secs >= ")
+            .push_bind(u64_to_i64(
+                window_start_unix_secs,
+                "usage rollup range start",
+            )?);
+        query
+            .push(" AND rollup.bucket_start_unix_secs < ")
+            .push_bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?);
+        match upstream_ids {
+            Some([id]) => {
+                query.push(" AND rollup.upstream_id = ").push_bind(*id);
+            }
+            Some(ids) => {
+                query
+                    .push(" AND rollup.upstream_id = ANY(")
+                    .push_bind(ids)
+                    .push(")");
+            }
+            None => {}
+        }
+        if let Some(id) = principal_id {
+            query.push(" AND rollup.principal_id = ").push_bind(id);
+        }
+        query.push(" ORDER BY rollup.bucket_start_unix_secs ASC");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
 
-        rows.into_iter().map(row_to_usage_rollup).collect()
+        rows.into_iter()
+            .map(|row| {
+                row_to_usage_rollup(row).map_err(|error| StorageError::Corrupted {
+                    message: format!("decoding usage rollup: {error}"),
+                })
+            })
+            .collect()
     }
 
     async fn query_overview_excluded_error_buckets_in_range(

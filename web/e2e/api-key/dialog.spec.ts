@@ -30,7 +30,7 @@ const PREFLIGHT = '/admin/v1/upstreams/preflight';
 const BOUND_ID = 'wrkspc_01BoundWorkspaceZZ9q';
 
 test.describe('kind step and rail', () => {
-  test('UI-D-01 / UI-CP-05: provider step, two kind cards, one primary per step', async ({
+  test('UI-D-01 / UI-CP-05: Anthropic kind choices and one primary per step', async ({
     page,
   }) => {
     await openUpstreams(page);
@@ -43,12 +43,15 @@ test.describe('kind step and rail', () => {
     );
     await expect(primaryButtons(dialog)).toHaveText(['Continue']);
     await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog.getByRole('radio')).toHaveCount(2);
+    await expect(dialog.getByRole('radio')).toHaveCount(3);
     await expect(
-      dialog.getByRole('radio', { name: /Subscription/ }),
+      dialog.getByRole('radio', { name: /^Subscription\b/ }),
     ).toBeChecked();
+    await expect(
+      dialog.getByRole('radio', { name: /^Workload identity \(WIF\)/ }),
+    ).toBeVisible();
     await expect(primaryButtons(dialog)).toHaveText(['Continue']);
-    await dialog.getByRole('radio', { name: /API key/ }).click();
+    await dialog.getByRole('radio', { name: /^API key\b/ }).click();
     await dialog.getByRole('button', { name: 'Continue' }).click();
     await expect(currentRailStep(dialog)).toContainText('Key');
     await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(4);

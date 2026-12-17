@@ -62,7 +62,6 @@ pub use request_event_projections::*;
 pub use runtime_change_notifier::*;
 pub use storage_types_common::*;
 pub use storage_types_keys::*;
-pub use traits::UsageTokenIntervalStore;
 pub use traits::{
     ApiKeyConcurrencyHoldStore, ApiKeyUsageBucketStore, AuditStore, CacheKeepaliveProjectionStore,
     ConfigStore, ManagedKeyStore, MetaStore, PriceCatalogCache, RequestEventStore, Storage,

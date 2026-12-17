@@ -394,6 +394,37 @@ where
                     }),
                     "full and compact unbucketed projections agree on left anchors and gaps"
                 );
+                let sparse = storage
+                    .list_pool_quota_exact_points_in_range(provider, &[window], -60, 120)
+                    .await?;
+                ensure!(
+                    sparse
+                        == records.map(|record| PoolQuotaChartPointRecord {
+                            provider,
+                            window,
+                            snapshot_at_unix_secs: record.snapshot_at_unix_secs,
+                            utilization: record.utilization,
+                        }),
+                    "minute hover retains original predecessor, peaks, and explicit nulls"
+                );
+                let sparse_null = storage
+                    .list_pool_quota_exact_points_in_range(provider, &[window], 61, 118)
+                    .await?;
+                ensure!(
+                    sparse_null.len() == 1
+                        && sparse_null[0].snapshot_at_unix_secs == 60
+                        && sparse_null[0].utilization.is_none(),
+                    "an idle range retains the actual null predecessor, not a synthetic reading"
+                );
+                let sparse_boundary = storage
+                    .list_pool_quota_exact_points_in_range(provider, &[window], 119, 119)
+                    .await?;
+                ensure!(
+                    sparse_boundary.len() == 1
+                        && sparse_boundary[0].snapshot_at_unix_secs == 119
+                        && sparse_boundary[0].utilization == Some(0.6),
+                    "an exact boundary suppresses the predecessor per window"
+                );
                 let buckets = storage
                     .list_pool_quota_chart_points_in_range(provider, &[window], -60, 120, Some(60))
                     .await?;

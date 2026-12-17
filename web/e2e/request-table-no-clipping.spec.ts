@@ -335,16 +335,6 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
         upstreams: [],
       });
     }
-    if (path === '/admin/v1/subscription-quotas/aggregate') {
-      return json({
-        now_unix_secs: NOW_SEC,
-        window_anchor_unix_secs: NOW_SEC - 86_400,
-        max_staleness_secs: 300,
-        upstream_count: UPSTREAMS.length,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (path === '/admin/v1/subscription-quotas/pool-history') {
       return json({ now_unix_secs: NOW_SEC, windows: [] });
     }

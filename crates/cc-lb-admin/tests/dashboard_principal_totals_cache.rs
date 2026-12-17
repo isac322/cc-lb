@@ -118,6 +118,44 @@ async fn fifty_waiters_share_one_backend_build() {
 }
 
 #[tokio::test]
+async fn overlapping_rollup_reads_share_without_retaining_completed_rows() {
+    let cache = TestCache::new(Duration::ZERO);
+    let owner = Arc::new(StorageOwner);
+    let key = QueryKey::principal_totals();
+    let builds = Arc::new(AtomicUsize::new(0));
+    let (started, mut starts) = watch::channel(0);
+    let (release, released) = watch::channel(false);
+
+    let summary = cache.get_or_build(
+        &owner,
+        key.clone(),
+        gated_build(builds.clone(), started.clone(), released.clone(), Ok(41)),
+    );
+    let usage = cache.get_or_build(
+        &owner,
+        key.clone(),
+        gated_build(builds.clone(), started, released, Ok(42)),
+    );
+    let (summary, usage, ()) = tokio::join!(summary, usage, async {
+        starts.wait_for(|count| *count >= 1).await.unwrap();
+        release.send(true).unwrap();
+    });
+    assert_eq!((*summary.unwrap(), *usage.unwrap()), (41, 41));
+    assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+    let next_builds = Arc::clone(&builds);
+    let next_read = cache
+        .get_or_build(&owner, key, async move {
+            next_builds.fetch_add(1, Ordering::SeqCst);
+            Ok(43)
+        })
+        .await
+        .unwrap();
+    assert_eq!(*next_read, 43);
+    assert_eq!(builds.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn different_queries_and_storage_owners_never_share() {
     let cache = TestCache::new(Duration::from_secs(1));
     let first_owner = Arc::new(StorageOwner);

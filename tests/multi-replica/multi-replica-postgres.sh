@@ -515,10 +515,9 @@ proxy_request() {
 
 assert_audit_entries_landed() {
   local count
-  sleep 1
-  count=$(psql_scalar "SELECT count(*) FROM audit_log_v1 WHERE route IN ('admin_v1_upstreams','admin_v1_upstream_oauth','admin_v1_principals');")
-  if [ "${count:-0}" -lt 3 ]; then
-    fail "expected at least 3 admin audit entries, got ${count:-0}"
+  count=$(psql_scalar "SELECT count(DISTINCT route) FROM audit_log_v1 WHERE route IN ('/admin/v1/upstreams','/admin/v1/upstreams/$upstream_id/oauth/complete','/admin/v1/principals');")
+  if [ "${count:-0}" -ne 3 ]; then
+    fail "expected principal, upstream and OAuth completion audit entries, got ${count:-0} distinct routes"
   fi
   printf 'audit entries visible in postgres: %s\n' "$count"
 }

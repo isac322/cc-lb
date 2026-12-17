@@ -3,6 +3,7 @@ use cc_lb_storage_api::{
     RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError, StorageResult,
     model_filter_like_patterns,
 };
+use chrono::{DateTime, Utc};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 
 use crate::adapter::{PostgresStorage, u64_to_i64, unix_secs_to_datetime_opt};
@@ -101,9 +102,12 @@ SELECT \
     r.cache_write_input_tokens_30m, \
     r.cache_write_input_tokens_12h, \
     r.cost_source, \
-    r.server_side_tool_usage_json \
-FROM request_events_v1 r \
-WHERE r.ts >= ";
+    r.server_side_tool_usage_json ";
+
+const LIST_ORDER: &str = " ORDER BY r.list_ts_ms DESC, r.list_event_key DESC LIMIT ";
+// Keep planning bounded for large fleets. Those scopes use one array bind and
+// allow Postgres to choose the global ordered scan rather than planning N arms.
+const MAX_ORDERED_MERGE_UPSTREAMS: usize = 16;
 
 #[derive(FromRow)]
 pub(super) struct ListRow {
@@ -233,7 +237,13 @@ pub(super) fn push_provider_event_filter(
 
     let both = !upstream_ids.is_empty() && !unrouted_kinds.is_empty();
     builder.push(if both { " AND (" } else { " AND " });
-    if !upstream_ids.is_empty() {
+    if upstream_ids.len() > MAX_ORDERED_MERGE_UPSTREAMS {
+        builder
+            .push(column_prefix)
+            .push("upstream_id = ANY(")
+            .push_bind(upstream_ids)
+            .push(")");
+    } else if !upstream_ids.is_empty() {
         builder.push(column_prefix).push("upstream_id IN (");
         let mut separated = builder.separated(", ");
         for upstream_id in upstream_ids {
@@ -333,10 +343,99 @@ pub(super) fn list_request_events_query(
     let Some(since) = unix_secs_to_datetime_opt(query.since_unix_secs) else {
         return Ok(None);
     };
+    if query
+        .filters
+        .event_kinds
+        .as_ref()
+        .is_some_and(Vec::is_empty)
+    {
+        return Ok(None);
+    }
     let until = unix_secs_to_datetime_opt(query.until_unix_secs);
-
+    let limit = u64_to_i64(query.limit as u64, "request event list limit")?;
     let mut builder =
         QueryBuilder::<Postgres>::new(format!("{prefix}{LIST_REQUEST_EVENTS_SELECT}"));
+    let provider_scope = query.filters.provider_upstream_ids.as_deref();
+    let unrouted_kinds = query
+        .filters
+        .provider_unrouted_event_kinds
+        .as_deref()
+        .unwrap_or_default();
+    if let Some(upstream_id) = query.filters.upstream_id {
+        // Explicit upstream selection intersects the provider scope and can't
+        // match the unrouted arm.
+        if provider_scope.is_some_and(|ids| !ids.contains(&upstream_id)) {
+            return Ok(None);
+        }
+        builder.push("FROM request_events_v1 r WHERE r.ts >= ");
+        push_list_filters(&mut builder, query, since, until)?;
+        builder.push(" AND r.upstream_id = ").push_bind(upstream_id);
+    } else if let Some(ids) = provider_scope.filter(|ids| ids.len() <= MAX_ORDERED_MERGE_UPSTREAMS)
+    {
+        if ids.is_empty() && unrouted_kinds.is_empty() {
+            return Ok(None);
+        }
+
+        // Use independent ordered index scans and merge only their top N
+        // candidates. All arms share the same predicates and exclusive cursor.
+        // An ID can occur more than once in the filter but not in the page.
+        builder.push("FROM (");
+        let mut branches = ids
+            .iter()
+            .enumerate()
+            .filter(|(i, id)| !ids.iter().take(*i).any(|seen| seen == *id))
+            .map(|(_, id)| Some(*id))
+            .chain((!unrouted_kinds.is_empty()).then_some(None))
+            .peekable();
+        let mut shared_filters = None;
+        while let Some(upstream_id) = branches.next() {
+            if let Some(filters) = &shared_filters {
+                builder.push(" UNION ALL (SELECT r.* FROM request_events_v1 r WHERE r.ts >= ");
+                builder.push(filters);
+            } else {
+                builder.push("(SELECT r.* FROM request_events_v1 r WHERE r.ts >= ");
+                let start = builder.sql().as_str().len();
+                push_list_filters(&mut builder, query, since, until)?;
+                // Reuse the bound common predicates in the remaining arms.
+                if branches.peek().is_some() {
+                    shared_filters = Some(builder.sql().as_str().split_at(start).1.to_owned());
+                }
+            }
+            if let Some(upstream_id) = upstream_id {
+                builder
+                    .push(" AND r.upstream_id = ")
+                    .push_bind(upstream_id)
+                    .push(LIST_ORDER);
+            } else {
+                let kinds: Vec<_> = unrouted_kinds.iter().map(|kind| kind.as_str()).collect();
+                builder
+                    .push(" AND r.upstream_id IS NULL AND r.event_kind = ANY(")
+                    .push_bind(kinds)
+                    // Keep the leading index key in the ordering for IS NULL.
+                    .push(
+                        ") ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ",
+                    );
+            }
+            builder.push_bind(limit).push(")");
+        }
+        builder.push(") r");
+    } else {
+        builder.push("FROM request_events_v1 r WHERE r.ts >= ");
+        push_list_filters(&mut builder, query, since, until)?;
+        if !push_provider_event_filter(&mut builder, &query.filters, "r.") {
+            return Ok(None);
+        }
+    }
+    builder.push(LIST_ORDER).push_bind(limit);
+    Ok(Some(builder))
+}
+
+fn push_list_filters(
+    builder: &mut QueryBuilder<Postgres>,
+    query: &RequestEventListQuery,
+    since: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+) -> StorageResult<()> {
     builder.push_bind(since);
 
     if let Some(until) = until {
@@ -359,18 +458,11 @@ pub(super) fn list_request_events_query(
         builder.push_bind(contains_pattern);
         builder.push(" ESCAPE '\\')");
     }
-    if let Some(upstream_id) = query.filters.upstream_id {
-        builder.push(" AND r.upstream_id = ");
-        builder.push_bind(upstream_id);
-    }
-    if !push_provider_event_filter(&mut builder, &query.filters, "r.") {
-        return Ok(None);
-    }
     if let Some(thread_id) = query.filters.thread_id.as_deref() {
         builder.push(" AND r.thread_id = ");
         builder.push_bind(thread_id);
     }
-    push_harness_filters(&mut builder, &query.filters, "r.");
+    push_harness_filters(builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
         builder.push(" AND r.list_status BETWEEN ");
@@ -399,9 +491,6 @@ pub(super) fn list_request_events_query(
     // The pinned renewal source already determines the effective kind. A
     // duplicate predicate makes the planner underestimate the matching rows.
     if let Some(event_kinds) = query.filters.event_kinds.as_ref() {
-        if event_kinds.is_empty() {
-            return Ok(None);
-        }
         if let [event_kind] = event_kinds.as_slice()
             && !(query.source_kind.as_deref() == Some("renewal")
                 && *event_kind == RequestEventKind::Renewal)
@@ -426,21 +515,18 @@ pub(super) fn list_request_events_query(
 
     if let Some(until_ts_ms) = query.until_ts_ms {
         let until_ts_ms = u64_to_i64(until_ts_ms, "request event list until_ts_ms")?;
-        builder.push(" AND (r.list_ts_ms < ");
-        builder.push_bind(until_ts_ms);
         if let Some(until_event_id) = query.until_event_id.as_deref() {
-            builder.push(" OR (r.list_ts_ms = ");
-            builder.push_bind(until_ts_ms);
-            builder.push(" AND r.list_event_key < ");
-            builder.push_bind(until_event_id);
-            builder.push(")");
+            builder
+                .push(" AND (r.list_ts_ms, r.list_event_key) < (")
+                .push_bind(until_ts_ms)
+                .push(", ")
+                .push_bind(until_event_id)
+                .push(")");
+        } else {
+            builder.push(" AND r.list_ts_ms < ").push_bind(until_ts_ms);
         }
-        builder.push(")");
     }
-
-    builder.push(" ORDER BY r.list_ts_ms DESC, r.list_event_key DESC LIMIT ");
-    builder.push_bind(u64_to_i64(query.limit as u64, "request event list limit")?);
-    Ok(Some(builder))
+    Ok(())
 }
 
 pub(super) async fn get_request_event(

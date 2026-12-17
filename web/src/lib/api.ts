@@ -1,6 +1,7 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: existing API types use any for record params
 import * as z from 'zod';
 import { clearAdminToken, getAdminToken } from './auth';
+import type { ProviderFamily } from './providers';
 
 export const AdminAuthModeSchema = z.enum(['static_token', 'external']);
 export type AdminAuthMode = z.infer<typeof AdminAuthModeSchema>;
@@ -508,6 +509,14 @@ export interface DashboardUsageResponse {
   series: UsageSeries[];
   truncated_series_count?: number;
   observed: boolean;
+}
+
+export type PrincipalProviderTotals =
+  | { data: DashboardUsageResponse }
+  | { status: number; error: string };
+
+export interface PrincipalTotalsByProviderResponse {
+  providers: Partial<Record<ProviderFamily, PrincipalProviderTotals>>;
 }
 
 const requestSetupTimingSchema = z
@@ -1587,6 +1596,20 @@ export const UpstreamCatalogSchema = z.object({
 });
 export type UpstreamCatalog = z.infer<typeof UpstreamCatalogSchema>;
 
+const OAuthReconnectProjectionSchema = z.object({
+  has_credentials: z.boolean(),
+  status: z.string(),
+  expires_at_unix_secs: z.number().nullable(),
+  refresh_token_present: z.boolean(),
+  refresh_token_expires_at_unix_secs: z.number().nullable(),
+  mode: z.enum(['long_lived_365d', 'refreshing']).nullable(),
+  can_refresh: z.boolean(),
+});
+
+export type OAuthReconnectProjection = z.infer<
+  typeof OAuthReconnectProjectionSchema
+>;
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -1603,6 +1626,8 @@ export const UpstreamSchema = z.object({
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
   key_hint: z.string().optional(),
+  /** Inventory only, omitted without permission to read OAuth account status. */
+  oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
   warmup_enabled: z.boolean(),
   warmup_dialect_plugin: z
     .object({
@@ -1654,7 +1679,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
   }
 }
 
-export type OAuthTokenMode = 'long_lived_365d' | 'refreshing';
+export type OAuthTokenMode = NonNullable<OAuthReconnectProjection['mode']>;
 
 // Why a long-lived 365-day request fell back to a refreshing credential:
 // 'rejected' = the token endpoint refused the custom expires_in outright,
@@ -1663,16 +1688,9 @@ export type OAuthTokenMode = 'long_lived_365d' | 'refreshing';
 // Anthropic will not issue a year-long token for.
 export type OAuthFallbackReason = 'rejected' | 'clamped' | 'scope_rejected';
 
-export interface UpstreamOAuthStatusResponse {
+export interface UpstreamOAuthStatusResponse extends OAuthReconnectProjection {
   upstream_id: string;
   kind: string;
-  has_credentials: boolean;
-  status: string;
-  expires_at_unix_secs: number | null;
-  refresh_token_present: boolean;
-  refresh_token_expires_at_unix_secs: number | null;
-  mode: OAuthTokenMode | null;
-  can_refresh: boolean;
   scopes: string[];
   account_email?: string | null;
   account_name?: string | null;
@@ -1954,53 +1972,6 @@ export interface SeriesResponse {
   series: SeriesResponseItem[];
 }
 
-export interface AggregateProviderLotResponse {
-  upstream_id: string;
-  upstream_name: string;
-  window: string;
-  source: string | null;
-  state: string;
-  provider_start_unix_secs: number | null;
-  provider_reset_unix_secs: number | null;
-  observed_at_unix_millis: number | null;
-  utilization: number | null;
-  capacity_estimate_tokens: number | null;
-  used_before_cc_window_tokens: number;
-  capacity_to_now_tokens_estimate: number | null;
-  projected_capacity_tokens_estimate: number | null;
-  confidence: string;
-  capacity_ratio: number;
-}
-
-export interface AggregateWindowResponse {
-  window: string;
-  cc_window_start_unix_secs: number;
-  cc_window_reset_unix_secs: number;
-  pool_pace_fraction: number | null;
-  next_reset_unix_secs: number | null;
-  used_tokens: number;
-  utilization: number | null;
-  utilization_percent: number | null;
-  capacity_to_now_tokens_estimate: number | null;
-  projected_capacity_tokens_estimate: number | null;
-  remaining_to_now_tokens_estimate: number | null;
-  confidence: string;
-  contributing_upstreams: number;
-  stale_upstreams: number;
-  missing_capacity_upstreams: number;
-  provider_lots: AggregateProviderLotResponse[];
-  caveats: string[];
-}
-
-export interface AggregateResponse {
-  now_unix_secs: number;
-  window_anchor_unix_secs: number;
-  max_staleness_secs: number;
-  upstream_count: number;
-  windows: AggregateWindowResponse[];
-  caveats: string[];
-}
-
 export interface PoolHistoryPoint {
   snapshot_at_unix_secs: number;
   utilization: number | null;
@@ -2020,9 +1991,20 @@ export interface PoolHistorySeriesPoint {
   utilization_percent: number | null;
 }
 
+export interface PoolHistoryCurrent extends PoolHistoryPoint {
+  pool_pace_fraction: number | null;
+  next_reset_unix_secs: number | null;
+  confidence?: string | null;
+  missing_metadata_upstreams?: number;
+  header_contributing_upstreams?: number;
+  api_contributing_upstreams?: number;
+}
+
 export interface PoolHistoryWindowResponse {
   window: string;
   latest: PoolHistoryPoint | null;
+  /** Live readout, separate from recorded series in the Overview projection. */
+  current?: PoolHistoryCurrent | null;
   series: PoolHistorySeriesPoint[];
 }
 
@@ -2060,6 +2042,8 @@ export interface CreditHistoryResponse {
 
 export interface PoolHistoryResponse {
   now_unix_secs: number;
+  range_secs?: number;
+  weighting?: 'plan' | 'equal';
   windows: PoolHistoryWindowResponse[];
   credits?: CreditPoolHistory;
 }

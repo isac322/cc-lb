@@ -21,7 +21,7 @@ use crate::{
             WriteContext, adopted_permissions, enrolled_actor, forbidden, profile_fence,
             verify_actor,
         },
-        routes::{RouteRule, rule},
+        routes::{GrantedProjection, RouteRule, rule},
     },
 };
 
@@ -99,24 +99,26 @@ pub(super) async fn authorize(
     let has = |permission| is_break_glass || CATALOG.includes(&view.permissions, permission);
     let denied = match decision {
         RouteRule::Session => None,
-        RouteRule::Ordinary(permission) => match view.settings.mode {
-            cc_lb_storage_api::RbacMode::Off => None,
-            cc_lb_storage_api::RbacMode::Shadow => {
-                if !has(permission) {
-                    record_policy_decision(
-                        &layer.admin,
-                        identity,
-                        "shadow_would_deny",
-                        method,
-                        path,
-                        Some(permission),
-                        StatusCode::OK,
-                    );
+        RouteRule::Ordinary(permission) | RouteRule::WithProjection { permission, .. } => {
+            match view.settings.mode {
+                cc_lb_storage_api::RbacMode::Off => None,
+                cc_lb_storage_api::RbacMode::Shadow => {
+                    if !has(permission) {
+                        record_policy_decision(
+                            &layer.admin,
+                            identity,
+                            "shadow_would_deny",
+                            method,
+                            path,
+                            Some(permission),
+                            StatusCode::OK,
+                        );
+                    }
+                    None
                 }
-                None
+                cc_lb_storage_api::RbacMode::Enforce => (!has(permission)).then_some(permission),
             }
-            cc_lb_storage_api::RbacMode::Enforce => (!has(permission)).then_some(permission),
-        },
+        }
         RouteRule::Management(permissions) => permissions
             .iter()
             .copied()
@@ -151,6 +153,13 @@ pub(super) async fn authorize(
                 path: matched_path.expect("mapped path"),
                 rule: decision,
             });
+        }
+        RouteRule::WithProjection { projection, .. } => {
+            if view.settings.mode != cc_lb_storage_api::RbacMode::Enforce || has(projection) {
+                request
+                    .extensions_mut()
+                    .insert(GrantedProjection(projection));
+            }
         }
         RouteRule::Ordinary(_) => {}
     }

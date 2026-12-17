@@ -564,6 +564,14 @@ pub trait UpstreamSubscriptionQuotaAggregateStore: Send + Sync {
         query: SubscriptionQuotaCheckpointRangeQuery,
     ) -> StorageResult<Vec<SubscriptionQuotaSlimCheckpoint>>;
 
+    /// Latest raw checkpoint for each requested upstream, window, and source at or before the cutoff.
+    async fn list_latest_subscription_quota_checkpoints(
+        &self,
+        upstream_ids: &[Uuid],
+        windows: &[SubscriptionQuotaWindow],
+        at_unix_millis: u64,
+    ) -> StorageResult<Vec<SubscriptionQuotaSlimCheckpoint>>;
+
     async fn list_subscription_quota_provider_lots(
         &self,
         query: SubscriptionQuotaProviderLotQuery,

@@ -1710,15 +1710,30 @@ async fn estimated_month_preserves_legacy_cache_write_fallback_before_folding_ro
 async fn usg_12_estimated_month_starts_at_the_retention_cut() {
     let h = spawn_api_key_harness().await;
     let legacy = h.seed_legacy_api_key_upstream("legacy", ORG).await;
+    let other = h.seed_legacy_api_key_upstream("other", ORG).await;
     let day_20 = OCT_1 + 19 * DAY + 12 * HOUR;
+    let retention_start = day_20 - 7 * DAY;
     append_and_roll_up(
         &h,
         &[
-            usage_event(legacy.id, OCT_1 + 9 * DAY, "old", 1_000),
+            usage_event(legacy.id, retention_start - HOUR, "before-cut", 1_000),
+            usage_event(legacy.id, retention_start, "at-cut", 2),
             usage_event(legacy.id, OCT_1 + 14 * DAY + 600, "recent", 5),
+            usage_event(other.id, OCT_1 + 14 * DAY + 600, "unrelated", 99),
         ],
     )
     .await;
+    // The malformed row lies inside the retained month but outside this
+    // upstream and the short displayed range.
+    assert_eq!(
+        sqlx::query("UPDATE usage_rollups_v2 SET input_tokens = 'corrupt' WHERE resolution = 'hour' AND upstream_id = ?")
+            .bind(other.id.to_string())
+            .execute(h.storage.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1,
+    );
     h.clock.set_unix_secs(day_20);
     let mut state = h.state.clone();
     let mut config = (*state.config).clone();
@@ -1736,9 +1751,9 @@ async fn usg_12_estimated_month_starts_at_the_retention_cut() {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["source"], "estimated");
-    assert_eq!(body["month"]["start_unix_secs"], day_20 - 7 * DAY);
+    assert_eq!(body["month"]["start_unix_secs"], retention_start);
     assert_eq!(body["month"]["end_unix_secs"], NOV_1);
-    assert_eq!(body["month"]["tokens"], 5);
+    assert_eq!(body["month"]["tokens"], 7);
 }
 
 async fn usg_14_invalid_parameters_are_flat_400s() {

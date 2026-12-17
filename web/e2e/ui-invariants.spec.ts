@@ -376,16 +376,6 @@ async function installMockAdminApi(page: Page) {
     if (p === '/admin/v1/subscription-quotas/latest') {
       return json({ now_unix_secs: now, max_staleness_secs: 300, upstreams: [] });
     }
-    if (p === '/admin/v1/subscription-quotas/aggregate') {
-      return json({
-        now_unix_secs: now,
-        window_anchor_unix_secs: now - 86400,
-        max_staleness_secs: 300,
-        upstream_count: 1,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (p === '/admin/v1/subscription-quotas/pool-history') {
       return json({ now_unix_secs: now, windows: [], credits: null });
     }

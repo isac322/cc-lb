@@ -13,25 +13,13 @@ import {
   PoolQuotaThemedChart,
   poolWindowCaveats,
 } from '../designs/default/OverviewPage';
-import {
-  type AggregateResponse,
-  isPermissionDenied,
-  isXaiQuotaWindow,
-  type PoolHistoryWindowResponse,
-  XAI_QUOTA_WINDOWS,
-} from '../lib/api';
+import { isPermissionDenied, XAI_QUOTA_WINDOWS } from '../lib/api';
 import { useTimezone } from '../lib/locale';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
-import {
-  useSubscriptionQuotaAggregate,
-  useSubscriptionQuotaPoolHistory,
-} from '../lib/queries';
+import { useSubscriptionQuotaPoolHistory } from '../lib/queries';
 import { formatQuotaPercent } from '../lib/quotaSeverity';
 import {
   buildPoolQuotaChartData,
-  freshProviderPoolQuotaChartData,
-  latestPoolQuotaSnapshotUnix,
-  type PoolQuotaChartRow,
   type PoolQuotaLatest,
   type PoolQuotaWindow,
   poolQuotaResponseLatest,
@@ -39,7 +27,6 @@ import {
   poolWindowPace,
   poolWindowResets,
   poolWindowStaleNotes,
-  visiblePoolQuotaChartData,
 } from '../routes/-overviewPoolQuota';
 
 const PROVIDER_WINDOW_KEYS: Record<ProviderFamily, readonly PoolQuotaWindow[]> =
@@ -50,32 +37,16 @@ const PROVIDER_WINDOW_KEYS: Record<ProviderFamily, readonly PoolQuotaWindow[]> =
     xai: XAI_QUOTA_WINDOWS,
   };
 
-/**
- * Keep only pool windows with current aggregate or history data. An explicit
- * absent provider lot is not a missing reading: it removes that window even if
- * the history endpoint still carries older buckets.
- */
-export function presentProviderWindows(
-  defaults: readonly PoolQuotaWindow[],
-  aggregate: AggregateResponse | undefined,
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-  loading: boolean,
-): PoolQuotaWindow[] {
-  if (loading && !defaults.some(isXaiQuotaWindow)) return [...defaults];
-  return poolQuotaWindowsPresent(history, aggregate, defaults, true);
-}
-
 function providerMetricHeadline(
-  latest: PoolQuotaLatest | undefined,
+  latest: PoolQuotaLatest,
   visibleWindows: readonly PoolQuotaWindow[],
 ): string | null {
-  const allowed = new Set(visibleWindows);
-  if (!latest) return null;
-  const values = Object.entries(latest)
-    .filter(([key]) => allowed.has(key))
-    .map(([, value]) => value)
-    .filter((value): value is number => value != null);
-  return values.length > 0 ? formatQuotaPercent(Math.max(...values)) : null;
+  let peak: number | null = null;
+  for (const window of visibleWindows) {
+    const used = latest[window];
+    if (used != null && (peak == null || used > peak)) peak = used;
+  }
+  return peak == null ? null : formatQuotaPercent(peak);
 }
 
 export interface ProviderPoolCardProps {
@@ -101,53 +72,29 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
   const { effective: timeZone } = useTimezone();
   const providerWindowKeys = PROVIDER_WINDOW_KEYS[provider];
   const windows = providerWindowKeys.join(',');
-  const aggregate = useSubscriptionQuotaAggregate({
-    provider,
-    source: 'merged',
-    windows,
-    enabled: hasSubscription,
-  });
   const history = useSubscriptionQuotaPoolHistory({
     provider,
     windows,
     rangeSecs,
-    windowQuantumSecs: 1800,
-    maxPointsPerSeries: 1000,
+    projection: 'overview',
     enabled: hasSubscription,
   });
   const normalizedHistory = history.data?.windows;
-  const chartData = useMemo(
-    () => buildPoolQuotaChartData(normalizedHistory),
-    [normalizedHistory],
-  );
-  const loading = hasSubscription && (aggregate.isPending || history.isPending);
-  const normalizedAggregate = aggregate.data;
+  const loading = hasSubscription && history.isPending;
   const visibleWindows = useMemo(
     () =>
-      presentProviderWindows(
-        providerWindowKeys,
-        normalizedAggregate,
-        normalizedHistory,
-        loading,
-      ),
-    [loading, normalizedAggregate, normalizedHistory, providerWindowKeys],
+      poolQuotaWindowsPresent(normalizedHistory, providerWindowKeys, loading),
+    [loading, normalizedHistory, providerWindowKeys],
   );
   const placeholders = useMemo(
     () =>
       poolGroupPlaceholders(
         providerWindowKeys,
         visibleWindows,
-        normalizedAggregate,
         normalizedHistory,
         loading,
       ),
-    [
-      loading,
-      normalizedAggregate,
-      normalizedHistory,
-      providerWindowKeys,
-      visibleWindows,
-    ],
+    [loading, normalizedHistory, providerWindowKeys, visibleWindows],
   );
   const legendWindows = useMemo(
     () =>
@@ -156,99 +103,41 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
       ),
     [placeholders, providerWindowKeys, visibleWindows],
   );
-  const latestSnapshotUnixSecs = useMemo(
-    () => latestPoolQuotaSnapshotUnix(normalizedHistory),
-    [normalizedHistory],
-  );
-  const rangeEndUnix =
-    history.data?.now_unix_secs ?? Math.floor(Date.now() / 1000);
+  const rangeEndUnix = history.data?.now_unix_secs ?? 0;
   const rangeStartUnix = rangeEndUnix - (history.data?.range_secs ?? rangeSecs);
-  const visibleChartData = useMemo(() => {
-    // Provider history is retained evidence, not a replay of the live reading.
-    // Recovery must not paint over a recorded stale interval.
-    const rows =
-      provider === 'anthropic'
-        ? visiblePoolQuotaChartData(
-            chartData,
-            rangeStartUnix,
-            rangeEndUnix,
-            latestSnapshotUnixSecs,
-            normalizedHistory,
-          )
-        : freshProviderPoolQuotaChartData(
-            chartData,
-            rangeStartUnix,
-            rangeEndUnix,
-            normalizedHistory,
-          );
-    return rows.map((row) => {
-      const sparseRow: PoolQuotaChartRow = { unix: row.unix };
-      for (const window of visibleWindows) {
-        if (window in row) sparseRow[window] = row[window];
-      }
-      return sparseRow;
-    });
-  }, [
-    chartData,
-    latestSnapshotUnixSecs,
-    normalizedHistory,
-    provider,
-    rangeEndUnix,
-    rangeStartUnix,
-    visibleWindows,
-  ]);
-  const latest = useMemo(
+  const visibleChartData = useMemo(
     () =>
-      poolQuotaResponseLatest(normalizedHistory, visibleChartData, {
-        requireVisibleHistory: provider === 'anthropic',
+      buildPoolQuotaChartData(normalizedHistory, {
+        windows: visibleWindows,
+        rangeStartUnix,
+        rangeEndUnix,
       }),
-    [normalizedHistory, provider, visibleChartData],
+    [normalizedHistory, rangeEndUnix, rangeStartUnix, visibleWindows],
   );
-  const headline = providerMetricHeadline(
-    provider === 'anthropic' ? visibleChartData.at(-1) : latest,
-    visibleWindows,
-  );
-  const resets = poolWindowResets(normalizedAggregate);
-  const paces = poolWindowPace(normalizedAggregate);
-  // A denied quota read is a permission state, not a failed load.
-  const denied =
-    isPermissionDenied(aggregate.error) || isPermissionDenied(history.error);
-  const error =
-    hasSubscription && !denied && (aggregate.isError || history.isError);
-  const nowUnixSecs =
-    normalizedAggregate?.now_unix_secs ?? Math.floor(Date.now() / 1000);
+  const latest = poolQuotaResponseLatest(normalizedHistory);
+  const headline = providerMetricHeadline(latest, visibleWindows);
+  const resets = poolWindowResets(normalizedHistory);
+  const paces = poolWindowPace(normalizedHistory);
+  const denied = isPermissionDenied(history.error);
+  const error = hasSubscription && !denied && history.isError;
   const caveats = useMemo(
     () =>
       loading
         ? {}
         : poolWindowCaveats(
             legendWindows,
-            poolWindowStaleNotes(
-              legendWindows,
-              provider === 'anthropic'
-                ? { kind: 'aggregate', aggregate: normalizedAggregate }
-                : { kind: 'history', history: normalizedHistory },
-            ),
+            poolWindowStaleNotes(normalizedHistory),
             provider === 'gemini' ? retention : undefined,
           ),
-    [
-      legendWindows,
-      loading,
-      normalizedAggregate,
-      normalizedHistory,
-      provider,
-      retention,
-    ],
+    [legendWindows, loading, normalizedHistory, provider, retention],
   );
   const showHeadline =
     compact &&
-    (provider === 'anthropic'
-      ? headline != null
-      : hasSubscription &&
-        !loading &&
-        !error &&
-        !denied &&
-        visibleWindows.length > 0);
+    hasSubscription &&
+    !loading &&
+    !error &&
+    !denied &&
+    (provider === 'anthropic' ? headline != null : visibleWindows.length > 0);
 
   return (
     <article
@@ -313,7 +202,7 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
                 }
                 latest={latest}
                 loading={loading}
-                nowUnixSecs={nowUnixSecs}
+                nowUnixSecs={history.data?.now_unix_secs}
                 resets={resets}
                 paces={paces}
                 timeZone={timeZone}
