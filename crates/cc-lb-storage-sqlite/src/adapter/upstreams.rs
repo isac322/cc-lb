@@ -831,6 +831,18 @@ async fn update_split_spec_in_tx(
     if row.is_none() {
         return Err(conflict("stale upstream revision"));
     }
+    let version_changed = vertex_present && current_vertex.3.as_deref() != vertex_api_version;
+    if base_url_changed || vertex_identity_changed || version_changed {
+        sqlx::query(
+            "DELETE FROM upstream_api_key_stop_v1
+             WHERE upstream_id = ?1 AND reason = 'invalid'
+               AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = ?1 AND kind = 'vertex_api_key')",
+        )
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlite_error)?;
+    }
     Ok(base_url_changed || vertex_identity_changed)
 }
 

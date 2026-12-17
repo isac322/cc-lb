@@ -19,6 +19,7 @@ where
 {
     record_is_fenced_idempotent_and_invalid_dominates(Arc::clone(&backend)).await?;
     secret_rotation_clears_and_cosmetic_edit_retains(Arc::clone(&backend)).await?;
+    vertex_auth_rejection_follows_the_target(Arc::clone(&backend)).await?;
     disabled_upstream_keeps_stop_but_skips_probes(Arc::clone(&backend)).await?;
     probe_claim_is_exclusive_and_outcomes_are_fenced(Arc::clone(&backend)).await?;
     probe_outcomes_reschedule_recover_and_invalidate(Arc::clone(&backend)).await?;
@@ -156,6 +157,90 @@ scenario!(
                 .record_api_key_stop(&stop(&rotated, ApiKeyStopReason::Billing))
                 .await?
         );
+        Ok(())
+    }
+);
+
+scenario!(
+    vertex_auth_rejection_follows_the_target,
+    |storage| async move {
+        use cc_lb_storage_api::{VertexApiVersion, VertexTarget, VertexUpstreamConfig};
+        let store = storage.as_ref();
+        let mut config = VertexUpstreamConfig {
+            target: VertexTarget::Express,
+            api_version: VertexApiVersion::V1,
+        };
+        let mut key = UpstreamStore::create(
+            store,
+            UpstreamCreate {
+                kind: UpstreamKind::VertexApiKey,
+                vertex: Some(config.clone()),
+                ..api_key_create("vertex-rejected")
+            },
+        )
+        .await?;
+        let update = |config| UpstreamUpdate {
+            vertex: Some(Some(config)),
+            ..Default::default()
+        };
+        ensure!(
+            store
+                .record_api_key_stop(&stop(&key, ApiKeyStopReason::Invalid))
+                .await?
+        );
+        key = UpstreamStore::update(store, key.id, key.revision, update(config.clone())).await?;
+        ensure!(store.list_api_key_stops().await?.len() == 1);
+        config.api_version = VertexApiVersion::V1Beta1;
+        let version = update(config.clone());
+        config.target = VertexTarget::Regional {
+            project_id: "vertex-test-project".into(),
+            location: "us-central1".into(),
+        };
+        for edit in [
+            version,
+            update(config.clone()),
+            UpstreamUpdate {
+                base_url: Some(Some("https://vertex.example.test/".parse()?)),
+                ..Default::default()
+            },
+        ] {
+            let prior = stop(&key, ApiKeyStopReason::Invalid);
+            key = UpstreamStore::update(store, key.id, key.revision, edit).await?;
+            ensure!(
+                store.list_api_key_stops().await?.is_empty(),
+                "old target rejection survived"
+            );
+            ensure!(!store.record_api_key_stop(&prior).await?);
+            ensure!(
+                store
+                    .record_api_key_stop(&stop(&key, ApiKeyStopReason::Invalid))
+                    .await?
+            );
+        }
+        let invalid = store.list_api_key_stops().await?.pop().unwrap();
+        ensure!(
+            store
+                .clear_invalid_api_key_stop(key.id, key.revision, invalid.generation)
+                .await?
+        );
+        ensure!(
+            store
+                .record_api_key_stop(&stop(&key, ApiKeyStopReason::Billing))
+                .await?
+        );
+        let changed = UpstreamStore::update(
+            store,
+            key.id,
+            key.revision,
+            UpstreamUpdate {
+                base_url: Some(None),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let retained = store.list_api_key_stops().await?;
+        ensure!(retained.len() == 1 && retained[0].revision == changed.revision);
+        ensure!(retained[0].reason == ApiKeyStopReason::Billing);
         Ok(())
     }
 );

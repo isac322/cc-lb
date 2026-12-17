@@ -805,6 +805,10 @@ upstream_api_key_stop_store_sqlite_test!(
     secret_rotation_clears_and_cosmetic_edit_retains
 );
 upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_vertex_auth_rejection_follows_the_target_sqlite,
+    vertex_auth_rejection_follows_the_target
+);
+upstream_api_key_stop_store_sqlite_test!(
     api_key_stop_disabled_keeps_stop_skips_probes_sqlite,
     disabled_upstream_keeps_stop_but_skips_probes
 );
