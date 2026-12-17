@@ -5,7 +5,6 @@ import {
   fireEvent,
   render,
   screen,
-  waitFor,
   within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -2807,10 +2806,12 @@ describe('Overview loading geometry', () => {
 
     expect(queries.recentEventsPageQueryOptions).not.toHaveBeenCalled();
     for (let loaded = 50; loaded < 500; loaded += 50) {
-      act(() => intersectSentinel());
-      await waitFor(() =>
-        expect(rowIds()).toEqual(labels(history.slice(0, loaded + 50))),
-      );
+      // The rows commit before the effect replaces the loading observer.
+      // Flush both before delivering the next intersection.
+      await act(async () => {
+        intersectSentinel();
+      });
+      expect(rowIds()).toEqual(labels(history.slice(0, loaded + 50)));
       expect(queries.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
         expect.anything(),
         {
