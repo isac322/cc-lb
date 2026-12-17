@@ -643,14 +643,16 @@ function checkWebSourceStatic(rootDir, errors) {
       });
     }
 
-    // D2 / D3: Modal & ConfirmDialog in primitives must stay top-anchored with grid chrome slots.
+    // D2 / D3: Modal & ConfirmDialog in primitives must center via Base UI Viewport with grid chrome slots.
     if (relPath === 'src/components/ui/primitives.tsx') {
       if (raw.includes('-translate-y-1/2')) {
         errors.push(
-          `${relPath} [dialog-no-center-translate] Do not vertically center dialogs with -translate-y-1/2 (causes button jumping). Invariant D2.`,
+          `${relPath} [dialog-no-center-translate] Do not vertically center dialogs with -translate-y-1/2; use BaseDialog.Viewport flex centering. Invariant D2.`,
         );
       }
       for (const requiredToken of [
+        'BaseDialog.Viewport',
+        'BaseAlertDialog.Viewport',
         'data-slot="dialog-header"',
         'data-slot="dialog-body"',
         'data-slot="dialog-footer"',
@@ -658,7 +660,7 @@ function checkWebSourceStatic(rootDir, errors) {
       ]) {
         if (!raw.includes(requiredToken)) {
           errors.push(
-            `${relPath} [dialog-slots-required] Missing ${requiredToken} on Modal/ConfirmDialog. Invariant D3.`,
+            `${relPath} [dialog-slots-required] Missing ${requiredToken} on Modal/ConfirmDialog. Invariant D2/D3.`,
           );
         }
       }

@@ -785,7 +785,7 @@ test('H3/L1/S1/S2/FR3: plugin detail gap (+32px), router trailing link, federati
 });
 
 for (const vp of VIEWPORTS) {
-  test(`D2/D3/D4/D6: wizard and auto dialogs stay top-anchored, viewport-contained, and coordinate-stable at ${vp.width}x${vp.height}`, async ({
+  test(`D2/D3/D4/D6: wizard and auto dialogs stay viewport-centered, contained, and coordinate-stable at ${vp.width}x${vp.height}`, async ({
     page,
   }) => {
     await page.setViewportSize({ width: vp.width, height: vp.height });
@@ -799,9 +799,10 @@ for (const vp of VIEWPORTS) {
     const measureWizard = async () => {
       const popup = page.locator('[role="dialog"]').last();
       await expect(popup).toBeVisible();
-      return page.evaluate(() => {
+      return page.evaluate(async () => {
         const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
         const dlg = dialogs[dialogs.length - 1] as HTMLElement;
+        for (const anim of dlg.getAnimations()) anim.finish();
         const header = dlg.querySelector('[data-slot="dialog-header"]') as HTMLElement;
         const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement;
         const stepBody = dlg.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
@@ -842,6 +843,14 @@ for (const vp of VIEWPORTS) {
       expect(p.bottom, `D2 bottom<=vh ${stepLabel}`).toBeLessThanOrEqual(m.innerHeight + 1);
       expect(p.x, `D2 left>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
       expect(p.right, `D2 right<=vw ${stepLabel}`).toBeLessThanOrEqual(m.innerWidth + 1);
+      expect(
+        Math.abs(p.x + p.width / 2 - m.innerWidth / 2),
+        `D2 horizontally centered ${stepLabel}`,
+      ).toBeLessThanOrEqual(2);
+      expect(
+        Math.abs(p.y + p.height / 2 - m.innerHeight / 2),
+        `D2 vertically centered ${stepLabel}`,
+      ).toBeLessThanOrEqual(2);
       expect(m.overflowX, `D2 overflowX ${stepLabel}`).toBeLessThanOrEqual(1);
     };
 
@@ -908,12 +917,22 @@ for (const vp of VIEWPORTS) {
     await newPrincipalBtn.click();
     const pDlg = page.locator('[role="dialog"]').last();
     await expect(pDlg).toBeVisible();
-    const headerBefore = await pDlg.locator('[data-slot="dialog-header"]').boundingBox();
+    await pDlg.evaluate((el) => {
+      for (const anim of el.getAnimations()) anim.finish();
+    });
     const limitsToggle = pDlg.getByText(/Default limits/i);
     if (await limitsToggle.isVisible()) {
       await limitsToggle.click();
-      const headerAfter = await pDlg.locator('[data-slot="dialog-header"]').boundingBox();
-      assertWithin1px(headerAfter!.y, headerBefore!.y, 'D2 auto modal header top stays fixed on accordion expand');
     }
+    const pBox = await pDlg.boundingBox();
+    expect(pBox).not.toBeNull();
+    expect(pBox!.y, 'D2 auto modal top>=0 after expand').toBeGreaterThanOrEqual(-1);
+    expect(pBox!.y + pBox!.height, 'D2 auto modal bottom<=vh after expand').toBeLessThanOrEqual(
+      vp.height + 1,
+    );
+    expect(
+      Math.abs(pBox!.y + pBox!.height / 2 - vp.height / 2),
+      'D2 auto modal vertically centered after expand',
+    ).toBeLessThanOrEqual(2);
   });
 }

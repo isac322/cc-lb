@@ -5,7 +5,7 @@ import { Button, ConfirmDialog, Modal } from './primitives';
 afterEach(cleanup);
 
 describe('Modal geometry and slots (D1-D6)', () => {
-  it('anchors auto modals from top without vertical center transform and renders D3 slots', () => {
+  it('centers auto modals via Base UI Viewport flex layout and renders D3 slots', () => {
     render(
       <Modal
         open
@@ -19,6 +19,10 @@ describe('Modal geometry and slots (D1-D6)', () => {
     );
 
     const dialog = screen.getByRole('dialog');
+    const viewport = dialog.parentElement as HTMLElement;
+    expect(viewport.getAttribute('data-slot')).toBe('dialog-viewport');
+    expect(viewport.className).toContain('items-center');
+    expect(viewport.className).toContain('justify-center');
     expect(dialog.getAttribute('data-dialog-layout')).toBe('auto');
     expect(dialog.getAttribute('data-dialog-size')).toBe('md');
     expect(dialog.className).not.toContain('-translate-y-1/2');
@@ -31,7 +35,7 @@ describe('Modal geometry and slots (D1-D6)', () => {
     expect(dialog.querySelector('[data-slot="dialog-footer"]')).not.toBeNull();
   });
 
-  it('uses fixed-envelope wizard sizing and resets body scrollTop when scrollResetKey changes', () => {
+  it('uses fixed-envelope centered wizard sizing and resets body scrollTop when scrollResetKey changes', () => {
     const { rerender } = render(
       <Modal
         open
@@ -47,10 +51,13 @@ describe('Modal geometry and slots (D1-D6)', () => {
     );
 
     const dialog = screen.getByRole('dialog');
+    const viewport = dialog.parentElement as HTMLElement;
+    expect(viewport.className).toContain('items-center');
+    expect(viewport.className).toContain('justify-center');
     expect(dialog.getAttribute('data-dialog-layout')).toBe('wizard');
     expect(dialog.getAttribute('data-dialog-size')).toBe('lg');
     expect(dialog.className).toContain('md:max-w-[44rem]');
-    expect(dialog.className).toContain('md:h-[min(38rem,calc(100dvh-7rem))]');
+    expect(dialog.className).toContain('md:h-[min(38rem,calc(100dvh-3rem))]');
 
     const body = dialog.querySelector(
       '[data-slot="dialog-body"]',
@@ -77,7 +84,7 @@ describe('Modal geometry and slots (D1-D6)', () => {
 });
 
 describe('ConfirmDialog sizing and slots (D1-D3)', () => {
-  it('supports sm (default) and md tiers with top-anchored D3 grid slots', () => {
+  it('supports sm (default) and md tiers centered via Viewport with D3 grid slots', () => {
     const { rerender } = render(
       <ConfirmDialog
         open
@@ -89,6 +96,10 @@ describe('ConfirmDialog sizing and slots (D1-D3)', () => {
     );
 
     const smDialog = screen.getByRole('alertdialog');
+    const viewport = smDialog.parentElement as HTMLElement;
+    expect(viewport.getAttribute('data-slot')).toBe('dialog-viewport');
+    expect(viewport.className).toContain('items-center');
+    expect(viewport.className).toContain('justify-center');
     expect(smDialog.getAttribute('data-dialog-size')).toBe('sm');
     expect(smDialog.className).toContain('max-w-[25rem]');
     expect(smDialog.className).not.toContain('-translate-y-1/2');
