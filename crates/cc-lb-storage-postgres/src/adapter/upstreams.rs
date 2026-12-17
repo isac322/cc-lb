@@ -708,15 +708,16 @@ async fn update_split_spec_in_tx(
         return Err(conflict("upstream not found"));
     };
     let base_url_changed = base_url_present && previous_base_url.as_deref() != base_url;
-    let previous_vertex: (Option<String>, Option<String>, Option<bool>) = sqlx::query_as(
-        "SELECT vertex_project_id, vertex_location, vertex_express
+    let previous_vertex: (Option<String>, Option<String>, Option<bool>, Option<String>) =
+        sqlx::query_as(
+            "SELECT vertex_project_id, vertex_location, vertex_express, vertex_api_version
            FROM upstream_spec_v1
           WHERE id = $1 AND deleted_at IS NULL",
-    )
-    .bind(id)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(map_sqlx_error)?;
+        )
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
     let workspace_id_present = update.workspace_id.is_some();
     let workspace_id = update.workspace_id.as_ref().and_then(Option::as_deref);
     let vertex_present = update.vertex.is_some();
@@ -807,6 +808,18 @@ async fn update_split_spec_in_tx(
     .map_err(map_sqlx_error)?;
     if row.is_none() {
         return Err(conflict("stale upstream revision"));
+    }
+    let version_changed = vertex_present && previous_vertex.3.as_deref() != vertex_api_version;
+    if base_url_changed || vertex_identity_changed || version_changed {
+        sqlx::query(
+            "DELETE FROM upstream_api_key_stop_v1
+             WHERE upstream_id = $1 AND reason = 'invalid'
+               AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = $1 AND kind = 'vertex_api_key')",
+        )
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
     }
     Ok(base_url_changed || vertex_identity_changed)
 }

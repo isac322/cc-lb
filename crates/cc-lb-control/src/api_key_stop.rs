@@ -130,6 +130,32 @@ impl<'a> ErrorFields<'a> {
                 .is_some_and(|message| message.starts_with(prefix))
     }
 
+    // Vertex uses CREDENTIALS_MISSING both when no credential arrived and
+    // when this endpoint refused API-key authentication. Only the latter
+    // establishes that this key cannot serve generation on this target.
+    fn vertex_rejected_key(&self) -> bool {
+        self.error_type == Some("UNAUTHENTICATED")
+            && self.message.is_some_and(|message| {
+                message.starts_with("API keys are not supported by this API.")
+            })
+            && self.details.iter().any(|detail| {
+                let metadata = &detail["metadata"];
+                detail["@type"] == GOOGLE_ERROR_INFO_TYPE
+                    && detail["domain"] == "googleapis.com"
+                    && detail["reason"] == "CREDENTIALS_MISSING"
+                    && metadata["service"] == "aiplatform.googleapis.com"
+                    && matches!(
+                        metadata["method"].as_str(),
+                        Some(
+                            "google.cloud.aiplatform.v1.PredictionService.GenerateContent"
+                            | "google.cloud.aiplatform.v1.PredictionService.StreamGenerateContent"
+                            | "google.cloud.aiplatform.v1beta1.PredictionService.GenerateContent"
+                            | "google.cloud.aiplatform.v1beta1.PredictionService.StreamGenerateContent"
+                        )
+                    )
+            })
+    }
+
     fn has_reason(&self, reason: &str) -> bool {
         self.details.iter().any(|detail| {
             detail.get("@type").and_then(|kind| kind.as_str()) == Some(GOOGLE_ERROR_INFO_TYPE)
@@ -152,7 +178,10 @@ fn is_invalid_key(kind: UpstreamKind, status: u16, fields: &ErrorFields<'_>) -> 
             status == 401 && fields.code == Some("invalid_api_key")
         }
         cc_lb_storage_api::Provider::Gemini => {
-            matches!(status, 400 | 401 | 403) && fields.has_reason("API_KEY_INVALID")
+            (matches!(status, 400 | 401 | 403) && fields.has_reason("API_KEY_INVALID"))
+                || (kind == UpstreamKind::VertexApiKey
+                    && status == 401
+                    && fields.vertex_rejected_key())
         }
         cc_lb_storage_api::Provider::Xai => StatusCode::from_u16(status).is_ok_and(|status| {
             cc_lb_provider_xai::error::is_xai_invalid_api_key_fields(
@@ -492,6 +521,63 @@ mod tests {
         let body = r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID","domain":"googleapis.com","metadata":{"service":"generativelanguage.googleapis.com"}}]}}"#;
         for kind in [UpstreamKind::GeminiApiKey, UpstreamKind::VertexApiKey] {
             assert_classifies(kind, 400, body, Some(ApiKeyStopReason::Invalid));
+        }
+    }
+
+    #[test]
+    fn vertex_rejection_requires_generation_and_explicit_key_refusal() {
+        let mut error = serde_json::json!({"error": {
+            "status": "UNAUTHENTICATED",
+            "message": "API keys are not supported by this API. Expected OAuth2 access token.",
+            "details": [{
+                "@type": GOOGLE_ERROR_INFO_TYPE, "domain": "googleapis.com",
+                "reason": "CREDENTIALS_MISSING",
+                "metadata": {"service": "aiplatform.googleapis.com"}
+            }]
+        }});
+        let kind = UpstreamKind::VertexApiKey;
+        for version in ["v1", "v1beta1"] {
+            for method in ["GenerateContent", "StreamGenerateContent"] {
+                error["error"]["details"][0]["metadata"]["method"] =
+                    format!("google.cloud.aiplatform.{version}.PredictionService.{method}").into();
+                assert_eq!(
+                    classify_value(kind, 401, &error),
+                    Some(ApiKeyStopReason::Invalid)
+                );
+            }
+        }
+        for other in [
+            UpstreamKind::GeminiApiKey,
+            UpstreamKind::VertexCredential,
+            UpstreamKind::GeminiOauth,
+        ] {
+            assert_eq!(classify_value(other, 401, &error), None);
+        }
+        assert_eq!(classify_value(kind, 403, &error), None);
+        for (path, value) in [
+            (
+                "/error/message",
+                "Request is missing required authentication credential.",
+            ),
+            ("/error/status", "PERMISSION_DENIED"),
+            (
+                "/error/details/0/@type",
+                "type.googleapis.com/google.rpc.Help",
+            ),
+            ("/error/details/0/domain", "example.test"),
+            ("/error/details/0/reason", "ACCESS_TOKEN_EXPIRED"),
+            (
+                "/error/details/0/metadata/service",
+                "generativelanguage.googleapis.com",
+            ),
+            (
+                "/error/details/0/metadata/method",
+                "google.cloud.aiplatform.v1.PredictionService.CountTokens",
+            ),
+        ] {
+            let mut unrelated = error.clone();
+            *unrelated.pointer_mut(path).unwrap() = value.into();
+            assert_eq!(classify_value(kind, 401, &unrelated), None, "{path}");
         }
     }
 

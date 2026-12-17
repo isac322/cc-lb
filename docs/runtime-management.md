@@ -859,6 +859,8 @@ Reported usage comes from the `api_key_usage_poll` scheduler job, which polls ea
 
 #### API-key routing after a provider rejection
 
+Vertex AI can return `401 CREDENTIALS_MISSING` for both a missing header and a rejected API key. When Google explicitly rejects API-key authentication for `generateContent` or `streamGenerateContent`, cc-lb excludes that Vertex upstream. Check the key and target together. Replacing the key, completing a successful **Re-check**, or changing the endpoint, project, location or API version restores eligibility. A missing header or a `countTokens` rejection alone does not trigger this exclusion.
+
 cc-lb excludes a key as soon as the provider explicitly rejects the credential or reports a billing stop. If the operation can safely move, the proxy tries another eligible upstream within the request's attempt limit. A malformed request keeps its original error. When an Anthropic credit-balance `400` exhausts the available choices, the client receives `429` with `Retry-After`. Later requests with no eligible upstream fail locally. A continuation tied to one account cannot move to a different owner.
 
 Routing evaluates each attempt, including a failed attempt hidden by a successful fallback. The usage card describes the last finished request. For example, a generic Gemini `FAILED_PRECONDITION` can appear there without excluding a key. The proxy requires evidence specific to billing or credentials. A rate limit, a permission error, or a missing balance alone does not establish that the key has run out of credit.
