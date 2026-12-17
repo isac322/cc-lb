@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::dashboard::parse_provider_families;
 use cc_lb_request_log::RequestEventKind;
@@ -282,9 +282,8 @@ pub fn sse_id_from_cursor(cursor: u64) -> String {
     cursor.to_string()
 }
 
-pub fn storage_tail_channel() -> broadcast::Sender<StorageTailUpdate> {
-    let (tx, _) = broadcast::channel(DEFAULT_STORAGE_TAIL_CAPACITY);
-    tx
+pub fn storage_tail_channel() -> broadcast::Sender<Arc<StorageTailUpdate>> {
+    broadcast::channel(DEFAULT_STORAGE_TAIL_CAPACITY).0
 }
 
 pub async fn build_delta_events_payload(

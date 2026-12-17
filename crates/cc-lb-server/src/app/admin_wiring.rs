@@ -202,8 +202,7 @@ async fn build_app_with_storage_inner(
     // the StorageTailPoller feeds. Kept live for the InMemory transport too —
     // AdminState holds one Sender clone so the channel never closes, and no
     // poller produces on it (finals arrive via the local bus in that mode).
-    let storage_tail_tx: tokio::sync::broadcast::Sender<cc_lb_request_log::StorageTailUpdate> =
-        tokio::sync::broadcast::channel(cc_lb_admin::events::DEFAULT_STORAGE_TAIL_CAPACITY).0;
+    let storage_tail_tx = cc_lb_admin::events::storage_tail_channel();
 
     let core = build_runtime_with_storage_core(
         config,
