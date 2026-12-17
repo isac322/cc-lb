@@ -892,26 +892,23 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
     .into_iter()
     .enumerate()
     {
-        for (case, offset_ms) in [
+        for (case_index, (case, offset_ms)) in [
             ("within", within_ms),
             ("boundary", ttl_ms),
             ("beyond", ttl_ms + 1),
-        ] {
-            let cycle = Uuid::from_u128(
-                100 + index as u128 * 3
-                    + match case {
-                        "within" => 0,
-                        "boundary" => 1,
-                        _ => 2,
-                    },
-            );
+            ("equal-start", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cycle = Uuid::from_u128(100 + index as u128 * 4 + case_index as u128);
             let prefix_a = format!("{ttl}-{case}-a");
             let prefix_b = format!("{ttl}-{case}-b");
             for (suffix, kind, at, prefix) in [
                 ("renewal-a", "renewal", start_ms, &prefix_a),
                 ("renewal-b", "renewal", start_ms, &prefix_b),
-                ("a-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
-                ("z-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("2-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("10-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
             ] {
                 let id = format!("{ttl}-{case}-{suffix}");
                 sqlx::query(
@@ -932,7 +929,9 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
                 .bind(ttl)
                 .execute(storage.pool())
                 .await?;
-                if kind == "renewal" || (suffix == "a-earliest" && case != "beyond") {
+                if kind == "renewal"
+                    || (suffix == "10-earliest" && matches!(case, "within" | "boundary"))
+                {
                     expected.push(id);
                 }
             }
@@ -959,6 +958,81 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
         "inclusive TTL windows retain only the earliest matching proof per cycle"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn purge_expired_protects_running_session_inserted_after_expiry_delete() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL not set; requires isolated local/test postgres DSN");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    storage.initialize().await?;
+    let result: Result<()> = async {
+        storage
+            .replace_from_real_request_fenced(&replace_request("expired", b"payload", 0), None)
+            .await?;
+        sqlx::query(
+            "INSERT INTO cache_keepalive_evidence
+             (evidence_id, evidence_kind, request_start_ms, principal_id, upstream_id,
+              model, ttl, created_at_ms)
+             VALUES ('unmatched', 'follow_up', 1000, 'principal', $1, 'model', '5m', 1000)",
+        )
+        .bind(Uuid::from_u128(7))
+        .execute(storage.pool())
+        .await?;
+        sqlx::raw_sql(
+            "CREATE FUNCTION notify_expiry_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_notify('evidence_expiry_committed', '');
+                     RETURN NULL;
+                 END;
+             $$;
+             CREATE TRIGGER notify_expiry_delete AFTER DELETE ON cache_keepalive_sessions
+             FOR EACH STATEMENT EXECUTE FUNCTION notify_expiry_delete()",
+        )
+        .execute(storage.pool())
+        .await?;
+        let mut listener = sqlx::postgres::PgListener::connect_with(storage.pool()).await?;
+        listener.listen("evidence_expiry_committed").await?;
+
+        // Block the second purge statement until another connection commits a running
+        // session. PostgreSQL delivers the notification only after the first commit.
+        let mut writer = storage.pool().begin().await?;
+        sqlx::query("LOCK TABLE meta IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *writer)
+            .await?;
+        let purge =
+            async { Ok::<_, anyhow::Error>(storage.purge_cache_keepalive_expired(301).await?) };
+        let replace = async {
+            tokio::time::timeout(Duration::from_secs(5), listener.recv()).await??;
+            sqlx::query(
+                "INSERT INTO cache_keepalive_sessions
+                 (session_key_hash, principal_id, upstream_id, generation, refresh_count,
+                  first_scheduled_at, cache_anchor_at, run_at, ttl, status, enqueue_state,
+                  current_job_key, encrypted_payload, expires_at, created_at, updated_at)
+                 VALUES ('replacement', 'principal', $1, 1, 0, 301, 301, 301, '5m',
+                         'active', 'running', 'job', decode('', 'hex'), 601, 301, 301)",
+            )
+            .bind(Uuid::from_u128(7))
+            .execute(&mut *writer)
+            .await?;
+            writer.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (expired, ()) = tokio::try_join!(purge, replace)?;
+        assert_eq!(expired, 1);
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT evidence_id FROM cache_keepalive_evidence")
+                .fetch_all(storage.pool())
+                .await?;
+        assert_eq!(ids, ["unmatched"]);
+        Ok(())
+    }
+    .await;
+    fixture.drop_schema().await?;
+    result
 }
 
 async fn purge_expired_prunes_unmatched_and_invalid_follow_ups_without_changing_count(
@@ -1046,6 +1120,14 @@ async fn purge_expired_prunes_unmatched_and_invalid_follow_ups_without_changing_
         .execute(storage.pool())
         .await?;
     }
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_keepalive_evidence")
+        .fetch_one(storage.pool())
+        .await?;
+    assert_eq!(storage.purge_cache_keepalive_expired(0).await?, 0);
+    let protected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_keepalive_evidence")
+        .fetch_one(storage.pool())
+        .await?;
+    assert_eq!(protected, before);
     assert_eq!(storage.purge_cache_keepalive_expired(400).await?, 1);
     let ids: Vec<String> =
         sqlx::query_scalar("SELECT evidence_id FROM cache_keepalive_evidence ORDER BY evidence_id")
@@ -1157,6 +1239,7 @@ async fn purge_expired_preserves_follow_up_earliest_for_one_matching_cycle(
             2_000,
         ),
         ("multi-cycle-later-proof", None, "follow_up", 2_500),
+        ("multi-cycle-claimed", None, "follow_up", 2_501),
     ] {
         sqlx::query(
             "INSERT INTO cache_keepalive_evidence

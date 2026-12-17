@@ -658,6 +658,9 @@ impl CacheKeepaliveSessionStore for SqliteStorage {
             .await
             .map_err(map_sqlx_error)?;
         }
+        // Keep the first matching follow-up per cycle and scope. NULL evidence IDs
+        // do not participate in the ID tiebreaker, so retain each at the first
+        // matching timestamp alongside the smallest non-NULL ID.
         sqlx::query(concat!(
             "DELETE FROM cache_keepalive_evidence AS f
              WHERE f.evidence_kind = 'follow_up'
@@ -669,72 +672,45 @@ impl CacheKeepaliveSessionStore for SqliteStorage {
                      AND s.status = 'active'
                      AND s.enqueue_state = 'running'
                )
-               AND (
-                   f.cache_read_input_tokens IS NULL
-                   OR f.cache_read_input_tokens <= 0
-                   OR (f.prefix_hash IS NULL AND f.session_key_hash IS NULL)
-                   OR NOT EXISTS (
-                       SELECT 1
-                       FROM cache_keepalive_evidence AS r
-                       WHERE r.evidence_kind = 'renewal'
-                         AND r.cycle_id IS NOT NULL
-                         AND r.prefix_policy_version IS NOT NULL
-                         AND r.prefix_schema_version IS NOT NULL
-                         AND r.principal_id = f.principal_id
-                         AND r.upstream_id = f.upstream_id
-                         AND r.model = f.model
-                         AND (
-                             (r.prefix_hash IS NOT NULL AND f.prefix_hash = r.prefix_hash)
-                                 OR (
-                                     r.session_key_hash IS NOT NULL
-                                     AND f.session_key_hash = r.session_key_hash
-                                     AND COALESCE(r.cache_read_input_tokens, 0) > 0
-                                     AND COALESCE(f.cache_read_input_tokens, 0) >= r.cache_read_input_tokens
-                                 )
-                         )
-                         AND f.request_start_ms > r.request_start_ms
-                         AND f.request_start_ms <= r.request_start_ms + ",
+               AND f.rowid NOT IN (
+                   SELECT evidence_rowid
+                   FROM (
+                       SELECT f2.rowid AS evidence_rowid, f2.evidence_id, f2.request_start_ms,
+                              FIRST_VALUE(f2.request_start_ms) OVER matches AS first_start_ms,
+                              FIRST_VALUE(f2.evidence_id) OVER matches AS first_evidence_id
+                       FROM cache_keepalive_evidence AS f2
+                       JOIN cache_keepalive_evidence AS r
+                         ON r.evidence_kind = 'renewal'
+                        AND r.cycle_id IS NOT NULL
+                        AND r.prefix_policy_version IS NOT NULL
+                        AND r.prefix_schema_version IS NOT NULL
+                        AND r.principal_id = f2.principal_id
+                        AND r.upstream_id = f2.upstream_id
+                        AND r.model = f2.model
+                        AND f2.request_start_ms > r.request_start_ms
+                        AND f2.request_start_ms <= r.request_start_ms + ",
             cc_lb_storage_api::cache_keepalive_ttl_millis_sql!("r.ttl"),
             "
-                         AND NOT EXISTS (
-                             SELECT 1
-                             FROM cache_keepalive_evidence AS e
-                             WHERE e.evidence_kind = 'follow_up'
-                               AND e.cache_read_input_tokens > 0
-                               AND (e.prefix_hash IS NOT NULL OR e.session_key_hash IS NOT NULL)
-                               AND e.principal_id = r.principal_id
-                               AND e.upstream_id = r.upstream_id
-                               AND e.model = r.model
-                               AND (e.request_start_ms < f.request_start_ms OR
-                                    (e.request_start_ms = f.request_start_ms AND e.evidence_id < f.evidence_id))
-                               AND EXISTS (
-                                   SELECT 1
-                                   FROM cache_keepalive_evidence AS r2
-                                   WHERE r2.evidence_kind = 'renewal'
-                                     AND r2.cycle_id = r.cycle_id
-                                     AND r2.cycle_id IS NOT NULL
-                                     AND r2.prefix_policy_version IS NOT NULL
-                                     AND r2.prefix_schema_version IS NOT NULL
-                                     AND r2.principal_id = r.principal_id
-                                     AND r2.upstream_id = r.upstream_id
-                                     AND r2.model = r.model
-                                     AND (
-                                         (r2.prefix_hash IS NOT NULL AND e.prefix_hash = r2.prefix_hash)
-                                             OR (
-                                                 r2.session_key_hash IS NOT NULL
-                                                 AND e.session_key_hash = r2.session_key_hash
-                                                 AND COALESCE(r2.cache_read_input_tokens, 0) > 0
-                                                 AND COALESCE(e.cache_read_input_tokens, 0) >= r2.cache_read_input_tokens
-                                             )
-                                     )
-                                     AND e.request_start_ms > r2.request_start_ms
-                                     AND e.request_start_ms <= r2.request_start_ms + ",
-            cc_lb_storage_api::cache_keepalive_ttl_millis_sql!("r2.ttl"),
-            "
-                               )
-                         )
-                   )
-             )",
+                        AND (
+                            (r.prefix_hash IS NOT NULL AND f2.prefix_hash = r.prefix_hash)
+                            OR (
+                                r.session_key_hash IS NOT NULL
+                                AND f2.session_key_hash = r.session_key_hash
+                                AND COALESCE(r.cache_read_input_tokens, 0) > 0
+                                AND COALESCE(f2.cache_read_input_tokens, 0) >= r.cache_read_input_tokens
+                            )
+                        )
+                       WHERE f2.evidence_kind = 'follow_up'
+                         AND f2.cache_read_input_tokens > 0
+                         AND (f2.prefix_hash IS NOT NULL OR f2.session_key_hash IS NOT NULL)
+                       WINDOW matches AS (
+                           PARTITION BY r.cycle_id, r.principal_id, r.upstream_id, r.model
+                           ORDER BY f2.request_start_ms, f2.evidence_id NULLS LAST
+                       )
+                   ) AS ranked
+                   WHERE request_start_ms = first_start_ms
+                     AND (evidence_id IS NULL OR evidence_id = first_evidence_id)
+               )",
         ))
         .execute(self.pool())
         .await
