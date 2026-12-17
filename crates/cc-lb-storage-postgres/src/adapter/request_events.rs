@@ -258,6 +258,37 @@ impl RequestEventStore for PostgresStorage {
         request_event_key_last_used(self, query).await
     }
 
+    async fn request_event_last_used_for_key(
+        &self,
+        query: &RequestEventKeyLastUsedQuery,
+        key_id: &str,
+    ) -> StorageResult<Option<u64>> {
+        if key_id.is_empty() || query.until_unix_secs < query.since_unix_secs {
+            return Ok(None);
+        }
+        let Some(since) = unix_secs_to_datetime_opt(query.since_unix_secs) else {
+            return Ok(None);
+        };
+        let until = unix_secs_to_datetime_opt(query.until_unix_secs);
+
+        sqlx::query_scalar::<_, i64>(
+            "SELECT EXTRACT(EPOCH FROM ts)::bigint \
+             FROM request_events_v1 \
+             WHERE principal_id = $1 AND key_id = $4 \
+               AND ts BETWEEN $2 AND COALESCE($3, 'infinity'::timestamptz) \
+             ORDER BY ts DESC LIMIT 1",
+        )
+        .bind(query.principal_id.as_str())
+        .bind(since)
+        .bind(until)
+        .bind(key_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?
+        .map(|value| i64_to_u64(value, "request event key last-used timestamp"))
+        .transpose()
+    }
+
     async fn request_event_histogram(
         &self,
         query: &RequestEventHistogramQuery,
