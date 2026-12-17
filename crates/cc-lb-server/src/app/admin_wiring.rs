@@ -232,6 +232,7 @@ async fn build_app_with_storage_inner(
             .subscription_quota
             .routing_max_staleness_secs,
         upstream_rate_limit_cache: Arc::clone(&core.dynamic_view.load().upstream_rate_limit_cache),
+        api_key_stops: Arc::clone(&core.dynamic_view.load().api_key_stops),
         clock: clock.clone(),
         gemini_config: core.config.oauth.gemini.clone(),
         antigravity_config: core.config.oauth.antigravity.clone(),
@@ -501,6 +502,7 @@ struct ServerDynamicViewRebinder {
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     clock: ClockHandle,
     gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
@@ -526,6 +528,7 @@ impl DynamicViewRebinder for ServerDynamicViewRebinder {
             self.prompt_cache_observation_sink.clone(),
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
+            Arc::clone(&self.api_key_stops),
             Arc::clone(&self.upstream_rate_limit_cache),
         )
         .await?)

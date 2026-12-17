@@ -444,6 +444,10 @@ pub(super) enum FailoverReason {
     Overloaded,
     ConnectFailed,
     BulkheadFull,
+    /// The API key's account cannot pay for the request.
+    ApiKeyBilling,
+    /// The provider rejected the API key itself outside a 401.
+    ApiKeyInvalid,
 }
 
 impl FailoverReason {
@@ -457,7 +461,15 @@ impl FailoverReason {
             Self::Overloaded => "upstream_overloaded",
             Self::ConnectFailed => "connect_failed",
             Self::BulkheadFull => "bulkhead_full",
+            Self::ApiKeyBilling => "api_key_billing",
+            Self::ApiKeyInvalid => "api_key_invalid",
         }
+    }
+
+    /// Reasons whose failover must keep the request byte-identical: an
+    /// API-key stop never justifies stripping provider-owned state.
+    pub(super) fn is_api_key_stop(self) -> bool {
+        matches!(self, Self::ApiKeyBilling | Self::ApiKeyInvalid)
     }
 }
 

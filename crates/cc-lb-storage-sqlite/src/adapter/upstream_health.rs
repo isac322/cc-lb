@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use cc_lb_clock::unix_millis;
 use cc_lb_storage_api::{
-    ProbeLeaseResult, StorageError, StorageResult, UpstreamHealthSnapshot,
-    UpstreamHealthStateStore, UpstreamHealthUpsert,
+    ApiKeyProbeOutcome, ApiKeyStop, ProbeLeaseResult, StorageError, StorageResult,
+    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -291,6 +291,44 @@ impl UpstreamHealthStateStore for SqliteStorage {
                     .max(snapshot.rate_limited_remaining_ms),
             })
         }
+    }
+
+    async fn list_api_key_stops(&self) -> StorageResult<Vec<ApiKeyStop>> {
+        super::upstream_api_key_stop::list(self).await
+    }
+
+    async fn record_api_key_stop(&self, stop: &ApiKeyStop) -> StorageResult<bool> {
+        super::upstream_api_key_stop::record(self, stop).await
+    }
+
+    async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>> {
+        super::upstream_api_key_stop::claim(self, token).await
+    }
+
+    async fn finish_api_key_probe(
+        &self,
+        stop: &ApiKeyStop,
+        token: Uuid,
+        outcome: ApiKeyProbeOutcome,
+    ) -> StorageResult<bool> {
+        super::upstream_api_key_stop::finish(self, stop, token, outcome).await
+    }
+
+    async fn expedite_api_key_probe(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+    ) -> StorageResult<bool> {
+        super::upstream_api_key_stop::expedite(self, upstream_id, revision).await
+    }
+
+    async fn clear_invalid_api_key_stop(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        generation: Uuid,
+    ) -> StorageResult<bool> {
+        super::upstream_api_key_stop::clear_invalid(self, upstream_id, revision, generation).await
     }
 
     async fn delete_upstream_health(&self, upstream_id: Uuid) -> StorageResult<()> {

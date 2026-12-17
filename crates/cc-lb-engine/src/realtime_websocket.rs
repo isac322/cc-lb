@@ -530,6 +530,8 @@ pub(crate) struct RealtimeResignContext {
 
 pub struct RealtimeWebSocketSession {
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
+    /// Revision of the upstream record this session was signed from.
+    pub(crate) credential_revision: u64,
     pub candidate: WebSocketCandidate,
     pub url: Url,
     pub headers: HeaderMap,
@@ -560,6 +562,23 @@ impl RealtimeWebSocketSession {
     }
     pub fn vertex_config(&self) -> Option<&cc_lb_domain::VertexUpstreamConfig> {
         self.vertex_config.as_ref()
+    }
+
+    /// Records a durable API-key stop when the provider rejected this
+    /// session's handshake with explicit invalid-key or billing evidence.
+    pub fn record_handshake_rejection(
+        &self,
+        lifecycle: &crate::Lifecycle,
+        status: u16,
+        body: &[u8],
+    ) -> bool {
+        lifecycle.record_websocket_api_key_stop(
+            self.candidate.upstream_id,
+            self.credential_revision,
+            &self.model,
+            status,
+            body,
+        )
     }
 
     /// Attempts one credential refresh and re-sign after an upstream HTTP 401
@@ -1519,6 +1538,7 @@ mod tests {
                 );
                 let session = super::RealtimeWebSocketSession {
                     upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+                    credential_revision: 1,
                     candidate: crate::responses_websocket::WebSocketCandidate {
                         upstream_id: uuid::Uuid::nil(),
                         upstream_name: "embedded-realtime".to_owned(),
@@ -2065,6 +2085,7 @@ mod tests {
 
         let mut session = super::RealtimeWebSocketSession {
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+            credential_revision: 1,
             candidate: crate::responses_websocket::WebSocketCandidate {
                 upstream_id: uuid::Uuid::nil(),
                 upstream_name: "realtime-ttfb".to_owned(),

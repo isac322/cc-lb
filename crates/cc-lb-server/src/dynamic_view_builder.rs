@@ -406,6 +406,7 @@ pub async fn build_dynamic_view(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        Arc::default(),
         DynamicViewPluginScope::All,
     )
     .await
@@ -426,6 +427,7 @@ pub async fn build_dynamic_view_with_scope(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     plugin_scope: DynamicViewPluginScope,
 ) -> Result<Arc<DynamicView>, RebindError> {
     build_dynamic_view_with_scope_and_rate_limit_cache(
@@ -442,6 +444,7 @@ pub async fn build_dynamic_view_with_scope(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        api_key_stops,
         Arc::new(RwLock::new(UpstreamRateLimitCache::default())),
         plugin_scope,
     )
@@ -463,6 +466,7 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
 ) -> Result<Arc<DynamicView>, RebindError> {
     build_dynamic_view_with_scope_and_rate_limit_cache(
@@ -479,6 +483,7 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        api_key_stops,
         upstream_rate_limit_cache,
         DynamicViewPluginScope::All,
     )
@@ -500,6 +505,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     plugin_scope: DynamicViewPluginScope,
 ) -> Result<Arc<DynamicView>, RebindError> {
@@ -695,12 +701,16 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let plan_info_by_upstream = load_plan_info_by_upstream(stores, metadata).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
     reconcile_upstream_plan_tiers(stores, now_unix_millis).await;
+    // The stop belongs to the credential. Resolve its current revision before
+    // publishing an edited upstream, including a rename or re-enable.
+    api_key_stops.reload().await?;
     let builder = DynamicViewBuilder::new(current_generation)
         .signer_factory(signer_factory)
         .principal_view(principal_view)
         .upstream_status_snapshot(snapshot)
         .readiness_summary(readiness_summary)
         .upstream_rate_limit_cache(upstream_rate_limit_cache)
+        .api_key_stops(api_key_stops)
         .codex_model_catalog_cache(codex_model_catalog_cache)
         .subscription_quota_cache(subscription_quota_cache)
         .subscription_quota_routing_max_staleness_secs(
@@ -8595,6 +8605,7 @@ mod tests {
             Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
             1800,
             clock,
+            Arc::default(),
             DynamicViewPluginScope::WarmupOnly,
         )
         .await

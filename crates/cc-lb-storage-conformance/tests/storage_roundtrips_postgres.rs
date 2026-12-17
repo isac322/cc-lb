@@ -22,8 +22,9 @@ use cc_lb_storage_conformance::{
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
         rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
-        upstream_api_key_store, upstream_rate_limit_store, upstream_subscription_metadata_store,
-        upstream_subscription_quota_store, usage_rollup_principal_costs, warmup_attempts_store,
+        upstream_api_key_stop_store, upstream_api_key_store, upstream_rate_limit_store,
+        upstream_subscription_metadata_store, upstream_subscription_quota_store,
+        usage_rollup_principal_costs, warmup_attempts_store,
     },
 };
 use cc_lb_storage_postgres::PostgresStorage;
@@ -817,6 +818,47 @@ fn price_catalog_corrupted_payload_hash_is_rejected_postgres() {
         price_catalog::corrupted_payload_hash_is_rejected,
     );
 }
+
+macro_rules! upstream_api_key_stop_store_postgres_test {
+    ($test_name:ident, $scenario:ident) => {
+        #[test]
+        fn $test_name() {
+            run_postgres_scenario(
+                stringify!($scenario),
+                upstream_api_key_stop_store::$scenario,
+            );
+        }
+    };
+}
+
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_record_fenced_idempotent_invalid_dominates_postgres,
+    record_is_fenced_idempotent_and_invalid_dominates
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_secret_rotation_clears_cosmetic_edit_retains_postgres,
+    secret_rotation_clears_and_cosmetic_edit_retains
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_disabled_keeps_stop_skips_probes_postgres,
+    disabled_upstream_keeps_stop_but_skips_probes
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_probe_claim_exclusive_outcomes_fenced_postgres,
+    probe_claim_is_exclusive_and_outcomes_are_fenced
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_probe_outcomes_reschedule_recover_invalidate_postgres,
+    probe_outcomes_reschedule_recover_and_invalidate
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_expedite_and_clear_invalid_guarded_postgres,
+    expedite_and_clear_invalid_are_guarded
+);
+upstream_api_key_stop_store_postgres_test!(
+    api_key_stop_survives_restart_postgres,
+    stops_survive_restart
+);
 
 macro_rules! upstream_api_key_store_postgres_test {
     ($test_name:ident, $scenario:ident) => {

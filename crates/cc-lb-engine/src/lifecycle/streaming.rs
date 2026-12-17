@@ -947,10 +947,96 @@ async fn collect_xai_error_matching(
     target_status: StatusCode,
     predicate: fn(&[u8]) -> bool,
 ) -> Option<CollectedResponse> {
-    if capability.provider() != cc_lb_domain::Provider::Xai
-        || response.status() != target_status
-        || http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64
-    {
+    if capability.provider() != cc_lb_domain::Provider::Xai || response.status() != target_status {
+        return None;
+    }
+    collect_error_classified(response, capability, |body| predicate(body).then_some(()))
+        .await
+        .map(|((), collected)| collected)
+}
+
+/// Only a stored static key can be stopped: a WIF-minted credential is
+/// replaced by the next exchange, so its rejection proves nothing durable.
+pub(super) fn api_key_stop_applies(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
+    record.kind.credential_kind() == cc_lb_domain::CredentialKind::ApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::StoredSecret
+}
+
+/// Whether `collect_api_key_stop` reads this response: only statuses on which
+/// the provider documents an invalid-key or billing stop. 401 belongs to the
+/// unauthorized path, an xAI 400 to `collect_xai_bad_request`, and 429 to
+/// `is_api_key_stop_429_candidate`, so none is read twice or delays failover.
+pub(super) fn is_api_key_stop_candidate(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    status: StatusCode,
+) -> bool {
+    use cc_lb_domain::Provider;
+    api_key_stop_applies(record)
+        && matches!(
+            (record.kind.provider(), status.as_u16()),
+            (Provider::Anthropic, 400 | 402)
+                | (Provider::Gemini, 400 | 402 | 403)
+                | (Provider::Xai, 403)
+        )
+}
+
+/// Whether a 429 can carry a billing stop. The body is observed without
+/// holding the rate-limit failover hostage.
+pub(super) fn is_api_key_stop_429_candidate(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
+    use cc_lb_domain::Provider;
+    api_key_stop_applies(record)
+        && matches!(
+            record.kind.provider(),
+            Provider::Anthropic | Provider::Openai
+        )
+}
+
+/// Collects a candidate error body (see `is_api_key_stop_candidate`) and
+/// classifies it as a billing or invalid-key stop. Any other response,
+/// including a malformed or ordinary 4xx body, is left for the caller with its
+/// bytes intact.
+pub(super) async fn collect_api_key_stop(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+    record: &cc_lb_storage_api::UpstreamRecord,
+) -> Option<(cc_lb_storage_api::ApiKeyStopReason, CollectedResponse)> {
+    let status = response.status();
+    let kind = record.kind;
+    collect_error_classified(response, capability, |body| {
+        cc_lb_control::api_key_stop::classify(kind, status.as_u16(), body)
+    })
+    .await
+}
+
+/// Classifies an error body another path already collected, decoding any
+/// content encoding first.
+pub(super) fn classify_collected_api_key_stop(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    collected: &CollectedResponse,
+) -> Option<cc_lb_storage_api::ApiKeyStopReason> {
+    if !api_key_stop_applies(record) {
+        return None;
+    }
+    let body = collected.body.as_deref()?;
+    let decoded = crate::usage_decoder::decode_full_body(
+        &collected.headers,
+        body,
+        ERROR_BODY_COLLECT_CAP_BYTES,
+    )
+    .ok()
+    .flatten()?;
+    cc_lb_control::api_key_stop::classify(record.kind, collected.status.as_u16(), &decoded)
+}
+
+/// Reads an error body within the collection bounds and hands the decoded
+/// bytes to `classify`. A match returns the collected response; otherwise the
+/// body is restored unchanged (an inconclusive read keeps streaming).
+async fn collect_error_classified<T>(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+    classify: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<(T, CollectedResponse)> {
+    if http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
         return None;
     }
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
@@ -1014,16 +1100,19 @@ async fn collect_xai_error_matching(
     .ok()
     .flatten()
     .as_deref()
-    .is_some_and(predicate);
-    if !matched {
+    .and_then(classify);
+    let Some(matched) = matched else {
         *response.body_mut() = Body::from(bytes);
         return None;
-    }
-    Some(CollectedResponse {
-        status: response.status(),
-        headers: std::mem::take(response.headers_mut()),
-        body: Some(bytes),
-    })
+    };
+    Some((
+        matched,
+        CollectedResponse {
+            status: response.status(),
+            headers: std::mem::take(response.headers_mut()),
+            body: Some(bytes),
+        },
+    ))
 }
 
 pub(super) fn response_from_collected(

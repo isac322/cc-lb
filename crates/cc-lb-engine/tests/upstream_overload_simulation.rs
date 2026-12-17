@@ -1252,16 +1252,13 @@ async fn s15_xai_spending_limit_and_503_contract_preserved() {
     // With 2 xAI upstreams: 403 spending-limit fails over without polluting overload state,
     // and 503 fails over AND records overload CUSUM state.
     let f = SimFixture::new(vec![
-        xai_api_key(1, "xai-1").replies(vec![
-            SimReply::Body {
-                status: StatusCode::FORBIDDEN,
-                content_type: "application/json",
-                body: Bytes::from_static(
-                    br#"{"code":"spending-limit","error":"monthly spending limit reached"}"#,
-                ),
-            },
-            SimReply::Status(StatusCode::SERVICE_UNAVAILABLE),
-        ]),
+        xai_api_key(1, "xai-1").replies(vec![SimReply::Body {
+            status: StatusCode::FORBIDDEN,
+            content_type: "application/json",
+            body: Bytes::from_static(
+                br#"{"code":"spending-limit","error":"monthly spending limit reached"}"#,
+            ),
+        }]),
         xai_api_key(2, "xai-2"),
     ])
     .await;
@@ -1276,6 +1273,20 @@ async fn s15_xai_spending_limit_and_503_contract_preserved() {
     assert_eq!(f.hosts(), vec![host("xai-1"), host("xai-2")]);
     assert_eq!(f.availability.degraded_count(), 0);
 
+    let mut next = json_req(
+        "/v1/chat/completions",
+        br#"{"model":"grok-4","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    next.extensions_mut().insert(ProviderScope(Provider::Xai));
+    assert_eq!(f.send_request(next).await.0, StatusCode::OK);
+    assert_eq!(f.hosts(), vec![host("xai-1"), host("xai-2"), host("xai-2")]);
+
+    // A separate pool can still exercise overload on its first key.
+    let f = SimFixture::new(vec![
+        xai_api_key(1, "xai-1").replies(vec![SimReply::Status(StatusCode::SERVICE_UNAVAILABLE)]),
+        xai_api_key(2, "xai-2"),
+    ])
+    .await;
     let mut req2 = json_req(
         "/v1/chat/completions",
         br#"{"model":"grok-4","messages":[{"role":"user","content":"hi"}]}"#,
@@ -1283,10 +1294,7 @@ async fn s15_xai_spending_limit_and_503_contract_preserved() {
     req2.extensions_mut().insert(ProviderScope(Provider::Xai));
     let (s2, _, _) = f.send_request(req2).await;
     assert_eq!(s2, StatusCode::OK);
-    assert_eq!(
-        f.hosts(),
-        vec![host("xai-1"), host("xai-2"), host("xai-1"), host("xai-2")]
-    );
+    assert_eq!(f.hosts(), vec![host("xai-1"), host("xai-2")]);
     assert!(
         f.availability
             .slot_snapshot(Uuid::from_u128(1))

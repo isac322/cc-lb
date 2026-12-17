@@ -486,6 +486,40 @@ async fn rck_01_recheck_probes_the_stored_key() {
     assert_eq!(h.requests(ORG_PREFIX).len(), 0);
 }
 
+#[tokio::test]
+async fn recheck_uses_persisted_api_key_stops_without_a_proxy_cache() {
+    use cc_lb_storage_api::{ApiKeyStop, ApiKeyStopReason, UpstreamHealthStateStore};
+    let h = spawn_api_key_harness().await;
+    h.set_policy(BND, bound_policy());
+    let record = h.seed_legacy_api_key_upstream("bound", BND).await;
+    for reason in [ApiKeyStopReason::Invalid, ApiKeyStopReason::Billing] {
+        let stop = ApiKeyStop {
+            upstream_id: record.id,
+            revision: record.revision,
+            reason,
+            generation: Uuid::new_v4(),
+            model: "claude-3-5-sonnet-20241022".into(),
+            failures: 0,
+        };
+        assert!(h.storage.record_api_key_stop(&stop).await.unwrap());
+        assert_eq!(recheck(&h, record.id).await.body["verdict"], "ok");
+        let remaining = h.storage.list_api_key_stops().await.unwrap();
+        match reason {
+            ApiKeyStopReason::Invalid => assert!(remaining.is_empty()),
+            ApiKeyStopReason::Billing => {
+                assert_eq!(remaining, [stop]);
+                let due = h
+                    .storage
+                    .claim_api_key_probe(Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(due.upstream_id, record.id);
+            }
+        }
+    }
+}
+
 async fn rck_02_recheck_persists_the_snapshot_for_a_legacy_row() {
     let h = spawn_api_key_harness().await;
     h.set_policy(BND, bound_policy());

@@ -262,6 +262,7 @@ impl NotifyListener {
             self.prompt_cache_observation_sink.clone(),
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
+            Arc::clone(&self.holder.load().api_key_stops),
             Arc::clone(&self.upstream_rate_limit_cache),
             self.plugin_scope,
         )

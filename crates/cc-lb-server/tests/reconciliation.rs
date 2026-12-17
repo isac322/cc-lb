@@ -386,6 +386,7 @@ async fn warmup_only_reconciler_ignores_principal_plugin_chain_changes() {
         Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         1800,
         Arc::new(cc_lb_clock::SystemClock),
+        Arc::default(),
         cc_lb_server::dynamic_view_builder::DynamicViewPluginScope::WarmupOnly,
     )
     .await

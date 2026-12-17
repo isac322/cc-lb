@@ -158,6 +158,14 @@ pub(crate) async fn recheck_upstream_api_key(
         stored_api_key(&state, &record)?
     };
     let base_url = upstream_base_url(&record)?;
+    // A standalone admin server does not run the proxy's in-memory stop cache.
+    // Capture the generation before contacting the provider so this check
+    // cannot clear a later rejection.
+    let prior_stop = storage
+        .list_api_key_stops()
+        .await?
+        .into_iter()
+        .find(|stop| stop.upstream_id == record.id && stop.revision == record.revision);
     let previous_details = storage.get_api_key_details(record.id).await?;
     let previous_usage_report = previous_details
         .as_ref()
@@ -304,6 +312,27 @@ pub(crate) async fn recheck_upstream_api_key(
     // audit outlive a dropped request.
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
+        if persisted
+            && outcome.wire.verdict == PreflightVerdict::Ok
+            && outcome.wire.capabilities.inference
+                == cc_lb_control::anthropic_api_key::wire::WireInference::Ok
+            && let Some(stop) = prior_stop
+        {
+            let store = crate::v1::upstreams::storage(&state)?;
+            match stop.reason {
+                cc_lb_storage_api::ApiKeyStopReason::Invalid => {
+                    store
+                        .clear_invalid_api_key_stop(record.id, record.revision, stop.generation)
+                        .await?;
+                }
+                cc_lb_storage_api::ApiKeyStopReason::Billing => {
+                    // A successful free preflight does not prove that inference is funded.
+                    store
+                        .expedite_api_key_probe(record.id, record.revision)
+                        .await?;
+                }
+            }
+        }
         let openai_success = outcome.access.provider == Some(Provider::Openai)
             && outcome.wire.verdict == PreflightVerdict::Ok
             && !previous_openai_success;

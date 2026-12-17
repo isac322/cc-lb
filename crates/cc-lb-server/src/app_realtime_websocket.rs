@@ -189,9 +189,17 @@ async fn connect_realtime_provider(
                 )
             })?;
         session.inject_trace_context(request.headers_mut());
-        let (upstream, headers, guard, connect_timings) =
-            connect_provider_websocket(state, session.candidate.upstream_id, request, guard)
-                .await?;
+        let record_rejection = |status: u16, body: &[u8]| {
+            session.record_handshake_rejection(&state.lifecycle, status, body)
+        };
+        let (upstream, headers, guard, connect_timings) = connect_provider_websocket(
+            state,
+            session.candidate.upstream_id,
+            request,
+            guard,
+            &record_rejection,
+        )
+        .await?;
         let timings = cc_lb_engine::realtime_websocket::RealtimeConnectionTimings {
             bulkhead_wait_ms: Some(bulkhead_wait_ms),
             dns_ms: connect_timings.dns_ms,

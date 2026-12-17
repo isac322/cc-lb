@@ -909,7 +909,8 @@ fn suppressed_failover_retained_bytes(error: &WebSocketError, upstream_name: &st
 struct Turn {
     auth: Authenticated,
     prepared: PreparedWebSocketTurn,
-    prepared_signers: HashMap<Uuid, Arc<dyn Signer>>,
+    /// Signer and captured credential revision per prepared upstream.
+    prepared_signers: HashMap<Uuid, (Arc<dyn Signer>, Option<u64>)>,
     initial_selected_upstream_id: Option<Uuid>,
     candidate_oauth: HashMap<Uuid, bool>,
     body: Arc<Value>,
@@ -1034,6 +1035,8 @@ pub struct SignedWsConnection {
     pub signer: Arc<dyn Signer>,
     pub prepare_signer_ms: f64,
     pub sign_ms: u64,
+    /// Upstream revision captured before signing; fences API-key stops.
+    pub credential_revision: Option<u64>,
     resign_ctx: Option<SignedWsResignContext>,
 }
 
@@ -1097,9 +1100,96 @@ impl SignedWsConnection {
             signer: new_signer,
             prepare_signer_ms: self.prepare_signer_ms,
             sign_ms,
+            credential_revision: self.credential_revision,
             resign_ctx: None,
         }))
     }
+}
+
+impl Lifecycle {
+    /// Revision of `upstream_id` in the serving view. Captured before signing
+    /// a WebSocket connection so a later rejection is attributed only to the
+    /// credential that connection actually used.
+    pub fn websocket_credential_revision(&self, upstream_id: Uuid) -> Option<u64> {
+        self.dynamic_view()
+            .load()
+            .upstreams_snapshot()
+            .iter()
+            .find(|record| record.id == upstream_id)
+            .map(|record| record.revision)
+    }
+
+    /// Records a durable API-key stop when a stored-secret API-key upstream
+    /// rejected a WebSocket handshake with explicit invalid-key or billing
+    /// evidence. `revision` is the credential revision the connection was
+    /// signed with; a rotated credential is never blocked by an older
+    /// rejection. Returns whether the upstream is now blocked.
+    pub fn record_websocket_api_key_stop(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        model: &str,
+        status: u16,
+        body: &[u8],
+    ) -> bool {
+        (400..500).contains(&status)
+            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |kind| {
+                cc_lb_control::api_key_stop::classify(kind, status, body)
+            })
+    }
+
+    /// [`Self::record_websocket_api_key_stop`] for an already parsed provider
+    /// error frame, avoiding a second parse on the relay loop.
+    pub(crate) fn record_websocket_api_key_stop_value(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        model: &str,
+        status: u16,
+        value: &Value,
+    ) -> bool {
+        (400..500).contains(&status)
+            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |kind| {
+                cc_lb_control::api_key_stop::classify_value(kind, status, value)
+            })
+    }
+
+    fn record_websocket_api_key_stop_with(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        model: &str,
+        classify: impl FnOnce(
+            cc_lb_storage_api::UpstreamKind,
+        ) -> Option<cc_lb_storage_api::ApiKeyStopReason>,
+    ) -> bool {
+        let view = self.dynamic_view().load();
+        let Some(record) = view
+            .upstreams_snapshot()
+            .iter()
+            .find(|record| record.id == upstream_id)
+        else {
+            return false;
+        };
+        if record.revision != revision
+            || record.credential_mode != cc_lb_domain::CredentialMode::StoredSecret
+        {
+            return false;
+        }
+        let Some(reason) = classify(record.kind) else {
+            return false;
+        };
+        view.api_key_stops.record(record, reason, model);
+        true
+    }
+}
+
+/// Pre-output provider failure that permits live failover of a replayable turn.
+#[derive(Clone, Copy)]
+enum PreOutputFailure {
+    RateLimited,
+    Overloaded(u16),
+    ApiKeyStopped,
 }
 
 /// Self-contained connection preparation job executed inside a bounded connect
@@ -1108,6 +1198,7 @@ pub struct PreparedWsConnectJob {
     lifecycle: Arc<Lifecycle>,
     turn_id: u64,
     candidate: WebSocketCandidate,
+    model: String,
     ingress_headers: HeaderMap,
     provenance_headers: HeaderMap,
     strip_proxy_headers: Arc<[http::HeaderName]>,
@@ -1132,6 +1223,11 @@ impl PreparedWsConnectJob {
 
     pub fn upstream_id(&self) -> Uuid {
         self.candidate.upstream_id
+    }
+
+    /// Effective model of the turn this connection is prepared for.
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     pub async fn run(self) -> Result<SignedWsConnection, WebSocketError> {
@@ -1190,6 +1286,9 @@ impl PreparedWsConnectJob {
         }
         let extra_sets: [&[http::HeaderName]; 2] =
             [&self.strip_proxy_headers, auth.strip_proxy_headers()];
+        let credential_revision = self
+            .lifecycle
+            .websocket_credential_revision(self.candidate.upstream_id);
         let mut sign_headers = self.sign_headers;
         self.lifecycle.strip_configured_proxy_headers_from_ingress(
             &mut sign_headers,
@@ -1217,6 +1316,7 @@ impl PreparedWsConnectJob {
             signer,
             prepare_signer_ms,
             sign_ms,
+            credential_revision,
             resign_ctx: Some(SignedWsResignContext {
                 lifecycle: Arc::clone(&self.lifecycle),
                 shaped,
@@ -1259,6 +1359,8 @@ pub struct ResponsesWebSocketGateway {
     session_rate_limited_upstreams: HashSet<Uuid>,
     session_overloaded_upstreams: HashSet<Uuid>,
     connection_signers: HashMap<u64, Arc<dyn Signer>>,
+    /// Credential revision each provider connection was signed with.
+    connection_credential_revisions: HashMap<u64, u64>,
     successors: HashMap<String, u64>,
     activity_heartbeat_interval_ms: u64,
 }
@@ -1298,6 +1400,7 @@ impl ResponsesWebSocketGateway {
             connections: HashMap::new(),
             connection_oauth: HashMap::new(),
             connection_signers: HashMap::new(),
+            connection_credential_revisions: HashMap::new(),
             successors: HashMap::new(),
             activity_heartbeat_interval_ms:
                 cc_lb_lifecycle::DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL
@@ -2781,6 +2884,7 @@ impl ResponsesWebSocketGateway {
         let (
             turn_frame,
             turn_body,
+            model,
             reject_exhausted,
             expected_principal_id,
             expected_key_id,
@@ -2811,6 +2915,7 @@ impl ResponsesWebSocketGateway {
             (
                 turn.frame.clone(),
                 turn.body.clone(),
+                turn.prepared.model.clone(),
                 Self::reject_exhausted_fallback(turn, candidate.upstream_id),
                 turn.prepared.principal_id.clone(),
                 turn.prepared.key_id.clone(),
@@ -2849,6 +2954,7 @@ impl ResponsesWebSocketGateway {
             lifecycle: self.lifecycle.clone(),
             turn_id: dispatch.turn_id,
             candidate: candidate.clone(),
+            model,
             ingress_headers: self.headers.clone(),
             provenance_headers,
             strip_proxy_headers: Arc::clone(&self.strip_proxy_headers),
@@ -2873,13 +2979,15 @@ impl ResponsesWebSocketGateway {
         turn_id: u64,
         upstream_id: Uuid,
         signer: Arc<dyn Signer>,
+        credential_revision: Option<u64>,
         prepare_signer_ms: f64,
         sign_ms: u64,
     ) {
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.metrics.setup_timings.prepare_signer_ms = Some(prepare_signer_ms);
             turn.metrics.sign_ms = Some(sign_ms);
-            turn.prepared_signers.insert(upstream_id, signer);
+            turn.prepared_signers
+                .insert(upstream_id, (signer, credential_revision));
         }
     }
 
@@ -2896,6 +3004,7 @@ impl ResponsesWebSocketGateway {
             turn_id,
             upstream_id,
             signed.signer,
+            signed.credential_revision,
             signed.prepare_signer_ms,
             signed.sign_ms,
         );
@@ -3091,10 +3200,15 @@ impl ResponsesWebSocketGateway {
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.prepared.oauth_transport = is_oauth;
             turn.prepared.store = turn.prepared.explicit_store.unwrap_or(!is_oauth);
-            if let Some(signer) = turn.prepared_signers.remove(&upstream_id) {
-                self.connection_signers
-                    .entry(connection_id)
-                    .or_insert(signer);
+            if let Some((signer, credential_revision)) = turn.prepared_signers.remove(&upstream_id)
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.connection_signers.entry(connection_id)
+            {
+                entry.insert(signer);
+                if let Some(revision) = credential_revision {
+                    self.connection_credential_revisions
+                        .insert(connection_id, revision);
+                }
             }
             turn.connection_id = Some(connection_id);
             turn.upstream_id = Some(upstream_id);
@@ -4728,37 +4842,61 @@ impl ResponsesWebSocketGateway {
         let pre_output_failure = (matches!(kind, "error" | "response.failed")
             && transform_error.is_none()
             && turn.connection_id == Some(connection_id)
-            && turn.sent
-            && turn.can_replay())
-        .then(|| {
-            let upstream_id = turn.upstream_id?;
-            let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
-            let terminal_err = native_terminal_error_with_signer(&value, &lane, signer);
-            if terminal_err.status == 429 {
-                Some((upstream_id, true, terminal_err.status))
-            } else if matches!(terminal_err.status, 503 | 529) {
-                Some((upstream_id, false, terminal_err.status))
-            } else {
-                None
-            }
-        })
-        .flatten();
-        if let Some((failed_upstream_id, is_rate_limit, failure_status)) = pre_output_failure {
-            if is_rate_limit {
-                self.session_rate_limited_upstreams
-                    .insert(failed_upstream_id);
-                self.lifecycle.record_ws_rate_limit_cooldown(
-                    failed_upstream_id,
-                    Some(&value),
-                    None,
-                );
-            } else {
-                self.record_turn_overload_and_session_exclusion(
-                    turn_id,
-                    &value,
-                    failure_status,
-                    is_xai,
-                );
+            && turn.sent)
+            .then(|| {
+                let upstream_id = turn.upstream_id?;
+                let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
+                let terminal_err = native_terminal_error_with_signer(&value, &lane, signer);
+                // Explicit credential or billing evidence blocks the key even after
+                // output was delivered; only a replayable turn may fail over.
+                let api_key_stopped = self
+                    .connection_credential_revisions
+                    .get(&connection_id)
+                    .is_some_and(|&revision| {
+                        self.lifecycle.record_websocket_api_key_stop_value(
+                            upstream_id,
+                            revision,
+                            &turn.prepared.model,
+                            terminal_err.status,
+                            &value,
+                        )
+                    });
+                if !turn.can_replay() {
+                    return None;
+                }
+                let failure = if api_key_stopped {
+                    PreOutputFailure::ApiKeyStopped
+                } else if terminal_err.status == 429 {
+                    PreOutputFailure::RateLimited
+                } else if matches!(terminal_err.status, 503 | 529) {
+                    PreOutputFailure::Overloaded(terminal_err.status)
+                } else {
+                    return None;
+                };
+                Some((upstream_id, failure))
+            })
+            .flatten();
+        if let Some((failed_upstream_id, failure)) = pre_output_failure {
+            match failure {
+                PreOutputFailure::RateLimited => {
+                    self.session_rate_limited_upstreams
+                        .insert(failed_upstream_id);
+                    self.lifecycle.record_ws_rate_limit_cooldown(
+                        failed_upstream_id,
+                        Some(&value),
+                        None,
+                    );
+                }
+                PreOutputFailure::Overloaded(failure_status) => {
+                    self.record_turn_overload_and_session_exclusion(
+                        turn_id,
+                        &value,
+                        failure_status,
+                        is_xai,
+                    );
+                }
+                // The shared stop excludes the key from every later candidate set.
+                PreOutputFailure::ApiKeyStopped => {}
             }
             // ADR 0017: xAI WebSockets stay pinned to their first connected
             // upstream; record cooldown for subsequent sessions without
@@ -5979,6 +6117,7 @@ impl ResponsesWebSocketGateway {
         self.connection_lanes.remove(&connection_id);
         self.connection_oauth.remove(&connection_id);
         self.connection_signers.remove(&connection_id);
+        self.connection_credential_revisions.remove(&connection_id);
         self.retired_terminals
             .retain(|(conn, _, _)| *conn != connection_id);
         self.recent
@@ -6748,6 +6887,7 @@ impl ResponsesWebSocketGateway {
             result.errors.push(error);
         }
         self.connection_signers.remove(&connection_id);
+        self.connection_credential_revisions.remove(&connection_id);
         let dead_owners: Vec<_> = self
             .owners
             .iter()
@@ -6856,6 +6996,7 @@ impl ResponsesWebSocketGateway {
         self.connections.clear();
         self.connection_oauth.clear();
         self.connection_signers.clear();
+        self.connection_credential_revisions.clear();
         self.session_upstream = None;
         self.xai_connection = None;
         self.session_oauth = false;
@@ -7543,6 +7684,284 @@ pub(crate) mod tests {
         gateway
     }
 
+    fn install_api_key_stop_upstreams(
+        lifecycle: &Lifecycle,
+        records: Vec<cc_lb_storage_api::UpstreamRecord>,
+    ) {
+        let holder = lifecycle.dynamic_view();
+        let current = holder.load();
+        holder.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&current)
+                .upstream_records(records)
+                .build(),
+        );
+    }
+
+    fn api_key_stop_upstream(
+        id: u128,
+        kind: cc_lb_storage_api::UpstreamKind,
+        revision: u64,
+        credential_mode: cc_lb_domain::CredentialMode,
+    ) -> cc_lb_storage_api::UpstreamRecord {
+        cc_lb_storage_api::UpstreamRecord {
+            id: Uuid::from_u128(id),
+            name: format!("api-key-stop-{id}"),
+            kind,
+            enabled: true,
+            revision,
+            credential_mode,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_api_key_stop_requires_explicit_evidence_and_signed_revision() {
+        use cc_lb_domain::CredentialMode;
+        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind};
+
+        let fixture = DirectAccountingFixture::new().await;
+        let invalid_body =
+            br#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        let billing_body =
+            br#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        let malformed_body =
+            br#"{"error":{"message":"Unknown parameter","type":"invalid_request_error","code":"unknown_parameter"}}"#;
+        let generic_401_body =
+            br#"{"error":{"message":"Unauthorized","type":"invalid_request_error"}}"#;
+        let rate_body =
+            br#"{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}"#;
+        // (case, kind, record revision, credential mode, signed revision, status, body, expected)
+        let cases: [(
+            &str,
+            UpstreamKind,
+            u64,
+            CredentialMode,
+            u64,
+            u16,
+            &[u8],
+            Option<ApiKeyStopReason>,
+        ); 9] = [
+            (
+                "invalid key",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                401,
+                invalid_body,
+                Some(ApiKeyStopReason::Invalid),
+            ),
+            (
+                "billing stop",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                429,
+                billing_body,
+                Some(ApiKeyStopReason::Billing),
+            ),
+            (
+                "rotated credential",
+                UpstreamKind::OpenaiApiKey,
+                4,
+                CredentialMode::StoredSecret,
+                3,
+                401,
+                invalid_body,
+                None,
+            ),
+            (
+                "malformed request",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                400,
+                malformed_body,
+                None,
+            ),
+            (
+                "generic unauthorized",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                401,
+                generic_401_body,
+                None,
+            ),
+            (
+                "ordinary rate limit",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                429,
+                rate_body,
+                None,
+            ),
+            (
+                "server error",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::StoredSecret,
+                3,
+                503,
+                invalid_body,
+                None,
+            ),
+            (
+                "oauth upstream",
+                UpstreamKind::OpenaiOauth,
+                3,
+                CredentialMode::Oauth,
+                3,
+                401,
+                invalid_body,
+                None,
+            ),
+            (
+                "workload identity credential",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::Wif,
+                3,
+                401,
+                invalid_body,
+                None,
+            ),
+        ];
+        let records: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(index, (_, kind, revision, mode, ..))| {
+                api_key_stop_upstream(index as u128 + 1, *kind, *revision, *mode)
+            })
+            .collect();
+        install_api_key_stop_upstreams(&fixture.lifecycle, records.clone());
+        for ((case, _, _, _, signed_revision, status, body, expected), record) in
+            cases.iter().zip(&records)
+        {
+            let recorded = fixture.lifecycle.record_websocket_api_key_stop(
+                record.id,
+                *signed_revision,
+                "gpt-test",
+                *status,
+                body,
+            );
+            let stop = fixture
+                .lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .pending()
+                .into_iter()
+                .find(|row| row.upstream_id == record.id);
+            assert_eq!(recorded, expected.is_some(), "{case}");
+            assert_eq!(stop.as_ref().map(|stop| stop.reason), *expected, "{case}");
+            if *expected == Some(ApiKeyStopReason::Billing) {
+                assert_eq!(stop.map(|stop| stop.model).as_deref(), Some("gpt-test"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn websocket_turn_error_frame_records_api_key_stop_on_signed_revision_only() {
+        use cc_lb_domain::CredentialMode;
+        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind};
+
+        let billing_frame = Bytes::from_static(
+            br#"{"type":"error","status":429,"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+        );
+        let failed_frame = Bytes::from_static(
+            br#"{"type":"response.failed","response":{"id":"resp_fixture","status":"failed","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}}"#,
+        );
+        let rate_frame = Bytes::from_static(
+            br#"{"type":"error","status":429,"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
+        );
+        // (case, frame, connection revision, expected stop, expect rate-limit cooldown)
+        let cases: [(&str, &Bytes, Option<u64>, Option<ApiKeyStopReason>, bool); 5] = [
+            (
+                "billing error frame",
+                &billing_frame,
+                Some(7),
+                Some(ApiKeyStopReason::Billing),
+                false,
+            ),
+            (
+                "billing response.failed",
+                &failed_frame,
+                Some(7),
+                Some(ApiKeyStopReason::Billing),
+                false,
+            ),
+            (
+                "connection signed before rotation",
+                &billing_frame,
+                Some(6),
+                None,
+                true,
+            ),
+            (
+                "connection without captured revision",
+                &billing_frame,
+                None,
+                None,
+                true,
+            ),
+            ("ordinary rate limit", &rate_frame, Some(7), None, true),
+        ];
+        for (case, frame, connection_revision, expected, expect_cooldown) in cases {
+            let fixture = DirectAccountingFixture::new().await;
+            let record = api_key_stop_upstream(
+                0,
+                UpstreamKind::OpenaiApiKey,
+                7,
+                CredentialMode::StoredSecret,
+            );
+            install_api_key_stop_upstreams(&fixture.lifecycle, vec![record.clone()]);
+            let mut gateway = terminal_fixture_gateway(&fixture, None);
+            gateway.connection_lanes.insert(1, None);
+            gateway.connections.insert(1, record.id);
+            if let Some(revision) = connection_revision {
+                gateway.connection_credential_revisions.insert(1, revision);
+            }
+            // A response.failed terminal names the already committed response.
+            // A standalone error may arrive before any response identity.
+            if frame != &failed_frame {
+                gateway.turns.get_mut(&1).expect("fixture turn").response_id = None;
+            }
+            let _ = gateway
+                .observe_provider_message(
+                    1,
+                    frame,
+                    frame,
+                    true,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &WsRelayPoolSnapshot::default(),
+                )
+                .await;
+            let stop = fixture
+                .lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .pending()
+                .into_iter()
+                .find(|row| row.upstream_id == record.id);
+            assert_eq!(stop.map(|stop| stop.reason), expected, "{case}");
+            assert_eq!(
+                gateway.session_rate_limited_upstreams.contains(&record.id),
+                expect_cooldown,
+                "{case}: an API-key stop is not a rate-limit cooldown"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn oauth_public_frame_uses_normalized_echo_metadata() {
         let fixture = DirectAccountingFixture::new().await;
@@ -7687,7 +8106,7 @@ pub(crate) mod tests {
             .get_mut(&1)
             .unwrap()
             .prepared_signers
-            .insert(Uuid::nil(), signer.clone());
+            .insert(Uuid::nil(), (signer.clone(), None));
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
         let rotated_signer: Arc<dyn Signer> = Arc::new(
@@ -7698,7 +8117,7 @@ pub(crate) mod tests {
             .get_mut(&1)
             .unwrap()
             .prepared_signers
-            .insert(Uuid::nil(), rotated_signer);
+            .insert(Uuid::nil(), (rotated_signer, None));
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
         assert!(gateway.turns[&1].prepared_signers.is_empty());

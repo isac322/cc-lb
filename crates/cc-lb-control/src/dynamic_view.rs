@@ -12,6 +12,7 @@ use cc_lb_upstream::ApiKeyAwareSignerFactory;
 use parking_lot::RwLock;
 use uuid::Uuid;
 
+use crate::api_key_stops::ApiKeyStops;
 use crate::api_keys::principal_view::PrincipalView;
 use crate::codex_model_catalog::CodexModelCatalogCache;
 use crate::traits::{
@@ -23,6 +24,7 @@ pub struct DynamicView {
     pub signer_factory: Arc<dyn ApiKeyAwareSignerFactory>,
     pub principal_view: Arc<PrincipalView>,
     pub upstream_status_snapshot: Arc<UpstreamStatusSnapshot>,
+    pub api_key_stops: Arc<ApiKeyStops>,
     pub upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     pub codex_model_catalog_cache: Arc<RwLock<CodexModelCatalogCache>>,
     pub subscription_quota_cache: Arc<dyn SubscriptionQuotaCacheLike>,
@@ -284,6 +286,7 @@ pub struct DynamicViewBuilder {
     signer_factory: Option<Arc<dyn ApiKeyAwareSignerFactory>>,
     principal_view: Option<Arc<PrincipalView>>,
     upstream_status_snapshot: Option<Arc<UpstreamStatusSnapshot>>,
+    api_key_stops: Option<Arc<ApiKeyStops>>,
     upstream_rate_limit_cache: Option<Arc<RwLock<UpstreamRateLimitCache>>>,
     codex_model_catalog_cache: Option<Arc<RwLock<CodexModelCatalogCache>>>,
     subscription_quota_cache: Option<Arc<dyn SubscriptionQuotaCacheLike>>,
@@ -305,6 +308,7 @@ impl DynamicViewBuilder {
             signer_factory: None,
             principal_view: None,
             upstream_status_snapshot: None,
+            api_key_stops: None,
             upstream_rate_limit_cache: None,
             codex_model_catalog_cache: None,
             subscription_quota_cache: None,
@@ -326,6 +330,7 @@ impl DynamicViewBuilder {
             signer_factory: Some(Arc::clone(&view.signer_factory)),
             principal_view: Some(Arc::clone(&view.principal_view)),
             upstream_status_snapshot: Some(Arc::clone(&view.upstream_status_snapshot)),
+            api_key_stops: Some(Arc::clone(&view.api_key_stops)),
             upstream_rate_limit_cache: Some(Arc::clone(&view.upstream_rate_limit_cache)),
             codex_model_catalog_cache: Some(Arc::clone(&view.codex_model_catalog_cache)),
             subscription_quota_cache: Some(Arc::clone(&view.subscription_quota_cache)),
@@ -359,6 +364,11 @@ impl DynamicViewBuilder {
         upstream_status_snapshot: Arc<UpstreamStatusSnapshot>,
     ) -> Self {
         self.upstream_status_snapshot = Some(upstream_status_snapshot);
+        self
+    }
+
+    pub fn api_key_stops(mut self, stops: Arc<ApiKeyStops>) -> Self {
+        self.api_key_stops = Some(stops);
         self
     }
 
@@ -441,6 +451,7 @@ impl DynamicViewBuilder {
                 .principal_view
                 .expect("DynamicViewBuilder requires principal_view"),
             upstream_status_snapshot: self.upstream_status_snapshot.unwrap_or_default(),
+            api_key_stops: self.api_key_stops.unwrap_or_default(),
             upstream_rate_limit_cache: self
                 .upstream_rate_limit_cache
                 .unwrap_or_else(|| Arc::new(RwLock::new(UpstreamRateLimitCache::default()))),

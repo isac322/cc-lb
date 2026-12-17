@@ -141,9 +141,10 @@ use cc_lb_request_log::{
 use cc_lb_routing::{FilterError, FilterOutput, FilterPlugin, RouteDecision};
 use cc_lb_routing_trace::{RoutingTrace, StageDecision, TerminalDecision};
 use cc_lb_storage_api::{
-    KeyStatus as StoredKeyStatus, PrincipalKind as DbPrincipalKind, PrincipalKindLite,
-    PromptCacheObservationRecord, ProviderPromptCacheObservationRecord, StoredApiKeyRecord,
-    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
+    API_KEY_STOP_FIRST_PROBE_DELAY_SECS, ApiKeyStopReason, KeyStatus as StoredKeyStatus,
+    PrincipalKind as DbPrincipalKind, PrincipalKindLite, PromptCacheObservationRecord,
+    ProviderPromptCacheObservationRecord, StoredApiKeyRecord, UpstreamAffinityBinding,
+    UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
     UpstreamRateLimitObservationRecord, UpstreamRecord,
     upstream::UpstreamKind as StorageUpstreamKind,
 };
@@ -542,6 +543,11 @@ fn try_http_failover<'v, 'a>(
             *single_unestablished_probe = false;
             *routed = next;
             return true;
+        }
+        // Stripping owner items changes what the client sent; an API-key
+        // stop on the owner is relayed instead.
+        if reason.is_api_key_stop() {
+            return false;
         }
         let Some(pool) = mode.stripped_pool() else {
             return false;
@@ -7260,6 +7266,12 @@ impl Lifecycle {
                     .instrument(tracing::info_span!("proxy.refresh_signer"))
                     .await
                 else {
+                    record_api_key_stop(
+                        &view,
+                        routed.record,
+                        &unauthorized,
+                        request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
+                    );
                     if try_http_failover(
                         self,
                         &mut failover,
@@ -7448,6 +7460,12 @@ impl Lifecycle {
                             body: None,
                         })
                         .await;
+                    record_api_key_stop(
+                        &view,
+                        routed.record,
+                        &collected,
+                        request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
+                    );
                     response = response_from_collected(collected, request_capability);
                 }
                 if response.status() == StatusCode::UNAUTHORIZED {
@@ -7503,6 +7521,77 @@ impl Lifecycle {
                 }
             }
 
+            // Recorded before failover so concurrent and later requests stop
+            // selecting the key even when this request cannot move.
+            let api_key_stop_inspected =
+                streaming::is_api_key_stop_candidate(routed.record, response.status());
+            if api_key_stop_inspected
+                && let Some((stop, collected)) = streaming::collect_api_key_stop(
+                    &mut response,
+                    request_capability,
+                    routed.record,
+                )
+                .await
+            {
+                view.api_key_stops.record(
+                    routed.record,
+                    stop,
+                    request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
+                );
+                let reason = match stop {
+                    ApiKeyStopReason::Billing => FailoverReason::ApiKeyBilling,
+                    ApiKeyStopReason::Invalid => FailoverReason::ApiKeyInvalid,
+                };
+                if try_http_failover(
+                    self,
+                    &mut failover,
+                    &mut routed,
+                    &mut ctx,
+                    &mut body_view,
+                    &mut request_affinity,
+                    &mut pending_request_keys,
+                    &mut unknown_reasoning_recovery,
+                    &mut single_unestablished_probe,
+                    &mut reasoning_owner_failover,
+                    reason,
+                ) {
+                    continue;
+                }
+                if stop == ApiKeyStopReason::Billing && collected.status == StatusCode::BAD_REQUEST
+                {
+                    // A 400 reads as a permanent client error; a billing stop
+                    // is retryable once credit returns, so clients see the
+                    // provider's native retryable status instead.
+                    let mut response = provider_error_response_with_retry_after(
+                        request_capability,
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rate_limit_error",
+                        API_KEY_BILLING_EXHAUSTED_MESSAGE,
+                        None,
+                        API_KEY_STOP_FIRST_PROBE_DELAY_SECS,
+                    );
+                    self.attach_limit_headers(
+                        &mut response,
+                        active_limit.as_ref(),
+                        request_capability.provider(),
+                    );
+                    if let Some(o) = observer.as_ref() {
+                        o.set_upstream_error(response.status(), UpstreamErrorCode::Upstream4xx);
+                        o.finish();
+                    }
+                    return Ok(response);
+                }
+                break (
+                    response_from_collected(collected, request_capability),
+                    dispatch_started,
+                    dispatch_unix_secs,
+                    signer,
+                    attempt_probe_guard,
+                    attempt_rl_epoch,
+                    None,
+                );
+            }
+
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
             let failed_rate_limit_upstream_id = routed.route.upstream_id;
             let mut gemini_header_retry_after = None;
@@ -7515,7 +7604,10 @@ impl Lifecycle {
                     gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
                 );
             }
+            // A stored xAI key's 403 was already classified above; its
+            // spending-limit body would have stopped the key there.
             let xai_spending_limit = if !http_rate_limited
+                && !api_key_stop_inspected
                 && response.status() == StatusCode::FORBIDDEN
                 && failover.enabled
             {
@@ -7523,7 +7615,110 @@ impl Lifecycle {
             } else {
                 None
             };
-            if (http_rate_limited || xai_spending_limit.is_some())
+            let mut rate_limit_failover_tried = false;
+            if http_rate_limited && streaming::is_api_key_stop_429_candidate(routed.record) {
+                let failed_record = routed.record;
+                let model = request_model
+                    .as_deref()
+                    .unwrap_or(&ctx.canonical_model_id)
+                    .to_owned();
+                let mut pending = Box::pin(collect_error_response(std::mem::replace(
+                    &mut response,
+                    Response::new(Body::empty()),
+                )));
+                // One poll: a buffered body classifies before failover so the
+                // stop excludes the key at once; a stalled body never holds
+                // the rate-limit failover.
+                let ready = tokio::select! {
+                    biased;
+                    collected = &mut pending => Some(collected),
+                    () = std::future::ready(()) => None,
+                };
+                if ready.is_none() && reasoning_owner_failover.is_none() {
+                    rate_limit_failover_tried = true;
+                    if try_http_failover(
+                        self,
+                        &mut failover,
+                        &mut routed,
+                        &mut ctx,
+                        &mut body_view,
+                        &mut request_affinity,
+                        &mut pending_request_keys,
+                        &mut unknown_reasoning_recovery,
+                        &mut single_unestablished_probe,
+                        &mut reasoning_owner_failover,
+                        FailoverReason::RateLimited,
+                    ) {
+                        let stops = Arc::clone(&view.api_key_stops);
+                        let record = failed_record.clone();
+                        tokio::spawn(
+                            async move {
+                                let collected = pending.await;
+                                if let Some(reason) =
+                                    streaming::classify_collected_api_key_stop(&record, &collected)
+                                {
+                                    stops.record(&record, reason, &model);
+                                }
+                            }
+                            .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
+                        );
+                        continue;
+                    }
+                }
+                // Ready, owner-bound, or terminal: classify before deciding,
+                // so a billing stop never takes the stripping failover path.
+                let collected = match ready {
+                    Some(collected) => collected,
+                    None => {
+                        pending
+                            .instrument(tracing::info_span!("proxy.collect_upstream_error_body"))
+                            .await
+                    }
+                };
+                let stop = streaming::classify_collected_api_key_stop(failed_record, &collected);
+                if let Some(stop) = stop {
+                    view.api_key_stops.record(failed_record, stop, &model);
+                }
+                if !rate_limit_failover_tried {
+                    rate_limit_failover_tried = true;
+                    // A failed body read leaves `stop` empty: the 429 status
+                    // alone still fails over.
+                    let reason = match stop {
+                        Some(ApiKeyStopReason::Billing) => FailoverReason::ApiKeyBilling,
+                        Some(ApiKeyStopReason::Invalid) => FailoverReason::ApiKeyInvalid,
+                        None => FailoverReason::RateLimited,
+                    };
+                    if try_http_failover(
+                        self,
+                        &mut failover,
+                        &mut routed,
+                        &mut ctx,
+                        &mut body_view,
+                        &mut request_affinity,
+                        &mut pending_request_keys,
+                        &mut unknown_reasoning_recovery,
+                        &mut single_unestablished_probe,
+                        &mut reasoning_owner_failover,
+                        reason,
+                    ) {
+                        continue;
+                    }
+                }
+                response = response_from_collected(collected, request_capability);
+                if stop.is_some() {
+                    break (
+                        response,
+                        dispatch_started,
+                        dispatch_unix_secs,
+                        signer,
+                        attempt_probe_guard,
+                        attempt_rl_epoch,
+                        None,
+                    );
+                }
+            }
+            if !rate_limit_failover_tried
+                && (http_rate_limited || xai_spending_limit.is_some())
                 && try_http_failover(
                     self,
                     &mut failover,
@@ -14257,6 +14452,24 @@ fn collect_provider_session_hint_keys(
 }
 
 const HTTP_RATE_LIMIT_FALLBACK: Duration = Duration::from_secs(60);
+
+/// Client-facing text when every safe API-key candidate is out of credit.
+/// Never echoes the provider body, which may name the account.
+const API_KEY_BILLING_EXHAUSTED_MESSAGE: &str =
+    "The upstream API key is out of credit or billing is disabled; retry later.";
+
+/// Records an explicit invalid-key or billing stop for `record` from an
+/// already collected error body. Generic auth failures do not classify.
+fn record_api_key_stop(
+    view: &DynamicView,
+    record: &UpstreamRecord,
+    collected: &types::CollectedResponse,
+    model: &str,
+) {
+    if let Some(reason) = streaming::classify_collected_api_key_stop(record, collected) {
+        view.api_key_stops.record(record, reason, model);
+    }
+}
 
 fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {
     let body = crate::usage_decoder::decode_full_body(

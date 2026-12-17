@@ -312,6 +312,8 @@ async fn run_notifier_listener_task(
             };
             match received {
                 Ok(event) => match event.channel {
+                    ChangeChannel::UpstreamHealth
+                        if event.payload == cc_lb_storage_api::API_KEY_STOP_NOTIFY_PAYLOAD => {}
                     ChangeChannel::UpstreamHealth => {
                         if let Some(snapshot) =
                             decode_upstream_health_notify_payload(&event.payload)

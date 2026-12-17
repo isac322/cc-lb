@@ -175,6 +175,9 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
             Ok(Some(_)) | Ok(None) => return DispatchOutcome::Error("upstream gone".to_owned()),
             Err(source) => return DispatchOutcome::Error(source.to_string()),
         };
+        if self.dynamic_view.load().api_key_stops.is_blocked(&upstream) {
+            return DispatchOutcome::Error("upstream API key unavailable".to_owned());
+        }
         if let Err(error) = keepalive_upstream_supported_for_snapshot(snapshot, &upstream) {
             return DispatchOutcome::UnsupportedProvider(error);
         }
@@ -298,7 +301,22 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                 outcome
             }
             Ok(Ok((status, headers, body, _))) => {
-                DispatchOutcome::Error(format_provider_error_summary(status, &headers, &body))
+                let decoded = decode_provider_error(&headers, &body);
+                let parsed = sonic_rs::from_slice::<Value>(&decoded).ok();
+                if let Some(reason) = parsed.as_ref().and_then(|error| {
+                    cc_lb_control::api_key_stop::classify_value(
+                        upstream.kind,
+                        status.as_u16(),
+                        error,
+                    )
+                }) {
+                    self.dynamic_view.load().api_key_stops.record(
+                        &upstream,
+                        reason,
+                        snapshot.keepalive_model(),
+                    );
+                }
+                DispatchOutcome::Error(format_provider_error_summary(status, parsed.as_ref()))
             }
             Ok(Err(source)) => DispatchOutcome::Error(source.to_string()),
             Err(_elapsed) => DispatchOutcome::Error(format!(
@@ -825,21 +843,23 @@ fn allowlisted_error_token(raw: Option<&Value>) -> Option<&'static str> {
         .find(|allowed| text.eq_ignore_ascii_case(allowed))
 }
 
-fn format_provider_error_summary(
-    status: StatusCode,
+fn decode_provider_error<'a>(
     headers: &http::HeaderMap,
-    body: &[u8],
-) -> String {
+    body: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
     let output_budget = body
         .len()
         .saturating_mul(16)
         .clamp(64 * 1024, 4 * 1024 * 1024);
-    let decoded_body = decode_full_body(headers, body, output_budget)
+    decode_full_body(headers, body, output_budget)
         .ok()
         .flatten()
-        .unwrap_or(std::borrow::Cow::Borrowed(body));
+        .unwrap_or(std::borrow::Cow::Borrowed(body))
+}
+
+fn format_provider_error_summary(status: StatusCode, parsed: Option<&Value>) -> String {
     let mut summary = format!("status={status}");
-    if let Ok(parsed) = sonic_rs::from_slice::<Value>(decoded_body.as_ref()) {
+    if let Some(parsed) = parsed {
         let err_obj = parsed.get("error").filter(|v| v.is_object());
         let error_type = allowlisted_error_token(
             err_obj

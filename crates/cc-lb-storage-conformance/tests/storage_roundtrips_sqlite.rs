@@ -17,8 +17,9 @@ use cc_lb_storage_conformance::{
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
         rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
-        upstream_api_key_store, upstream_rate_limit_store, upstream_subscription_metadata_store,
-        upstream_subscription_quota_store, usage_rollup_principal_costs, warmup_attempts_store,
+        upstream_api_key_stop_store, upstream_api_key_store, upstream_rate_limit_store,
+        upstream_subscription_metadata_store, upstream_subscription_quota_store,
+        usage_rollup_principal_costs, warmup_attempts_store,
     },
 };
 use cc_lb_storage_sqlite::{SqliteStorage, open_sqlite, open_sqlite_existing};
@@ -782,6 +783,47 @@ fn price_catalog_corrupted_payload_hash_is_rejected_sqlite() {
         price_catalog::corrupted_payload_hash_is_rejected,
     );
 }
+
+macro_rules! upstream_api_key_stop_store_sqlite_test {
+    ($test_name:ident, $scenario:ident) => {
+        #[test]
+        fn $test_name() {
+            run_sqlite_scenario(
+                stringify!($scenario),
+                upstream_api_key_stop_store::$scenario,
+            );
+        }
+    };
+}
+
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_record_fenced_idempotent_invalid_dominates_sqlite,
+    record_is_fenced_idempotent_and_invalid_dominates
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_secret_rotation_clears_cosmetic_edit_retains_sqlite,
+    secret_rotation_clears_and_cosmetic_edit_retains
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_disabled_keeps_stop_skips_probes_sqlite,
+    disabled_upstream_keeps_stop_but_skips_probes
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_probe_claim_exclusive_outcomes_fenced_sqlite,
+    probe_claim_is_exclusive_and_outcomes_are_fenced
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_probe_outcomes_reschedule_recover_invalidate_sqlite,
+    probe_outcomes_reschedule_recover_and_invalidate
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_expedite_and_clear_invalid_guarded_sqlite,
+    expedite_and_clear_invalid_are_guarded
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_survives_restart_sqlite,
+    stops_survive_restart
+);
 
 macro_rules! upstream_api_key_store_sqlite_test {
     ($test_name:ident, $scenario:ident) => {
