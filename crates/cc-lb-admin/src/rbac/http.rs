@@ -93,10 +93,9 @@ impl ApiError {
                 "forbidden" | "actor_disabled" | "actor_kind_mismatch" => StatusCode::FORBIDDEN,
                 "rbac_not_found" => StatusCode::NOT_FOUND,
                 "if_match_required" => StatusCode::PRECONDITION_REQUIRED,
-                "unknown_permission"
-                | "invalid_role_name"
-                | "builtin_role_required"
-                | "viewer_default_required" => StatusCode::BAD_REQUEST,
+                "unknown_permission" | "invalid_role_name" | "builtin_role_required" => {
+                    StatusCode::BAD_REQUEST
+                }
                 "rbac_profile_mismatch" => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::CONFLICT,
             },
@@ -265,11 +264,8 @@ async fn get_proposal(
         .ok_or_else(|| reject("rbac_not_found", "The live role does not exist."))?;
     let proposal = role.pending.as_ref().map(|proposal| {
         let (additions, removals) = permission_delta(&role.permissions, &proposal.permissions);
-        let requires_clear_default = snapshot.settings.default_role_id.as_deref()
-            == Some(id.as_str())
-            && !CATALOG.viewer_eligible(&proposal.permissions);
         json!({"release": proposal.release, "epoch": proposal.epoch, "additions": additions,
-            "removals": removals, "requires_clear_default": requires_clear_default })
+            "removals": removals, "requires_clear_default": false })
     });
     Ok(json_with_etag(
         StatusCode::OK,
@@ -514,11 +510,20 @@ async fn get_settings(State(state): State<AdminState>) -> Result<Response, ApiEr
 
 fn settings_response(snapshot: &RbacSnapshot) -> Response {
     let settings = &snapshot.settings;
+    // Kept truthful for in-flight legacy SPA tabs during rolling upgrades:
+    // true only when adopted Viewer contains solely non-starred viewer permissions.
     let viewer_default_eligible = snapshot
         .roles
         .iter()
         .find(|role| role.id == RBAC_BUILTIN_VIEWER_ID)
-        .is_some_and(|viewer| CATALOG.viewer_eligible(&viewer.permissions));
+        .is_some_and(|viewer| {
+            viewer.permissions.iter().all(|name| {
+                CATALOG
+                    .resolve(name)
+                    .and_then(|resolved| CATALOG.permission(resolved))
+                    .is_some_and(|permission| permission.viewer && !permission.starred)
+            })
+        });
     json_with_etag(
         StatusCode::OK,
         settings.etag,

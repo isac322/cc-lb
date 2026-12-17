@@ -32,6 +32,9 @@ const actor: ActorAssignment = {
 };
 const viewer: RbacRole = {
   id: VIEWER,
+  key: 'viewer',
+  name: 'Viewer',
+  kind: 'builtin',
   permissions: ['usage:read'],
   etag: 2,
   proposal_pending: true,
@@ -40,8 +43,25 @@ const viewer: RbacRole = {
 const admin: RbacRole = {
   ...viewer,
   id: ADMIN,
+  key: 'admin',
+  name: 'Admin',
+  kind: 'builtin',
   permissions: ['usage:read', RBAC.escalate],
   etag: 5,
+};
+const developer: RbacRole = {
+  id: 'custom:developer',
+  key: 'developer',
+  name: 'Developer',
+  kind: 'custom',
+  permissions: [
+    'usage:read',
+    'upstreams:update',
+    'upstream_credentials:update',
+  ],
+  etag: 9,
+  proposal_pending: false,
+  unresolved_permission_count: 0,
 };
 
 const canManage = (name: string) =>
@@ -115,32 +135,101 @@ test('keeps unbinding available without possession of the destination', async ()
   ).not.toBe('true');
 });
 
-test('can clear an adopted Viewer default that is now ineligible', async () => {
+test('applies read-only default roles immediately and clears to None', async () => {
   const user = userEvent.setup();
   const onChange = vi.fn();
-  render(
+  const { rerender } = render(
     <AccessDefaultRole
       settings={{
         mode: 'shadow',
-        default_role_id: VIEWER,
+        default_role_id: null,
         etag: 11,
-        viewer_default_eligible: false,
       }}
-      viewer={viewer}
+      roles={[viewer, admin, developer]}
+      starred={new Set(['upstream_credentials:update'])}
       editable
       pending={false}
       can={canManage}
       onChange={onChange}
     />,
   );
-  expect(screen.getByText('Adopted Viewer is not eligible')).toBeDefined();
   await user.click(screen.getByRole('combobox', { name: 'Default role' }));
-  expect(await screen.findAllByRole('option')).toHaveLength(2);
-  await user.click(screen.getByRole('option', { name: 'None' }));
+  expect(await screen.findAllByRole('option')).toHaveLength(4);
+  await user.click(screen.getByRole('option', { name: 'Viewer' }));
   expect(onChange).toHaveBeenCalledWith({
     kind: 'default',
     etag: 11,
+    role: { role_id: VIEWER, role_etag: 2 },
+  });
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+
+  rerender(
+    <AccessDefaultRole
+      settings={{
+        mode: 'shadow',
+        default_role_id: VIEWER,
+        etag: 12,
+      }}
+      roles={[viewer, admin, developer]}
+      starred={new Set(['upstream_credentials:update'])}
+      editable
+      pending={false}
+      can={canManage}
+      onChange={onChange}
+    />,
+  );
+  await user.click(screen.getByRole('combobox', { name: 'Default role' }));
+  await user.click(await screen.findByRole('option', { name: 'None' }));
+  expect(onChange).toHaveBeenLastCalledWith({
+    kind: 'default',
+    etag: 12,
     role: null,
+  });
+});
+
+test('warns and requires confirmation before setting a risky custom or admin default role', async () => {
+  const user = userEvent.setup();
+  const onChange = vi.fn();
+  render(
+    <AccessDefaultRole
+      settings={{
+        mode: 'shadow',
+        default_role_id: developer.id,
+        etag: 15,
+      }}
+      roles={[viewer, admin, developer]}
+      starred={new Set(['upstream_credentials:update'])}
+      editable
+      pending={false}
+      can={canManage}
+      onChange={onChange}
+    />,
+  );
+  expect(
+    screen.getByText('Grants higher-risk permissions to every new sign-in'),
+  ).toBeDefined();
+
+  // Picking Admin opens confirmation listing access management permissions; cancel does not submit.
+  await user.click(screen.getByRole('combobox', { name: 'Default role' }));
+  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  const dialog = await screen.findByRole('alertdialog');
+  expect(within(dialog).getByText('Set Admin as default role?')).toBeDefined();
+  expect(within(dialog).getByText('Access management')).toBeDefined();
+  expect(within(dialog).getByText(RBAC.escalate)).toBeDefined();
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  expect(onChange).not.toHaveBeenCalled();
+
+  // Confirming submits the default-role mutation.
+  await user.click(screen.getByRole('combobox', { name: 'Default role' }));
+  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  const confirmDialog = await screen.findByRole('alertdialog');
+  await user.click(
+    within(confirmDialog).getByRole('button', { name: 'Set default role' }),
+  );
+  expect(onChange).toHaveBeenCalledWith({
+    kind: 'default',
+    etag: 15,
+    role: { role_id: ADMIN, role_etag: 5 },
   });
 });
 

@@ -1680,28 +1680,89 @@ async fn m_rel_drop_apply_additions_and_removals_for_every_live_holder() {
 }
 
 #[tokio::test]
-async fn m_def_ineligible_viewer_apply_requires_clearing_default() {
+async fn m_def_any_live_role_can_be_default_and_blocks_delete_until_cleared() {
     let fixture = RbacTest::new().await;
-    let custom = fixture.create(None, "custom", &["usage:read"]).await;
+    let developer = fixture
+        .create(None, "developer", &["usage:read", "plugins:upload"])
+        .await;
+    let dev_id = developer["id"].as_str().unwrap();
+
+    // Custom role (including starred permissions) can be set as default.
     let etag = num(&fixture.session(None).await, "settings_etag");
-    for role in [fixture.role(ADMIN).await, custom] {
-        assert_eq!(
-            fixture
-                .request(
-                    None,
-                    "PUT",
-                    DEFAULT,
-                    Some(etag),
-                    Some(json!({"role_id":role["id"],"role_etag":role["etag"]}))
-                )
-                .await
-                .0,
-            StatusCode::BAD_REQUEST
-        );
-    }
+    assert_eq!(
+        fixture
+            .request(
+                None,
+                "PUT",
+                DEFAULT,
+                Some(etag),
+                Some(json!({"role_id": dev_id, "role_etag": developer["etag"]}))
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (_, _, settings) = fixture.request(None, "GET", SETTINGS, None, None).await;
+    assert_eq!(settings["default_role_id"], dev_id);
+
+    // Newly enrolled human receives the custom default; service does not.
+    let new_human = fixture.human("dev-human");
+    assert!(has(
+        &fixture.session(Some(&new_human)).await,
+        "plugins:upload"
+    ));
+    assert_eq!(
+        fixture.session(Some(&fixture.service("dev-service"))).await["permissions"],
+        json!([])
+    );
+
+    // Deleting the active default role is rejected until default is cleared/changed.
+    let (status, _, error) = fixture
+        .request(
+            None,
+            "DELETE",
+            &format!("{ROLES}/{dev_id}"),
+            Some(num(&developer, "etag")),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(error["error"], "clear_default_role_first");
+
+    // Built-in Admin can also be set as default, and deleting developer then succeeds.
+    let admin_role = fixture.role(ADMIN).await;
+    let etag = num(&fixture.session(None).await, "settings_etag");
+    assert_eq!(
+        fixture
+            .request(
+                None,
+                "PUT",
+                DEFAULT,
+                Some(etag),
+                Some(json!({"role_id": ADMIN, "role_etag": admin_role["etag"]}))
+            )
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture
+            .request(
+                None,
+                "DELETE",
+                &format!("{ROLES}/{dev_id}"),
+                Some(num(&developer, "etag")),
+                None,
+            )
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // Applying a Viewer proposal while Viewer is default succeeds without clearing default.
     fixture.set_viewer_default().await;
     let viewer = fixture.human("viewer");
-    let before = fixture.session(Some(&viewer)).await;
+    let _ = fixture.session(Some(&viewer)).await;
     stage(&fixture, VIEWER, None, vec!["plugins:upload".into()]).await;
     let (_, _, proposal) = fixture
         .request(
@@ -1712,30 +1773,7 @@ async fn m_def_ineligible_viewer_apply_requires_clearing_default() {
             None,
         )
         .await;
-    assert_eq!(proposal["proposal"]["requires_clear_default"], true);
-    let (status, error) = apply(
-        &fixture,
-        None,
-        VIEWER,
-        num(&proposal, "etag"),
-        CATALOG_EPOCH,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(error["error"], "clear_viewer_default_first");
-    let (_, _, settings) = fixture.request(None, "GET", SETTINGS, None, None).await;
-    assert_eq!(settings["default_role_id"], VIEWER);
-    assert_eq!(
-        fixture.session(Some(&viewer)).await["permissions"],
-        before["permissions"]
-    );
-    assert_eq!(
-        fixture
-            .request(None, "DELETE", DEFAULT, Some(num(&settings, "etag")), None)
-            .await
-            .0,
-        StatusCode::OK
-    );
+    assert_eq!(proposal["proposal"]["requires_clear_default"], false);
     assert_eq!(
         apply(
             &fixture,
@@ -1748,25 +1786,11 @@ async fn m_def_ineligible_viewer_apply_requires_clearing_default() {
         .0,
         StatusCode::OK
     );
-    let viewer_role = fixture.role(VIEWER).await;
-    assert_eq!(
-        fixture
-            .request(
-                None,
-                "PUT",
-                DEFAULT,
-                Some(num(&fixture.session(None).await, "settings_etag")),
-                Some(json!({"role_id":VIEWER,"role_etag":viewer_role["etag"]}))
-            )
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
     assert!(has(&fixture.session(Some(&viewer)).await, "plugins:upload"));
-    assert_eq!(
-        fixture.session(Some(&fixture.human("later-human"))).await["permissions"],
-        json!([])
-    );
+    assert!(has(
+        &fixture.session(Some(&fixture.human("later-human"))).await,
+        "plugins:upload"
+    ));
     assert_eq!(
         fixture
             .session(Some(&fixture.service("later-service")))

@@ -184,12 +184,7 @@ async fn settings_and_role_constraints<S: MetaStore + RbacStore>(store: &S) -> R
     );
     expect_conflict(
         store,
-        update_settings(None, Some(Some(RBAC_BUILTIN_ADMIN_ID)), None, None),
-    )
-    .await?;
-    expect_conflict(
-        store,
-        update_settings(None, Some(Some("custom-settings")), None, None),
+        update_settings(None, Some(Some("missing-role")), None, None),
     )
     .await?;
     expect_conflict(store, stage("custom-settings", &[])).await?;
@@ -198,18 +193,41 @@ async fn settings_and_role_constraints<S: MetaStore + RbacStore>(store: &S) -> R
         "failed constraints changed policy"
     );
 
+    let custom_default = write(
+        store,
+        vec![update_settings(
+            None,
+            Some(Some("custom-settings")),
+            None,
+            None,
+        )],
+    )
+    .await?;
+    ensure!(custom_default.settings.default_role_id.as_deref() == Some("custom-settings"));
+    let admin_default = write(
+        store,
+        vec![update_settings(
+            None,
+            Some(Some(RBAC_BUILTIN_ADMIN_ID)),
+            None,
+            None,
+        )],
+    )
+    .await?;
+    ensure!(admin_default.settings.default_role_id.as_deref() == Some(RBAC_BUILTIN_ADMIN_ID));
+
     let changed = write(
         store,
         vec![update_settings(None, None, None, Some("profile-two"))],
     )
     .await?;
     ensure!(
-        changed.settings.mode == initial.settings.mode
-            && changed.settings.default_role_id == initial.settings.default_role_id
+        changed.settings.mode == admin_default.settings.mode
+            && changed.settings.default_role_id == admin_default.settings.default_role_id
     );
     ensure!(
-        changed.settings.catalog_epoch == initial.settings.catalog_epoch
-            && changed.settings.etag == initial.settings.etag + 1
+        changed.settings.catalog_epoch == admin_default.settings.catalog_epoch
+            && changed.settings.etag == admin_default.settings.etag + 1
     );
     ensure!(changed.settings.admission_profile_fingerprint.as_deref() == Some("profile-two"));
     let cleared = write(store, vec![update_settings(None, Some(None), None, None)]).await?;

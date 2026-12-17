@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 
 use cc_lb_storage_api::{
-    RBAC_BUILTIN_VIEWER_ID, RbacActorKind, RbacActorRow, RbacBindingRow, RbacMode, RbacRejection,
-    RbacRoleKind, RbacRoleRow, RbacSnapshot, RbacWriteOp, RbacWritePlan,
+    RbacActorKind, RbacActorRow, RbacBindingRow, RbacMode, RbacRejection, RbacRoleKind,
+    RbacRoleRow, RbacSnapshot, RbacWriteOp, RbacWritePlan,
 };
 use serde_json::{Value, json};
 
@@ -153,22 +153,18 @@ pub(crate) fn enroll(
     }];
     let mut binding = Value::Null;
     let mut default_skipped = None;
-    if kind == RbacActorKind::Human && snapshot.settings.default_role_id.is_some() {
-        if let Some(viewer) = snapshot
-            .roles
-            .iter()
-            .find(|role| role.id == RBAC_BUILTIN_VIEWER_ID)
-            && snapshot.settings.default_role_id.as_deref() == Some(viewer.id.as_str())
-            && ctx.catalog.viewer_eligible(&viewer.permissions)
-        {
+    if kind == RbacActorKind::Human
+        && let Some(default_id) = snapshot.settings.default_role_id.as_deref()
+    {
+        if let Some(default_role) = snapshot.roles.iter().find(|role| role.id == default_id) {
             ops.push(RbacWriteOp::InsertBinding {
                 id: id.clone(),
                 actor_id: id.clone(),
-                role_id: viewer.id.clone(),
+                role_id: default_role.id.clone(),
             });
-            binding = json!({"id": id, "role_id": viewer.id, "source": "default"});
+            binding = json!({"id": id, "role_id": default_role.id, "source": "default"});
         } else {
-            default_skipped = Some("ineligible_viewer");
+            default_skipped = Some("missing_default_role");
         }
     }
     Ok(audited(
@@ -279,6 +275,12 @@ pub(super) fn plan(
             let role = role(snapshot, id)?;
             check_etag(*etag, role.etag, caller.has(ROLES_READ))?;
             require_custom(role)?;
+            if snapshot.settings.default_role_id.as_deref() == Some(id.as_str()) {
+                return Err(reject(
+                    "clear_default_role_first",
+                    "Clear or change the default role before deleting this role.",
+                ));
+            }
             check_manager_projection(
                 ctx,
                 snapshot,
@@ -329,14 +331,6 @@ pub(super) fn plan(
                     )
                 })?;
             caller.possess(ctx.catalog, &proposal.permissions)?;
-            if snapshot.settings.default_role_id.as_deref() == Some(id.as_str())
-                && !ctx.catalog.viewer_eligible(&proposal.permissions)
-            {
-                return Err(reject(
-                    "clear_viewer_default_first",
-                    "Clear the Viewer default before applying this proposal.",
-                ));
-            }
             check_manager_projection(
                 ctx,
                 snapshot,
@@ -513,21 +507,9 @@ pub(super) fn plan(
             caller.require(&[BINDINGS_WRITE])?;
             check_etag(*etag, snapshot.settings.etag, true)?;
             let next = if let Some((id, role_etag)) = selection {
-                if id != RBAC_BUILTIN_VIEWER_ID {
-                    return Err(reject(
-                        "viewer_default_required",
-                        "Only the built-in Viewer role can be the default.",
-                    ));
-                }
-                let viewer = role(snapshot, id)?;
-                check_etag(*role_etag, viewer.etag, caller.has(ROLES_READ))?;
-                if !ctx.catalog.viewer_eligible(&viewer.permissions) {
-                    return Err(reject(
-                        "viewer_default_ineligible",
-                        "The adopted Viewer role is not eligible as the default.",
-                    ));
-                }
-                caller.possess(ctx.catalog, &viewer.permissions)?;
+                let target = role(snapshot, id)?;
+                check_etag(*role_etag, target.etag, caller.has(ROLES_READ))?;
+                caller.possess(ctx.catalog, &target.permissions)?;
                 Some(id.to_owned())
             } else {
                 None
