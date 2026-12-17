@@ -775,12 +775,27 @@ fn replacement_model(cfg: &VertexUpstreamConfig, value: &str) -> Result<Vec<u8>,
     serde_json::to_vec(&live_model_name(cfg, model)).map_err(|_| ())
 }
 
-fn replace_spans(mut input: Vec<u8>, mut spans: Vec<(usize, usize, Vec<u8>)>) -> Vec<u8> {
-    spans.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-    for (start, end, replacement) in spans {
-        input.splice(start..end, replacement);
+fn replace_spans(input: Vec<u8>, mut spans: Vec<(usize, usize, Vec<u8>)>) -> Vec<u8> {
+    if spans.is_empty() {
+        return input;
     }
-    input
+    spans.sort_by_key(|(start, end, _)| (*start, *end));
+    let added: usize = spans.iter().map(|(_, _, r)| r.len()).sum();
+    let removed: usize = spans.iter().map(|(s, e, _)| e.saturating_sub(*s)).sum();
+    let capacity = input.len().saturating_add(added).saturating_sub(removed);
+    let mut out = Vec::with_capacity(capacity);
+    let mut cursor = 0usize;
+    for (start, end, replacement) in spans {
+        if let Some(prefix) = input.get(cursor..start) {
+            out.extend_from_slice(prefix);
+        }
+        out.extend_from_slice(&replacement);
+        cursor = end;
+    }
+    if let Some(tail) = input.get(cursor..) {
+        out.extend_from_slice(tail);
+    }
+    out
 }
 
 fn validate_json_object(input: &[u8]) -> Result<(), ()> {

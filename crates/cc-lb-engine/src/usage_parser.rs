@@ -627,12 +627,15 @@ pub(crate) fn service_tier_from_object(value: &Value) -> Option<&str> {
     let snake = value.get("service_tier").and_then(Value::as_str);
     let camel = value.get("serviceTier").and_then(Value::as_str);
     match (snake, camel) {
-        (Some(s), _) if !s.trim().is_empty() => return Some(s),
-        (_, Some(c)) if !c.trim().is_empty() => return Some(c),
-        (Some(s), _) => return Some(s),
-        (_, Some(c)) => return Some(c),
-        (None, None) => {}
+        (Some(s), _) if !s.trim().is_empty() => Some(s),
+        (_, Some(c)) if !c.trim().is_empty() => Some(c),
+        (Some(s), _) => Some(s),
+        (_, Some(c)) => Some(c),
+        (None, None) => None,
     }
+}
+
+fn vertex_traffic_type_service_tier(value: &Value) -> Option<&'static str> {
     // Vertex AI reports PayGo tier via `usageMetadata.trafficType` instead of
     // Gemini Developer API's `serviceTier`.
     let traffic = value
@@ -1148,7 +1151,15 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     {
         usage.thinking_tokens = thinking;
     }
-    if let Some(tier) = service_tier_from_object(reported) {
+    let usage_tier = service_tier_from_object(reported).or_else(|| {
+        matches!(
+            shape,
+            None | Some(UsageShape::GeminiGenerateContent | UsageShape::GeminiEmbed)
+        )
+        .then(|| vertex_traffic_type_service_tier(reported))
+        .flatten()
+    });
+    if let Some(tier) = usage_tier {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Usage, policy);
     }
     if let Some(iterations) = reported.get("iterations").filter(|v| !v.is_null()) {
@@ -4911,5 +4922,19 @@ mod tests {
         assert_eq!(usage.input_tokens, 36);
         assert_eq!(usage.output_tokens, 26);
         assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+
+        // Non-Gemini shapes must NOT treat trafficType as service_tier.
+        let openai_obs = observe_non_stream_json_value_for_shape(
+            &serde_json::json!({
+                "service_tier": "priority",
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "trafficType": "ON_DEMAND"
+                }
+            }),
+            UsageShape::OpenaiChatCompletions,
+        );
+        assert_eq!(openai_obs.usage.service_tier.as_deref(), Some("priority"));
     }
 }

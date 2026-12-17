@@ -750,16 +750,7 @@ impl CatalogSnapshot {
     ) -> Option<(&'a String, &'a Pricing)> {
         self.models.get_key_value(model).or_else(|| {
             let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized).or_else(|| {
-                (!normalized.contains('/')).then(|| {
-                    self.models
-                        .get_key_value(&format!("gemini/{normalized}"))
-                        .or_else(|| {
-                            self.models
-                                .get_key_value(&format!("vertex_ai/{normalized}"))
-                        })
-                })?
-            })
+            self.models.get_key_value(&normalized)
         })
     }
 
@@ -781,7 +772,7 @@ impl CatalogSnapshot {
                 }
             }
             PricingContext::Vertex => {
-                if let Some(found) = self.models.get_key_value(model) {
+                if let Some(found) = self.lookup_model_entry(model) {
                     return Some(found);
                 }
                 let normalized = normalize_model_id(model);
@@ -797,10 +788,10 @@ impl CatalogSnapshot {
                         return Some(found);
                     }
                 }
-                return self.models.get_key_value(&normalized);
+                return None;
             }
             PricingContext::Gemini => {
-                if let Some(found) = self.models.get_key_value(model) {
+                if let Some(found) = self.lookup_model_entry(model) {
                     return Some(found);
                 }
                 let normalized = normalize_model_id(model);
@@ -816,7 +807,29 @@ impl CatalogSnapshot {
                         return Some(found);
                     }
                 }
-                return self.models.get_key_value(&normalized);
+                return None;
+            }
+            PricingContext::Api => {
+                if let Some(found) = self.lookup_model_entry(model) {
+                    return Some(found);
+                }
+                if !model.starts_with("openai/") && !model.starts_with("xai/") {
+                    let normalized = normalize_model_id(model);
+                    if !normalized.contains('/') {
+                        if let Some(found) =
+                            self.models.get_key_value(&format!("gemini/{normalized}"))
+                        {
+                            return Some(found);
+                        }
+                        if let Some(found) = self
+                            .models
+                            .get_key_value(&format!("vertex_ai/{normalized}"))
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                return None;
             }
             _ => {}
         }
@@ -3567,7 +3580,7 @@ mod tests {
         );
 
         // End-to-end cost computation for Vertex standard + priority + cache read.
-        global_catalog().install_snapshot(snapshot);
+        global_catalog().install_snapshot(snapshot.clone());
         let usage = cc_lb_lifecycle::UsageSnapshot {
             input_tokens: 1_000_000,
             output_tokens: 1_000_000,
@@ -3605,6 +3618,27 @@ mod tests {
         assert_eq!(vertex_std.output_micros, 15_000_000);
         assert_eq!(vertex_std.cache_read_micros, 150_000);
         assert_eq!(vertex_std.total_micros, 18_150_000);
+
+        // Unrelated provider contexts and openai/-prefixed models must NOT fall back to Google keys.
+        assert!(
+            snapshot
+                .lookup_for_context(
+                    "gemini-4-neon",
+                    None,
+                    PricingContext::openai_subscription(None)
+                )
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .lookup_for_context("gemini-4-neon", None, PricingContext::Xai)
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .lookup_for_context("openai/gemini-4-neon", None, PricingContext::Api)
+                .is_none()
+        );
     }
 }
 
