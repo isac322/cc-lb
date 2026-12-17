@@ -369,22 +369,37 @@ impl Signer for VertexSigner {
         let query = route_query(shaped.url(), route);
         let url = build_url(&self.cfg, self.base_url.as_ref(), route, model, &query)
             .map_err(|_| signing_error("invalid Vertex route"))?;
+        let mut shared_request_type: Option<&'static str> = None;
         let rewrite = match route {
-            Route::CachedCreate => Some(rewrite_cached_create(shaped.body(), &self.cfg)),
+            Route::CachedCreate => {
+                Some(rewrite_cached_create(shaped.body(), &self.cfg).map(|body| {
+                    VertexBodyRewrite {
+                        body,
+                        shared_request_type: None,
+                    }
+                }))
+            }
             Route::Generate | Route::Stream | Route::Count => {
-                Some(rewrite_cached_reference(shaped.body(), &self.cfg, route))
+                Some(rewrite_request_body(shaped.body(), &self.cfg, route))
             }
             Route::Models | Route::ModelGet | Route::Live => None,
         };
         if let Some(result) = rewrite {
-            let body = result.map_err(|_| signing_error("invalid Vertex request body"))?;
-            if body.as_ref() != shaped.body().as_ref() {
-                shaped.set_body(body);
+            let rewritten = result.map_err(|_| signing_error("invalid Vertex request body"))?;
+            shared_request_type = rewritten.shared_request_type;
+            if rewritten.body.as_ref() != shaped.body().as_ref() {
+                shaped.set_body(rewritten.body);
                 shaped.headers_mut().remove("content-length");
             }
         }
         shaped.set_url(url);
         strip_client_credentials(shaped.headers_mut());
+        if let Some(request_type) = shared_request_type {
+            shaped.headers_mut().insert(
+                "x-vertex-ai-llm-shared-request-type",
+                HeaderValue::from_static(request_type),
+            );
+        }
         match &self.source {
             VertexCredentialSource::ApiKey(value) => {
                 shaped.headers_mut().insert("x-goog-api-key", value.clone());
@@ -443,6 +458,10 @@ enum JsonKey {
     Setup,
     SnakeCachedContent,
     SnakeGenerateContentRequest,
+    ServiceTier,
+    SnakeServiceTier,
+    Contents,
+    Role,
     Other,
 }
 
@@ -451,11 +470,29 @@ struct JsonNode {
     start: usize,
     end: usize,
     object: Option<Vec<JsonField>>,
+    array: Option<Vec<JsonNode>>,
 }
 #[derive(Clone, Debug)]
 struct JsonField {
     key: JsonKey,
+    key_start: usize,
     node: JsonNode,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct VertexBodyRewrite {
+    body: Bytes,
+    shared_request_type: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VertexServiceTierAction {
+    /// Strip from body and set `x-vertex-ai-llm-shared-request-type`.
+    Header(&'static str),
+    /// Strip from body; Vertex defaults to Standard PayGo (`ON_DEMAND`).
+    StripOnly,
+    /// Unrecognized or malformed value; leave untouched so Vertex rejects it.
+    Unsupported,
 }
 
 impl JsonNode {
@@ -533,6 +570,18 @@ fn key_kind(input: &[u8], start: usize, end: usize) -> Result<JsonKey, ()> {
     if matches_key("generate_content_request") {
         return Ok(JsonKey::SnakeGenerateContentRequest);
     }
+    if matches_key("serviceTier") {
+        return Ok(JsonKey::ServiceTier);
+    }
+    if matches_key("service_tier") {
+        return Ok(JsonKey::SnakeServiceTier);
+    }
+    if matches_key("contents") {
+        return Ok(JsonKey::Contents);
+    }
+    if matches_key("role") {
+        return Ok(JsonKey::Role);
+    }
     if raw.contains(&b'\\') {
         return Ok(match decoded()?.as_str() {
             "model" => JsonKey::Model,
@@ -541,6 +590,10 @@ fn key_kind(input: &[u8], start: usize, end: usize) -> Result<JsonKey, ()> {
             "setup" => JsonKey::Setup,
             "cached_content" => JsonKey::SnakeCachedContent,
             "generate_content_request" => JsonKey::SnakeGenerateContentRequest,
+            "serviceTier" => JsonKey::ServiceTier,
+            "service_tier" => JsonKey::SnakeServiceTier,
+            "contents" => JsonKey::Contents,
+            "role" => JsonKey::Role,
             _ => JsonKey::Other,
         });
     }
@@ -553,7 +606,13 @@ fn key_bit(key: JsonKey) -> Option<u8> {
         JsonKey::CachedContent => Some(2),
         JsonKey::GenerateContentRequest => Some(4),
         JsonKey::Setup => Some(8),
-        JsonKey::SnakeCachedContent | JsonKey::SnakeGenerateContentRequest | JsonKey::Other => None,
+        JsonKey::ServiceTier => Some(16),
+        JsonKey::SnakeServiceTier => Some(32),
+        JsonKey::SnakeCachedContent
+        | JsonKey::SnakeGenerateContentRequest
+        | JsonKey::Contents
+        | JsonKey::Role
+        | JsonKey::Other => None,
     }
 }
 
@@ -574,6 +633,7 @@ fn scan_value(
                 start,
                 end,
                 object: None,
+                array: None,
             },
             end,
         ));
@@ -583,6 +643,7 @@ fn scan_value(
             return Err(());
         }
         let mut pos = skip_ws(input, start + 1);
+        let retain_object = depth <= 2;
         let mut fields = Vec::new();
         let mut seen = 0u8;
         if input.get(pos) == Some(&b'}') {
@@ -590,12 +651,14 @@ fn scan_value(
                 JsonNode {
                     start,
                     end: pos + 1,
-                    object: Some(fields),
+                    object: retain_object.then_some(fields),
+                    array: None,
                 },
                 pos + 1,
             ));
         }
         loop {
+            let key_start = pos;
             let key_end = scan_string(input, pos)?;
             let key = key_kind(input, pos, key_end)?;
             if reject_snake_aliases
@@ -619,7 +682,13 @@ fn scan_value(
                 }
                 seen |= bit;
             }
-            fields.push(JsonField { key, node });
+            if retain_object {
+                fields.push(JsonField {
+                    key,
+                    key_start,
+                    node,
+                });
+            }
             pos = skip_ws(input, end);
             match input.get(pos) {
                 Some(b',') => {
@@ -630,7 +699,8 @@ fn scan_value(
                         JsonNode {
                             start,
                             end: pos + 1,
-                            object: Some(fields),
+                            object: retain_object.then_some(fields),
+                            array: None,
                         },
                         pos + 1,
                     ));
@@ -643,6 +713,8 @@ fn scan_value(
         if depth >= MAX_JSON_DEPTH {
             return Err(());
         }
+        let retain_array = depth <= 1;
+        let mut items = Vec::new();
         let mut pos = skip_ws(input, start + 1);
         if input.get(pos) == Some(&b']') {
             return Ok((
@@ -650,12 +722,16 @@ fn scan_value(
                     start,
                     end: pos + 1,
                     object: None,
+                    array: retain_array.then_some(items),
                 },
                 pos + 1,
             ));
         }
         loop {
-            let (_, end) = scan_value(input, pos, depth + 1, false)?;
+            let (item, end) = scan_value(input, pos, depth + 1, false)?;
+            if retain_array {
+                items.push(item);
+            }
             pos = skip_ws(input, end);
             match input.get(pos) {
                 Some(b',') => pos = skip_ws(input, pos + 1),
@@ -665,6 +741,7 @@ fn scan_value(
                             start,
                             end: pos + 1,
                             object: None,
+                            array: retain_array.then_some(items),
                         },
                         pos + 1,
                     ));
@@ -688,6 +765,7 @@ fn scan_value(
             start,
             end,
             object: None,
+            array: None,
         },
         end,
     ))
@@ -728,11 +806,175 @@ fn rewrite_cached_create(body: &Bytes, cfg: &VertexUpstreamConfig) -> Result<Byt
     )))
 }
 
-fn rewrite_cached_reference(
+fn classify_vertex_service_tier(raw: &[u8], node: &JsonNode) -> VertexServiceTierAction {
+    if raw
+        .get(node.start..node.end)
+        .is_some_and(|slice| slice == b"null")
+    {
+        return VertexServiceTierAction::StripOnly;
+    }
+    let Some(value) = string_value(raw, node) else {
+        return VertexServiceTierAction::Unsupported;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "priority" => VertexServiceTierAction::Header("priority"),
+        "flex" => VertexServiceTierAction::Header("flex"),
+        "" | "standard" | "standard_only" | "unspecified" | "service_tier_unspecified" => {
+            VertexServiceTierAction::StripOnly
+        }
+        _ => VertexServiceTierAction::Unsupported,
+    }
+}
+
+fn append_field_removal_spans(
+    obj_node: &JsonNode,
+    fields: &[JsonField],
+    removed: &[bool],
+    spans: &mut Vec<(usize, usize, Vec<u8>)>,
+) {
+    let Some(first_kept) = removed.iter().position(|is_removed| !*is_removed) else {
+        // Every field in the object is removed; preserve empty `{}`.
+        spans.push((obj_node.start + 1, obj_node.end - 1, Vec::new()));
+        return;
+    };
+    for (idx, is_removed) in removed.iter().enumerate() {
+        if !*is_removed {
+            continue;
+        }
+        if idx < first_kept {
+            spans.push((fields[idx].key_start, fields[idx + 1].key_start, Vec::new()));
+        } else {
+            spans.push((fields[idx - 1].node.end, fields[idx].node.end, Vec::new()));
+        }
+    }
+}
+
+fn append_missing_content_role_spans(
+    fields: &[JsonField],
+    spans: &mut Vec<(usize, usize, Vec<u8>)>,
+) {
+    let Some(contents_field) = fields.iter().find(|field| field.key == JsonKey::Contents) else {
+        return;
+    };
+    let Some(items) = contents_field.node.array.as_ref() else {
+        return;
+    };
+    for item in items {
+        let Some(item_fields) = item.object.as_ref() else {
+            continue;
+        };
+        if item_fields.iter().any(|field| field.key == JsonKey::Role) {
+            continue;
+        }
+        let prefix: &[u8] = if item_fields.is_empty() {
+            br#""role":"user""#
+        } else {
+            br#""role":"user","#
+        };
+        spans.push((item.start + 1, item.start + 1, prefix.to_vec()));
+    }
+}
+
+fn collect_object_rewrites(
+    raw: &[u8],
+    obj_node: &JsonNode,
+    fields: &[JsonField],
+    cfg: &VertexUpstreamConfig,
+    route: Route,
+    spans: &mut Vec<(usize, usize, Vec<u8>)>,
+) -> Result<Option<&'static str>, ()> {
+    if matches!(route, Route::Count)
+        && let Some(model) = fields.iter().find(|field| field.key == JsonKey::Model)
+        && let Some(value) = string_value(raw, &model.node)
+    {
+        spans.push((
+            model.node.start,
+            model.node.end,
+            replacement_model(cfg, &value)?,
+        ));
+    }
+    if let Some(cache) = fields
+        .iter()
+        .find(|field| field.key == JsonKey::CachedContent)
+    {
+        if let Some(value) = string_value(raw, &cache.node) {
+            let id = value.strip_prefix("cachedContents/").ok_or(())?;
+            if id.is_empty() || id.contains('/') || id.contains('%') {
+                return Err(());
+            }
+            let full = match &cfg.target {
+                VertexTarget::Regional {
+                    project_id,
+                    location,
+                } => format!("projects/{project_id}/locations/{location}/cachedContents/{id}"),
+                VertexTarget::Express => return Err(()),
+            };
+            spans.push((
+                cache.node.start,
+                cache.node.end,
+                serde_json::to_vec(&full).map_err(|_| ())?,
+            ));
+        } else if raw
+            .get(cache.node.start..cache.node.end)
+            .is_some_and(|v| v == b"null")
+        {
+            // Null cache references are forwarded unchanged.
+        } else {
+            return Err(());
+        }
+    }
+
+    if matches!(route, Route::Generate | Route::Stream) {
+        append_missing_content_role_spans(fields, spans);
+    }
+
+    // Vertex AI rejects Gemini Developer API `serviceTier` / `service_tier` body
+    // values on both v1 and v1beta1 and instead uses the
+    // `X-Vertex-AI-LLM-Shared-Request-Type` HTTP header for Priority / Flex PayGo.
+    let snake_idx = fields
+        .iter()
+        .position(|field| field.key == JsonKey::SnakeServiceTier);
+    let camel_idx = fields
+        .iter()
+        .position(|field| field.key == JsonKey::ServiceTier);
+    let mut shared_request_type = None;
+    if let Some(primary_idx) = snake_idx.or(camel_idx) {
+        let action = classify_vertex_service_tier(raw, &fields[primary_idx].node);
+        match action {
+            VertexServiceTierAction::Header(header) => {
+                if matches!(route, Route::Generate | Route::Stream) {
+                    shared_request_type = Some(header);
+                }
+                let mut removed = vec![false; fields.len()];
+                if let Some(idx) = snake_idx {
+                    removed[idx] = true;
+                }
+                if let Some(idx) = camel_idx {
+                    removed[idx] = true;
+                }
+                append_field_removal_spans(obj_node, fields, &removed, spans);
+            }
+            VertexServiceTierAction::StripOnly => {
+                let mut removed = vec![false; fields.len()];
+                if let Some(idx) = snake_idx {
+                    removed[idx] = true;
+                }
+                if let Some(idx) = camel_idx {
+                    removed[idx] = true;
+                }
+                append_field_removal_spans(obj_node, fields, &removed, spans);
+            }
+            VertexServiceTierAction::Unsupported => {}
+        }
+    }
+    Ok(shared_request_type)
+}
+
+fn rewrite_request_body(
     body: &Bytes,
     cfg: &VertexUpstreamConfig,
     route: Route,
-) -> Result<Bytes, ()> {
+) -> Result<VertexBodyRewrite, ()> {
     let raw = body.as_ref();
     let has_cache = raw
         .windows(b"cachedContent".len())
@@ -749,17 +991,35 @@ fn rewrite_cached_reference(
             .any(|w| w == b"generate_content_request");
     let has_count_model =
         matches!(route, Route::Count) && raw.windows(b"\"model\"".len()).any(|w| w == b"\"model\"");
-    if !has_cache && !has_wrapper && !has_escaped_key && !has_count_model && !has_snake_alias {
-        return Ok(body.clone());
+    let has_service_tier = raw
+        .windows(b"serviceTier".len())
+        .any(|w| w == b"serviceTier")
+        || raw
+            .windows(b"service_tier".len())
+            .any(|w| w == b"service_tier");
+    let has_contents = matches!(route, Route::Generate | Route::Stream)
+        && raw.windows(b"contents".len()).any(|w| w == b"contents");
+    let needs_strict_validation = has_cache
+        || has_wrapper
+        || has_escaped_key
+        || has_count_model
+        || has_snake_alias
+        || has_service_tier;
+    if !needs_strict_validation && !has_contents {
+        return Ok(VertexBodyRewrite {
+            body: body.clone(),
+            shared_request_type: None,
+        });
     }
     let root = scan_json(body).map_err(|_| ())?;
-    validate_json_object(raw)?;
-    let mut target = root.clone();
+    if needs_strict_validation {
+        validate_json_object(raw)?;
+    }
     let sole_wrapper = matches!(route, Route::Count)
         && root.object.as_ref().is_some_and(|fields| fields.len() == 1)
         && root.object_field(JsonKey::GenerateContentRequest).is_some();
     if sole_wrapper {
-        target = root
+        let target = root
             .object_field(JsonKey::GenerateContentRequest)
             .ok_or(())?
             .node
@@ -767,106 +1027,53 @@ fn rewrite_cached_reference(
         if target.object.is_none() {
             return Err(());
         }
-    }
-    let mut spans = Vec::new();
-    let mut rewrite_object = |object: &Vec<JsonField>| -> Result<(), ()> {
-        if matches!(route, Route::Count)
-            && let Some(model) = object.iter().find(|field| field.key == JsonKey::Model)
-            && let Some(value) = string_value(raw, &model.node)
-        {
-            spans.push((
-                model.node.start,
-                model.node.end,
-                replacement_model(cfg, &value)?,
-            ));
-        }
-        if let Some(cache) = object
-            .iter()
-            .find(|field| field.key == JsonKey::CachedContent)
-        {
-            if let Some(value) = string_value(raw, &cache.node) {
-                let id = value.strip_prefix("cachedContents/").ok_or(())?;
-                if id.is_empty() || id.contains('/') || id.contains('%') {
-                    return Err(());
-                }
-                let full = match &cfg.target {
-                    VertexTarget::Regional {
-                        project_id,
-                        location,
-                    } => format!("projects/{project_id}/locations/{location}/cachedContents/{id}"),
-                    VertexTarget::Express => return Err(()),
-                };
-                spans.push((
-                    cache.node.start,
-                    cache.node.end,
-                    serde_json::to_vec(&full).map_err(|_| ())?,
-                ));
-            } else if raw
-                .get(cache.node.start..cache.node.end)
-                .is_some_and(|v| v == b"null")
-            {
-                // Null cache references are forwarded unchanged.
-            } else {
-                return Err(());
-            }
-        }
-        Ok(())
-    };
-    if let Some(object) = target.object.as_ref() {
-        rewrite_object(object)?;
-    }
-    if let Some(nested) = target
-        .object_field(JsonKey::GenerateContentRequest)
-        .and_then(|field| field.node.object.as_ref())
-    {
-        rewrite_object(nested)?;
-    }
-    if sole_wrapper {
         // Re-run against the extracted object so the wrapper is removed while preserving its bytes.
         let inner = target.start..target.end;
+        let inner_raw = &raw[inner.clone()];
         let mut nested_spans = Vec::new();
-        let nested = scan_json(&raw[inner.clone()]).map_err(|_| ())?;
+        let nested = scan_json(inner_raw).map_err(|_| ())?;
         if let Some(object) = nested.object.as_ref() {
-            if matches!(route, Route::Count)
-                && let Some(model) = object.iter().find(|field| field.key == JsonKey::Model)
-                && let Some(value) = string_value(&raw[inner.clone()], &model.node)
-            {
-                nested_spans.push((
-                    model.node.start,
-                    model.node.end,
-                    replacement_model(cfg, &value)?,
-                ));
-            }
-            if let Some(cache) = object
-                .iter()
-                .find(|field| field.key == JsonKey::CachedContent)
-                && let Some(value) = string_value(&raw[inner.clone()], &cache.node)
-            {
-                let id = value.strip_prefix("cachedContents/").ok_or(())?;
-                let full = match &cfg.target {
-                    VertexTarget::Regional {
-                        project_id,
-                        location,
-                    } => format!("projects/{project_id}/locations/{location}/cachedContents/{id}"),
-                    VertexTarget::Express => return Err(()),
-                };
-                nested_spans.push((
-                    cache.node.start,
-                    cache.node.end,
-                    serde_json::to_vec(&full).map_err(|_| ())?,
-                ));
-            }
+            collect_object_rewrites(inner_raw, &nested, object, cfg, route, &mut nested_spans)?;
         }
-        return Ok(Bytes::from(replace_spans(
-            raw[inner].to_vec(),
-            nested_spans,
-        )));
+        return Ok(VertexBodyRewrite {
+            body: Bytes::from(replace_spans(inner_raw.to_vec(), nested_spans)),
+            shared_request_type: None,
+        });
+    }
+
+    let mut spans = Vec::new();
+    let mut shared_request_type = None;
+    if let Some(object) = root.object.as_ref() {
+        shared_request_type = collect_object_rewrites(raw, &root, object, cfg, route, &mut spans)?;
+    }
+    if let Some(nested_field) = root.object_field(JsonKey::GenerateContentRequest)
+        && let Some(nested) = nested_field.node.object.as_ref()
+    {
+        collect_object_rewrites(raw, &nested_field.node, nested, cfg, route, &mut spans)?;
     }
     if spans.is_empty() {
-        return Ok(body.clone());
+        return Ok(VertexBodyRewrite {
+            body: body.clone(),
+            shared_request_type,
+        });
+    }
+    if !needs_strict_validation {
+        validate_json_object(raw)?;
     }
     let out = replace_spans(raw.to_vec(), spans);
-    Ok(Bytes::from(out))
+    Ok(VertexBodyRewrite {
+        body: Bytes::from(out),
+        shared_request_type,
+    })
+}
+
+#[cfg(test)]
+fn rewrite_cached_reference(
+    body: &Bytes,
+    cfg: &VertexUpstreamConfig,
+    route: Route,
+) -> Result<Bytes, ()> {
+    rewrite_request_body(body, cfg, route).map(|rewritten| rewritten.body)
 }
 
 #[cfg(test)]
@@ -1061,7 +1268,8 @@ mod tests {
     #[test]
     fn qa_body_1_ordinary_body_is_unchanged_without_copying() {
         let cfg = regional();
-        let body = Bytes::from_static(br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#);
+        let body =
+            Bytes::from_static(br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}"#);
         let rewritten = rewrite_cached_reference(&body, &cfg, Route::Generate).unwrap();
         assert_eq!(rewritten.as_ref(), body.as_ref());
         assert_eq!(rewritten.as_ptr(), body.as_ptr());
@@ -1217,7 +1425,7 @@ mod tests {
     #[test]
     fn qa_body_7_nested_tool_args_allow_snake_case_aliases() {
         let body = Bytes::from_static(
-            br#"{"contents":[{"parts":[{"functionCall":{"args":{"cached_content":"opaque"}}}]}]}"#,
+            br#"{"contents":[{"role":"user","parts":[{"functionCall":{"args":{"cached_content":"opaque"}}}]}]}"#,
         );
         assert_eq!(
             rewrite_cached_reference(&body, &regional(), Route::Generate)
@@ -1225,5 +1433,170 @@ mod tests {
                 .as_ref(),
             body.as_ref()
         );
+    }
+
+    #[test]
+    fn qa_body_8_missing_content_role_defaults_to_user_on_generate() {
+        let cfg = regional();
+        let body = Bytes::from_static(
+            br#"{"contents":[{"parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{}]}"#,
+        );
+        let rewritten = rewrite_request_body(&body, &cfg, Route::Generate).unwrap();
+        assert_eq!(
+            rewritten.body.as_ref(),
+            br#"{"contents":[{"role":"user","parts":[{"text":"hello"}]},{"role":"model","parts":[{"text":"hi"}]},{"role":"user"}]}"#
+        );
+        assert_eq!(rewritten.shared_request_type, None);
+    }
+
+    #[test]
+    fn qa_body_9_service_tier_translates_to_vertex_header_and_strips_body_field() {
+        let cfg = regional();
+        for (input, expected_header) in [
+            (
+                br#"{"serviceTier":"priority","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                Some("priority"),
+            ),
+            (
+                br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"service_tier":"PRIORITY"}"#.as_slice(),
+                Some("priority"),
+            ),
+            (
+                br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"serviceTier":"flex","generationConfig":{"maxOutputTokens":8}}"#.as_slice(),
+                Some("flex"),
+            ),
+            (
+                br#"{"service_tier":"priority","serviceTier":"flex","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                Some("priority"),
+            ),
+            (
+                br#"{"service_tier":"standard","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                None,
+            ),
+            (
+                br#"{"serviceTier":"UNSPECIFIED","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                None,
+            ),
+            (
+                br#"{"serviceTier":null,"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                None,
+            ),
+            (
+                br#"{"\u0073erviceTier":"priority","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#.as_slice(),
+                Some("priority"),
+            ),
+        ] {
+            let rewritten =
+                rewrite_request_body(&Bytes::copy_from_slice(input), &cfg, Route::Generate)
+                    .expect("serviceTier rewrite succeeds");
+            assert_eq!(rewritten.shared_request_type, expected_header);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&rewritten.body).expect("valid JSON output");
+            assert!(parsed.get("serviceTier").is_none(), "body={parsed}");
+            assert!(parsed.get("service_tier").is_none(), "body={parsed}");
+            assert!(parsed.get("contents").is_some(), "body={parsed}");
+        }
+
+        // Unknown / unsupported serviceTier is NOT silently downgraded.
+        let unknown = Bytes::from_static(
+            br#"{"serviceTier":"batch","contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+        );
+        let rewritten = rewrite_request_body(&unknown, &cfg, Route::Generate).unwrap();
+        assert_eq!(rewritten.shared_request_type, None);
+        assert_eq!(rewritten.body.as_ref(), unknown.as_ref());
+
+        // CountTokens strips serviceTier without setting the PayGo header.
+        let count_body = Bytes::from_static(
+            br#"{"generateContentRequest":{"model":"models/gemini-4-neon","serviceTier":"priority","contents":[{"role":"user","parts":[{"text":"hi"}]}]}}"#,
+        );
+        let rewritten = rewrite_request_body(&count_body, &cfg, Route::Count).unwrap();
+        assert_eq!(rewritten.shared_request_type, None);
+        let parsed: serde_json::Value = serde_json::from_slice(&rewritten.body).unwrap();
+        assert!(parsed.get("serviceTier").is_none());
+        assert_eq!(
+            parsed["model"].as_str(),
+            Some(
+                "projects/demo-project/locations/us-central1/publishers/google/models/gemini-4-neon"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn qa_body_10_signer_attaches_shared_request_type_header_and_blocks_spoofing() {
+        use cc_lb_domain::Upstream;
+        use cc_lb_upstream::{
+            DialectError, DialectShapeContext, ShapedRequestBuilder, UpstreamDialect,
+            shape_request, sign_request,
+        };
+
+        struct PassthroughDialect;
+
+        impl UpstreamDialect for PassthroughDialect {
+            fn shape(
+                &self,
+                context: &DialectShapeContext,
+                _upstream: &Upstream,
+                _principal: &cc_lb_domain::Principal,
+                builder: &mut ShapedRequestBuilder,
+            ) -> Result<ShapedRequest, DialectError> {
+                let mut url = format!("http://proxy.test{}", context.path);
+                if let Some(query) = &context.query {
+                    url.push('?');
+                    url.push_str(query);
+                }
+                Ok(builder.shaped_request(
+                    Url::parse(&url).expect("url"),
+                    context.method.clone(),
+                    context.downstream_headers.clone(),
+                    context.body_bytes.clone(),
+                ))
+            }
+        }
+
+        let signer = VertexSigner::new(
+            "upstream",
+            UpstreamKind::VertexApiKey,
+            regional(),
+            None,
+            None,
+            VertexCredentialSource::ApiKey(HeaderValue::from_static("test-key")),
+        );
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-vertex-ai-llm-shared-request-type",
+            HeaderValue::from_static("flex"),
+        );
+        let ctx = DialectShapeContext {
+            request_id: "req-vertex-tier".to_owned(),
+            downstream_headers: headers,
+            method: http::Method::POST,
+            path: "/gemini/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            query: Some("alt=sse".to_owned()),
+            body_bytes: Bytes::from_static(
+                br#"{"serviceTier":"priority","contents":[{"parts":[{"text":"hi"}]}]}"#,
+            ),
+        };
+        let principal = cc_lb_domain::Principal {
+            id: "principal".to_owned(),
+            kind: cc_lb_domain::PrincipalKind::ApiKey,
+        };
+        let shaped = shape_request(
+            &PassthroughDialect,
+            &ctx,
+            &Upstream::AnthropicDirect { base_url: None },
+            &principal,
+        )
+        .expect("shape request");
+        let signed = sign_request(&signer, shaped).await.unwrap();
+        assert_eq!(
+            signed
+                .headers()
+                .get("x-vertex-ai-llm-shared-request-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("priority")
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(signed.body()).unwrap();
+        assert!(parsed.get("serviceTier").is_none());
+        assert_eq!(parsed["contents"][0]["role"].as_str(), Some("user"));
     }
 }

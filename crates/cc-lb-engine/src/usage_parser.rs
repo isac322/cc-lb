@@ -627,11 +627,29 @@ pub(crate) fn service_tier_from_object(value: &Value) -> Option<&str> {
     let snake = value.get("service_tier").and_then(Value::as_str);
     let camel = value.get("serviceTier").and_then(Value::as_str);
     match (snake, camel) {
-        (Some(s), _) if !s.trim().is_empty() => Some(s),
-        (_, Some(c)) if !c.trim().is_empty() => Some(c),
-        (Some(s), _) => Some(s),
-        (_, Some(c)) => Some(c),
-        (None, None) => None,
+        (Some(s), _) if !s.trim().is_empty() => return Some(s),
+        (_, Some(c)) if !c.trim().is_empty() => return Some(c),
+        (Some(s), _) => return Some(s),
+        (_, Some(c)) => return Some(c),
+        (None, None) => {}
+    }
+    // Vertex AI reports PayGo tier via `usageMetadata.trafficType` instead of
+    // Gemini Developer API's `serviceTier`.
+    let traffic = value
+        .get("trafficType")
+        .or_else(|| value.get("traffic_type"))
+        .and_then(Value::as_str)?;
+    let trimmed = traffic.trim();
+    if trimmed.eq_ignore_ascii_case("ON_DEMAND_PRIORITY") {
+        Some("priority")
+    } else if trimmed.eq_ignore_ascii_case("ON_DEMAND_FLEX") {
+        Some("flex")
+    } else if trimmed.eq_ignore_ascii_case("ON_DEMAND") {
+        Some("standard")
+    } else if trimmed.eq_ignore_ascii_case("TRAFFIC_TYPE_UNSPECIFIED") {
+        Some("unspecified")
+    } else {
+        None
     }
 }
 
@@ -4835,5 +4853,63 @@ mod tests {
         assert!(ast_no_usage_obs.usage.billable_present);
         assert!(ast_no_usage_obs.usage.prefer_provider_cost_when_zero_token);
         assert_eq!(ast_no_usage_obs.usage.provider_cost_usd_ticks, None);
+    }
+
+    #[test]
+    fn vertex_traffic_type_maps_to_canonical_service_tier_non_stream_and_sse() {
+        for (traffic_type, expected) in [
+            ("ON_DEMAND_PRIORITY", Some("priority")),
+            ("ON_DEMAND_FLEX", Some("flex")),
+            ("ON_DEMAND", Some("standard")),
+            ("TRAFFIC_TYPE_UNSPECIFIED", Some("unspecified")),
+            ("PROVISIONED_THROUGHPUT", None),
+        ] {
+            let obs = observe_non_stream_json_value_for_shape(
+                &serde_json::json!({
+                    "usageMetadata": {
+                        "promptTokenCount": 36,
+                        "candidatesTokenCount": 10,
+                        "thoughtsTokenCount": 8,
+                        "trafficType": traffic_type
+                    }
+                }),
+                UsageShape::GeminiGenerateContent,
+            );
+            assert!(obs.usage.present);
+            assert_eq!(
+                obs.usage.service_tier.as_deref(),
+                expected,
+                "trafficType={traffic_type}"
+            );
+        }
+
+        // Explicit serviceTier takes precedence over trafficType when both are present.
+        let both = observe_non_stream_json_value_for_shape(
+            &serde_json::json!({
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "serviceTier": "flex",
+                    "trafficType": "ON_DEMAND_PRIORITY"
+                }
+            }),
+            UsageShape::GeminiGenerateContent,
+        );
+        assert_eq!(both.usage.service_tier.as_deref(), Some("flex"));
+
+        // Vertex SSE streams emit early frames with trafficType only and a final frame with tokens + trafficType.
+        let mut usage = UsageCounts::default();
+        let early = parse_sse_event(
+            b"data: {\"usageMetadata\":{\"trafficType\":\"ON_DEMAND_PRIORITY\"}}\n\n",
+        );
+        let terminal = parse_sse_event(
+            b"data: {\"usageMetadata\":{\"promptTokenCount\":36,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":16,\"trafficType\":\"ON_DEMAND_PRIORITY\"}}\n\n",
+        );
+        accumulate_sse_usage_for_shape(&early, &mut usage, UsageShape::GeminiGenerateContent);
+        assert_eq!(usage.service_tier.as_deref(), Some("priority"));
+        accumulate_sse_usage_for_shape(&terminal, &mut usage, UsageShape::GeminiGenerateContent);
+        assert!(usage.present);
+        assert_eq!(usage.input_tokens, 36);
+        assert_eq!(usage.output_tokens, 26);
+        assert_eq!(usage.service_tier.as_deref(), Some("priority"));
     }
 }
