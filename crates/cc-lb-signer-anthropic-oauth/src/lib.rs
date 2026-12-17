@@ -950,6 +950,9 @@ mod tests {
                 warmup_dialect_plugin: None,
                 last_warmup_at_unix_secs: None,
                 workspace_id: create.workspace_id,
+                credential_mode: Default::default(),
+                wif_config: None,
+                wif_config_hash: None,
             };
             records.push(record.clone());
             Ok(record)

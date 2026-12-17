@@ -247,7 +247,7 @@ async fn m_cfg_save_refuses_deployment_owned_fields_in_every_rbac_mode() {
             assert_eq!(status, StatusCode::OK);
             previous_mode = mode;
         }
-        for protected in ["admin.auth", "storage.path"] {
+        for protected in ["admin.auth", "storage.path", "upstream_wif"] {
             let mut modified = draft.clone();
             match protected {
                 "admin.auth" => {
@@ -255,6 +255,9 @@ async fn m_cfg_save_refuses_deployment_owned_fields_in_every_rbac_mode() {
                 }
                 "storage.path" => {
                     modified["storage"]["path"] = json!(dir.path().join("other.sqlite"))
+                }
+                "upstream_wif" => {
+                    modified["upstream_wif"]["enabled"] = json!(true);
                 }
                 _ => unreachable!(),
             }

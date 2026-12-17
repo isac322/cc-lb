@@ -15,6 +15,8 @@ mod upstream;
 mod upstream_affinity;
 /// Vertex AI endpoint and credential configuration types.
 pub mod vertex;
+/// Two-stage Workload Identity Federation (WIF) configuration types and validation.
+pub mod wif;
 
 pub use cache::{
     CacheBreakpoint, CacheBreakpointSource, CacheLookbackPrefix, CachePricingSummary, CacheScore,
@@ -43,7 +45,8 @@ pub use routing::{MAX_ERROR_MESSAGE_LEN, TerminalStrategy};
 pub use upstream::{
     ANTHROPIC_IDENTITY_HEADERS, ANTHROPIC_WORKSPACE_ID_HEADER, BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
     BUILTIN_SUBSCRIPTION_PREFERENCE_NAME, BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS,
-    CredentialKind, Provider, Upstream, UpstreamCandidate, UpstreamIdentity, UpstreamKind,
+    CredentialKind, CredentialMode, ParseCredentialModeError, Provider, Upstream,
+    UpstreamCandidate, UpstreamIdentity, UpstreamKind,
 };
 pub use upstream_affinity::{UnavailableOpenaiReasoningOwnerPolicy, UnknownOpenaiReasoningPolicy};
 pub use vertex::{
@@ -51,4 +54,8 @@ pub use vertex::{
     VertexCredentialType, VertexTarget, VertexUpstreamConfig, VertexValidationError,
     origin as vertex_origin, validate_location, validate_project_id,
     vertex_credential_requires_replacement,
+};
+pub use wif::{
+    OpenaiSubjectTokenType, WIF_CONFIG_SCHEMA_VERSION, WifConfig, WifExchangeConfig,
+    WifSubjectSource, WifValidationError, canonical_wif_config_hash, canonical_wif_config_json,
 };

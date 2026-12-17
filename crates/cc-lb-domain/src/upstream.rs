@@ -1,3 +1,6 @@
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -160,6 +163,80 @@ impl UpstreamKind {
             Self::VertexCredential => "vertex_credential",
             Self::XaiApiKey => "xai_api_key",
             Self::XaiOauth => "xai_oauth",
+        }
+    }
+
+    /// Returns the default [`CredentialMode`] for newly created records of this kind.
+    pub const fn default_credential_mode(self) -> CredentialMode {
+        match self {
+            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth | Self::XaiOauth => {
+                CredentialMode::Oauth
+            }
+            Self::AnthropicApiKey
+            | Self::OpenaiApiKey
+            | Self::GeminiApiKey
+            | Self::VertexApiKey
+            | Self::VertexCredential
+            | Self::XaiApiKey => CredentialMode::StoredSecret,
+        }
+    }
+
+    /// Returns `true` when this upstream kind supports Workload Identity Federation (`wif`) mode.
+    pub const fn supports_wif(self) -> bool {
+        matches!(
+            self,
+            Self::AnthropicApiKey
+                | Self::OpenaiApiKey
+                | Self::GeminiApiKey
+                | Self::VertexCredential
+        )
+    }
+}
+
+/// How an upstream obtains its outbound authentication credential.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMode {
+    /// Static API key or static Google service-account/ADC JSON sealed in storage.
+    #[default]
+    StoredSecret,
+    /// Interactive OAuth refresh/access token bundle managed in storage.
+    Oauth,
+    /// Two-stage Workload Identity Federation exchanging a runtime subject assertion.
+    Wif,
+}
+
+impl CredentialMode {
+    /// Stable lowercase wire identifier used in storage, APIs, and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StoredSecret => "stored_secret",
+            Self::Oauth => "oauth",
+            Self::Wif => "wif",
+        }
+    }
+}
+
+impl fmt::Display for CredentialMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing a [`CredentialMode`] string fails.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("invalid credential_mode `{0}`")]
+pub struct ParseCredentialModeError(String);
+
+impl FromStr for CredentialMode {
+    type Err = ParseCredentialModeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "stored_secret" => Ok(Self::StoredSecret),
+            "oauth" => Ok(Self::Oauth),
+            "wif" => Ok(Self::Wif),
+            other => Err(ParseCredentialModeError(other.to_owned())),
         }
     }
 }

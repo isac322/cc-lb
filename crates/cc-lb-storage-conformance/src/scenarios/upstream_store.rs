@@ -86,6 +86,9 @@ where
     double_soft_delete_returns_not_found(Arc::clone(&backend)).await?;
     recreate_same_name_after_soft_delete_creates_new_upstream(Arc::clone(&backend)).await?;
     hard_delete_removes_row(Arc::clone(&backend)).await?;
+    wif_create_and_get_roundtrip(Arc::clone(&backend)).await?;
+    wif_set_credential_migrates_stored_secret_atomically(Arc::clone(&backend)).await?;
+    wif_credential_failure_is_non_terminal_and_not_sticky(Arc::clone(&backend)).await?;
     validate_identifier_rejects_bad_name(backend).await
 }
 
@@ -1943,6 +1946,211 @@ async fn create_named_kind(
         })
         .await?)
 }
+
+scenario!(wif_create_and_get_roundtrip, |store| async move {
+    let wif = cc_lb_domain::WifConfig {
+        version: 1,
+        subject_source: cc_lb_domain::WifSubjectSource::File {
+            path: "/var/run/secrets/tokens/anthropic".to_owned(),
+        },
+        exchange: cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            federation_rule_id: "fdrl_conformance".to_owned(),
+            organization_id: "org_conformance".to_owned(),
+            service_account_id: "svac_conformance".to_owned(),
+            workspace_id: None,
+            expected_audience: "https://api.anthropic.com".to_owned(),
+        },
+    };
+    let created = store
+        .create_wif(cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: format!("wif-ant-{}", Uuid::new_v4().simple()),
+            kind: UpstreamKind::AnthropicApiKey,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: wif.clone(),
+        })
+        .await?;
+    ensure!(created.credential_mode == cc_lb_domain::CredentialMode::Wif);
+    ensure!(created.wif_config.as_ref() == Some(&wif));
+    ensure!(created.wif_config_hash.is_some());
+    ensure!(created.api_key_ciphertext.is_none());
+    ensure!(created.oauth_credentials.is_none());
+
+    let loaded = store.get_by_id(created.id).await?.expect("wif upstream");
+    ensure!(loaded == created);
+
+    let vertex_wif = cc_lb_domain::WifConfig {
+        version: 1,
+        subject_source: cc_lb_domain::WifSubjectSource::K8sTokenRequest {
+            namespace: "prod".to_owned(),
+            service_account: "proxy".to_owned(),
+            audience: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
+            expiration_seconds: Some(3600),
+        },
+        exchange: cc_lb_domain::WifExchangeConfig::GoogleSts {
+            workload_identity_provider: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
+            service_account_email: Some("runner@demo.iam.gserviceaccount.com".to_owned()),
+            quota_project_id: Some("demo-project".to_owned()),
+            scopes: vec![],
+        },
+    };
+    let vertex = store
+        .create_wif(cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: format!("wif-vtx-{}", Uuid::new_v4().simple()),
+            kind: UpstreamKind::VertexCredential,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: Some(VertexUpstreamConfig {
+                target: VertexTarget::Regional {
+                    project_id: "project-12345".into(),
+                    location: "us-central1".into(),
+                },
+                api_version: VertexApiVersion::V1Beta1,
+            }),
+            vertex_quota_project_id: Some("demo-project".to_owned()),
+            wif_config: vertex_wif.clone(),
+        })
+        .await?;
+    ensure!(vertex.credential_mode == cc_lb_domain::CredentialMode::Wif);
+    ensure!(vertex.vertex_credential_type.is_none());
+    ensure!(vertex.wif_config.as_ref() == Some(&vertex_wif));
+    Ok(())
+});
+
+scenario!(
+    wif_set_credential_migrates_stored_secret_atomically,
+    |store| async move {
+        let initial = store
+            .create(UpstreamCreate {
+                id: Uuid::new_v4(),
+                name: format!("migrate-vtx-{}", Uuid::new_v4().simple()),
+                kind: UpstreamKind::VertexCredential,
+                base_url: None,
+                api_key_ciphertext: Some(vec![9, 8, 7]),
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: Some(VertexUpstreamConfig {
+                    target: VertexTarget::Regional {
+                        project_id: "project-12345".into(),
+                        location: "us-central1".into(),
+                    },
+                    api_version: VertexApiVersion::V1Beta1,
+                }),
+                vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
+                vertex_quota_project_id: None,
+                api_key_access: None,
+            })
+            .await?;
+        let stale = store
+            .set_wif_credential(
+                initial.id,
+                initial.revision + 99,
+                cc_lb_domain::WifConfig {
+                    version: 1,
+                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                        service_account: None,
+                        audience: String::new(),
+                    },
+                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        service_account: None,
+                        quota_project_id: None,
+                        scopes: vec![],
+                    },
+                },
+            )
+            .await;
+        ensure!(matches!(stale, Err(StorageError::Conflict { .. })));
+
+        let migrated = store
+            .set_wif_credential(
+                initial.id,
+                initial.revision,
+                cc_lb_domain::WifConfig {
+                    version: 1,
+                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                        service_account: None,
+                        audience: String::new(),
+                    },
+                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        service_account: Some("default".to_owned()),
+                        quota_project_id: Some("billing-1".to_owned()),
+                        scopes: vec![],
+                    },
+                },
+            )
+            .await?;
+        ensure!(migrated.id == initial.id);
+        ensure!(migrated.credential_mode == cc_lb_domain::CredentialMode::Wif);
+        ensure!(migrated.api_key_ciphertext.is_none());
+        ensure!(migrated.vertex_credential_type.is_none());
+        ensure!(migrated.revision == initial.revision + 1);
+        ensure!(migrated.owner_epoch == initial.owner_epoch + 1);
+        ensure!(migrated.wif_config.is_some());
+        Ok(())
+    }
+);
+
+scenario!(
+    wif_credential_failure_is_non_terminal_and_not_sticky,
+    |store| async move {
+        let vertex = store
+            .create_wif(cc_lb_storage_api::UpstreamWifCreate {
+                id: Uuid::new_v4(),
+                name: format!("wif-nonterm-{}", Uuid::new_v4().simple()),
+                kind: UpstreamKind::VertexCredential,
+                base_url: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: Some(VertexUpstreamConfig {
+                    target: VertexTarget::Regional {
+                        project_id: "project-12345".into(),
+                        location: "us-central1".into(),
+                    },
+                    api_version: VertexApiVersion::V1Beta1,
+                }),
+                vertex_quota_project_id: None,
+                wif_config: cc_lb_domain::WifConfig {
+                    version: 1,
+                    subject_source: cc_lb_domain::WifSubjectSource::GcpMetadata {
+                        service_account: None,
+                        audience: String::new(),
+                    },
+                    exchange: cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        service_account: None,
+                        quota_project_id: None,
+                        scopes: vec![],
+                    },
+                },
+            })
+            .await?;
+        store
+            .set_last_apply_error(
+                vertex.id,
+                Some(cc_lb_domain::VERTEX_CREDENTIAL_INVALID_GRANT.to_owned()),
+            )
+            .await?;
+        store
+            .set_last_apply_error(vertex.id, Some("transient_retry".to_owned()))
+            .await?;
+        let after = store.get_by_id(vertex.id).await?.expect("present");
+        ensure!(
+            after.last_apply_error.as_deref() == Some("transient_retry"),
+            "WIF apply errors must never latch terminal/sticky"
+        );
+        Ok(())
+    }
+);
 
 fn token_bundle(access_token: &str, refresh_token: &str) -> OAuthTokenBundle {
     OAuthTokenBundle {

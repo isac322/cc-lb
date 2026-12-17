@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cc_lb_domain::{Provider, UpstreamKind};
 use thiserror::Error;
 
-use crate::{AuthKindDescriptor, AuthKindId, ProviderAdapter, ProviderId};
+use crate::{AuthKindDescriptor, AuthKindId, ProviderAdapter, ProviderId, ProviderWifDescriptor};
 
 /// Errors produced when registering a [`ProviderAdapter`] in [`ProviderRegistry`].
 #[derive(Debug, Error)]
@@ -41,6 +41,16 @@ pub enum ProviderRegistryError {
         #[source]
         source: url::ParseError,
     },
+    /// A provider's WIF descriptor references an invalid or unowned auth kind or invalid endpoint.
+    #[error("invalid WIF descriptor for `{auth_kind_id}` in provider `{provider_id}`: {reason}")]
+    InvalidWifDescriptor {
+        /// Provider that emitted the descriptor.
+        provider_id: ProviderId,
+        /// Auth kind referenced by the descriptor.
+        auth_kind_id: AuthKindId,
+        /// Explanation of why registration failed.
+        reason: String,
+    },
 }
 
 struct RegisteredAuthKind {
@@ -54,6 +64,7 @@ pub struct ProviderRegistry {
     adapters: Vec<Arc<dyn ProviderAdapter>>,
     by_provider: HashMap<ProviderId, usize>,
     by_auth_kind: HashMap<AuthKindId, RegisteredAuthKind>,
+    by_wif_auth_kind: HashMap<AuthKindId, ProviderWifDescriptor>,
 }
 
 impl fmt::Debug for ProviderRegistry {
@@ -132,6 +143,65 @@ impl ProviderRegistry {
             }
         }
 
+        let wif_descriptors = adapter.wif_descriptors();
+        let mut seen_wif = HashSet::with_capacity(wif_descriptors.len());
+        for wif in wif_descriptors {
+            if !seen_in_adapter.contains(&wif.auth_kind_id) {
+                return Err(ProviderRegistryError::InvalidWifDescriptor {
+                    provider_id: provider_id.clone(),
+                    auth_kind_id: wif.auth_kind_id.clone(),
+                    reason: "auth_kind_id is not declared by this adapter".to_owned(),
+                });
+            }
+            if !seen_wif.insert(wif.auth_kind_id.clone())
+                || self.by_wif_auth_kind.contains_key(&wif.auth_kind_id)
+            {
+                return Err(ProviderRegistryError::InvalidWifDescriptor {
+                    provider_id: provider_id.clone(),
+                    auth_kind_id: wif.auth_kind_id.clone(),
+                    reason: "duplicate WIF descriptor".to_owned(),
+                });
+            }
+            if wif.exchange_kinds.is_empty() {
+                return Err(ProviderRegistryError::InvalidWifDescriptor {
+                    provider_id: provider_id.clone(),
+                    auth_kind_id: wif.auth_kind_id.clone(),
+                    reason: "exchange_kinds must not be empty".to_owned(),
+                });
+            }
+            if let Some(endpoint) = wif.token_endpoint {
+                match url::Url::parse(endpoint) {
+                    Ok(parsed) if parsed.scheme() == "https" && parsed.host_str().is_some() => {}
+                    Ok(_) => {
+                        return Err(ProviderRegistryError::InvalidWifDescriptor {
+                            provider_id: provider_id.clone(),
+                            auth_kind_id: wif.auth_kind_id.clone(),
+                            reason: format!("token_endpoint `{endpoint}` must use https"),
+                        });
+                    }
+                    Err(err) => {
+                        return Err(ProviderRegistryError::InvalidWifDescriptor {
+                            provider_id: provider_id.clone(),
+                            auth_kind_id: wif.auth_kind_id.clone(),
+                            reason: format!("invalid token_endpoint `{endpoint}`: {err}"),
+                        });
+                    }
+                }
+            }
+            if wif.default_upstream_hosts.is_empty()
+                || wif
+                    .default_upstream_hosts
+                    .iter()
+                    .any(|host| host.is_empty() || host.contains("://") || host.contains('/'))
+            {
+                return Err(ProviderRegistryError::InvalidWifDescriptor {
+                    provider_id: provider_id.clone(),
+                    auth_kind_id: wif.auth_kind_id.clone(),
+                    reason: "default_upstream_hosts must contain valid hostnames".to_owned(),
+                });
+            }
+        }
+
         let adapter_idx = self.adapters.len();
         for descriptor in auth_kinds {
             self.by_auth_kind.insert(
@@ -141,6 +211,10 @@ impl ProviderRegistry {
                     descriptor: descriptor.clone(),
                 },
             );
+        }
+        for wif in wif_descriptors {
+            self.by_wif_auth_kind
+                .insert(wif.auth_kind_id.clone(), wif.clone());
         }
         self.by_provider.insert(provider_id, adapter_idx);
         self.adapters.push(adapter);
@@ -183,6 +257,24 @@ impl ProviderRegistry {
     /// Looks up the [`AuthKindDescriptor`] matching a wire [`UpstreamKind`].
     pub fn auth_kind_for_upstream_kind(&self, kind: UpstreamKind) -> Option<&AuthKindDescriptor> {
         self.auth_kind(&AuthKindId::from(kind))
+    }
+
+    /// Looks up a registered [`ProviderWifDescriptor`] by [`AuthKindId`].
+    pub fn wif_descriptor(&self, auth_kind_id: &AuthKindId) -> Option<&ProviderWifDescriptor> {
+        self.by_wif_auth_kind.get(auth_kind_id)
+    }
+
+    /// Looks up a registered [`ProviderWifDescriptor`] matching a wire [`UpstreamKind`].
+    pub fn wif_descriptor_for_upstream_kind(
+        &self,
+        kind: UpstreamKind,
+    ) -> Option<&ProviderWifDescriptor> {
+        self.wif_descriptor(&AuthKindId::from(kind))
+    }
+
+    /// Iterates over all registered WIF descriptors across providers.
+    pub fn wif_descriptors(&self) -> impl Iterator<Item = &ProviderWifDescriptor> {
+        self.by_wif_auth_kind.values()
     }
 
     /// Resolves a model identifier via the registered adapter for `provider_id`, returning
@@ -438,5 +530,46 @@ mod tests {
             assert_eq!(got_b.default_base_url, "https://b.example.com/");
             assert_eq!(got_b.metric_label, "metric_b");
         }
+    }
+
+    #[test]
+    fn rejects_invalid_or_unowned_wif_descriptors() {
+        struct BadWifAdapter(Vec<crate::ProviderWifDescriptor>);
+        impl ProviderAdapter for BadWifAdapter {
+            fn provider_id(&self) -> ProviderId {
+                ProviderId::ANTHROPIC
+            }
+            fn display_name(&self) -> &str {
+                "Anthropic"
+            }
+            fn auth_kinds(&self) -> &[AuthKindDescriptor] {
+                &[]
+            }
+            fn format_error_body(&self, _req: ErrorFormatRequest<'_>) -> Bytes {
+                Bytes::from_static(b"{}")
+            }
+            fn wif_descriptors(&self) -> &[crate::ProviderWifDescriptor] {
+                &self.0
+            }
+        }
+
+        let mut registry = ProviderRegistry::new();
+        let err = registry
+            .register(Arc::new(BadWifAdapter(vec![
+                crate::ProviderWifDescriptor {
+                    auth_kind_id: AuthKindId::ANTHROPIC_API_KEY,
+                    exchange_kinds: &["anthropic_rfc7523"],
+                    token_endpoint: Some("https://api.anthropic.com/v1/oauth/token"),
+                    default_audience: None,
+                    supports_live_websocket: false,
+                    default_upstream_hosts: &["api.anthropic.com"],
+                    summary: Cow::Borrowed("test"),
+                },
+            ])))
+            .expect_err("unowned auth kind must be rejected");
+        assert!(matches!(
+            err,
+            ProviderRegistryError::InvalidWifDescriptor { .. }
+        ));
     }
 }

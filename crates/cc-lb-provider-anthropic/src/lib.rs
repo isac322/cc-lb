@@ -10,11 +10,27 @@ use bytes::Bytes;
 use cc_lb_domain::Provider;
 use cc_lb_provider_spi::{
     AuthKindDescriptor, AuthKindId, AuthMode, ErrorFormatRequest, ProviderAdapter, ProviderId,
+    ProviderWifDescriptor,
 };
 use serde_json::json;
 
 /// Default Anthropic API base URL.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/";
+
+/// Default Anthropic WIF RFC 7523 token exchange endpoint.
+pub const DEFAULT_ANTHROPIC_WIF_TOKEN_ENDPOINT: &str = "https://api.anthropic.com/v1/oauth/token";
+
+static WIF_DESCRIPTORS: LazyLock<[ProviderWifDescriptor; 1]> = LazyLock::new(|| {
+    [ProviderWifDescriptor {
+        auth_kind_id: AuthKindId::ANTHROPIC_API_KEY,
+        exchange_kinds: &["anthropic_rfc7523"],
+        token_endpoint: Some(DEFAULT_ANTHROPIC_WIF_TOKEN_ENDPOINT),
+        default_audience: Some("https://api.anthropic.com"),
+        supports_live_websocket: false,
+        default_upstream_hosts: &["api.anthropic.com"],
+        summary: Cow::Borrowed("Anthropic RFC 7523 JWT-bearer WIF exchange"),
+    }]
+});
 
 static AUTH_KINDS: LazyLock<[AuthKindDescriptor; 2]> = LazyLock::new(|| {
     [
@@ -60,6 +76,10 @@ impl ProviderAdapter for AnthropicProviderAdapter {
 
     fn auth_kinds(&self) -> &[AuthKindDescriptor] {
         AUTH_KINDS.as_slice()
+    }
+
+    fn wif_descriptors(&self) -> &[ProviderWifDescriptor] {
+        WIF_DESCRIPTORS.as_slice()
     }
 
     fn canonical_model_id<'a>(&self, requested: &'a str) -> &'a str {

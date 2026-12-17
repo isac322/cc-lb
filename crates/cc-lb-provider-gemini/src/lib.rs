@@ -10,6 +10,7 @@ use bytes::Bytes;
 use cc_lb_domain::Provider;
 use cc_lb_provider_spi::{
     AuthKindDescriptor, AuthKindId, AuthMode, ErrorFormatRequest, ProviderAdapter, ProviderId,
+    ProviderWifDescriptor,
 };
 use http::StatusCode;
 use serde_json::json;
@@ -21,6 +22,21 @@ pub const DEFAULT_GEMINI_CODE_ASSIST_BASE_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal";
 /// Default Gemini OAuth preflight endpoint URL.
 pub const DEFAULT_GEMINI_PREFLIGHT_BASE_URL: &str = "https://daily-cloudcode-pa.googleapis.com/";
+
+/// Default Google STS token exchange endpoint.
+pub const DEFAULT_GOOGLE_STS_ENDPOINT: &str = "https://sts.googleapis.com/v1/token";
+
+static WIF_DESCRIPTORS: LazyLock<[ProviderWifDescriptor; 1]> = LazyLock::new(|| {
+    [ProviderWifDescriptor {
+        auth_kind_id: AuthKindId::GEMINI_API_KEY,
+        exchange_kinds: &["google_sts", "google_direct_metadata"],
+        token_endpoint: Some(DEFAULT_GOOGLE_STS_ENDPOINT),
+        default_audience: None,
+        supports_live_websocket: false,
+        default_upstream_hosts: &["generativelanguage.googleapis.com"],
+        summary: Cow::Borrowed("Gemini Direct WIF (STS / GCP metadata Bearer)"),
+    }]
+});
 
 static AUTH_KINDS: LazyLock<[AuthKindDescriptor; 2]> = LazyLock::new(|| {
     [
@@ -66,6 +82,10 @@ impl ProviderAdapter for GeminiProviderAdapter {
 
     fn auth_kinds(&self) -> &[AuthKindDescriptor] {
         AUTH_KINDS.as_slice()
+    }
+
+    fn wif_descriptors(&self) -> &[ProviderWifDescriptor] {
+        WIF_DESCRIPTORS.as_slice()
     }
 
     fn format_error_body(&self, req: ErrorFormatRequest<'_>) -> Bytes {

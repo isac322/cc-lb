@@ -1468,6 +1468,9 @@ fn changed_deployment_field(before: &Value, after: &Value) -> Option<&'static st
     if admin_auth_source(before) != admin_auth_source(after) {
         return Some("admin.auth");
     }
+    if upstream_wif_source(before) != upstream_wif_source(after) {
+        return Some("upstream_wif");
+    }
     let default_admin_addr = Config::default().listener.admin_addr.to_string();
     [
         ("listener.admin_addr", Some(default_admin_addr.as_str())),
@@ -1502,6 +1505,12 @@ fn admin_auth_source(config: &Value) -> Option<&Value> {
     })
 }
 
+fn upstream_wif_source(config: &Value) -> cc_lb_config::UpstreamWifConfig {
+    value_at_path(config, "upstream_wif")
+        .and_then(|v| serde_json::from_value::<cc_lb_config::UpstreamWifConfig>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
 fn history_item(entry: HistoryEntry) -> ConfigHistoryItem {
     ConfigHistoryItem {
         revision: entry.revision,
@@ -1528,6 +1537,16 @@ mod tests {
         assert_eq!(
             changed_deployment_field(&before, &after),
             Some("storage.pool.listener_url")
+        );
+        after["storage"]["pool"]["listener_url"] =
+            before["storage"]["pool"]["listener_url"].clone();
+        assert_eq!(changed_deployment_field(&before, &after), None);
+        after["upstream_wif"] = json!({});
+        assert_eq!(changed_deployment_field(&before, &after), None);
+        after["upstream_wif"] = json!({"enabled": true});
+        assert_eq!(
+            changed_deployment_field(&before, &after),
+            Some("upstream_wif")
         );
     }
 

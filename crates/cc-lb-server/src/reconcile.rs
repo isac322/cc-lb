@@ -583,6 +583,15 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
         record.api_key_ciphertext.as_deref().unwrap_or_default(),
         record.revision,
     );
+    let material = xxh3_64_with_seed(record.credential_mode.as_str().as_bytes(), material);
+    let material = xxh3_64_with_seed(
+        record
+            .wif_config_hash
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+        material,
+    );
     // OAuth reconnects and refreshes bump no spec revision but always advance
     // this monotonic generation. Folding it in keeps a reconnect that clears
     // the reconnect-required marker distinguishable from the pre-failure
@@ -592,8 +601,9 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
     // A runtime refresh failure that requires an operator reconnect is a
     // status write without NOTIFY; fold it in so the periodic reconcile
     // rebuilds the view and routing stops picking the dead OAuth account.
-    let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal(
+    let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal_for_mode(
         record.kind,
+        record.credential_mode,
         record.last_apply_error.as_deref(),
     );
     let material = if reconnect_required {

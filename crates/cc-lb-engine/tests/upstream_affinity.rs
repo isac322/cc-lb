@@ -508,6 +508,9 @@ fn upstream_record(id: Uuid, name: &str, enabled: bool) -> cc_lb_storage_api::Up
         warmup_dialect_plugin: None,
         last_warmup_at_unix_secs: None,
         workspace_id: None,
+        credential_mode: Default::default(),
+        wif_config: None,
+        wif_config_hash: None,
     }
 }
 fn openai_upstream_record(

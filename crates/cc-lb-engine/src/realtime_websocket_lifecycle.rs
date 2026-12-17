@@ -722,8 +722,11 @@ fn realtime_call_not_found() -> WebSocketError {
 
 pub fn live_eligible(record: &UpstreamRecord) -> bool {
     matches!(
-        record.kind,
-        StorageUpstreamKind::GeminiApiKey | StorageUpstreamKind::VertexCredential
+        (record.kind, record.credential_mode),
+        (
+            StorageUpstreamKind::GeminiApiKey,
+            cc_lb_domain::CredentialMode::StoredSecret
+        ) | (StorageUpstreamKind::VertexCredential, _)
     )
 }
 
@@ -1092,5 +1095,25 @@ mod tests {
                     && !session.url.as_str().contains("upper-encoded-key")
             );
         }
+    }
+
+    #[test]
+    fn live_eligible_excludes_gemini_api_key_in_wif_mode() {
+        let mut gemini_key = UpstreamRecord {
+            kind: StorageUpstreamKind::GeminiApiKey,
+            ..UpstreamRecord::default()
+        };
+        assert!(live_eligible(&gemini_key));
+        gemini_key.credential_mode = cc_lb_domain::CredentialMode::Wif;
+        assert!(!live_eligible(&gemini_key));
+
+        let mut vertex_wif = UpstreamRecord {
+            kind: StorageUpstreamKind::VertexCredential,
+            credential_mode: cc_lb_domain::CredentialMode::Wif,
+            ..UpstreamRecord::default()
+        };
+        assert!(live_eligible(&vertex_wif));
+        vertex_wif.credential_mode = cc_lb_domain::CredentialMode::StoredSecret;
+        assert!(live_eligible(&vertex_wif));
     }
 }
