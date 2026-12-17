@@ -656,7 +656,9 @@ impl Fixture {
             );
             return Ok(None);
         };
-        let isolated = crate::pg_test_support::IsolatedPg::create_templated(&url).await?;
+        // A separate schema still shares the rollup advisory lock with other workers.
+        let isolated =
+            crate::pg_test_support::IsolatedPg::create_templated_or_empty_db(&url).await?;
         let options = isolated.connect_options();
         let pool = match isolated.pool(4).await {
             Ok(pool) => pool,
