@@ -32,6 +32,9 @@ export const MANAGER_PERMISSIONS = [
 const counter = z.number().int().nonnegative();
 const RoleSchema = z.object({
   id: z.string(),
+  key: z.string(),
+  name: z.string(),
+  kind: z.enum(['builtin', 'custom']),
   etag: counter,
   permissions: z.array(z.string()),
   unresolved_permission_count: counter,
@@ -46,7 +49,7 @@ const ProposalSchema = z.object({
   epoch: counter,
   additions: z.array(z.string()),
   removals: z.array(z.string()),
-  requires_clear_default: z.boolean(),
+  requires_clear_default: z.boolean().optional().default(false),
   release_notes: z.string().nullish(),
 });
 const ReviewedProposalSchema = z.object({
@@ -74,9 +77,9 @@ const ActorsSchema = z.object({
 });
 const SettingsSchema = z.object({
   mode: RbacModeSchema,
-  default_role_id: z.literal(VIEWER).nullable(),
+  default_role_id: z.string().nullable(),
   etag: counter,
-  viewer_default_eligible: z.boolean(),
+  viewer_default_eligible: z.boolean().optional(),
 });
 
 export type RbacRole = z.infer<typeof RoleSchema>;
@@ -205,6 +208,51 @@ export function mayAssign(
       role.unresolved_permission_count === 0 &&
       (can(RBAC.escalate) || role.permissions.every(can)),
   );
+}
+
+const READ_ONLY_ACTION = /^(read|read_account|list|get)$/;
+const RBAC_MANAGEMENT_WRITE: Record<string, true> = {
+  [RBAC.rolesWrite]: true,
+  [RBAC.bindingsWrite]: true,
+  [RBAC.escalate]: true,
+};
+
+export type DefaultRoleRisk = {
+  accessManagement: string[];
+  starred: string[];
+  otherWrite: string[];
+  hasRisk: boolean;
+};
+
+export function analyzeDefaultRoleRisk(
+  role: RbacRole,
+  starred: ReadonlySet<string>,
+): DefaultRoleRisk {
+  const accessManagement: string[] = [];
+  const starredPerms: string[] = [];
+  const otherWrite: string[] = [];
+  for (const perm of role.permissions) {
+    if (RBAC_MANAGEMENT_WRITE[perm]) {
+      accessManagement.push(perm);
+    } else if (starred.has(perm)) {
+      starredPerms.push(perm);
+    } else {
+      const sep = perm.indexOf(':');
+      const action = sep >= 0 ? perm.slice(sep + 1) : perm;
+      if (!READ_ONLY_ACTION.test(action)) {
+        otherWrite.push(perm);
+      }
+    }
+  }
+  return {
+    accessManagement,
+    starred: starredPerms,
+    otherWrite,
+    hasRisk:
+      accessManagement.length > 0 ||
+      starredPerms.length > 0 ||
+      otherWrite.length > 0,
+  };
 }
 
 export function mayApply(

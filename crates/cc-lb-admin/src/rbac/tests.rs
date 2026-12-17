@@ -159,43 +159,57 @@ fn token() -> AdminIdentity {
 }
 
 #[test]
-fn m_def_unavailable_adopted_default_never_blocks_enrollment_or_grants_access() {
+fn m_def_missing_default_never_blocks_enrollment_and_any_live_default_binds_humans_only() {
     let profile = profile(true);
     let context = context(&profile);
     let mut snapshot = store(&profile);
-    snapshot.settings.default_role_id = Some(RBAC_BUILTIN_VIEWER_ID.to_owned());
-    for unsafe_name in [
-        "plugins:upload",
-        "admin_role_bindings:write",
-        "retired:unknown",
-    ] {
-        snapshot.roles[1].permissions = vec![unsafe_name.to_owned()];
-        let human = enroll(
-            &snapshot,
-            &context,
-            &identity("viewer", AdminActorKind::Human),
-        )
-        .unwrap();
-        assert!(matches!(
-            human.ops.as_slice(),
-            [RbacWriteOp::InsertActor { .. }]
-        ));
-        assert_eq!(
-            human.audit[0].payload.as_ref().unwrap()["default_skipped"],
-            "ineligible_viewer"
-        );
-        let service = enroll(
-            &snapshot,
-            &context,
-            &identity("robot", AdminActorKind::Service),
-        )
-        .unwrap();
-        assert!(matches!(
-            service.ops.as_slice(),
-            [RbacWriteOp::InsertActor { .. }]
-        ));
-        assert!(service.audit[0].payload.as_ref().unwrap()["default_skipped"].is_null());
-    }
+
+    // A missing/non-live default never blocks enrollment and records missing_default_role.
+    snapshot.settings.default_role_id = Some("deleted-or-missing-role".to_owned());
+    let human = enroll(
+        &snapshot,
+        &context,
+        &identity("viewer", AdminActorKind::Human),
+    )
+    .unwrap();
+    assert!(matches!(
+        human.ops.as_slice(),
+        [RbacWriteOp::InsertActor { .. }]
+    ));
+    assert_eq!(
+        human.audit[0].payload.as_ref().unwrap()["default_skipped"],
+        "missing_default_role"
+    );
+
+    // Any live role (including roles with starred/admin permissions) binds newly enrolled humans,
+    // never service identities.
+    snapshot.settings.default_role_id = Some(RBAC_BUILTIN_ADMIN_ID.to_owned());
+    let human = enroll(
+        &snapshot,
+        &context,
+        &identity("new-human", AdminActorKind::Human),
+    )
+    .unwrap();
+    assert!(matches!(
+        human.ops.as_slice(),
+        [
+            RbacWriteOp::InsertActor { .. },
+            RbacWriteOp::InsertBinding { role_id, .. }
+        ] if role_id == RBAC_BUILTIN_ADMIN_ID
+    ));
+    assert!(human.audit[0].payload.as_ref().unwrap()["default_skipped"].is_null());
+
+    let service = enroll(
+        &snapshot,
+        &context,
+        &identity("robot", AdminActorKind::Service),
+    )
+    .unwrap();
+    assert!(matches!(
+        service.ops.as_slice(),
+        [RbacWriteOp::InsertActor { .. }]
+    ));
+    assert!(service.audit[0].payload.as_ref().unwrap()["default_skipped"].is_null());
 }
 
 #[test]
@@ -263,8 +277,9 @@ fn m_spell_stages_additions_beside_old_spellings_and_apply_keeps_them() {
         RbacRoleKind::Custom,
         &["config:read"],
     ));
+    let next_epoch = CATALOG.epoch + 1;
     let rename_only = Catalog {
-        epoch: 2,
+        epoch: next_epoch,
         release: "rename",
         aliases: &[("config:read", "config:read_redacted")],
         permissions: &[Permission {
@@ -287,9 +302,9 @@ fn m_spell_stages_additions_beside_old_spellings_and_apply_keeps_them() {
     assert!(matches!(
         pure_rename.ops.as_slice(),
         [RbacWriteOp::UpdateSettings {
-            catalog_epoch: Some(2),
+            catalog_epoch: Some(epoch),
             ..
-        }]
+        }] if *epoch == next_epoch
     ));
     ctx.catalog = Catalog {
         release: "addition",

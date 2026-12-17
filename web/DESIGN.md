@@ -275,7 +275,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/access` (`src/routes/access.tsx`)**:
   - `DocumentFrame` with mode badge; humans see only the confirmed next step (Off → Shadow → Enforce); downgrade is break-glass only and warns routes reopen fleet-wide.
-  - Default: None or adopted Viewer; eligibility apart from proposals. Banners: release, exact adds/removals, stars, notes. Apply hits all holders; clear the default before an ineligible Viewer Apply.
+  - Default: None or any live role; confirm with categorized risk list when write, ★, or RBAC management permissions are present. Banners: release, exact adds/removals, stars, notes. Apply hits all holders.
   - People: identity, kind, status, one built-in picker (Viewer, Admin, No role); disclose and keep custom bindings, no role editor. Confirm status changes; refetch stale writes with guidance, never replay.
 
 - **`/settings` (`src/routes/settings.tsx`, `src/components/settings-config/ConfigEditor.tsx`)**:

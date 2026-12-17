@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-pub const CATALOG_EPOCH: u64 = 1;
+pub const CATALOG_EPOCH: u64 = 2;
 pub(crate) const ROLES_READ: &str = "admin_roles:read";
 pub(crate) const ROLES_WRITE: &str = "admin_roles:write";
 pub(crate) const BINDINGS_READ: &str = "admin_role_bindings:read";
@@ -140,19 +140,6 @@ impl Catalog {
         names.iter().any(|name| {
             name == permission
                 || (!self.aliases.is_empty() && self.resolve(name) == Some(permission))
-        })
-    }
-
-    pub(crate) fn viewer_eligible(self, names: &[String]) -> bool {
-        names.iter().all(|name| {
-            self.resolve(name)
-                .and_then(|resolved| self.permission(resolved))
-                .is_some_and(|permission| {
-                    permission.viewer
-                        && !permission.starred
-                        && !permission.name.starts_with("admin_roles:")
-                        && !permission.name.starts_with("admin_role_bindings:")
-                })
         })
     }
 

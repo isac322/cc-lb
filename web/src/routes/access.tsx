@@ -144,7 +144,8 @@ function AccessPolicy({ session }: { session: AdminSession }) {
             <AccessDefaultRole
               {...bindingEditor}
               settings={settings}
-              viewer={roles.find(({ id }) => id === VIEWER)}
+              roles={roles}
+              starred={starred}
             />
           ) : (
             <PolicyLoading label="Loading default role" />

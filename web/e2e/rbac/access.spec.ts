@@ -132,9 +132,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(emergency.getByText(`Admin update · ${state.release}`, { exact: true })).toBeVisible();
     await select(defaultRole, emergency, 'Viewer');
     await expect(defaultRole).toHaveText('Viewer');
-    await expect(emergency.getByText('Adopted Viewer is eligible')).toBeVisible();
-    await expect(applyViewer).toBeDisabled();
-    await expect(emergency.getByText('Set Default role to None before applying this update.')).toBeVisible();
+    await expect(applyViewer).toBeEnabled();
     expect(sqlite('SELECT default_role_id FROM rbac_settings;', true)).toBe(VIEWER);
 
     const readOnly = people
@@ -266,11 +264,14 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
 
     await emergency.reload();
     await expect(applyAdmin).toHaveCount(0);
-    await select(defaultRole, emergency, 'None');
     await expect(applyViewer).toBeEnabled();
     await applyViewer.click();
     await expect(applyViewer).toHaveCount(0);
-    await expect(emergency.getByText('Adopted Viewer is not eligible')).toBeVisible();
+    await expect(
+      emergency.getByText('Grants higher-risk permissions to every new sign-in'),
+    ).toBeVisible();
+    await select(defaultRole, emergency, 'None');
+    await expect(defaultRole).toHaveText('None');
     if (people) {
       const grants = (await session('viewer')).permissions;
       expect(grants).toContain('config:export');

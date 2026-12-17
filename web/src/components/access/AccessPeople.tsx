@@ -1,7 +1,10 @@
-import { useId, useState } from 'react';
+import { Star } from 'lucide-react';
+import { useId, useMemo, useState } from 'react';
 import {
   type ActorAssignment,
   ADMIN,
+  analyzeDefaultRoleRisk,
+  type DefaultRoleRisk,
   mayAssign,
   type RbacRole,
   type RbacSettings,
@@ -172,20 +175,76 @@ export function AccessActorRow({
   );
 }
 
+function sortDefaultRoles(roles: readonly RbacRole[]): RbacRole[] {
+  const order = (role: RbacRole) =>
+    role.id === VIEWER ? 0 : role.id === ADMIN ? 1 : 2;
+  return [...roles].sort(
+    (a, b) => order(a) - order(b) || a.name.localeCompare(b.name),
+  );
+}
+
 export function AccessDefaultRole({
   settings,
-  viewer,
+  roles,
+  starred,
   editable,
   pending,
   can,
   onChange,
-}: BindingEditor & { settings: RbacSettings; viewer?: RbacRole }) {
-  const eligibleId = useId();
-  const canSetViewer =
-    settings.viewer_default_eligible && mayAssign(viewer, can);
+}: BindingEditor & {
+  settings: RbacSettings;
+  roles: readonly RbacRole[];
+  starred: ReadonlySet<string>;
+}) {
+  const riskCaptionId = useId();
+  const [riskReview, setRiskReview] = useState<{
+    role: RbacRole;
+    risk: DefaultRoleRisk;
+    etag: number;
+    open: boolean;
+  } | null>(null);
+
+  const orderedRoles = useMemo(() => sortDefaultRoles(roles), [roles]);
+  const options = orderedRoles.map((role) => ({
+    value: role.id,
+    label: role.name,
+    disabled: !mayAssign(role, can),
+  }));
+  const anyAssignable = options.some((option) => !option.disabled);
+  const currentRole = settings.default_role_id
+    ? roles.find(({ id }) => id === settings.default_role_id)
+    : undefined;
+  const currentRisk = currentRole
+    ? analyzeDefaultRoleRisk(currentRole, starred)
+    : null;
+  const riskCaption = currentRisk?.accessManagement.length
+    ? {
+        tone: 'text-danger-text',
+        text: 'Grants access management to every new sign-in',
+      }
+    : currentRisk?.starred.length
+      ? {
+          tone: 'text-warn-text',
+          text: 'Grants higher-risk permissions to every new sign-in',
+        }
+      : currentRisk?.otherWrite.length
+        ? {
+            tone: 'text-text-muted',
+            text: 'Grants write permissions to every new sign-in',
+          }
+        : null;
+
+  const applyDefault = (role: RbacRole | null, etag = settings.etag) => {
+    onChange({
+      kind: 'default',
+      etag,
+      role: role ? { role_id: role.id, role_etag: role.etag } : null,
+    });
+  };
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 border-y border-row py-3">
-      <div>
+      <div className="min-w-0">
         <div className="flex items-center gap-1.5 text-label text-text">
           Default role
           <HelpIcon
@@ -193,39 +252,123 @@ export function AccessDefaultRole({
             text="Applies only to newly enrolled humans. Changing the default does not change existing assignments."
           />
         </div>
-        <p id={eligibleId} className="text-caption text-text-muted">
-          {settings.viewer_default_eligible
-            ? 'Adopted Viewer is eligible'
-            : 'Adopted Viewer is not eligible'}
-        </p>
+        {riskCaption ? (
+          <p id={riskCaptionId} className={`text-caption ${riskCaption.tone}`}>
+            {riskCaption.text}
+          </p>
+        ) : null}
       </div>
-      <div className="w-28 shrink-0">
+      <div className="w-44 shrink-0">
         <Select
           aria-label="Default role"
-          aria-describedby={eligibleId}
+          aria-describedby={riskCaption ? riskCaptionId : undefined}
           size="sm"
           allLabel="None"
           value={settings.default_role_id ?? ''}
-          options={[
-            { value: VIEWER, label: 'Viewer', disabled: !canSetViewer },
-          ]}
+          options={options}
           disabled={
-            !editable || pending || (!settings.default_role_id && !canSetViewer)
+            !editable ||
+            pending ||
+            (!settings.default_role_id && !anyAssignable)
           }
           onChange={(value) => {
             if (value === (settings.default_role_id ?? '')) return;
             if (!value) {
-              onChange({ kind: 'default', etag: settings.etag, role: null });
-            } else if (viewer && canSetViewer) {
-              onChange({
-                kind: 'default',
+              applyDefault(null);
+              return;
+            }
+            const target = roles.find(({ id }) => id === value);
+            if (!target || !mayAssign(target, can)) return;
+            const risk = analyzeDefaultRoleRisk(target, starred);
+            if (risk.hasRisk) {
+              setRiskReview({
+                role: target,
+                risk,
                 etag: settings.etag,
-                role: { role_id: viewer.id, role_etag: viewer.etag },
+                open: true,
               });
+            } else {
+              applyDefault(target);
             }
           }}
         />
       </div>
+      {riskReview ? (
+        <ConfirmDialog
+          open={riskReview.open}
+          onOpenChange={(open) => setRiskReview({ ...riskReview, open })}
+          title={`Set ${riskReview.role.name} as default role?`}
+          description={`Every newly enrolled human identity will automatically receive ${riskReview.role.name} on first sign-in.`}
+          confirmLabel="Set default role"
+          destructive={
+            riskReview.risk.accessManagement.length > 0 ||
+            riskReview.risk.starred.length > 0
+          }
+          confirmDisabled={pending || !editable}
+          onConfirm={() => applyDefault(riskReview.role, riskReview.etag)}
+        >
+          <div className="max-h-56 space-y-3 overflow-y-auto pt-1 text-body-sm">
+            {riskReview.risk.accessManagement.length > 0 ? (
+              <RiskPermissionGroup
+                label="Access management"
+                tone="text-danger-text"
+                permissions={riskReview.risk.accessManagement}
+              />
+            ) : null}
+            {riskReview.risk.starred.length > 0 ? (
+              <RiskPermissionGroup
+                label="Higher-risk permissions"
+                tone="text-warn-text"
+                permissions={riskReview.risk.starred}
+                showStar
+              />
+            ) : null}
+            {riskReview.risk.otherWrite.length > 0 ? (
+              <RiskPermissionGroup
+                label="Write, export, and operational permissions"
+                tone="text-text-muted"
+                permissions={riskReview.risk.otherWrite}
+              />
+            ) : null}
+          </div>
+        </ConfirmDialog>
+      ) : null}
+    </div>
+  );
+}
+
+function RiskPermissionGroup({
+  label,
+  tone,
+  permissions,
+  showStar = false,
+}: {
+  label: string;
+  tone: string;
+  permissions: readonly string[];
+  showStar?: boolean;
+}) {
+  return (
+    <div className="min-w-0">
+      <p className={`text-label ${tone}`}>{label}</p>
+      <ul className="mt-1 space-y-0.5">
+        {permissions.map((name) => (
+          <li key={name} className="flex items-center gap-1.5">
+            <code className="font-mono text-data text-text wrap-anywhere">
+              {name}
+            </code>
+            {showStar ? (
+              <>
+                <Star
+                  className="size-3 shrink-0 fill-current text-warn-text"
+                  aria-hidden="true"
+                />
+                <span className="sr-only">Higher-risk permission</span>
+              </>
+            ) : null}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
