@@ -5,9 +5,9 @@ use anyhow::Result;
 use cc_lb_clock::SystemClock;
 use cc_lb_storage_api::{
     CacheKeepaliveEnqueueState, CacheKeepaliveEvidenceRow, CacheKeepaliveHitRefreshRequest,
-    CacheKeepaliveReplaceRequest, CacheKeepaliveSessionStatus, CacheKeepaliveSessionStore,
-    CacheKeepaliveTerminalReason, CacheTtl, MetaStore, RequestEvent, RequestEventStore,
-    cache_keepalive_job_key,
+    CacheKeepaliveReplaceRequest, CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStatus,
+    CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason, CacheTtl, MetaStore, RequestEvent,
+    RequestEventStore, cache_keepalive_job_key,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::PgPool;
@@ -35,6 +35,94 @@ fn cache_keepalive_postgres_conformance() {
         .expect("cache keepalive postgres conformance");
 }
 
+#[tokio::test]
+async fn large_payloads_preserve_generation_and_connection_reuse() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_templated(&url).await?;
+    let pool = isolated.pool(1).await?;
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        for len in [1_048_575, 1_048_576, 1_048_577] {
+            let key = format!("large-{len}");
+            let bytes = vec![0xa5; len];
+            let request = replace_request(&key, &bytes, 100);
+            let first = storage
+                .replace_from_real_request_fenced(&request, None)
+                .await?
+                .unwrap();
+            assert_eq!(first.encrypted_payload, bytes);
+            let next = vec![0x5a; len];
+            assert!(
+                storage
+                    .update_cache_keepalive_payload(&key, first.generation, &next, 101)
+                    .await?
+            );
+            assert!(
+                storage
+                    .get_cache_keepalive_session_for_principal("other", &key)
+                    .await?
+                    .is_none()
+            );
+            let scoped = storage
+                .get_cache_keepalive_session_for_principal(&request.principal_id, &key)
+                .await?
+                .unwrap();
+            assert_eq!(scoped.encrypted_payload, next);
+            let mut hit = CacheKeepaliveHitRefreshRequest {
+                session_key_hash: key.clone(),
+                generation: first.generation,
+                cache_anchor_at_unix_secs: 150,
+                run_at_unix_secs: 420,
+                expires_at_unix_secs: 450,
+                encrypted_payload: None,
+                now_unix_secs: 151,
+            };
+            let renewed = storage.reschedule_after_cache_hit(&hit).await?.unwrap();
+            assert_eq!(renewed.encrypted_payload, next);
+            hit.encrypted_payload = Some(bytes.clone());
+            assert!(storage.reschedule_after_cache_hit(&hit).await?.is_none());
+            assert!(
+                !storage
+                    .update_cache_keepalive_payload(&key, first.generation, &bytes, 152)
+                    .await?
+            );
+            assert_eq!(
+                storage
+                    .get_cache_keepalive_session(&key)
+                    .await?
+                    .unwrap()
+                    .encrypted_payload,
+                next
+            );
+            hit.generation = renewed.generation;
+            assert_eq!(
+                storage
+                    .reschedule_after_cache_hit(&hit)
+                    .await?
+                    .unwrap()
+                    .encrypted_payload,
+                bytes
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                    .fetch_one(&pool)
+                    .await?,
+                pid
+            );
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    isolated.drop().await?;
+    result
+}
 #[tokio::test]
 async fn housekeeping_expires_order_metadata_after_request_lifetime() -> Result<()> {
     let Some(url) = postgres_url() else {

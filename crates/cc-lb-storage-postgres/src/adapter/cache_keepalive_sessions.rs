@@ -7,13 +7,41 @@ use cc_lb_storage_api::{
     cache_keepalive_legacy_order_meta_key, cache_keepalive_legacy_request_anchor_fence,
     cache_keepalive_order_meta_key, format_keepalive_order_meta, parse_keepalive_order_meta,
 };
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Connection, PgConnection, Row, postgres::PgRow};
 
 use crate::{
     adapter::{PostgresStorage, i64_to_u64, u64_to_i64},
     error_map::map_sqlx_error,
 };
 const TERMINAL_SESSION_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
+
+// SQLx retains the largest protocol buffers on each pooled connection.
+// Leave small buffers available for reuse. Measure ciphertext, not prompt size.
+const PAYLOAD_BUFFER_LIMIT: usize = 1024 * 1024;
+
+fn trim_payload_buffers(conn: &mut PgConnection, bytes: usize) {
+    if bytes > PAYLOAD_BUFFER_LIMIT {
+        conn.shrink_buffers();
+    }
+}
+
+// Consume the row before trimming so the driver can release spare read
+// capacity. A stale generation can send a large parameter and return no row.
+pub(super) fn finish_payload_query(
+    conn: &mut PgConnection,
+    result: Result<Option<PgRow>, sqlx::Error>,
+    sent: usize,
+) -> StorageResult<Option<CacheKeepaliveSessionRecord>> {
+    let record = result
+        .map_err(map_sqlx_error)
+        .and_then(|row| row.map(row_to_record).transpose());
+    let received = match &record {
+        Ok(Some(record)) => record.encrypted_payload.len(),
+        _ => 0,
+    };
+    trim_payload_buffers(conn, sent.max(received));
+    record
+}
 
 struct KeepaliveCancellation<'a> {
     anchor: u64,
@@ -282,12 +310,11 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         .bind(ticket_is_owner)
         .bind(ticket_is_latest)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-        let Some(row) = row else {
+        .await;
+        let Some(record) = finish_payload_query(&mut tx, row, request.encrypted_payload.len())?
+        else {
             return Ok(None);
         };
-        let record = row_to_record(row)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(Some(record))
     }
@@ -296,12 +323,12 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         &self,
         session_key_hash: &str,
     ) -> StorageResult<Option<CacheKeepaliveSessionRecord>> {
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
         let row = sqlx::query("SELECT * FROM cache_keepalive_sessions WHERE session_key_hash = $1")
             .bind(session_key_hash)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-        row.map(row_to_record).transpose()
+            .fetch_optional(&mut *conn)
+            .await;
+        finish_payload_query(&mut conn, row, 0)
     }
 
     async fn mark_cache_keepalive_enqueued(
@@ -372,18 +399,21 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         encrypted_payload: &[u8],
         now_unix_secs: u64,
     ) -> StorageResult<bool> {
+        let updated_at = u64_to_i64(now_unix_secs, "cache keepalive updated_at")?;
+        let generation = u64_to_i64(generation, "cache keepalive generation")?;
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
         let result = sqlx::query(
             "UPDATE cache_keepalive_sessions SET encrypted_payload = $1, updated_at = $2
              WHERE session_key_hash = $3 AND generation = $4 AND status = 'active' AND enqueue_state = 'pending'",
         )
         .bind(encrypted_payload)
-        .bind(u64_to_i64(now_unix_secs, "cache keepalive updated_at")?)
+        .bind(updated_at)
         .bind(session_key_hash)
-        .bind(u64_to_i64(generation, "cache keepalive generation")?)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        Ok(result.rows_affected() == 1)
+        .bind(generation)
+        .execute(&mut *conn)
+        .await;
+        trim_payload_buffers(&mut conn, encrypted_payload.len());
+        Ok(result.map_err(map_sqlx_error)?.rows_affected() == 1)
     }
 
     async fn reschedule_after_cache_hit(
@@ -407,6 +437,7 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         let updated_at = u64_to_i64(request.now_unix_secs, "cache keepalive updated_at")?;
         let generation = u64_to_i64(request.generation, "cache keepalive generation")?;
         let current_job_key = cache_keepalive_job_key(&request.session_key_hash, next_generation);
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
         let row = if let Some(encrypted_payload) = request.encrypted_payload.as_deref() {
             sqlx::query(
                 "UPDATE cache_keepalive_sessions SET generation = $1, refresh_count = refresh_count + 1,
@@ -424,9 +455,8 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
             .bind(updated_at)
             .bind(&request.session_key_hash)
             .bind(generation)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
-            .map_err(map_sqlx_error)?
         } else {
             sqlx::query(
                 "UPDATE cache_keepalive_sessions SET generation = $1, refresh_count = refresh_count + 1,
@@ -443,11 +473,14 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
             .bind(updated_at)
             .bind(&request.session_key_hash)
             .bind(generation)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await
-            .map_err(map_sqlx_error)?
         };
-        row.map(row_to_record).transpose()
+        finish_payload_query(
+            &mut conn,
+            row,
+            request.encrypted_payload.as_ref().map_or(0, Vec::len),
+        )
     }
 
     async fn mark_cache_keepalive_terminal(
