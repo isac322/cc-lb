@@ -130,6 +130,7 @@ function RequestDetail({
   const hasAnyToken =
     (merged.input_tokens ?? 0) > 0 ||
     (merged.output_tokens ?? 0) > 0 ||
+    (merged.tool_use_prompt_tokens ?? 0) > 0 ||
     (merged.cache_creation_input_tokens ?? 0) > 0 ||
     (merged.cache_write_input_tokens ?? 0) > 0 ||
     (merged.cache_write_input_tokens_30m ?? 0) > 0 ||
@@ -146,9 +147,14 @@ function RequestDetail({
   const upstreamProvider =
     (merged.upstream_id == null
       ? undefined
-      : providerByUpstream?.get(merged.upstream_id)) ?? providerScope;
-  // Prefer the inventory provider for shared endpoint kinds, then use native
-  // endpoint kinds when no upstream inventory is available.
+      : providerByUpstream?.get(merged.upstream_id)) ??
+    providerScope ??
+    (merged.provider === 'google' ||
+    merged.provider === 'gemini' ||
+    /^(?:gemini|imagen|veo)_/.test(merged.event_kind ?? '')
+      ? 'gemini'
+      : undefined);
+  // Legacy rows without provider metadata still get endpoint-specific timing hints.
   let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
   if (latencyProvider === undefined) {
     const normalizedModel = (merged.model ?? '')
@@ -164,10 +170,6 @@ function RequestDetail({
       case 'images':
       case 'audio':
         latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
-        break;
-      case 'gemini_generate_content':
-      case 'gemini_count_tokens':
-        latencyProvider = 'gemini';
         break;
     }
   }

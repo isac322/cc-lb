@@ -1,7 +1,7 @@
 use super::*;
 use crate::realtime_websocket::{
     RealtimeWebSocketKind, RealtimeWebSocketObservation, RealtimeWebSocketSession,
-    RealtimeWebSocketTarget,
+    RealtimeWebSocketTarget, gemini_model_from_setup, parse_gemini_setup,
 };
 use crate::responses_websocket::WebSocketErrorOrigin;
 
@@ -47,6 +47,23 @@ impl Lifecycle {
             model,
             codex_backend,
         } = target;
+        let (gemini_model, (thinking_budget_tokens, thinking_level)) = if let Some(gemini_setup) =
+            matches!(kind, RealtimeWebSocketKind::Gemini)
+                .then(|| parse_gemini_setup(auth, &setup))
+                .flatten()
+        {
+            (
+                gemini_model_from_setup(&gemini_setup).map(str::to_owned),
+                if observation.observer.is_some() {
+                    gemini_live_thinking_metadata(&gemini_setup)
+                } else {
+                    (None, None)
+                },
+            )
+        } else {
+            (None, (None, None))
+        };
+        let model = gemini_model.as_deref().or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
             .map(str::trim)
@@ -76,7 +93,12 @@ impl Lifecycle {
         // request-body formats handled by the shared metadata fallbacks.
         // Header identity is still parsed after authentication and sanitization,
         // with canonical precedence and 512-byte bounds.
-        let identity = request_identity_metadata(&sanitized_headers, None, None);
+        let identity = request_identity_metadata(
+            &sanitized_headers,
+            None,
+            matches!(kind, RealtimeWebSocketKind::Gemini)
+                .then_some(ProviderCapability::GeminiGenerateContent),
+        );
         let thread_id = identity.thread_id.clone();
         let observed_session_id = identity.observed_session_id.clone();
         let client_app = identity.client_app.clone();
@@ -97,9 +119,9 @@ impl Lifecycle {
                     model: model.map(str::to_owned),
                     stream: true,
                     body_bytes: setup.len() as u64,
-                    thinking_budget_tokens: None,
+                    thinking_budget_tokens,
                     reasoning_effort: None,
-                    thinking_level: None,
+                    thinking_level,
                     cache_breakpoints: Vec::new(),
                     cache_prefix_hash: None,
                     thread_id: thread_id.clone(),
@@ -695,6 +717,16 @@ pub fn live_eligible(record: &UpstreamRecord) -> bool {
     )
 }
 
+fn gemini_live_thinking_metadata(setup: &Value) -> (Option<u64>, Option<String>) {
+    let thinking = cache::gemini_thinking_config(setup)
+        .or_else(|| setup.get("thinkingConfig"))
+        .or_else(|| setup.get("thinking_config"));
+    (
+        cache::gemini_thinking_budget(thinking),
+        cache::gemini_thinking_level(thinking),
+    )
+}
+
 fn realtime_use_image_rates(kind: RealtimeWebSocketKind) -> bool {
     matches!(kind, RealtimeWebSocketKind::Openai)
 }
@@ -708,6 +740,34 @@ mod tests {
     fn realtime_admission_uses_image_rates_only_for_openai() {
         assert!(realtime_use_image_rates(RealtimeWebSocketKind::Openai));
         assert!(!realtime_use_image_rates(RealtimeWebSocketKind::Gemini));
+    }
+
+    #[test]
+    fn gemini_live_setup_extracts_thinking_from_both_wire_styles() {
+        for setup in [
+            serde_json::json!({"generationConfig": {"thinkingConfig": {
+                "thinkingLevel": "HIGH",
+                "thinkingBudget": 1024
+            }}}),
+            serde_json::json!({"generation_config": {"thinking_config": {
+                "thinking_level": "HIGH",
+                "thinking_budget": 1024
+            }}}),
+            serde_json::json!({"thinking_config": {
+                "thinking_level": "HIGH",
+                "thinking_budget": 1024
+            }}),
+        ] {
+            assert_eq!(
+                gemini_live_thinking_metadata(&setup),
+                (Some(1024), Some("high".to_owned()))
+            );
+        }
+        let setup = serde_json::json!({"thinkingConfig": {
+            "thinkingLevel": ["HIGH"],
+            "thinkingBudget": -1
+        }});
+        assert_eq!(gemini_live_thinking_metadata(&setup), (None, None));
     }
 
     #[test]

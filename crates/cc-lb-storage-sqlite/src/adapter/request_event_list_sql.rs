@@ -87,6 +87,7 @@ SELECT \
     cache_creation_input_tokens_5m, \
     cache_creation_input_tokens_1h, \
     cache_read_input_tokens, \
+    tool_use_prompt_tokens, \
     cache_write_input_tokens, \
     cache_write_input_tokens_30m, \
     cache_write_input_tokens_12h, \
@@ -296,6 +297,7 @@ pub(super) struct ListRow {
     pub(super) cache_creation_input_tokens_5m: Option<i64>,
     pub(super) cache_creation_input_tokens_1h: Option<i64>,
     pub(super) cache_read_input_tokens: Option<i64>,
+    pub(super) tool_use_prompt_tokens: Option<i64>,
     pub(super) cache_write_input_tokens: Option<i64>,
     pub(super) cache_write_input_tokens_30m: Option<i64>,
     pub(super) cache_write_input_tokens_12h: Option<i64>,

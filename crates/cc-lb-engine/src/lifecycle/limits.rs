@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::cache::request_service_tier;
+use super::cache::{gemini_generation_config, request_service_tier};
 use super::*;
 
 pub(super) fn use_image_rates_for_admission(
@@ -140,8 +140,12 @@ pub(super) fn extract_requested_max_tokens(
             .and_then(|v| v.get("max_tokens"))
             .and_then(Value::as_i64),
         Some(ProviderCapability::GeminiGenerateContent) => value
-            .and_then(|v| v.get("generationConfig"))
-            .and_then(|config| config.get("maxOutputTokens"))
+            .and_then(gemini_generation_config)
+            .and_then(|config| {
+                config
+                    .get("maxOutputTokens")
+                    .or_else(|| config.get("max_output_tokens"))
+            })
             .and_then(Value::as_i64),
         // xAI compaction generates output and has no request field to bound it.
         Some(ProviderCapability::XaiResponsesCompact) => None,
@@ -281,20 +285,63 @@ pub(super) fn estimate_input_tokens(value: &Value) -> i64 {
         "systemInstruction",
         "contents",
     ] {
-        if let Some(selected) = value.get(key) {
+        let selected = if key == "systemInstruction" {
+            value.get(key).or_else(|| value.get("system_instruction"))
+        } else {
+            value.get(key)
+        };
+        if let Some(selected) = selected {
             collect_input_bytes(selected, &mut nodes, &mut bytes);
         }
     }
     if let Some(request) = value.get("generateContentRequest") {
-        for key in ["tools", "contents", "systemInstruction"] {
+        for key in ["tools", "contents"] {
             if let Some(selected) = request.get(key) {
                 collect_input_bytes(selected, &mut nodes, &mut bytes);
             }
+        }
+        if let Some(system) = request
+            .get("systemInstruction")
+            .or_else(|| request.get("system_instruction"))
+        {
+            collect_input_bytes(system, &mut nodes, &mut bytes);
         }
     }
     i64::try_from(bytes / 4)
         .unwrap_or(i64::MAX)
         .max(DEFAULT_MAX_INPUT_ESTIMATE)
+}
+
+#[cfg(test)]
+#[test]
+fn gemini_snake_case_admission_limits_match_camel_case() {
+    use serde_json::json;
+
+    let text = "abcd".repeat(DEFAULT_MAX_INPUT_ESTIMATE as usize + 32);
+    let camel = json!({
+        "systemInstruction": {"parts": [{"text": &text}]},
+        "generationConfig": {"maxOutputTokens": 512}
+    });
+    let snake = json!({
+        "system_instruction": {"parts": [{"text": &text}]},
+        "generation_config": {"max_output_tokens": 512}
+    });
+    let capability = Some(ProviderCapability::GeminiGenerateContent);
+    assert_eq!(
+        extract_requested_max_tokens(Some(&snake), capability),
+        Some(512)
+    );
+    assert_eq!(
+        estimate_input_tokens(&snake),
+        DEFAULT_MAX_INPUT_ESTIMATE + 32
+    );
+    assert_eq!(estimate_input_tokens(&snake), estimate_input_tokens(&camel));
+    let estimate = |body| {
+        LimitRequest::from_value(Some(body), "gemini-4", capability, &[], false)
+            .input_tokens_estimate
+    };
+    assert_eq!(estimate(&snake), estimate(&camel));
+    assert!(estimate(&snake) > DEFAULT_MAX_INPUT_ESTIMATE);
 }
 
 pub(super) fn request_can_cross_cache_cliff(value: &Value) -> bool {

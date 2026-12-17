@@ -110,6 +110,17 @@ export function TokenBreakdown({ event }: { event: RequestEventWithPhase }) {
     if (inputIdx >= 0) rows.splice(inputIdx, 0, writeRow);
     else rows.push(writeRow);
   }
+  const toolPrompt = event.tool_use_prompt_tokens ?? 0;
+  if (toolPrompt > 0) {
+    const outputIndex = rows.findIndex((row) => row.key === 'output');
+    rows.splice(outputIndex < 0 ? rows.length : outputIndex, 0, {
+      key: 'tool_use_prompt',
+      label: 'Tool-use prompt',
+      color: 'var(--color-series-input)',
+      value: toolPrompt,
+      formatted: fmtN(toolPrompt),
+    });
+  }
   const totalTokens = rows.reduce((sum, row) => sum + row.value, 0);
 
   return (

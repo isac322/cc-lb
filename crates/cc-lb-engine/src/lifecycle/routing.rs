@@ -638,7 +638,16 @@ pub(super) fn route_info_for_routed(
             .and_then(|candidate| candidate.quota_urgency_combined),
         quota_warning_multiplier: selected_quota_candidate
             .map(|candidate| candidate.warning_multiplier),
+        vertex_regional_endpoint: is_vertex_regional_endpoint(routed.record),
     }
+}
+
+pub(super) fn is_vertex_regional_endpoint(record: &UpstreamRecord) -> bool {
+    matches!(
+        record.vertex.as_ref().map(|v| &v.target),
+        Some(cc_lb_domain::VertexTarget::Regional { location, .. })
+            if !location.eq_ignore_ascii_case("global")
+    )
 }
 
 /// Applies 4-tier soft-prefer capability selection to OpenAI OAuth candidates
@@ -933,7 +942,12 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let filters = self
             .router_pipeline
             .filters_for(self.request_kind.provider());
-        let mut codex_soft_prefer_fallback: Option<Vec<UpstreamCandidate>> = None;
+        let mut soft_prefer_fallback = prefer_gemini_service_tier(
+            self.request_kind,
+            &ctx.canonical_model_id,
+            ctx.requested_service_tier.as_deref(),
+            &mut candidates,
+        );
         if self.request_kind.provider() == cc_lb_domain::Provider::Openai {
             let has_sub_pref = filters
                 .iter()
@@ -959,13 +973,13 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 },
             );
             if candidates.len() < before_len {
-                codex_soft_prefer_fallback = Some(pre_narrow);
+                soft_prefer_fallback = Some(pre_narrow);
             }
         }
         let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
         if pipeline_result.failure.is_none()
             && pipeline_result.candidates.is_empty()
-            && let Some(full_pool) = codex_soft_prefer_fallback
+            && let Some(full_pool) = soft_prefer_fallback
         {
             pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, full_pool);
         }

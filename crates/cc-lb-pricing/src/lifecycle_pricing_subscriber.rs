@@ -83,6 +83,7 @@ struct Partial {
     model: Option<String>,
     upstream_kind: Option<String>,
     service_tier: Option<String>,
+    vertex_regional_endpoint: bool,
     funding_attempt: u32,
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
@@ -91,6 +92,7 @@ struct Partial {
     funding_header_seen: bool,
     provider_session_id: Option<String>,
     input_tokens: u64,
+    tool_use_prompt_tokens: Option<u64>,
     output_tokens: u64,
     input_image_tokens: Option<u64>,
     output_image_tokens: Option<u64>,
@@ -268,6 +270,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             result: Ok(info), ..
         } => {
             partial.upstream_kind = info.upstream_kind;
+            partial.vertex_regional_endpoint = info.vertex_regional_endpoint;
             if let Some(model) = info.model {
                 partial.model = Some(model);
             }
@@ -338,6 +341,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         }
         LifecycleEvent::UsageObserved { usage, .. } => {
             partial.input_tokens = usage.input_tokens;
+            partial.tool_use_prompt_tokens = usage.tool_use_prompt_tokens;
             partial.output_tokens = usage.output_tokens;
             partial.input_image_tokens = usage.input_image_tokens;
             partial.output_image_tokens = usage.output_image_tokens;
@@ -366,6 +370,10 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 partial.provider_session_id = success.provider_session_id;
                 if success.usage_present {
                     partial.input_tokens = success.usage.input_tokens;
+                    partial.tool_use_prompt_tokens = success
+                        .usage
+                        .tool_use_prompt_tokens
+                        .or(partial.tool_use_prompt_tokens);
                     partial.output_tokens = success.usage.output_tokens;
                     partial.input_image_tokens = success.usage.input_image_tokens;
                     partial.output_image_tokens = success.usage.output_image_tokens;
@@ -427,6 +435,7 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
     );
     let snapshot = cc_lb_lifecycle::UsageSnapshot {
         input_tokens: partial.input_tokens,
+        tool_use_prompt_tokens: partial.tool_use_prompt_tokens,
         output_tokens: partial.output_tokens,
         input_image_tokens: partial.input_image_tokens,
         output_image_tokens: partial.output_image_tokens,
@@ -447,11 +456,12 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
-    let breakdown = crate::compute_usage_snapshot_cost_with_context(
+    let breakdown = crate::compute_usage_snapshot_cost_for_endpoint(
         model,
         &snapshot,
         partial.usage_seen,
         pricing_context,
+        partial.vertex_regional_endpoint,
     );
     let mut out: CostBreakdown = breakdown.into();
     out.server_side_tool_usage = tool_usage;
@@ -759,6 +769,7 @@ mod tests {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             })
@@ -904,6 +915,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         })
@@ -1254,6 +1266,114 @@ mod tests {
         );
 
         crate::global_catalog().install_snapshot((*prev).clone());
+    }
+
+    #[test]
+    fn gemini_pricing_counts_tool_input_for_context_and_prices_catalog_grounding() {
+        let _guard = GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let catalog = crate::global_catalog();
+        let prior = catalog.base_snapshot();
+        let fixture = br#"{
+          "vertex_ai/gemini-3-pricing-test": {
+            "litellm_provider": "vertex_ai",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000006,
+            "input_cost_per_token_above_200k_tokens": 0.000004,
+            "output_cost_per_token_above_200k_tokens": 0.000012,
+            "cache_read_input_token_cost": 0.0000002,
+            "cache_read_input_token_cost_above_200k_tokens": 0.0000004,
+            "regional_endpoint_uplift_multiplier": 1.1,
+            "web_search_billing_unit": "per_query",
+            "search_context_cost_per_query": {"search_context_size_medium": 0.014}
+          },
+          "gemini/gemini-2.5-pricing-test": {
+            "litellm_provider": "gemini",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000006,
+            "regional_endpoint_uplift_multiplier": 1.1,
+            "search_context_cost_per_query": {"search_context_size_medium": 0.035}
+          }
+        }"#;
+        catalog.install_snapshot(
+            parse_litellm_json(fixture, &TestClock::new_at_secs(1_700_000_000))
+                .expect("catalog fixture"),
+        );
+
+        let mut partial = Partial {
+            model: Some("gemini-3-pricing-test".to_owned()),
+            upstream_kind: Some("vertex_credential".to_owned()),
+            ..Partial::default()
+        };
+        merge(
+            &mut partial,
+            LifecycleEvent::UsageObserved {
+                event_id: eid("gemini-billing"),
+                source: UsageSource::NonStreamBody,
+                usage: UsageSnapshot {
+                    input_tokens: 199_000,
+                    cache_read_input_tokens: 1_000,
+                    output_tokens: 1_000,
+                    ..UsageSnapshot::default()
+                },
+            },
+        );
+        let baseline = compute_cost(&partial).expect("global cost at threshold");
+        assert_eq!(baseline.input_micros, Some(398_000));
+        assert_eq!(baseline.output_micros, Some(6_000));
+
+        merge(
+            &mut partial,
+            LifecycleEvent::StreamCompleted {
+                event_id: eid("gemini-billing"),
+                result: Ok(StreamSuccess {
+                    usage_present: true,
+                    usage: UsageSnapshot {
+                        input_tokens: 199_000,
+                        tool_use_prompt_tokens: Some(1_000),
+                        cache_read_input_tokens: 1_000,
+                        output_tokens: 1_000,
+                        ..UsageSnapshot::default()
+                    },
+                    ..StreamSuccess::default()
+                }),
+            },
+        );
+        let global = compute_cost(&partial).expect("global long-context cost");
+        assert_eq!(global.input_micros, Some(800_000));
+        assert_eq!(global.output_micros, Some(12_000));
+        assert_eq!(global.cache_read_micros, Some(400));
+
+        partial.vertex_regional_endpoint = true;
+        let regional = compute_cost(&partial).expect("regional long-context cost");
+        assert_eq!(regional.input_micros, Some(880_000));
+        assert_eq!(regional.output_micros, Some(13_200));
+        assert_eq!(regional.cache_read_micros, Some(440));
+
+        let queries = std::collections::BTreeMap::from([("web_search".to_owned(), 3)]);
+        partial.server_side_tool_usage = Some(queries.clone());
+        let grounded = compute_cost(&partial).expect("regional grounded cost");
+        assert_eq!(grounded.total_micros, Some(935_640));
+        assert_eq!(grounded.server_side_tool_usage, Some(queries));
+        assert_eq!(grounded.input_micros, Some(880_000));
+        assert_eq!(grounded.cost_source.as_deref(), Some("catalog"));
+
+        partial.model = Some("gemini-2.5-pricing-test".to_owned());
+        partial.upstream_kind = Some("gemini_api_key".to_owned());
+        partial.input_tokens = 1_000;
+        partial.tool_use_prompt_tokens = None;
+        partial.cache_read = 0;
+        for tools in [
+            std::collections::BTreeMap::from([("web_search".to_owned(), 3)]),
+            std::collections::BTreeMap::from([("google_search_grounded_request".to_owned(), 1)]),
+        ] {
+            partial.server_side_tool_usage = Some(tools);
+            let legacy = compute_cost(&partial).expect("one charge per grounded request");
+            assert_eq!(legacy.total_micros, Some(43_000));
+        }
+
+        catalog.install_snapshot((*prior).clone());
     }
 
     #[test]

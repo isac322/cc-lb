@@ -432,7 +432,10 @@ fn finalize(engine: &impl ReservationSettlement, partial: Partial, reason: &Term
         .increment(1);
         return;
     }
-    let input = partial.usage.input_tokens;
+    let input = partial
+        .usage
+        .input_tokens
+        .saturating_add(partial.usage.tool_use_prompt_tokens.unwrap_or(0));
     let output = partial.usage.output_tokens;
     let cost = partial.cost_micros;
 

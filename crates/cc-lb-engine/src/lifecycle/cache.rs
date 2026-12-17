@@ -202,7 +202,7 @@ pub(super) async fn fetch_provider_native_cache_scores(
             mode,
             scope,
             identity_hash,
-            Some(retention_secs),
+            retention_secs,
             now_unix_secs,
         )
         .instrument(lookup_span.clone())
@@ -227,7 +227,7 @@ pub(super) async fn fetch_provider_native_cache_scores(
             || record.mode != mode
             || record.isolation_scope != scope
             || record.identity_hash != identity_hash
-            || record.retention_secs != Some(retention_secs)
+            || record.retention_secs != retention_secs
             || !record
                 .expires_at_unix_secs
                 .is_some_and(|expires| expires > now_unix_secs)
@@ -264,30 +264,67 @@ pub(super) fn provider_native_lookup_params<'a>(
     native_cache: Option<&'a cc_lb_request_log::RequestNativeCacheObservation>,
     canonical_model: &str,
     request_kind: RequestKind,
-) -> Option<(&'a str, &'a str, &'a str, &'a str, u64)> {
+) -> Option<(&'a str, &'a str, &'a str, &'a str, Option<u64>)> {
     let native = native_cache?;
-    if native.provider == "openai" && provider_cache::supports_modern_openai_cache(canonical_model)
-    {
+    if canonical_model.is_empty() || native.mode.is_empty() {
         return None;
     }
-    let scope = native_cache_scope(native.scope.as_deref())?;
     let identity_hash = native
         .identity_hash
         .as_deref()
         .filter(|identity| is_provider_native_identity(identity))?;
-    let retention_secs = native.retention_secs?;
-    (native.provider == "openai"
-        && !native.mode.is_empty()
-        && !canonical_model.is_empty()
-        && (request_kind.matches_upstream(StorageUpstreamKind::OpenaiApiKey)
-            || request_kind.matches_upstream(StorageUpstreamKind::OpenaiOauth)))
-    .then_some((
+    let (scope, retention_secs) = match native.provider.as_str() {
+        "gemini"
+            if gemini_has_implicit_affinity(native)
+                && matches!(request_kind, RequestKind::GeminiGenerateContent) =>
+        {
+            ("", None)
+        }
+        "openai"
+            if !provider_cache::supports_modern_openai_cache(canonical_model)
+                && (request_kind.matches_upstream(StorageUpstreamKind::OpenaiApiKey)
+                    || request_kind.matches_upstream(StorageUpstreamKind::OpenaiOauth)) =>
+        {
+            (
+                native_cache_scope(native.scope.as_deref())?,
+                Some(native.retention_secs?),
+            )
+        }
+        _ => return None,
+    };
+    Some((
         native.provider.as_str(),
         native.mode.as_str(),
         scope,
         identity_hash,
         retention_secs,
     ))
+}
+
+fn gemini_has_implicit_affinity(native: &cc_lb_request_log::RequestNativeCacheObservation) -> bool {
+    native.provider == "gemini"
+        && native.mode == "implicit"
+        && native.scope.is_none()
+        && native.retention_secs.is_none()
+        && native.evidence_source.as_deref() == Some("provider_usage_metadata")
+        && native.identity_hash.is_some()
+}
+
+fn native_observation_expiry(
+    native: &cc_lb_request_log::RequestNativeCacheObservation,
+    observed_cached_tokens: Option<u64>,
+    now_unix_secs: u64,
+) -> Option<u64> {
+    if gemini_has_implicit_affinity(native) && observed_cached_tokens.is_some_and(|read| read > 0) {
+        // Local routing freshness, not a provider TTL. A hit is evidence
+        // that the prefix was warm, not a guarantee that it remains warm.
+        return Some(now_unix_secs.saturating_add(prompt_cache_ttl_secs(TtlClass::Ephemeral5m)));
+    }
+    native.expires_at_unix_secs.or_else(|| {
+        native
+            .retention_secs
+            .map(|ttl| now_unix_secs.saturating_add(ttl))
+    })
 }
 
 pub(super) fn is_provider_native_identity(identity_hash: &str) -> bool {
@@ -1386,11 +1423,11 @@ pub(super) fn publish_provider_cache_observation(
         observed_cached_tokens,
         observed_write_tokens,
         retention_secs: native.retention_secs,
-        expires_at_unix_secs: native.expires_at_unix_secs.or_else(|| {
-            native
-                .retention_secs
-                .map(|ttl| now_unix_secs.saturating_add(ttl))
-        }),
+        expires_at_unix_secs: native_observation_expiry(
+            native,
+            observed_cached_tokens,
+            now_unix_secs,
+        ),
         last_observed_at_unix_secs: now_unix_secs,
     };
     if let Err(error) = context.sink.enqueue_provider(record) {
@@ -1771,16 +1808,7 @@ pub(super) fn request_reasoning_metadata(
             crate::responses_wire::reasoning_effort_from_responses_body(value),
         ),
         Some(crate::provider_capability::WireFamily::GeminiNative) => (
-            value
-                .get("generationConfig")
-                .and_then(|config| config.get("thinkingConfig"))
-                .and_then(|thinking| {
-                    thinking
-                        .get("thinkingBudget")
-                        .or_else(|| thinking.get("thinking_budget"))
-                })
-                .and_then(Value::as_u64)
-                .filter(|budget| *budget <= 9_007_199_254_740_991),
+            gemini_thinking_budget(request_gemini_thinking_config(value)),
             None,
         ),
         Some(
@@ -1830,24 +1858,46 @@ pub(super) fn request_service_tier(
     Some(tier)
 }
 
-pub(super) fn request_thinking_level(
-    value: &Value,
-    capability: Option<ProviderCapability>,
-) -> Option<String> {
-    if capability != Some(ProviderCapability::GeminiGenerateContent) {
-        return None;
-    }
+pub(super) fn gemini_generation_config(value: &Value) -> Option<&Value> {
     value
         .get("generationConfig")
-        .and_then(|config| config.get("thinkingConfig"))
-        .and_then(|thinking| {
-            thinking
-                .get("thinkingLevel")
-                .or_else(|| thinking.get("thinking_level"))
+        .or_else(|| value.get("generation_config"))
+}
+
+pub(super) fn gemini_thinking_config(value: &Value) -> Option<&Value> {
+    let config = gemini_generation_config(value)?;
+    config
+        .get("thinkingConfig")
+        .or_else(|| config.get("thinking_config"))
+}
+
+fn request_gemini_thinking_config(value: &Value) -> Option<&Value> {
+    gemini_thinking_config(value)
+        .or_else(|| value.get("request").and_then(gemini_thinking_config))
+        .or_else(|| {
+            value
+                .get("generateContentRequest")
+                .and_then(gemini_thinking_config)
         })
+}
+
+pub(super) fn gemini_thinking_budget(thinking: Option<&Value>) -> Option<u64> {
+    let thinking = thinking?;
+    thinking
+        .get("thinkingBudget")
+        .or_else(|| thinking.get("thinking_budget"))
+        .and_then(Value::as_u64)
+        .filter(|budget| *budget <= 9_007_199_254_740_991)
+}
+
+pub(super) fn gemini_thinking_level(thinking: Option<&Value>) -> Option<String> {
+    let thinking = thinking?;
+    thinking
+        .get("thinkingLevel")
+        .or_else(|| thinking.get("thinking_level"))
         .and_then(Value::as_str)
         .filter(|level| !level.is_empty() && level.len() <= 64)
-        .map(str::to_owned)
+        .map(str::to_ascii_lowercase)
 }
 
 pub(super) fn bounded_openai_replay_component(raw: &str) -> String {
@@ -2035,7 +2085,18 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     let requested_service_tier = request_service_tier(value, capability).map(str::to_owned);
 
     let messages = value.get("messages").and_then(Value::as_array);
-    let message_count = messages.map(|items| items.len() as u64);
+    let message_count = messages
+        .or_else(|| {
+            if capability?.wire() != crate::provider_capability::WireFamily::GeminiNative {
+                return None;
+            }
+            value
+                .get("contents")
+                .or_else(|| value.pointer("/request/contents"))
+                .or_else(|| value.pointer("/generateContentRequest/contents"))
+                .and_then(Value::as_array)
+        })
+        .map(|items| items.len() as u64);
     let message_index = message_count.and_then(|count| count.checked_sub(1));
     let message_id = messages
         .and_then(|items| items.last())
@@ -2161,7 +2222,11 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         message_count,
         thinking_budget_tokens,
         reasoning_effort,
-        thinking_level: request_thinking_level(value, capability),
+        thinking_level: if capability == Some(ProviderCapability::GeminiGenerateContent) {
+            gemini_thinking_level(request_gemini_thinking_config(value))
+        } else {
+            None
+        },
         cache_control_message_indices,
         cache_breakpoints,
         cache_prefix_hash,
@@ -3633,10 +3698,46 @@ mod cache_score_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn gemini_contents_and_snake_case_thinking_are_observed_without_rewriting() {
+    use serde_json::json;
+
+    let capability = Some(ProviderCapability::GeminiGenerateContent);
+    for (wire, normalized) in [
+        ("HIGH", "high"),
+        ("LOW", "low"),
+        ("MEDIUM", "medium"),
+        ("MINIMAL", "minimal"),
+    ] {
+        let body = json!({
+            "contents": [{"parts": [{"text":"question"}]}, {"role":"model","parts":[]}],
+            "generation_config": {"thinking_config": {
+                "thinking_budget": 1024,
+                "thinking_level": wire,
+                "include_thoughts": true
+            }}
+        });
+        let metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+            &HeaderMap::new(),
+            Some(&body),
+            None,
+            capability,
+            Some("gemini-4"),
+        );
+        assert_eq!(metadata.message_count, Some(2));
+        assert_eq!(metadata.message_index, Some(1));
+        assert_eq!(metadata.message_id, None);
+        assert_eq!(metadata.thinking_budget_tokens, Some(1024));
+        assert_eq!(metadata.thinking_level.as_deref(), Some(normalized));
+        assert_eq!(metadata.reasoning_effort, None);
+    }
+}
+
+#[cfg(test)]
 mod provider_native_cache_tests {
     use super::{
         RequestKind, extract_request_affinity_keys, native_cache_score_from_record,
-        provider_native_lookup_params,
+        native_observation_expiry, provider_native_lookup_params,
     };
     use cc_lb_request_log::{RequestCacheEvidence, RequestNativeCacheObservation};
     use cc_lb_storage_api::ProviderPromptCacheObservationRecord;
@@ -3738,7 +3839,7 @@ mod provider_native_cache_tests {
                 "gpt-5",
                 RequestKind::OpenaiResponsesInputTokens,
             )
-            .map(|(_, _, _, _, retention_secs)| retention_secs),
+            .and_then(|(_, _, _, _, retention_secs)| retention_secs),
             Some(86_400)
         );
     }
@@ -3769,7 +3870,7 @@ mod provider_native_cache_tests {
         );
         assert_eq!(
             provider_native_lookup_params(Some(&request), "gpt-4o", RequestKind::OpenaiResponses,)
-                .map(|(_, _, _, _, retention_secs)| retention_secs),
+                .and_then(|(_, _, _, _, retention_secs)| retention_secs),
             Some(0)
         );
     }
@@ -3805,7 +3906,32 @@ mod provider_native_cache_tests {
     }
 
     #[test]
-    fn gemini_native_evidence_never_becomes_soft_score_but_cached_content_stays_affine() {
+    fn gemini_native_affinity_requires_an_implicit_prefix_and_keeps_explicit_ownership() {
+        let implicit = crate::provider_cache::analyze(
+            super::ProviderCapability::GeminiGenerateContent,
+            &json!({"systemInstruction": {"parts": [{"text": "system"}]}}),
+            "gemini-4",
+            &super::HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            provider_native_lookup_params(
+                Some(&implicit),
+                "gemini-4",
+                RequestKind::GeminiGenerateContent
+            ),
+            implicit
+                .identity_hash
+                .as_deref()
+                .map(|hash| ("gemini", "implicit", "", hash, None))
+        );
+        assert!(implicit.identity_hash.is_some());
+        assert_eq!(
+            native_observation_expiry(&implicit, Some(1024), 1000),
+            Some(1300)
+        );
+        assert_eq!(native_observation_expiry(&implicit, Some(0), 1000), None);
+        assert_eq!(native_observation_expiry(&implicit, None, 1000), None);
         for mode in ["implicit", "explicit"] {
             let request = native(
                 "gemini",

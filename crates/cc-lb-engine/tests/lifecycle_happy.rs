@@ -1074,7 +1074,7 @@ async fn gemini_observed_tiers_and_requested_thinking_reach_durable_history()
                             loop {
                                 match updates.recv().await.expect("event bus") {
                                     cc_lb_request_log::RequestEventUpdate::Partial(partial) => {
-                                        if partial.thinking_level.as_deref() == Some("LOW") {
+                                        if partial.thinking_level.as_deref() == Some("low") {
                                             parsed_partial = true;
                                             assert_eq!(partial.thinking_budget_tokens, Some(1024));
                                             assert_eq!(partial.reasoning_effort, None);
@@ -1101,7 +1101,7 @@ async fn gemini_observed_tiers_and_requested_thinking_reach_durable_history()
                         "observed tier appears before finalization"
                     );
                     assert_eq!(event.service_tier.as_deref(), observed);
-                    assert_eq!(event.thinking_level.as_deref(), Some("LOW"));
+                    assert_eq!(event.thinking_level.as_deref(), Some("low"));
                     assert_eq!(event.thinking_budget_tokens, Some(1024));
                     assert_eq!(event.reasoning_effort, None);
                     assert_eq!(event.thinking_tokens, Some(4));
@@ -1168,7 +1168,7 @@ async fn review_1166_gemini_native_snake_thinking_reaches_durable_history()
     })
     .await
     .expect("final persisted event");
-    assert_eq!(event.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(event.thinking_level.as_deref(), Some("low"));
     assert_eq!(event.thinking_budget_tokens, Some(1024));
     assert_eq!(event.thinking_tokens, Some(2));
     let persisted = cc_lb_storage_api::RequestEventStore::get_request_event(
@@ -1177,7 +1177,7 @@ async fn review_1166_gemini_native_snake_thinking_reaches_durable_history()
     )
     .await?
     .expect("history row");
-    assert_eq!(persisted.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(persisted.thinking_level.as_deref(), Some("low"));
     assert_eq!(persisted.thinking_budget_tokens, Some(1024));
     Ok(())
 }

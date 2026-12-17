@@ -614,6 +614,7 @@ export const RequestEventPartialSchema = z.looseObject({
   client_app: z.string().nullable().optional(),
   session_id_source: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
   upstream_response_status: z.number().nullable().optional(),
   input_tokens: z.number().nullable().optional(),
   output_tokens: z.number().nullable().optional(),
@@ -743,6 +744,7 @@ export interface RequestEvent {
   client_app?: string | null;
   session_id_source?: string | null;
   model?: string;
+  provider?: string | null;
   source_kind?: string;
   event_kind?: RequestEventKind | null;
   protocol?: RequestProtocol | null;

@@ -360,9 +360,9 @@ describe('RequestEventsTable - Live & Outcomes', () => {
         />,
       );
 
-      // Tier badge appears; reasoning is never shown in the table
+      // Observed tier and token usage arrive without overriding the explicit level.
       expect(screen.getByText('priority')).toBeDefined();
-      expect(screen.getByText('low')).toBeDefined();
+      expect(screen.getByText('low · 8.2k')).toBeDefined();
       expect(screen.queryByText('high · 8.2k')).toBeNull();
     });
 

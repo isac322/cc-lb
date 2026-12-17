@@ -541,12 +541,17 @@ impl Partial {
     // reconciliation, which must stay driven solely by the real `Priced` event.
     fn estimated_cost_options(&self) -> Option<CostBreakdownOptions> {
         let pricing_context = self.pricing_context();
+        let vertex_regional_endpoint = self
+            .route
+            .as_ref()
+            .is_some_and(|route| route.vertex_regional_endpoint);
         self.estimated_cost_options_with(|model, usage| {
-            cc_lb_pricing::compute_usage_snapshot_cost_with_context(
+            cc_lb_pricing::compute_usage_snapshot_cost_for_endpoint(
                 model,
                 usage,
                 true,
                 pricing_context,
+                vertex_regional_endpoint,
             )
             .into()
         })
@@ -2481,6 +2486,7 @@ mod tests {
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         };
 
         let mut partial = Partial {
@@ -2674,6 +2680,7 @@ mod tests {
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         };
         let started = |with_credits: Option<bool>| {
             let mut headers = HeaderSnapshot::default();
@@ -2957,6 +2964,7 @@ mod tests {
                             quota_urgency_7d: None,
                             quota_urgency_combined: None,
                             quota_warning_multiplier: None,
+                            vertex_regional_endpoint: false,
                         }),
                         routing_trace: None,
                     },
@@ -3089,6 +3097,7 @@ mod tests {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             })
@@ -5478,6 +5487,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         })
@@ -5893,6 +5903,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         })
@@ -6289,6 +6300,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         });
@@ -8058,6 +8070,7 @@ mod tests {
                         quota_urgency_7d: None,
                         quota_urgency_combined: None,
                         quota_warning_multiplier: None,
+                        vertex_regional_endpoint: false,
                     }),
                     routing_trace: None,
                 };

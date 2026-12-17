@@ -34,6 +34,36 @@ function breakdownRow(label: string) {
 }
 
 describe('TokenCell totals and cache hit', () => {
+  it('counts tool-use prompt tokens once in the input total and cache-hit denominator', () => {
+    const trigger = renderTokenCell({
+      ...baseEvent,
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read_input_tokens: 100,
+      tool_use_prompt_tokens: 200,
+    });
+
+    expect(trigger.getAttribute('aria-label')).toBe(
+      'Tokens 400 in, 50 out, cache hit 25%, show breakdown',
+    );
+    fireEvent.click(trigger);
+    expect(breakdownRow('Tool-use prompt').textContent).toContain('200');
+  });
+
+  it.each([0, null, undefined])(
+    'omits tool-use prompt tokens when %s',
+    (value) => {
+      const trigger = renderTokenCell({
+        ...baseEvent,
+        input_tokens: 100,
+        tool_use_prompt_tokens: value,
+      });
+
+      expect(trigger.getAttribute('aria-label')).toMatch(/100 in/);
+      fireEvent.click(trigger);
+      expect(screen.queryByText('Tool-use prompt')).toBeNull();
+    },
+  );
   it('counts native cache writes once even when retention buckets are also present', () => {
     const trigger = renderTokenCell({
       ...baseEvent,

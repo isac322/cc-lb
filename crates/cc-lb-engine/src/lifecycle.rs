@@ -5163,6 +5163,7 @@ impl Lifecycle {
             Some(request_capability),
             path_model.as_deref(),
         );
+        complete_http_request_kind(request_capability, body_view.value(), &mut cache_metadata);
         apply_thread_sticky_subagent_latch_async(
             &self.thread_sticky_subagent_latch,
             self.thread_sticky_subagent_store.as_deref(),
@@ -6284,7 +6285,16 @@ impl Lifecycle {
                 }
                 candidates = partitioned.selected;
             }
-            let mut codex_soft_prefer_fallback: Option<Vec<cc_lb_domain::UpstreamCandidate>> = None;
+            let mut soft_prefer_fallback = if request_affinity.is_none() {
+                prefer_gemini_service_tier(
+                    request_kind,
+                    &ctx.canonical_model_id,
+                    ctx.requested_service_tier.as_deref(),
+                    &mut candidates,
+                )
+            } else {
+                None
+            };
             if request_affinity.is_none()
                 && request_kind.provider() == cc_lb_domain::Provider::Openai
             {
@@ -6328,7 +6338,7 @@ impl Lifecycle {
                     )
                 };
                 if candidates.len() < before_len {
-                    codex_soft_prefer_fallback = Some(pre_narrow);
+                    soft_prefer_fallback = Some(pre_narrow);
                 }
             }
             let mut result = if http_in_panic_mode {
@@ -6338,7 +6348,7 @@ impl Lifecycle {
             };
             if result.failure.is_none()
                 && result.candidates.is_empty()
-                && let Some(full_pool) = codex_soft_prefer_fallback
+                && let Some(full_pool) = soft_prefer_fallback
             {
                 result = if http_in_panic_mode {
                     run_panic_filter_pipeline(filters, &ctx, &principal, full_pool)
@@ -6517,7 +6527,8 @@ impl Lifecycle {
             &ctx.downstream_headers,
             cache_metadata.observed_session_id.as_deref(),
         );
-        let hinted_xai_candidate = if request_capability.provider() == Provider::Xai
+        let hint_provider = request_capability.provider();
+        let hinted_candidate = if matches!(hint_provider, Provider::Xai | Provider::Gemini)
             && request_affinity.is_none()
             && pipeline_result.candidates.len() > 1
             && !session_hint_keys.is_empty()
@@ -6527,7 +6538,7 @@ impl Lifecycle {
                 .iter()
                 .find_map(|key| {
                     self.openai_session_hint.lookup_for_provider(
-                        Provider::Xai,
+                        hint_provider,
                         &principal.id,
                         key,
                         now_unix_secs,
@@ -6551,7 +6562,34 @@ impl Lifecycle {
         } else {
             None
         };
-        let terminal_decision = match hinted_xai_candidate {
+        let hinted_candidate = hinted_candidate.or_else(|| {
+            if !matches!(
+                request_capability,
+                ProviderCapability::GeminiGenerateContent
+            ) || request_affinity.is_some()
+                || pipeline_result.candidates.len() < 2
+                || native_cache_scores.is_empty()
+            {
+                return None;
+            }
+            pipeline_result
+                .candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let score = native_cache_scores.get(&candidate.upstream_id)?;
+                    (!self.is_upstream_degraded_or_rate_limited(
+                        candidate.upstream_id,
+                        now_unix_secs,
+                        now_unix_millis,
+                    ))
+                    .then_some((candidate, score.predicted_cache_read_tokens))
+                })
+                .max_by_key(|(candidate, tokens)| {
+                    (*tokens, std::cmp::Reverse(candidate.upstream_id))
+                })
+                .map(|(candidate, _)| candidate.clone())
+        });
+        let terminal_decision = match hinted_candidate {
             Some(hinted) => self.select_terminal_upstream(
                 router_pipeline.terminal.clone(),
                 std::slice::from_ref(&hinted),
@@ -7502,13 +7540,27 @@ impl Lifecycle {
                 }
             }
 
-            let xai_spending_limit =
-                if response.status() == StatusCode::FORBIDDEN && failover.enabled {
-                    streaming::collect_xai_spending_limit(&mut response, request_capability).await
-                } else {
-                    None
-                };
-            if (response.status() == StatusCode::TOO_MANY_REQUESTS || xai_spending_limit.is_some())
+            let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
+            let failed_rate_limit_upstream_id = routed.route.upstream_id;
+            let mut gemini_header_retry_after = None;
+            if http_rate_limited && request_capability.provider() == Provider::Gemini {
+                let now = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
+                gemini_header_retry_after =
+                    crate::error_envelope::parse_retry_after_from_headers(response.headers(), now);
+                self.availability.record_rate_limit(
+                    failed_rate_limit_upstream_id,
+                    gemini_header_retry_after.unwrap_or(HTTP_RATE_LIMIT_FALLBACK),
+                );
+            }
+            let xai_spending_limit = if !http_rate_limited
+                && response.status() == StatusCode::FORBIDDEN
+                && failover.enabled
+            {
+                streaming::collect_xai_spending_limit(&mut response, request_capability).await
+            } else {
+                None
+            };
+            if (http_rate_limited || xai_spending_limit.is_some())
                 && try_http_failover(
                     self,
                     &mut failover,
@@ -7523,9 +7575,26 @@ impl Lifecycle {
                     FailoverReason::RateLimited,
                 )
             {
-                // Never read a discarded body: its size and pace are
-                // upstream-controlled. Dropping it closes the connection.
-                drop(response);
+                if http_rate_limited
+                    && request_capability.provider() == Provider::Gemini
+                    && gemini_header_retry_after.is_none()
+                {
+                    // Refine the fallback cooldown from Google RetryInfo without
+                    // delaying failover to a healthy peer.
+                    let availability = Arc::clone(&self.availability);
+                    tokio::spawn(
+                        async move {
+                            let collected = collect_error_response(response).await;
+                            if let Some(retry_after) = gemini_http_retry_after(&collected) {
+                                availability
+                                    .record_rate_limit(failed_rate_limit_upstream_id, retry_after);
+                            }
+                        }
+                        .instrument(tracing::info_span!("proxy.collect_upstream_error_body")),
+                    );
+                } else {
+                    drop(response);
+                }
                 continue;
             }
             if matches!(response.status().as_u16(), 503 | 529) {
@@ -14224,6 +14293,70 @@ fn collect_provider_session_hint_keys(
     keys
 }
 
+const HTTP_RATE_LIMIT_FALLBACK: Duration = Duration::from_secs(60);
+
+fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {
+    let body = crate::usage_decoder::decode_full_body(
+        &collected.headers,
+        collected.body.as_deref()?,
+        streaming::ERROR_BODY_COLLECT_CAP_BYTES,
+    )
+    .ok()??;
+    let value = sonic_rs::from_slice::<Value>(&body).ok()?;
+    crate::error_envelope::parse_google_retry_info(&value)
+}
+
+fn complete_http_request_kind(
+    capability: ProviderCapability,
+    body: Option<&Value>,
+    metadata: &mut RequestCacheMetadata,
+) {
+    if matches!(
+        capability,
+        ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiCountTokens
+    ) && body.is_some()
+        && metadata.request_kind.is_none()
+    {
+        // The shared client classifier can recognize Gemini bodies, but has
+        // no classification for native requests without client provenance.
+        metadata.request_kind = Some("unknown".to_owned());
+    }
+}
+
+fn prefer_gemini_service_tier(
+    request_kind: RequestKind,
+    canonical_model: &str,
+    requested_tier: Option<&str>,
+    candidates: &mut Vec<UpstreamCandidate>,
+) -> Option<Vec<UpstreamCandidate>> {
+    if request_kind != RequestKind::GeminiGenerateContent || candidates.len() < 2 {
+        return None;
+    }
+    let tier = requested_tier?.trim();
+    let flex = tier.eq_ignore_ascii_case("flex");
+    if !flex && !tier.eq_ignore_ascii_case("priority") {
+        return None;
+    }
+    let vertex_flex_unsupported = flex && canonical_model.starts_with("gemini-4");
+    let supports_tier = |candidate: &UpstreamCandidate| match candidate.kind {
+        CandidateUpstreamKind::GeminiOauth => false,
+        CandidateUpstreamKind::VertexApiKey | CandidateUpstreamKind::VertexCredential => {
+            !vertex_flex_unsupported
+        }
+        _ => true,
+    };
+    let supported = candidates
+        .iter()
+        .filter(|candidate| supports_tier(candidate))
+        .count();
+    if supported == 0 || supported == candidates.len() {
+        return None;
+    }
+    let full_pool = candidates.clone();
+    candidates.retain(supports_tier);
+    Some(full_pool)
+}
+
 fn collect_http_session_hint_keys(
     capability: ProviderCapability,
     body: Option<&Value>,
@@ -14232,7 +14365,9 @@ fn collect_http_session_hint_keys(
 ) -> Vec<String> {
     let eligible = match capability {
         ProviderCapability::OpenaiResponses => !body.is_some_and(is_openai_prewarm_request),
-        ProviderCapability::XaiResponses | ProviderCapability::XaiChatCompletions => true,
+        ProviderCapability::XaiResponses
+        | ProviderCapability::XaiChatCompletions
+        | ProviderCapability::GeminiGenerateContent => true,
         _ => false,
     };
     if !eligible {
@@ -14268,6 +14403,184 @@ fn early_model_rejection_reason(
             }
         }
         PrincipalStatus::Active => RejectReason::ModelNotAllowed,
+    }
+}
+
+#[cfg(test)]
+mod gemini_http_parity_tests {
+    use super::*;
+
+    fn gemini_candidate(kind: CandidateUpstreamKind) -> UpstreamCandidate {
+        UpstreamCandidate {
+            upstream_id: Uuid::new_v4(),
+            name: kind.as_str().to_owned(),
+            kind,
+            subscription_quotas: Vec::new(),
+            observed_at_unix_secs: 0,
+            cache_score: None,
+            base_url: None,
+            plan_capacity_ratio: None,
+            organization_type: None,
+            rate_limit_tier: None,
+            seat_tier: None,
+        }
+    }
+
+    #[test]
+    fn gemini_generate_content_session_hints_are_provider_scoped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("same-session"));
+        let body = json!({"contents": []});
+        let capability = ProviderCapability::GeminiGenerateContent;
+        let metadata = request_identity_metadata(&headers, Some(&body), Some(capability));
+        let hints = collect_http_session_hint_keys(
+            capability,
+            Some(&body),
+            &headers,
+            metadata.observed_session_id.as_deref(),
+        );
+        assert_eq!(hints, ["same-session"]);
+        let cache = OpenaiSessionHintCache::default();
+        let old_upstream = Uuid::new_v4();
+        let gemini_upstream = Uuid::new_v4();
+        cache.record_for_provider(Provider::Openai, "p", "same-session", old_upstream, 10);
+        cache.record_for_provider(Provider::Gemini, "p", "same-session", gemini_upstream, 10);
+        assert_eq!(
+            cache.lookup_for_provider(Provider::Gemini, "p", "same-session", 11, 60),
+            Some(gemini_upstream)
+        );
+        assert!(
+            collect_http_session_hint_keys(
+                ProviderCapability::GeminiCountTokens,
+                Some(&body),
+                &headers,
+                metadata.observed_session_id.as_deref(),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn gemini_classification_preserves_known_kinds_and_marks_unattributed_requests() {
+        let body = json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]});
+        let headers = HeaderMap::new();
+        let mut subagent_headers = HeaderMap::new();
+        subagent_headers.insert(
+            "x-claude-code-request-class",
+            HeaderValue::from_static("subagent"),
+        );
+
+        let mut metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+            &headers,
+            Some(&body),
+            None,
+            Some(ProviderCapability::GeminiGenerateContent),
+            Some("gemini-2.5-flash"),
+        );
+        complete_http_request_kind(
+            ProviderCapability::GeminiGenerateContent,
+            Some(&body),
+            &mut metadata,
+        );
+        assert_eq!(metadata.request_kind.as_deref(), Some("unknown"));
+
+        let mut metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+            &subagent_headers,
+            Some(&body),
+            None,
+            Some(ProviderCapability::GeminiGenerateContent),
+            Some("gemini-2.5-flash"),
+        );
+        complete_http_request_kind(
+            ProviderCapability::GeminiGenerateContent,
+            Some(&body),
+            &mut metadata,
+        );
+        assert_eq!(metadata.request_kind.as_deref(), Some("subagent"));
+
+        for hdrs in [&headers, &subagent_headers] {
+            let mut metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+                hdrs,
+                Some(&body),
+                None,
+                Some(ProviderCapability::GeminiCountTokens),
+                Some("gemini-2.5-flash"),
+            );
+            complete_http_request_kind(
+                ProviderCapability::GeminiCountTokens,
+                Some(&body),
+                &mut metadata,
+            );
+            assert_eq!(metadata.request_kind.as_deref(), Some("count_tokens"));
+        }
+    }
+
+    #[test]
+    fn gemini_service_tier_prefers_support_without_excluding_the_only_options() {
+        use CandidateUpstreamKind::{GeminiApiKey, GeminiOauth, VertexApiKey, VertexCredential};
+        for (tier, model, pool, expected) in [
+            (
+                "flex",
+                "gemini-4-flash",
+                vec![GeminiOauth, VertexApiKey, VertexCredential, GeminiApiKey],
+                vec![GeminiApiKey],
+            ),
+            (
+                " FLEX ",
+                "gemini-3-flash",
+                vec![GeminiOauth, VertexApiKey, GeminiApiKey],
+                vec![VertexApiKey, GeminiApiKey],
+            ),
+            (
+                "priority",
+                "gemini-4-flash",
+                vec![GeminiOauth, VertexApiKey, VertexCredential],
+                vec![VertexApiKey, VertexCredential],
+            ),
+            (
+                "flex",
+                "gemini-4-flash",
+                vec![GeminiOauth, VertexApiKey],
+                vec![GeminiOauth, VertexApiKey],
+            ),
+            (
+                "standard",
+                "gemini-4-flash",
+                vec![GeminiOauth, GeminiApiKey],
+                vec![GeminiOauth, GeminiApiKey],
+            ),
+        ] {
+            let mut candidates = pool.iter().copied().map(gemini_candidate).collect();
+            let full_pool = prefer_gemini_service_tier(
+                RequestKind::GeminiGenerateContent,
+                model,
+                Some(tier),
+                &mut candidates,
+            );
+            assert_eq!(
+                candidates.iter().map(|item| item.kind).collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                full_pool.map(|items| items.into_iter().map(|item| item.kind).collect::<Vec<_>>()),
+                (pool != expected).then_some(pool)
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_http_cooldown_reads_fractional_retry_info() {
+        let collected = types::CollectedResponse {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            headers: HeaderMap::new(),
+            body: Some(Bytes::from_static(
+                br#"{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"1.5s"}]}}"#,
+            )),
+        };
+        assert_eq!(
+            gemini_http_retry_after(&collected),
+            Some(Duration::from_secs(2))
+        );
     }
 }
 

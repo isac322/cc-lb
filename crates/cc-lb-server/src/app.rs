@@ -31,7 +31,7 @@ use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_engine::realtime_websocket::{
     RealtimeStreamMetrics, RealtimeUsage, RealtimeWebSocketKind, RealtimeWebSocketSession,
-    RealtimeWebSocketTarget, RealtimeWebSocketTermination, gemini_setup_model,
+    RealtimeWebSocketTarget, RealtimeWebSocketTermination,
 };
 use cc_lb_engine::responses_websocket::{
     ResponsesWebSocketGateway, WebSocketDispatch, WebSocketError,

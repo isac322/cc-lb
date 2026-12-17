@@ -121,34 +121,38 @@ export function TokenCell({
   const compact = TOKEN_COMPACT_CLASSES[compactVariant];
   const b = tokenBreakdown(event);
   const nativeWrite = event.cache_write_input_tokens ?? 0;
+  const toolPrompt = Math.max(0, event.tool_use_prompt_tokens ?? 0);
   const prompt =
     b.cache_read +
     b.cache_create_5m +
     b.cache_create_1h +
     nativeWrite +
-    b.input;
+    b.input +
+    toolPrompt;
   const hit = cacheHitPercent(b, prompt);
-  const rows = USAGE_CATEGORIES.map((category) => ({
-    label: category.label,
-    color: category.color,
+  const segments = USAGE_CATEGORIES.map((category) => ({
+    label: category.label as string,
+    color: category.color as string,
     value: b[category.key],
   }));
+  if (toolPrompt > 0) {
+    segments.splice(segments.length - 1, 0, {
+      label: 'Tool-use prompt',
+      color: 'var(--color-series-input)',
+      value: toolPrompt,
+    });
+  }
   const residualWrite = Math.max(
     0,
     nativeWrite - b.cache_write_30m - b.cache_write_12h,
   );
-  const segments =
-    residualWrite > 0
-      ? [
-          ...rows.slice(0, 3),
-          {
-            label: 'Cache write',
-            color: 'var(--color-series-cache-create-5m)',
-            value: residualWrite,
-          },
-          ...rows.slice(3),
-        ]
-      : rows;
+  if (residualWrite > 0) {
+    segments.splice(3, 0, {
+      label: 'Cache write',
+      color: 'var(--color-series-cache-create-5m)',
+      value: residualWrite,
+    });
+  }
 
   const popover = (
     <BreakdownPopover

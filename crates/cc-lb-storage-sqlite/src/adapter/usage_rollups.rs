@@ -91,7 +91,8 @@ impl RollupDelta {
         self.request_count = self.request_count.saturating_add(1);
         self.input_tokens = self
             .input_tokens
-            .saturating_add(event.input_tokens.unwrap_or(0));
+            .saturating_add(event.input_tokens.unwrap_or_default())
+            .saturating_add(event.tool_use_prompt_tokens.unwrap_or_default());
         self.output_tokens = self
             .output_tokens
             .saturating_add(event.output_tokens.unwrap_or(0));
@@ -1003,6 +1004,7 @@ async fn rollup_usage_once_inner(storage: &SqliteStorage) -> StorageResult<Usage
     let rows = sqlx::query(
         "SELECT id, ts, list_ts_ms, source_kind, event_kind, principal_id, upstream_id, \
          upstream_name, model, list_status, error_code, input_tokens, output_tokens, \
+         tool_use_prompt_tokens, \
          cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, \
          cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, \
          list_cost_input_micros, list_cost_output_micros, \
@@ -1022,6 +1024,7 @@ async fn rollup_usage_once_inner(storage: &SqliteStorage) -> StorageResult<Usage
         sqlx::query(
             "SELECT id, ts, list_ts_ms, source_kind, event_kind, principal_id, upstream_id, \
              upstream_name, model, list_status, error_code, input_tokens, output_tokens, \
+             tool_use_prompt_tokens, \
              cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, \
              cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, \
              list_cost_input_micros, list_cost_output_micros, \
@@ -1461,6 +1464,7 @@ fn rollup_event_from_row(
         })?,
         error_code: row.try_get("error_code").map_err(map_sqlx_error)?,
         input_tokens: optional_u64("input_tokens")?,
+        tool_use_prompt_tokens: optional_u64("tool_use_prompt_tokens")?,
         output_tokens: optional_u64("output_tokens")?,
         cache_creation_input_tokens: optional_u64("cache_creation_input_tokens")?,
         cache_read_input_tokens: optional_u64("cache_read_input_tokens")?,
@@ -1503,12 +1507,34 @@ fn rollup_event_from_row(
 
 fn event_has_positive_tokens(event: &RequestEvent) -> bool {
     event.input_tokens.unwrap_or(0) > 0
+        || event.tool_use_prompt_tokens.unwrap_or_default() > 0
         || event.output_tokens.unwrap_or(0) > 0
         || event.cache_creation_input_tokens.unwrap_or(0) > 0
         || event.cache_read_input_tokens.unwrap_or(0) > 0
         || event.cache_write_input_tokens.unwrap_or(0) > 0
         || event.cache_write_input_tokens_30m.unwrap_or(0) > 0
         || event.cache_write_input_tokens_12h.unwrap_or(0) > 0
+}
+
+#[cfg(test)]
+#[test]
+fn rollup_counts_tool_prompt_tokens_as_billable_input() {
+    let mut delta = RollupDelta::default();
+    delta.add_event(&RequestEvent {
+        input_tokens: Some(11),
+        output_tokens: Some(3),
+        tool_use_prompt_tokens: Some(7),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent {
+        tool_use_prompt_tokens: Some(5),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent::default());
+    assert_eq!(delta.input_tokens, 23);
+    assert_eq!(delta.output_tokens, 3);
+    assert_eq!(delta.unpriced_event_count, 2);
+    assert_eq!(delta.unmetered_event_count, 1);
 }
 
 fn is_overview_excluded_status(status: u16) -> bool {

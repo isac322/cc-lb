@@ -92,6 +92,8 @@ pub struct RequestEventListItem {
     pub stream_last_content_delta_ms: Option<u64>,
     pub inter_token_avg_ms: Option<u64>,
     pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_use_prompt_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_creation_input_tokens_5m: Option<u64>,
@@ -263,6 +265,7 @@ mod tests {
             stream_last_content_delta_ms: None,
             inter_token_avg_ms: None,
             input_tokens: None,
+            tool_use_prompt_tokens: None,
             output_tokens: None,
             cache_creation_input_tokens: None,
             cache_creation_input_tokens_5m: None,
@@ -282,6 +285,20 @@ mod tests {
             cost_cache_write_12h_micros: None,
             cost_source: None,
             server_side_tool_usage: None,
+        }
+    }
+
+    #[test]
+    fn request_event_list_item_serializes_observed_tool_prompt_tokens() {
+        let missing = serde_json::to_value(empty_list_item()).expect("serialize list item");
+        assert!(missing.get("tool_use_prompt_tokens").is_none());
+        for count in [0, 18_000] {
+            let observed = serde_json::to_value(RequestEventListItem {
+                tool_use_prompt_tokens: Some(count),
+                ..empty_list_item()
+            })
+            .expect("serialize list item");
+            assert_eq!(observed["tool_use_prompt_tokens"], count);
         }
     }
 

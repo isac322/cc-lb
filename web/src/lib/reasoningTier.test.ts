@@ -69,8 +69,9 @@ describe('serviceTierBadgeText', () => {
     expect(serviceTierBadgeText('priority')).toBe('priority');
   });
 
-  it('trims surrounding whitespace on non-default tiers', () => {
-    expect(serviceTierBadgeText('  priority  ')).toBe('priority');
+  it('normalizes non-default tiers', () => {
+    expect(serviceTierBadgeText('  PRIORITY  ')).toBe('priority');
+    expect(serviceTierBadgeText('FLEX')).toBe('flex');
   });
 
   it('returns ultrafast for ultrafast', () => {
@@ -88,6 +89,7 @@ describe('serviceTierBadgeText', () => {
   it('returns null for base and auto-default provider tiers', () => {
     for (const hidden of [
       'standard',
+      'STANDARD',
       'standard_only',
       'unspecified',
       'default',
@@ -129,8 +131,11 @@ describe('reasoningBadgeText', () => {
     expect(reasoningBadgeText(null, null, null)).toBeNull();
   });
 
-  it('effort takes precedence over budget', () => {
-    expect(reasoningBadgeText('max', 1024, null)).toBe('max');
+  it('normalizes explicit tiers and uses the budget only when both are absent', () => {
+    expect(reasoningBadgeText(' MAX ', 1024, null, 'HIGH')).toBe('max');
+    expect(reasoningBadgeText('  ', 1024, 8200, ' HIGH ')).toBe('high · 8.2k');
+    expect(reasoningBadgeText(null, 18000, null, 'MINIMAL')).toBe('minimal');
+    expect(reasoningBadgeText(null, 1024, null, '  ')).toBe('low');
   });
 
   it('zero/absent tokens not shown', () => {
