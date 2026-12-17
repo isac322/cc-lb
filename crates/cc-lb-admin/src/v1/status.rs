@@ -192,9 +192,10 @@ async fn build_status(state: &AdminState) -> Result<StatusResponse, StatusError>
                         .as_ref()
                         .ok_or_else(|| "WIF upstream missing wif_config".to_owned())
                         .and_then(|wif| {
-                            cc_lb_wif_runtime::ensure_source_allowed_by_config(
+                            cc_lb_wif_runtime::resolve_wif_config(
+                                record.kind,
+                                wif,
                                 &state.config.upstream_wif,
-                                &wif.subject_source,
                             )
                             .map_err(|error| error.to_string())?;
                             cc_lb_wif_runtime::validate_wif_base_url(

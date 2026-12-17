@@ -629,20 +629,19 @@ pub(crate) async fn wif_provider_preflight(
             reason: format!("upstream kind `{}` does not support WIF", kind.as_str()),
         });
     }
-    wif_config
-        .validate_for_kind(kind)
-        .map_err(|error| UpstreamError::InvalidInput {
-            field: "wif_config".to_owned(),
-            reason: error.to_string(),
-        })?;
-    if let Err(error) = cc_lb_wif_runtime::ensure_source_allowed_by_config(
-        &state.config.upstream_wif,
-        &wif_config.subject_source,
-    ) {
-        return Err(UpstreamError::BadRequest {
-            error: "wif_policy_disabled",
-            detail: error.to_string(),
-        });
+    if let Err(error) =
+        cc_lb_wif_runtime::resolve_wif_config(kind, wif_config, &state.config.upstream_wif)
+    {
+        return match error {
+            cc_lb_wif_runtime::WifRuntimeError::Disabled(detail) => Err(UpstreamError::BadRequest {
+                error: "wif_policy_disabled",
+                detail,
+            }),
+            other => Err(UpstreamError::InvalidInput {
+                field: "wif_config".to_owned(),
+                reason: other.to_string(),
+            }),
+        };
     }
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
     if kind != UpstreamKind::AnthropicApiKey && workspace_id.is_some() {
@@ -680,6 +679,26 @@ pub(crate) async fn wif_provider_preflight(
         }
         Err(other) => return Err(other),
     };
+    probe_wif_minted_outcome(
+        state,
+        kind,
+        minted.secret.as_str(),
+        base_url,
+        workspace_id,
+        vertex,
+    )
+    .await
+}
+
+pub(crate) async fn probe_wif_minted_outcome(
+    state: &AdminState,
+    kind: UpstreamKind,
+    bearer_token: &str,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+) -> Result<PreflightOutcome, UpstreamError> {
+    let now = now_unix_secs(state);
     let project_id = vertex.and_then(vertex_project_id);
     let result = match kind {
         UpstreamKind::VertexCredential => {
@@ -700,7 +719,7 @@ pub(crate) async fn wif_provider_preflight(
                 origin,
                 config,
                 "authorization",
-                &format!("Bearer {}", minted.secret.as_str()),
+                &format!("Bearer {bearer_token}"),
             )
             .await
         }
@@ -709,7 +728,7 @@ pub(crate) async fn wif_provider_preflight(
             return Ok(provider_native_preflight_inner(
                 state,
                 None,
-                minted.secret.as_str(),
+                bearer_token,
                 true,
                 &origin,
                 kind,
@@ -720,7 +739,7 @@ pub(crate) async fn wif_provider_preflight(
         }
         UpstreamKind::AnthropicApiKey => {
             let origin = effective_base_url(base_url, kind)?;
-            anthropic_wif_probe(state, &origin, minted.secret.as_str(), workspace_id).await
+            anthropic_wif_probe(state, &origin, bearer_token, workspace_id).await
         }
         _ => unreachable!(),
     };
@@ -1533,8 +1552,8 @@ mod preserve_provider_metadata_tests {
         let key = normalize_api_key("sk-ant-api03-abcdefghijklmnopqrstuvwxyz").unwrap();
         let existing = existing_details();
 
-        let mut changed = provider_outcome(
-            &key,
+        let mut changed = provider_outcome_with_hint(
+            key_hint(key.as_str()),
             42,
             UpstreamKind::OpenaiApiKey,
             Some("project-new"),
@@ -1549,8 +1568,8 @@ mod preserve_provider_metadata_tests {
         assert_eq!(changed.provider_report_state, None);
         assert_eq!(changed.provider_report_status_metadata, None);
 
-        let mut unchanged = provider_outcome(
-            &key,
+        let mut unchanged = provider_outcome_with_hint(
+            key_hint(key.as_str()),
             42,
             UpstreamKind::OpenaiApiKey,
             Some("project-new"),
@@ -2213,6 +2232,8 @@ mod tests {
         let kind = UpstreamKind::VertexCredential;
         let body = PreflightRequest {
             api_key_value: None,
+            credential_mode: None,
+            wif_config: None,
             kind: Some(kind),
             project_id: Some("fixture-project".to_owned()),
             location: Some("global".to_owned()),
@@ -2246,6 +2267,8 @@ mod tests {
     fn qa_sec_preflight_request_debug_redacts_all_secret_fields() {
         let request = PreflightRequest {
             api_key_value: Some("api-key-secret".to_owned()),
+            credential_mode: None,
+            wif_config: None,
             workspace_id: None,
             base_url: None,
             kind: Some(UpstreamKind::VertexCredential),
@@ -2438,8 +2461,8 @@ mod tests {
     #[test]
     fn provider_project_provenance_is_explicit() {
         let key = normalize_api_key("sk-ant-api03-abcdefghijklmnopqrstuvwxyz").unwrap();
-        let configured = provider_outcome(
-            &key,
+        let configured = provider_outcome_with_hint(
+            key_hint(key.as_str()),
             42,
             UpstreamKind::OpenaiApiKey,
             Some("project-production"),
@@ -2455,8 +2478,8 @@ mod tests {
             Some(ProviderProjectSource::Configured)
         );
 
-        let unverified = provider_outcome(
-            &key,
+        let unverified = provider_outcome_with_hint(
+            key_hint(key.as_str()),
             42,
             UpstreamKind::GeminiApiKey,
             None,

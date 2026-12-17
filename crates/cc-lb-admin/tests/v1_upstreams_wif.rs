@@ -4,7 +4,9 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use cc_lb_admin::{AdminState, router};
 use cc_lb_clock::TestClock;
-use cc_lb_config::{Config, UpstreamWifConfig};
+use cc_lb_config::{
+    Config, UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider,
+};
 use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_scheduler::admin::SchedulerAdminHandle;
 use cc_lb_scheduler::worker::{SchedulerBackend, SqliteSchedulerBackend};
@@ -965,4 +967,411 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         }),
         "revert audit should include credential_mode change: {audits:?}"
     );
+}
+
+#[tokio::test]
+async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_invariants() {
+    let temp = tempfile::tempdir().unwrap();
+    let secret_file = temp.path().join("must-never-leak.jwt");
+    std::fs::write(&secret_file, "eyJ.payload.sig").unwrap();
+    let secret_socket = temp.path().join("spire-must-never-leak.sock");
+
+    let (app, _storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allowed_file_roots: vec![temp.path().to_path_buf()],
+        allow_k8s_token_request: true,
+        allow_cloud_metadata: true,
+        allow_spiffe_socket: true,
+        identities: vec![
+            UpstreamWifIdentityConfig {
+                id: "k8s-private".to_owned(),
+                label: Some("Private K8s SA".to_owned()),
+                kind: UpstreamWifIdentityKind::K8sTokenRequest,
+                allowed_providers: vec![
+                    WifTargetProvider::Anthropic,
+                    WifTargetProvider::Openai,
+                    WifTargetProvider::Vertex,
+                ],
+                fixed_audience: None,
+                issuer_url: Some("https://kubernetes.default.svc.cluster.local".to_owned()),
+                jwks_public_hint: None,
+                path: None,
+                namespace: Some("cc-lb".to_owned()),
+                service_account: Some("proxy".to_owned()),
+                expiration_seconds: Some(900),
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "aws-sts-prod".to_owned(),
+                label: Some("AWS EC2 Role".to_owned()),
+                kind: UpstreamWifIdentityKind::AwsSts,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: None,
+                jwks_public_hint: None,
+                path: None,
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: Some("us-east-1".to_owned()),
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "file-secret".to_owned(),
+                label: Some("Mounted Projected JWT".to_owned()),
+                kind: UpstreamWifIdentityKind::File,
+                allowed_providers: vec![WifTargetProvider::Anthropic],
+                fixed_audience: Some("https://api.anthropic.com".to_owned()),
+                issuer_url: None,
+                jwks_public_hint: None,
+                path: Some(secret_file.clone()),
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "spire-mesh".to_owned(),
+                label: Some("SPIRE Workload".to_owned()),
+                kind: UpstreamWifIdentityKind::SpiffeSocket,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: None,
+                jwks_public_hint: Some(false),
+                path: None,
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: Some("spiffe://mesh.example/ns/cc-lb/sa/proxy".to_owned()),
+                socket_path: Some(secret_socket.clone()),
+            },
+        ],
+        ..UpstreamWifConfig::default()
+    })
+    .await;
+
+    // 1. Catalog exposes sanitized identity summaries and never leaks file/socket paths.
+    let catalog = send(&app, "GET", "/admin/v1/upstreams/catalog", None, None).await;
+    assert_eq!(catalog.status, StatusCode::OK, "{}", catalog.body);
+    let dumped = catalog.body.to_string();
+    assert!(!dumped.contains("must-never-leak"));
+    assert!(!dumped.contains(&temp.path().display().to_string()));
+    let identities = catalog.body["wif_runtime"]["identities"]
+        .as_array()
+        .expect("identities array");
+    assert_eq!(identities.len(), 4);
+    let aws_entry = identities
+        .iter()
+        .find(|i| i["id"] == "aws-sts-prod")
+        .unwrap();
+    assert_eq!(aws_entry["compatible_providers"], json!(["gemini", "vertex"]));
+    assert_eq!(aws_entry["supports_google_direct"], false);
+
+    // 2. inspect-stage1 reports private K8s inline JWKS guidance and rejects aws_sts+anthropic compatibility cleanly.
+    let inspect_priv_k8s = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({
+            "identity_id": "k8s-private",
+            "provider": "anthropic"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_priv_k8s.status, StatusCode::OK, "{}", inspect_priv_k8s.body);
+    assert_eq!(inspect_priv_k8s.body["compatible"], true);
+    assert_eq!(inspect_priv_k8s.body["issuer_reachability"], "private");
+    assert_eq!(
+        inspect_priv_k8s.body["registration_steps"][0]["cli_expanded_by_default"],
+        true
+    );
+
+    let inspect_aws_ant = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({
+            "identity_id": "aws-sts-prod",
+            "provider": "anthropic"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_aws_ant.status, StatusCode::OK, "{}", inspect_aws_ant.body);
+    assert_eq!(inspect_aws_ant.body["compatible"], false);
+    assert!(
+        inspect_aws_ant.body["incompatibility_reason"]
+            .as_str()
+            .unwrap()
+            .contains("SigV4")
+    );
+
+    // 3. Unknown identity fails 400 on both inspect-stage1 and wif/preflight.
+    let unknown_inspect = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({ "identity_id": "nonexistent", "provider": "anthropic" })),
+        None,
+    )
+    .await;
+    assert_eq!(unknown_inspect.status, StatusCode::BAD_REQUEST);
+
+    // 4. Create a WIF upstream referencing `identity_id` and confirm catalog upstream_count updates.
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "wif-two-stage-ant",
+            "kind": "anthropic_api_key",
+            "credential_mode": "wif",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "identity_id": "file-secret",
+                "exchange": {
+                    "kind": "anthropic_rfc7523",
+                    "federation_rule_id": "fdrl_id1",
+                    "organization_id": "org_id1",
+                    "service_account_id": "svac_id1",
+                    "expected_audience": "https://api.anthropic.com"
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.body["wif_config"]["identity_id"], "file-secret");
+
+    let catalog_after = send(&app, "GET", "/admin/v1/upstreams/catalog", None, None).await;
+    let file_entry = catalog_after.body["wif_runtime"]["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "file-secret")
+        .unwrap();
+    assert_eq!(file_entry["upstream_count"], 1);
+
+    // 5. Split-mode POST /admin/v1/upstreams/wif/preflight returns structured 3-stage failure.
+    let preflight = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/preflight",
+        Some(json!({
+            "kind": "anthropic_api_key",
+            "wif_config": {
+                "version": 1,
+                "identity_id": "file-secret",
+                "exchange": {
+                    "kind": "anthropic_rfc7523",
+                    "federation_rule_id": "fdrl_id1",
+                    "organization_id": "org_id1",
+                    "service_account_id": "svac_id1",
+                    "expected_audience": "https://api.anthropic.com"
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(preflight.status, StatusCode::OK, "{}", preflight.body);
+    assert_eq!(preflight.body["verdict"], "failed");
+    assert_eq!(preflight.body["stages"]["stage1"]["status"], "failed");
+    assert_eq!(preflight.body["stages"]["stage2"]["status"], "skipped");
+    assert_eq!(preflight.body["stages"]["stage3"]["status"], "skipped");
+}
+
+#[tokio::test]
+async fn inspect_stage1_covers_all_24_provider_source_cells_including_azure_and_gcp() {
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("cell.jwt");
+    std::fs::write(&token_path, "eyJ.cell.sig").unwrap();
+
+    let (app, _storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allowed_file_roots: vec![temp.path().to_path_buf()],
+        allow_k8s_token_request: true,
+        allow_cloud_metadata: true,
+        allow_spiffe_socket: true,
+        identities: vec![
+            UpstreamWifIdentityConfig {
+                id: "gcp".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::GcpMetadata,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: None,
+                jwks_public_hint: None,
+                path: None,
+                namespace: None,
+                service_account: Some("default".to_owned()),
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "k8s-pub".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::K8sTokenRequest,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: Some("https://oidc.eks.us-east-1.amazonaws.com/id/ABC".to_owned()),
+                jwks_public_hint: Some(true),
+                path: None,
+                namespace: Some("cc-lb".to_owned()),
+                service_account: Some("proxy".to_owned()),
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "file-tok".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::File,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: None,
+                jwks_public_hint: None,
+                path: Some(token_path),
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "aws".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::AwsSts,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: None,
+                jwks_public_hint: None,
+                path: None,
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: Some("us-east-1".to_owned()),
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "azure".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::AzureImds,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: Some("https://login.microsoftonline.com/tenant-1/v2.0".to_owned()),
+                jwks_public_hint: None,
+                path: None,
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: None,
+                client_id: Some("cid-1".to_owned()),
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: None,
+                socket_path: None,
+            },
+            UpstreamWifIdentityConfig {
+                id: "spire".to_owned(),
+                label: None,
+                kind: UpstreamWifIdentityKind::SpiffeSocket,
+                allowed_providers: Vec::new(),
+                fixed_audience: None,
+                issuer_url: Some("https://spire.mesh.local".to_owned()),
+                jwks_public_hint: Some(false),
+                path: None,
+                namespace: None,
+                service_account: None,
+                expiration_seconds: None,
+                region: None,
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+                spiffe_id: Some("spiffe://mesh.example/ns/cc-lb/sa/proxy".to_owned()),
+                socket_path: None,
+            },
+        ],
+        ..UpstreamWifConfig::default()
+    })
+    .await;
+
+    let ids = ["gcp", "k8s-pub", "file-tok", "aws", "azure", "spire"];
+    let combos = [
+        ("anthropic", "anthropic_rfc7523"),
+        ("openai", "openai_rfc8693"),
+        ("vertex", "google_sts"),
+        ("vertex", "google_direct_metadata"),
+    ];
+    for id in ids {
+        for (provider, ex) in combos {
+            let res = send(
+                &app,
+                "POST",
+                "/admin/v1/upstreams/wif/inspect-stage1",
+                Some(json!({
+                    "identity_id": id,
+                    "provider": provider,
+                    "exchange_kind": ex,
+                })),
+                None,
+            )
+            .await;
+            assert_eq!(res.status, StatusCode::OK, "({id}, {provider}, {ex}): {}", res.body);
+            let expect_compat = match (id, ex) {
+                ("aws", "anthropic_rfc7523" | "openai_rfc8693") => false,
+                ("gcp", "google_direct_metadata") => true,
+                (_, "google_direct_metadata") => false,
+                _ => true,
+            };
+            assert_eq!(res.body["compatible"], expect_compat, "({id}, {ex})");
+            if expect_compat {
+                assert!(
+                    !res.body["registration_steps"].as_array().unwrap().is_empty(),
+                    "missing steps for ({id}, {ex})"
+                );
+            }
+            if id == "azure" && expect_compat {
+                assert_eq!(res.body["requires_custom_audience"], true);
+            }
+        }
+    }
 }

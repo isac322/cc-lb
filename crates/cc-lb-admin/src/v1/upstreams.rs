@@ -137,6 +137,14 @@ pub(crate) fn router() -> ProtectedRouter {
             post(super::api_key::preflight::preflight_candidate),
         )
         .route(
+            "/admin/v1/upstreams/wif/inspect-stage1",
+            post(super::wif::inspect_wif_stage1),
+        )
+        .route(
+            "/admin/v1/upstreams/wif/preflight",
+            post(super::wif::wif_candidate_preflight),
+        )
+        .route(
             "/admin/v1/upstreams/limit-resets",
             get(super::limit_resets::list_upstream_limit_resets),
         )
