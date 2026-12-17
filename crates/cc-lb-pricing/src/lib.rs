@@ -145,7 +145,10 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             continue;
         }
         let slice_context = match pricing_context {
-            PricingContext::Api | PricingContext::Xai => pricing_context,
+            PricingContext::Api
+            | PricingContext::Gemini
+            | PricingContext::Vertex
+            | PricingContext::Xai => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
@@ -747,7 +750,16 @@ impl CatalogSnapshot {
     ) -> Option<(&'a String, &'a Pricing)> {
         self.models.get_key_value(model).or_else(|| {
             let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized)
+            self.models.get_key_value(&normalized).or_else(|| {
+                (!normalized.contains('/')).then(|| {
+                    self.models
+                        .get_key_value(&format!("gemini/{normalized}"))
+                        .or_else(|| {
+                            self.models
+                                .get_key_value(&format!("vertex_ai/{normalized}"))
+                        })
+                })?
+            })
         })
     }
 
@@ -756,16 +768,57 @@ impl CatalogSnapshot {
         model: &str,
         pricing_context: PricingContext,
     ) -> Option<(&'a String, &'a Pricing)> {
-        if pricing_context == PricingContext::Xai && !model.contains('/') {
-            if let Some(found) = self.models.get_key_value(&format!("xai/{model}")) {
-                return Some(found);
+        match pricing_context {
+            PricingContext::Xai if !model.contains('/') => {
+                if let Some(found) = self.models.get_key_value(&format!("xai/{model}")) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if normalized != model
+                    && let Some(found) = self.models.get_key_value(&format!("xai/{normalized}"))
+                {
+                    return Some(found);
+                }
             }
-            let normalized = normalize_model_id(model);
-            if normalized != model
-                && let Some(found) = self.models.get_key_value(&format!("xai/{normalized}"))
-            {
-                return Some(found);
+            PricingContext::Vertex => {
+                if let Some(found) = self.models.get_key_value(model) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if !normalized.contains('/') {
+                    if let Some(found) = self
+                        .models
+                        .get_key_value(&format!("vertex_ai/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                }
+                return self.models.get_key_value(&normalized);
             }
+            PricingContext::Gemini => {
+                if let Some(found) = self.models.get_key_value(model) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if !normalized.contains('/') {
+                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                    if let Some(found) = self
+                        .models
+                        .get_key_value(&format!("vertex_ai/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                }
+                return self.models.get_key_value(&normalized);
+            }
+            _ => {}
         }
         self.lookup_model_entry(model)
     }
@@ -3429,6 +3482,129 @@ mod tests {
             missing_base_cost,
             ComputedCostBreakdown::known_total_only(179_276)
         );
+    }
+
+    #[test]
+    fn lookup_resolves_litellm_gemini_and_vertex_prefixed_models_and_priority_tiers() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "gemini/gemini-4-neon": {
+                    "litellm_provider": "gemini",
+                    "input_cost_per_token": 0.000003,
+                    "input_cost_per_token_priority": 0.0000054,
+                    "input_cost_per_token_flex": 0.0000015,
+                    "output_cost_per_token": 0.000015,
+                    "output_cost_per_token_priority": 0.000027,
+                    "output_cost_per_token_flex": 0.0000075,
+                    "cache_read_input_token_cost": 0.00000015,
+                    "cache_read_input_token_cost_priority": 0.00000027,
+                    "cache_read_input_token_cost_flex": 0.000000075
+                },
+                "vertex_ai/gemini-4-neon": {
+                    "litellm_provider": "vertex_ai",
+                    "input_cost_per_token": 0.000003,
+                    "input_cost_per_token_priority": 0.0000054,
+                    "output_cost_per_token": 0.000015,
+                    "output_cost_per_token_priority": 0.000027,
+                    "cache_read_input_token_cost": 0.00000015,
+                    "cache_read_input_token_cost_priority": 0.00000027
+                },
+                "vertex_ai/gemini-3-pro-preview": {
+                    "litellm_provider": "vertex_ai",
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000012
+                }
+            }"#,
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("litellm gemini/vertex catalog parses");
+
+        let catalog = PriceCatalog::new_empty();
+        catalog.install_snapshot(snapshot.clone());
+
+        // Pre-route Api lookup resolves gemini/gemini-4-neon and vertex_ai-only models.
+        for model in [
+            "gemini-4-neon",
+            "models/gemini-4-neon",
+            "google/gemini-4-neon",
+        ] {
+            let p = catalog
+                .lookup(model, None)
+                .expect("api lookup finds gemini-4-neon");
+            assert_eq!(p.input_per_million_usd.as_micros_usd(), 3_000_000);
+            assert_eq!(p.output_per_million_usd.as_micros_usd(), 15_000_000);
+
+            let prio = snapshot
+                .lookup_for_context(model, Some("priority"), PricingContext::Vertex)
+                .expect("vertex priority lookup finds vertex_ai/gemini-4-neon");
+            assert_eq!(prio.model, "vertex_ai/gemini-4-neon");
+            assert_eq!(prio.input_per_million_usd.as_micros_usd(), 5_400_000);
+            assert_eq!(prio.output_per_million_usd.as_micros_usd(), 27_000_000);
+
+            let gem = snapshot
+                .lookup_for_context(model, Some("flex"), PricingContext::Gemini)
+                .expect("gemini flex lookup finds gemini/gemini-4-neon");
+            assert_eq!(gem.model, "gemini/gemini-4-neon");
+            assert_eq!(gem.input_per_million_usd.as_micros_usd(), 1_500_000);
+            assert_eq!(gem.output_per_million_usd.as_micros_usd(), 7_500_000);
+        }
+
+        // Vertex-only catalog entry resolves under both Vertex and Api contexts.
+        assert_eq!(
+            snapshot
+                .lookup_for_context("gemini-3-pro-preview", None, PricingContext::Vertex)
+                .expect("vertex-only entry")
+                .model,
+            "vertex_ai/gemini-3-pro-preview"
+        );
+        assert_eq!(
+            catalog
+                .lookup("gemini-3-pro-preview", None)
+                .expect("api fallback to vertex_ai entry")
+                .model,
+            "vertex_ai/gemini-3-pro-preview"
+        );
+
+        // End-to-end cost computation for Vertex standard + priority + cache read.
+        global_catalog().install_snapshot(snapshot);
+        let usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            service_tier: Some("priority".to_owned()),
+            ..cc_lb_lifecycle::UsageSnapshot::default()
+        };
+        let vertex_prio = compute_usage_snapshot_cost_with_context(
+            "gemini-4-neon",
+            &usage,
+            true,
+            PricingContext::from_upstream_kind_label(Some("vertex_credential"), None),
+        );
+        assert_eq!(vertex_prio.pricing_status, PricingStatus::Known);
+        assert_eq!(vertex_prio.input_micros, 5_400_000);
+        assert_eq!(vertex_prio.output_micros, 27_000_000);
+        assert_eq!(vertex_prio.cache_read_micros, 270_000);
+        assert_eq!(vertex_prio.total_micros, 32_670_000);
+
+        let std_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            service_tier: Some("standard".to_owned()),
+            ..cc_lb_lifecycle::UsageSnapshot::default()
+        };
+        let vertex_std = compute_usage_snapshot_cost_with_context(
+            "gemini-4-neon",
+            &std_usage,
+            true,
+            PricingContext::from_upstream_kind_label(Some("vertex_credential"), None),
+        );
+        assert_eq!(vertex_std.pricing_status, PricingStatus::Known);
+        assert_eq!(vertex_std.input_micros, 3_000_000);
+        assert_eq!(vertex_std.output_micros, 15_000_000);
+        assert_eq!(vertex_std.cache_read_micros, 150_000);
+        assert_eq!(vertex_std.total_micros, 18_150_000);
     }
 }
 
