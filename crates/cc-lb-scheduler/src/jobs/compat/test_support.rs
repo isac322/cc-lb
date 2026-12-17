@@ -33,6 +33,13 @@ impl RecordingCompatibilityKv {
 
 #[async_trait::async_trait]
 impl AnthropicCompatibilityKvStore for RecordingCompatibilityKv {
+    async fn put_codex_catalog(
+        &self,
+        _write: &cc_lb_storage_api::CodexCatalogWrite<'_>,
+    ) -> StorageResult<bool> {
+        panic!("Anthropic compatibility jobs must not write Codex catalogs");
+    }
+
     async fn put_compatibility_kv_value(
         &self,
         key: &str,

@@ -833,6 +833,13 @@ struct EmptyCompatibilityKvStore;
 
 #[async_trait]
 impl AnthropicCompatibilityKvStore for EmptyCompatibilityKvStore {
+    async fn put_codex_catalog(
+        &self,
+        _write: &cc_lb_storage_api::CodexCatalogWrite<'_>,
+    ) -> StorageResult<bool> {
+        panic!("reconciliation must not write Codex catalogs");
+    }
+
     async fn put_compatibility_kv_value(
         &self,
         _key: &str,

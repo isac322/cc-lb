@@ -246,7 +246,8 @@ impl NotifyListener {
             _ = self.cancel.cancelled() => return,
             guard = self.holder.lock_rebuild() => guard,
         };
-        let current_generation = self.holder.load().generation;
+        let current = self.holder.load();
+        let current_generation = current.generation;
         let started = Instant::now();
         match dynamic_view_builder::build_dynamic_view_with_scope_and_rate_limit_cache(
             &self.stores,
@@ -264,6 +265,7 @@ impl NotifyListener {
             self.clock.clone(),
             Arc::clone(&self.upstream_rate_limit_cache),
             self.plugin_scope,
+            Some(&current.codex_model_catalog_cache),
         )
         .await
         {
@@ -338,6 +340,25 @@ impl NotifyListener {
     }
 
     async fn hydrate_channel(&self, channel: ChangeChannel, scope: HydrateScope) {
+        if channel == ChangeChannel::CodexModelCatalog {
+            let _guard = tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                guard = self.holder.lock_rebuild() => guard,
+            };
+            let view = self.holder.load();
+            let ids = match &scope {
+                HydrateScope::All => None,
+                HydrateScope::Ids(ids) => Some(ids),
+            };
+            dynamic_view_builder::refresh_codex_catalog_from_store(
+                &*self.stores.anthropic_compatibility_kv,
+                &view.codex_model_catalog_cache,
+                ids,
+            )
+            .await;
+            return;
+        }
+
         let upstream_ids = self.resolve_hydrate_upstream_ids(&scope);
         if upstream_ids.is_empty() {
             return;
@@ -500,6 +521,8 @@ fn collect_pending_event_for_scope(
 fn is_hydrate_channel(channel: ChangeChannel) -> bool {
     matches!(
         channel,
-        ChangeChannel::UpstreamRateLimit | ChangeChannel::SubscriptionQuota
+        ChangeChannel::UpstreamRateLimit
+            | ChangeChannel::SubscriptionQuota
+            | ChangeChannel::CodexModelCatalog
     )
 }

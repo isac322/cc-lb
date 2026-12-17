@@ -36,6 +36,7 @@ use cc_lb_storage_api::WarmupLane;
 use uuid::Uuid;
 
 use super::SchedulerDispatch;
+use crate::scheduler_dispatch::oauth::OAuthUsagePollBatch;
 use crate::scheduler_dispatch::outcomes::{
     apalis_housekeeping_outcome, price_catalog_outcome, prompt_cache_purge_outcome,
     upstream_affinity_purge_outcome, usage_prune_outcome, usage_rollup_outcome,
@@ -388,6 +389,7 @@ impl SchedulerDispatch {
         );
         // Bound concurrent polls across upstreams (matching api_key_usage::POLL_CONCURRENCY)
         // while rotating the starting slice per tick so slow upstreams never starve the tail.
+        let batch = &OAuthUsagePollBatch::default();
         let results: Vec<_> = futures_util::stream::iter(upstream_ids)
             .map(|upstream_id| async move {
                 (
@@ -396,6 +398,7 @@ impl SchedulerDispatch {
                         upstream_id,
                         traceparent,
                         throttle_backoff_secs,
+                        batch,
                     )
                     .await,
                 )
@@ -433,6 +436,7 @@ impl SchedulerDispatch {
         upstream_id: Uuid,
         traceparent: Option<&str>,
         throttle_backoff_secs: u64,
+        batch: &OAuthUsagePollBatch,
     ) -> SchedulerResult<OAuthUsagePollOutcomeLabel> {
         if let Some(cursor) = self.read_oauth_usage_cursor(upstream_id).await
             && cursor.last_status == Some(429)
@@ -442,7 +446,9 @@ impl SchedulerDispatch {
         {
             return Ok(OAuthUsagePollOutcomeLabel::BackedOff);
         }
-        let observation = self.poll_usage(upstream_id, traceparent).await?;
+        let observation = self
+            .poll_usage_in_batch(upstream_id, traceparent, batch)
+            .await?;
         let label = OAuthUsagePollOutcomeLabel::from_observation(&observation);
         self.record_oauth_usage_observation(upstream_id, observation)
             .await?;

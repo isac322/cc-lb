@@ -444,6 +444,7 @@ pub async fn build_dynamic_view_with_scope(
         clock,
         Arc::new(RwLock::new(UpstreamRateLimitCache::default())),
         plugin_scope,
+        None,
     )
     .await
 }
@@ -464,6 +465,7 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    previous_catalog: &RwLock<cc_lb_control::CodexModelCatalogCache>,
 ) -> Result<Arc<DynamicView>, RebindError> {
     build_dynamic_view_with_scope_and_rate_limit_cache(
         stores,
@@ -481,6 +483,7 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
         clock,
         upstream_rate_limit_cache,
         DynamicViewPluginScope::All,
+        Some(previous_catalog),
     )
     .await
 }
@@ -502,6 +505,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     clock: cc_lb_clock::ClockHandle,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     plugin_scope: DynamicViewPluginScope,
+    previous_catalog: Option<&RwLock<cc_lb_control::CodexModelCatalogCache>>,
 ) -> Result<Arc<DynamicView>, RebindError> {
     // Collect the change signature before any content read. A mutation that
     // commits while this build is reading contents then changes the stored
@@ -690,7 +694,8 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
         })
         .collect();
     let codex_model_catalog_cache = Arc::new(RwLock::new(
-        load_codex_model_catalog_cache(stores, &upstreams, &metadata, &aead).await,
+        load_codex_model_catalog_cache(stores, &upstreams, &metadata, &aead, previous_catalog)
+            .await,
     ));
     let plan_info_by_upstream = load_plan_info_by_upstream(stores, metadata).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
@@ -716,13 +721,13 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     Ok(builder.build())
 }
 
-pub(crate) async fn hydrate_codex_model_catalog_cache_into(
+async fn load_codex_model_catalog_cache(
     stores: &Stores,
     upstreams: &[UpstreamRecord],
     subscription_metadata: &[cc_lb_storage_api::UpstreamSubscriptionMetadataRecord],
     aead: &AeadService,
-    cache: &RwLock<cc_lb_control::CodexModelCatalogCache>,
-) {
+    previous: Option<&RwLock<cc_lb_control::CodexModelCatalogCache>>,
+) -> cc_lb_control::CodexModelCatalogCache {
     let mut live_fences: HashMap<Uuid, (Option<String>, String)> = HashMap::new();
     let mut plans: HashMap<Uuid, String> = HashMap::new();
     let metadata_by_upstream: HashMap<
@@ -737,11 +742,14 @@ pub(crate) async fn hydrate_codex_model_catalog_cache_into(
         if upstream.kind != UpstreamKind::OpenaiOauth {
             continue;
         }
-        let tokens = upstream
+        let Some(tokens) = upstream
             .oauth_credentials
             .as_ref()
-            .and_then(|creds| creds.decrypt(aead, upstream.id.as_bytes()).ok());
-        let account_id = tokens.as_ref().and_then(|bundle| bundle.account_id.clone());
+            .and_then(|creds| creds.decrypt(aead, upstream.id.as_bytes()).ok())
+        else {
+            continue;
+        };
+        let account_id = tokens.account_id.as_deref();
         let base_url = upstream
             .base_url
             .as_ref()
@@ -750,7 +758,7 @@ pub(crate) async fn hydrate_codex_model_catalog_cache_into(
             .filter(|s| !s.is_empty())
             .unwrap_or("https://chatgpt.com/backend-api/codex")
             .to_owned();
-        live_fences.insert(upstream.id, (account_id.clone(), base_url));
+        live_fences.insert(upstream.id, (account_id.map(str::to_owned), base_url));
 
         let plan_from_metadata = metadata_by_upstream
             .get(&upstream.id)
@@ -758,54 +766,56 @@ pub(crate) async fn hydrate_codex_model_catalog_cache_into(
             .and_then(|raw| {
                 let (identity, _generation) =
                     cc_lb_oauth_protocol::oauth_account_from_bootstrap(Some(raw));
-                let bound = match (account_id.as_deref(), identity.account_id.as_deref()) {
+                let bound = match (account_id, identity.account_id.as_deref()) {
                     (Some(a), Some(b)) => a == b,
                     (None, _) | (_, None) => true,
                 };
                 bound.then_some(identity.plan).flatten()
             });
-        let plan_from_token = tokens.as_ref().and_then(|bundle| {
-            cc_lb_oauth_protocol::openai_identity_from_token(&bundle.access_token).plan
-        });
-        if let Some(plan) = plan_from_metadata.or(plan_from_token) {
+        if let Some(plan) = plan_from_metadata
+            .or_else(|| cc_lb_oauth_protocol::openai_identity_from_token(&tokens.access_token).plan)
+        {
             plans.insert(upstream.id, plan);
         }
     }
 
-    let mut snapshots = Vec::with_capacity(live_fences.len());
-    for upstream_id in live_fences.keys() {
-        let key = cc_lb_control::codex_model_catalog_meta_key(*upstream_id);
-        match stores
-            .anthropic_compatibility_kv
-            .get_compatibility_kv(&key)
-            .await
-        {
-            Ok(Some(record)) => {
-                if let Ok(snapshot) =
-                    serde_json::from_str::<cc_lb_control::CodexModelCatalogSnapshot>(&record.value)
-                {
-                    snapshots.push(snapshot);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%upstream_id, %error, "codex model catalog kv load failed");
-            }
-        }
-    }
-    cache.write().hydrate(snapshots, plans, &live_fences);
+    let mut cache = previous
+        .map(|cache| cache.read().clone())
+        .unwrap_or_default();
+    cache.configure_catalog_slots(plans, live_fences);
+    let cache = RwLock::new(cache);
+    refresh_codex_catalog_from_store(&*stores.anthropic_compatibility_kv, &cache, None).await;
+    cache.into_inner()
 }
 
-async fn load_codex_model_catalog_cache(
-    stores: &Stores,
-    upstreams: &[UpstreamRecord],
-    subscription_metadata: &[cc_lb_storage_api::UpstreamSubscriptionMetadataRecord],
-    aead: &AeadService,
-) -> cc_lb_control::CodexModelCatalogCache {
-    let cache = RwLock::new(cc_lb_control::CodexModelCatalogCache::default());
-    hydrate_codex_model_catalog_cache_into(stores, upstreams, subscription_metadata, aead, &cache)
-        .await;
-    cache.into_inner()
+/// Live callers hold the view rebuild lock across the read and apply.
+/// This orders reads with local writes and view replacement, including two
+/// different committed bodies with the same observation timestamp.
+pub(crate) async fn refresh_codex_catalog_from_store(
+    store: &dyn AnthropicCompatibilityKvStore,
+    cache: &RwLock<cc_lb_control::CodexModelCatalogCache>,
+    ids: Option<&std::collections::HashSet<Uuid>>,
+) {
+    let revisions = cache.read().catalog_revisions(ids);
+    if revisions.is_empty() {
+        return;
+    }
+    let changes = match store.read_codex_catalog_changes(&revisions).await {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::warn!(%error, "codex model catalog reconciliation failed");
+            return;
+        }
+    };
+    for change in changes {
+        let snapshot = change
+            .value
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok());
+        cache
+            .write()
+            .apply_catalog_change(change.upstream_id, change.revision, snapshot);
+    }
 }
 
 async fn load_plan_info_by_upstream(

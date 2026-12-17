@@ -485,6 +485,232 @@ async fn rebuild_failure_does_not_swap_view() {
     task.await.expect("listener exits");
 }
 #[tokio::test]
+async fn codex_catalog_notify_and_reconcile_recover_without_rebuilding() {
+    use cc_lb_aead::{EncryptedOAuthTokens, OAuthTokenBundle};
+    use cc_lb_control::{
+        CodexCapabilityTier, codex_model_catalog_meta_key, parse_codex_models_snapshot,
+    };
+    use cc_lb_storage_api::{
+        AnthropicCompatibilityKvStore as _, CodexCatalogWrite, OAuthTokensCreate,
+    };
+
+    let fixture = fixture().await;
+    let notifier = Arc::new(MockNotifier::new());
+    let cancel = CancellationToken::new();
+    let task = spawn_listener(
+        &fixture,
+        notifier.clone(),
+        cancel.clone(),
+        fixture.stores.clone(),
+    )
+    .await;
+    let upstream_id = Uuid::new_v4();
+    let encrypted = EncryptedOAuthTokens::encrypt(
+        &fixture.aead,
+        &OAuthTokenBundle {
+            account_id: Some("workspace".to_owned()),
+            access_token: "synthetic-access".to_owned(),
+            refresh_token: "synthetic-refresh".to_owned(),
+            project_id: None,
+            oauth_profile: Default::default(),
+            expires_at_unix_secs: 4_100_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            scopes: vec![],
+            never_refresh: true,
+        },
+        upstream_id.as_bytes(),
+    )
+    .expect("test token encrypted");
+    let upstream = UpstreamStore::create(
+        &*fixture.storage,
+        UpstreamCreate {
+            id: upstream_id,
+            name: "catalog-upstream".to_owned(),
+            kind: UpstreamKind::OpenaiOauth,
+            oauth_tokens: Some(OAuthTokensCreate {
+                tokens: encrypted,
+                never_refresh: true,
+            }),
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            base_url: None,
+            api_key_ciphertext: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("test upstream created");
+    let base_url = "https://chatgpt.com/backend-api/codex";
+    let snapshot = |model: &str, millis| {
+        let mut snapshot = parse_codex_models_snapshot(
+            upstream_id,
+            Some("workspace".to_owned()),
+            base_url.to_owned(),
+            100,
+            &serde_json::json!({"models":[{"slug":model}]}),
+        )
+        .expect("test catalog parses");
+        snapshot.observed_at_unix_millis = millis;
+        serde_json::to_string(&snapshot).expect("test catalog serializes")
+    };
+    let first = snapshot("initial", Some(100_000));
+    let epoch_key = format!("openai_limit_reset_epoch:{upstream_id}");
+    let write = CodexCatalogWrite {
+        upstream: &upstream,
+        reset_epoch_key: &epoch_key,
+        reset_epoch: None,
+        account_id: Some("workspace"),
+        source_url: base_url,
+        observed_at_unix_millis: 100_000,
+        value: &first,
+    };
+    assert!(
+        fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("SQLite fenced commit")
+    );
+    assert!(
+        !fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("identical write skipped")
+    );
+    let newer = snapshot("same-second", Some(100_010));
+    assert!(
+        fixture
+            .storage
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 100_010,
+                value: &newer,
+                ..write
+            })
+            .await
+            .expect("SQLite changing write in same second")
+    );
+    assert!(
+        !fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("SQLite delayed same-second write rejected")
+    );
+    let generation = fixture.holder.generation() + 1;
+    notifier.send_for_upstream(ChangeChannel::Upstream, upstream_id);
+    wait_for_generation(&fixture.holder, generation).await;
+    let classify = |model| {
+        fixture
+            .holder
+            .load()
+            .codex_model_catalog_cache
+            .read()
+            .classify_candidate(upstream_id, model, None, 100)
+    };
+    assert_eq!(
+        classify("same-second"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    let key = codex_model_catalog_meta_key(upstream_id);
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("notice", None), 100, Some(base_url))
+        .await
+        .expect("commit notified snapshot");
+    notifier.send_for_upstream(ChangeChannel::CodexModelCatalog, upstream_id);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while classify("notice") != CodexCapabilityTier::ModelAndTierSupported {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("catalog notice hydrates peer");
+    assert_eq!(
+        classify("same-second"),
+        CodexCapabilityTier::ModelUnsupported
+    );
+    assert_eq!(fixture.holder.generation(), generation);
+
+    let reconciler = cc_lb_server::reconcile::Reconciler::new(
+        fixture.stores.clone(),
+        fixture.holder.clone(),
+        fixture.runtime.clone(),
+        fixture.aead.clone(),
+        None,
+        cancel.clone(),
+        fixture._dir.path().to_path_buf(),
+        fixture.quota_cache.clone(),
+        0,
+        Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
+        1800,
+        Arc::new(cc_lb_clock::SystemClock),
+        Some(fixture.gemini_config.clone()),
+        Some(fixture.antigravity_config.clone()),
+    );
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("missed", None), 100, Some(base_url))
+        .await
+        .expect("commit without notification");
+    assert_eq!(classify("missed"), CodexCapabilityTier::ModelUnsupported);
+    reconciler
+        .reconcile_once()
+        .await
+        .expect("catalog reconciliation");
+    assert_eq!(
+        classify("missed"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+    assert_eq!(fixture.holder.generation(), generation);
+
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("lagged", None), 100, Some(base_url))
+        .await
+        .expect("commit another catalog without notification");
+    // The fixture's current-thread runtime cannot drain the 64-slot ring
+    // during this synchronous burst. None of the notices requests a rebuild.
+    for _ in 0..65 {
+        notifier.send(ChangeChannel::UpstreamHealth);
+    }
+    wait_for_generation(&fixture.holder, generation + 1).await;
+    assert_eq!(
+        classify("lagged"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, "broken JSON", 100, Some(base_url))
+        .await
+        .expect("corrupt legacy row");
+    notifier.send_for_upstream(ChangeChannel::Upstream, upstream_id);
+    wait_for_generation(&fixture.holder, generation + 2).await;
+    assert_eq!(
+        classify("lagged"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    UpstreamStore::soft_delete(&*fixture.storage, upstream.id, upstream.revision)
+        .await
+        .expect("upstream deleted");
+    reconciler
+        .reconcile_once()
+        .await
+        .expect("deleted upstream reconciled");
+    assert_eq!(classify("lagged"), CodexCapabilityTier::Unknown);
+
+    cancel.cancel();
+    task.await.expect("listener stops");
+}
+
+#[tokio::test]
 async fn hydrate_notifications_refresh_peer_caches_without_view_rebuild() {
     let fixture = fixture().await;
     let start = fixture.holder.generation();

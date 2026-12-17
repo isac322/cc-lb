@@ -267,7 +267,6 @@ impl Reconciler {
             self.record_transient_retry_attempt(hash);
         }
         let generation = current.generation;
-        drop(current);
         match build_dynamic_view_with_scope_and_rate_limit_cache(
             &self.stores,
             self.gemini_config.as_ref(),
@@ -284,6 +283,7 @@ impl Reconciler {
             self.clock.clone(),
             Arc::clone(&self.upstream_rate_limit_cache),
             self.plugin_scope,
+            Some(&current.codex_model_catalog_cache),
         )
         .await
         {
@@ -372,32 +372,21 @@ impl Reconciler {
     }
 
     async fn hydrate_codex_model_catalog_cache(&self) {
-        let view = self.holder.load();
-        let upstreams = view.upstreams_snapshot();
-        if !upstreams
+        if !self
+            .holder
+            .load()
+            .upstreams_snapshot()
             .iter()
             .any(|u| u.kind == cc_lb_storage_api::UpstreamKind::OpenaiOauth)
         {
             return;
         }
-        let metadata = match self
-            .stores
-            .upstream_subscription_metadata
-            .list_upstream_subscription_metadata()
-            .await
-        {
-            Ok(records) => records,
-            Err(error) => {
-                tracing::warn!(%error, "periodic codex catalog metadata load failed");
-                return;
-            }
-        };
-        crate::dynamic_view_builder::hydrate_codex_model_catalog_cache_into(
-            &self.stores,
-            upstreams,
-            &metadata,
-            &self.aead,
+        let _guard = self.holder.lock_rebuild().await;
+        let view = self.holder.load();
+        crate::dynamic_view_builder::refresh_codex_catalog_from_store(
+            &*self.stores.anthropic_compatibility_kv,
             &view.codex_model_catalog_cache,
+            None,
         )
         .await;
     }
