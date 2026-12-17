@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use cc_lb_clock::TestClock;
-use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore, MetaStore};
+use cc_lb_storage_api::{
+    AuditCategory, AuditEntry, AuditPageQuery, AuditQueryScope, AuditStore, MetaStore,
+};
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::PgPool;
 
@@ -290,6 +292,92 @@ async fn run_recent_contract(pool: &PgPool) -> Result<()> {
         .await?;
     assert_request_ids(&bounded_admin_rows, &["admin-kind-only"]);
     run_admin_action_route_contract(&storage).await?;
+    run_audit_page_contract(&storage).await?;
+    Ok(())
+}
+
+async fn run_audit_page_contract(storage: &PostgresStorage) -> Result<()> {
+    use AuditCategory::{Auth, Read, Write};
+
+    let ts = NOW + 1_000;
+    let entry = |request_id, action: Option<&str>, ts, principal_id| AuditEntry {
+        admin_action: action.map(str::to_owned),
+        ..recent_audit_entry(request_id, ts, principal_id, AUTHORITY, SUBJECT)
+    };
+    let entries = [
+        entry("older-than-range", Some("config_apply"), ts - 2, "target"),
+        entry("old-write", Some("config_apply"), ts - 1, "target"),
+        entry("tie-first", Some("configXread"), ts, "target"),
+        entry("tie-second", Some("config_READ"), ts, "target"),
+        entry("read", Some("config_read(keys=(a,b))"), ts, "target"),
+        entry("auth", Some("authz_read(reason=a\nb)"), ts, "target"),
+        entry(
+            "federation",
+            Some("federation_token_exchange_list"),
+            ts,
+            "target",
+        ),
+        entry("non-admin", None, ts, "target"),
+        entry("other-principal", Some("config_apply"), ts, "other"),
+    ];
+    storage.append_audit_entries(&entries).await?;
+    let query = AuditPageQuery {
+        scope: AuditQueryScope::Principal("target"),
+        since: ts - 1,
+        until: ts,
+        limit: 1,
+        admin_only: true,
+        category: Some(Write),
+        before: None,
+    };
+    let first = storage.query_audit_page(query).await?;
+    assert_eq!(first.entries.len(), 1);
+    assert_eq!(first.entries[0].entry.request_id, "tie-second");
+    assert_eq!(first.entries[0].category, Some(Write));
+
+    let cursor = first.next_cursor.context("expected more writes")?;
+    storage
+        .append_audit(&entry("inserted-later", Some("config_apply"), ts, "target"))
+        .await?;
+    let tail = storage
+        .query_audit_page(AuditPageQuery {
+            limit: 2,
+            before: Some(cursor),
+            ..query
+        })
+        .await?;
+    assert_eq!(
+        tail.entries
+            .iter()
+            .map(|entry| entry.entry.request_id.as_str())
+            .collect::<Vec<_>>(),
+        ["tie-first", "old-write"]
+    );
+    assert!(tail.next_cursor.is_none());
+
+    let all = storage
+        .query_audit_page(AuditPageQuery {
+            limit: 10,
+            category: None,
+            ..query
+        })
+        .await?;
+    assert_eq!(
+        all.entries
+            .iter()
+            .map(|entry| (entry.entry.request_id.as_str(), entry.category))
+            .collect::<Vec<_>>(),
+        [
+            ("inserted-later", Some(Write)),
+            ("federation", Some(Auth)),
+            ("auth", Some(Auth)),
+            ("read", Some(Read)),
+            ("tie-second", Some(Write)),
+            ("tie-first", Some(Write)),
+            ("old-write", Some(Write)),
+        ]
+    );
+    assert!(all.next_cursor.is_none());
     Ok(())
 }
 

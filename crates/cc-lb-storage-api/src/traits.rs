@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 
 use crate::{
-    ApiKeyMutation, AuditEntry, AuditQueryScope, BackendKind, CacheKeepaliveDecisionRow,
-    ConfigDraftState, HistoryEntry, IssueParams, OverviewExcludedErrorBucket,
-    PriceCatalogSnapshotFetch, RequestEvent, RequestEventHistogramBucket,
-    RequestEventHistogramQuery, RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery,
-    RequestEventListItem, RequestEventListQuery, RequestEventProjections,
-    RequestEventStreamFilters, RuntimeChangeNotifier, StorageError, StorageResult,
-    StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
+    ApiKeyMutation, AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, BackendKind,
+    CacheKeepaliveDecisionRow, ConfigDraftState, HistoryEntry, IssueParams,
+    OverviewExcludedErrorBucket, PriceCatalogSnapshotFetch, RequestEvent,
+    RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventKeyLastUsed,
+    RequestEventKeyLastUsedQuery, RequestEventListItem, RequestEventListQuery,
+    RequestEventProjections, RequestEventStreamFilters, RuntimeChangeNotifier, StorageError,
+    StorageResult, StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
@@ -45,6 +45,10 @@ pub trait AuditStore: Send + Sync {
         limit: usize,
         admin_only: bool,
     ) -> StorageResult<Vec<AuditEntry>>;
+
+    /// Returns a newest-first page within inclusive time bounds.
+    /// Scope, admin, category and exclusive cursor filters apply before the limit.
+    async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage>;
 
     async fn query_audit_by_actor(
         &self,

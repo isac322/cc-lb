@@ -1,5 +1,9 @@
 use async_trait::async_trait;
-use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore, StorageError, StorageResult};
+use cc_lb_storage_api::{
+    AUDIT_CATEGORY_SQL, AuditCategory, AuditCursor, AuditEntry, AuditPage, AuditPageEntry,
+    AuditPageQuery, AuditQueryScope, AuditStore, POSTGRES_AUDIT_ACTION_NAME_SQL, StorageError,
+    StorageResult,
+};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
@@ -14,7 +18,10 @@ use crate::{
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 
-const RECENT_AUDIT_SELECT: &str = "SELECT ts, request_id, principal_id, route, upstream, model, status, input_tokens, output_tokens, duration_ms, agent_label, api_key_id, cost_usd_micros, limit_violation, admin_action, actor, actor_authority, actor_subject, actor_kind, actor_email, payload FROM audit_log_v1 WHERE ts >= ";
+const AUDIT_COLUMNS: &str = "ts, request_id, principal_id, route, upstream, model, status, \
+    input_tokens, output_tokens, duration_ms, agent_label, api_key_id, cost_usd_micros, \
+    limit_violation, admin_action, actor, actor_authority, actor_subject, actor_kind, \
+    actor_email, payload";
 
 struct AuditInsertRow<'a> {
     ts: DateTime<Utc>,
@@ -132,57 +139,54 @@ impl AuditStore for PostgresStorage {
         limit: usize,
         admin_only: bool,
     ) -> StorageResult<Vec<AuditEntry>> {
-        if limit == 0 || until < since {
-            return Ok(Vec::new());
-        }
-        let Some(since) = unix_secs_to_datetime_opt(since) else {
-            return Ok(Vec::new());
+        self.recent_audit_rows(
+            AuditPageQuery {
+                scope,
+                since,
+                until,
+                limit,
+                admin_only,
+                category: None,
+                before: None,
+            },
+            false,
+        )
+        .await?
+        .into_iter()
+        .map(row_to_audit_entry)
+        .collect()
+    }
+
+    async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage> {
+        let mut rows = self.recent_audit_rows(query, true).await?;
+        let next_id = if rows.len() > query.limit {
+            rows.pop();
+            rows.last()
+                .map(|row| row.try_get("seq"))
+                .transpose()
+                .map_err(map_sqlx_error)?
+        } else {
+            None
         };
-        let until = unix_secs_to_datetime_opt(until);
-        let limit = u64_to_i64(limit as u64, "audit limit")?;
-
-        let mut query = QueryBuilder::<Postgres>::new(RECENT_AUDIT_SELECT);
-        query
-            .push_bind(since)
-            .push(" AND (")
-            .push_bind(until)
-            .push("::timestamptz IS NULL OR ts <= ")
-            .push_bind(until)
-            .push(")");
-        match scope {
-            AuditQueryScope::All => {}
-            AuditQueryScope::Principal(principal_id) => {
-                query.push(" AND principal_id = ").push_bind(principal_id);
-            }
-            AuditQueryScope::Actor { authority, subject } => {
-                query
-                    .push(" AND actor_authority = ")
-                    .push_bind(authority)
-                    .push(" AND actor_subject = ")
-                    .push_bind(subject);
-            }
-            AuditQueryScope::AdminActionRoute { action, route } => {
-                query
-                    .push(" AND admin_action = ")
-                    .push_bind(action)
-                    .push(" AND route = ")
-                    .push_bind(route);
-            }
-        }
-        if admin_only {
-            query.push(" AND admin_action IS NOT NULL");
-        }
-        query
-            .push(" ORDER BY ts DESC, seq DESC LIMIT ")
-            .push_bind(limit);
-
-        let rows = query
-            .build()
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx_error)?;
-
-        rows.into_iter().map(row_to_audit_entry).collect()
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                let category =
+                    AuditCategory::from_sql_str(row.try_get("category").map_err(map_sqlx_error)?)?;
+                Ok(AuditPageEntry {
+                    entry: row_to_audit_entry(row)?,
+                    category,
+                })
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        let next_cursor = next_id.zip(entries.last()).map(|(id, last)| AuditCursor {
+            ts: last.entry.ts,
+            id,
+        });
+        Ok(AuditPage {
+            entries,
+            next_cursor,
+        })
     }
 
     async fn prune_audit_before(
@@ -205,6 +209,92 @@ impl AuditStore for PostgresStorage {
         .map_err(map_sqlx_error)?;
 
         Ok(result.rows_affected())
+    }
+}
+
+impl PostgresStorage {
+    async fn recent_audit_rows(
+        &self,
+        page: AuditPageQuery<'_>,
+        paginated: bool,
+    ) -> StorageResult<Vec<PgRow>> {
+        if page.limit == 0 || page.until < page.since {
+            return Ok(Vec::new());
+        }
+        let Some(since) = unix_secs_to_datetime_opt(page.since) else {
+            return Ok(Vec::new());
+        };
+        let limit = u64_to_i64(
+            (page.limit as u64).saturating_add(u64::from(paginated)),
+            "audit limit",
+        )?;
+
+        let mut query = QueryBuilder::<Postgres>::new("SELECT ");
+        query.push(AUDIT_COLUMNS);
+        if paginated {
+            query
+                .push(", seq, category FROM (SELECT audit_rows.*, ")
+                .push(AUDIT_CATEGORY_SQL)
+                .push(" AS category FROM (SELECT ")
+                .push(AUDIT_COLUMNS)
+                .push(", seq, ")
+                .push(POSTGRES_AUDIT_ACTION_NAME_SQL);
+        }
+        query
+            .push(" FROM audit_log_v1 WHERE ts >= ")
+            .push_bind(since);
+        if let Some(until) = unix_secs_to_datetime_opt(page.until) {
+            query.push(" AND ts <= ").push_bind(until);
+        }
+        match page.scope {
+            AuditQueryScope::All => {}
+            AuditQueryScope::Principal(principal_id) => {
+                query.push(" AND principal_id = ").push_bind(principal_id);
+            }
+            AuditQueryScope::Actor { authority, subject } => {
+                query
+                    .push(" AND actor_authority = ")
+                    .push_bind(authority)
+                    .push(" AND actor_subject = ")
+                    .push_bind(subject);
+            }
+            AuditQueryScope::AdminActionRoute { action, route } => {
+                query
+                    .push(" AND admin_action = ")
+                    .push_bind(action)
+                    .push(" AND route = ")
+                    .push_bind(route);
+            }
+        }
+        if page.admin_only || page.category.is_some() {
+            query.push(" AND admin_action IS NOT NULL");
+        }
+        if let Some((ts, id)) = page
+            .before
+            .and_then(|before| unix_secs_to_datetime_opt(before.ts).map(|ts| (ts, before.id)))
+        {
+            query
+                .push(" AND (ts, seq) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        if paginated {
+            query.push(") AS audit_rows) AS categorized_audit");
+            if let Some(category) = page.category {
+                query
+                    .push(" WHERE category = ")
+                    .push_bind(category.as_sql_str());
+            }
+        }
+        query
+            .push(" ORDER BY ts DESC, seq DESC LIMIT ")
+            .push_bind(limit)
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)
     }
 }
 

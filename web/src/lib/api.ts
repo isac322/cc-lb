@@ -1764,7 +1764,10 @@ export function triggerSubscriptionMetadataRefresh(
   );
 }
 
-interface AuditEntry {
+export type AuditCategory = 'write' | 'read' | 'auth';
+
+/** An entry returned when the audit query is restricted to admin actions. */
+export interface AuditEntry {
   ts: number | null;
   ts_ms?: number | null;
   request_id: string;
@@ -1782,12 +1785,14 @@ interface AuditEntry {
   actor_subject?: string | null;
   actor_kind?: string | null;
   actor_email?: string | null;
-  admin_action: string | null;
+  admin_action: string;
+  category: AuditCategory;
   payload?: Record<string, unknown>;
 }
 
 export interface AuditQueryResponse {
   entries: AuditEntry[];
+  next_cursor: string | null;
 }
 
 /**

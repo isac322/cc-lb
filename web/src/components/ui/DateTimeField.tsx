@@ -68,12 +68,11 @@ export function DateTimeField({
         <BaseInput
           aria-label={ariaLabel}
           type="text"
-          inputMode="numeric"
           placeholder={placeholder}
           autoComplete="off"
           className={cx(
             INPUT_SM_CLASS,
-            '!w-48 max-md:!w-full tabular-nums pl-8',
+            '!w-48 max-md:!w-full max-md:text-base tabular-nums pl-8',
           )}
           value={value}
           aria-invalid={error != null ? true : undefined}

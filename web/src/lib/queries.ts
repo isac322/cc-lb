@@ -16,11 +16,12 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useMemo, useRef } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import {
   type AnthropicWorkspace,
   ApiError,
   type Upstream as ApiUpstream,
+  type AuditCategory,
   type AuditQueryResponse,
   appendQueryParams,
   type ConfigDraftSavedResponse,
@@ -837,14 +838,63 @@ export function useUpstreamNameMap(): Map<string, string> {
     return m;
   }, [upstreams.data]);
 }
-export function useAudit(filters: Record<string, string | undefined>) {
-  const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(filters)) if (v) params.set(k, v);
-  return useQuery({
-    queryKey: qk.audit(filters),
-    queryFn: () =>
-      getJson<AuditQueryResponse>(`/admin/v1/audit?${params.toString()}`),
+export function useAudit(filters: {
+  category?: AuditCategory;
+  principal_id?: string;
+  since?: string;
+  until?: string;
+}) {
+  const scope = useId();
+  const key = qk.audit(filters);
+  const filterHash = hashKey(key);
+  const [trail, setTrail] = useState({
+    filterHash,
+    revision: 0,
+    refresh: false,
   });
+  // A return to previously used filters starts at the newest entry too.
+  if (trail.filterHash !== filterHash) {
+    setTrail({ filterHash, revision: trail.revision + 1, refresh: false });
+  }
+  const query = useInfiniteQuery({
+    queryKey: [...key, scope, trail.revision],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) => {
+      const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
+      appendQueryParams(params, filters);
+      if (pageParam != null) params.set('before', pageParam);
+      return getJson<AuditQueryResponse>(`/admin/v1/audit?${params}`, {
+        signal,
+      });
+    },
+    getNextPageParam: (page) => page.next_cursor,
+    // Previous rows and cursors belong to the old filter or refresh generation.
+    placeholderData: undefined,
+    meta: { inlineError: true },
+    // Only an explicit Refresh replaces this trail's cursor chain.
+    staleTime: Infinity,
+    gcTime: 0,
+  });
+  const restart = () => {
+    setTrail((current) =>
+      current === trail
+        ? { ...current, revision: current.revision + 1, refresh: true }
+        : current,
+    );
+  };
+  return {
+    data: query.data,
+    error: query.error,
+    fetchNextPage: query.fetchNextPage,
+    hasNextPage: query.hasNextPage,
+    isError: query.isError,
+    isFetching: query.isFetching,
+    isFetchingNextPage: query.isFetchingNextPage,
+    isFetchNextPageError: query.isFetchNextPageError,
+    isPending: query.isPending,
+    isRefreshing: trail.refresh && query.isPending,
+    restart,
+  };
 }
 export function useUpstreamOAuthStatus(id: string | null | undefined) {
   return useQuery({

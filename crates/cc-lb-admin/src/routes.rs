@@ -9,10 +9,15 @@ use axum::{
     routing::{any, get, post, put},
 };
 
-use cc_lb_storage_api::{AuditQueryScope, Storage, StorageError};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use cc_lb_storage_api::{
+    AuditCategory, AuditCursor, AuditPageEntry, AuditPageQuery, AuditQueryScope, Storage,
+    StorageError,
+};
 use http_body_util::BodyExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 use tracing::Instrument as _;
 
 #[cfg(feature = "embed-spa")]
@@ -228,17 +233,52 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct AuditQuery {
+    category: Option<AuditCategory>,
+    #[serde(skip_serializing)]
+    before: Option<String>,
     principal_id: Option<String>,
     since: Option<u64>,
     after: Option<u64>,
     until: Option<u64>,
+    #[serde(skip_serializing)]
     limit: Option<usize>,
     actor_authority: Option<String>,
     actor_subject: Option<String>,
     #[serde(default)]
     admin_only: bool,
+}
+
+#[derive(Serialize)]
+struct AuditResponse {
+    entries: Vec<AuditPageEntry>,
+    next_cursor: Option<String>,
+}
+
+impl AuditQuery {
+    // Bind the position to the filters without putting actor details in the URL.
+    fn encode_position(&self, cursor: AuditCursor) -> String {
+        let mut bytes = [0; 48];
+        bytes[..8].copy_from_slice(&cursor.ts.to_be_bytes());
+        bytes[8..16].copy_from_slice(&cursor.id.to_be_bytes());
+        let filters = serde_json::to_vec(self).expect("audit filters serialize");
+        bytes[16..].copy_from_slice(&Sha256::digest(filters));
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn decode_position(&self, value: &str) -> Option<AuditCursor> {
+        let mut bytes = [0; 48];
+        if URL_SAFE_NO_PAD.decode_slice(value, &mut bytes).ok()? != bytes.len() {
+            return None;
+        }
+        let cursor = AuditCursor {
+            ts: u64::from_be_bytes(bytes[..8].try_into().ok()?),
+            id: i64::from_be_bytes(bytes[8..16].try_into().ok()?),
+        };
+        (cursor.id > 0 && i64::try_from(cursor.ts).is_ok() && self.encode_position(cursor) == value)
+            .then_some(cursor)
+    }
 }
 
 async fn query_audit(
@@ -280,6 +320,23 @@ async fn query_audit(
     );
     let until = query.until.unwrap_or(u64::MAX);
     let limit = query.limit.unwrap_or(100).min(1000);
+    let before = match query.before.as_deref() {
+        None => None,
+        Some(value) => {
+            let Some(cursor) = query.decode_position(value) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "validation_failed",
+                        "field": "before",
+                        "message": "Invalid audit cursor. Restart with the current filters.",
+                    })),
+                )
+                    .into_response();
+            };
+            Some(cursor)
+        }
+    };
 
     let result = {
         let scope = match (
@@ -294,11 +351,19 @@ async fn query_audit(
             _ => unreachable!("actor query fields were validated above"),
         };
         storage
-            .query_recent_audit(scope, since, until, limit, query.admin_only)
+            .query_audit_page(AuditPageQuery {
+                scope,
+                since,
+                until,
+                limit,
+                admin_only: query.admin_only || query.category.is_some(),
+                category: query.category,
+                before,
+            })
             .await
     };
-    let entries = match result {
-        Ok(entries) => entries,
+    let page = match result {
+        Ok(page) => page,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
 
@@ -321,6 +386,7 @@ async fn query_audit(
                 "limit": limit,
                 "actor_subject": query.actor_subject,
                 "admin_only": query.admin_only,
+                "category": query.category,
             })),
         },
     )
@@ -329,7 +395,11 @@ async fn query_audit(
         return audit_write_failed_response(action, &error);
     }
 
-    Json(json!({ "entries": entries })).into_response()
+    Json(AuditResponse {
+        entries: page.entries,
+        next_cursor: page.next_cursor.map(|cursor| query.encode_position(cursor)),
+    })
+    .into_response()
 }
 
 async fn get_config_editor(

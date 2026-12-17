@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use cc_lb_clock::TestClock;
-use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore};
+use cc_lb_storage_api::{AuditCategory, AuditEntry, AuditPageQuery, AuditQueryScope, AuditStore};
 
 const NOW: u64 = 10_000;
 const AUTHORITY: &str = "https://identity.example";
@@ -352,6 +352,94 @@ async fn query_recent_audit_admin_only_filters_before_limit() {
         request_ids(&bounded_admin_rows),
         ["bob-admin", "other-principal-admin"]
     );
+}
+
+#[tokio::test]
+async fn audit_page_classifies_and_filters_before_limit() {
+    use AuditCategory::{Auth, Read, Write};
+
+    let (_directory, storage) = storage().await;
+    let actions = [
+        (Some("config_apply"), Some(Write)),
+        (Some("keys_read(key=a, fields=(x,y))"), Some(Read)),
+        (Some("keys_list"), Some(Read)),
+        (Some("usage_query"), Some(Read)),
+        (Some("usage_export"), Some(Read)),
+        (Some("report_download"), Some(Read)),
+        (Some("config_validate"), Some(Read)),
+        (Some("plugin_poll"), Some(Read)),
+        (Some("auth_read"), Some(Auth)),
+        (Some("authz_list(reason=a\nb)"), Some(Auth)),
+        (Some("federation_token_exchange_export"), Some(Auth)),
+        (Some("federationXtoken_exchange"), Some(Write)),
+        (Some("authXevent"), Some(Write)),
+        (Some("configXread"), Some(Write)),
+        (Some("config_READ"), Some(Write)),
+        (Some("config_read(incomplete"), Some(Write)),
+        (Some("config_read() extra"), Some(Write)),
+        (Some("(args)_read"), Some(Read)),
+        (None, None),
+    ];
+    let entries = actions
+        .iter()
+        .enumerate()
+        .map(|(index, (action, _))| AuditEntry {
+            admin_action: action.map(str::to_owned),
+            ..audit_entry(&index.to_string(), NOW, AUTHORITY, SUBJECT)
+        })
+        .collect::<Vec<_>>();
+    storage.append_audit_entries(&entries).await.unwrap();
+    let query = AuditPageQuery {
+        scope: AuditQueryScope::Principal("target-principal"),
+        since: NOW,
+        until: NOW,
+        limit: actions.len(),
+        admin_only: false,
+        category: None,
+        before: None,
+    };
+    let all = storage.query_audit_page(query).await.unwrap();
+    assert_eq!(all.entries.len(), actions.len());
+    assert!(all.next_cursor.is_none());
+    for (entry, (action, expected)) in all.entries.iter().zip(actions.iter().rev()) {
+        assert_eq!(entry.entry.admin_action.as_deref(), *action);
+        assert_eq!(entry.category, *expected);
+    }
+
+    for category in [Write, Read, Auth] {
+        let expected = actions
+            .iter()
+            .rev()
+            .filter_map(|(action, expected)| (*expected == Some(category)).then_some(*action))
+            .collect::<Vec<_>>();
+        let first = storage
+            .query_audit_page(AuditPageQuery {
+                category: Some(category),
+                limit: 1,
+                ..query
+            })
+            .await
+            .unwrap();
+        assert_eq!(first.entries.len(), 1);
+        assert_eq!(first.entries[0].entry.admin_action.as_deref(), expected[0]);
+        let cursor = first.next_cursor.expect("more events in this category");
+        let tail = storage
+            .query_audit_page(AuditPageQuery {
+                category: Some(category),
+                before: Some(cursor),
+                ..query
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tail.entries
+                .iter()
+                .map(|entry| entry.entry.admin_action.as_deref())
+                .collect::<Vec<_>>(),
+            expected[1..]
+        );
+        assert!(tail.next_cursor.is_none());
+    }
 }
 
 #[tokio::test]

@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
+use crate::{StorageError, StorageResult};
+
 /// Filters a recent-first audit query before its limit is applied.
 #[derive(Debug, Clone, Copy)]
 pub enum AuditQueryScope<'a> {
@@ -22,6 +24,106 @@ pub enum AuditQueryScope<'a> {
         /// Exact route recorded for the operation.
         route: &'a str,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AuditPageQuery<'a> {
+    pub scope: AuditQueryScope<'a>,
+    pub since: u64,
+    pub until: u64,
+    pub limit: usize,
+    pub admin_only: bool,
+    pub category: Option<AuditCategory>,
+    pub before: Option<AuditCursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditCategory {
+    Write,
+    Read,
+    Auth,
+}
+
+impl AuditCategory {
+    #[doc(hidden)]
+    pub const fn as_sql_str(self) -> &'static str {
+        match self {
+            Self::Write => "write",
+            Self::Read => "read",
+            Self::Auth => "auth",
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_sql_str(value: Option<&str>) -> StorageResult<Option<Self>> {
+        match value {
+            None => Ok(None),
+            Some("write") => Ok(Some(Self::Write)),
+            Some("read") => Ok(Some(Self::Read)),
+            Some("auth") => Ok(Some(Self::Auth)),
+            Some(value) => Err(StorageError::Corrupted {
+                message: format!("unknown audit category: {value}"),
+            }),
+        }
+    }
+}
+
+/// Shared by the SQL adapters. Match literal prefixes and suffixes, with auth
+/// taking precedence over reads. NULL actions are not admin events.
+#[doc(hidden)]
+pub const AUDIT_CATEGORY_SQL: &str = "CASE
+    WHEN action_name IS NULL THEN NULL
+    WHEN substr(action_name, 1, 5) = 'auth_'
+      OR substr(action_name, 1, 6) = 'authz_'
+      OR substr(action_name, 1, 25) = 'federation_token_exchange' THEN 'auth'
+    WHEN substr(action_name, length(action_name) - 4) IN ('_read', '_list', '_poll')
+      OR substr(action_name, length(action_name) - 5) = '_query'
+      OR substr(action_name, length(action_name) - 6) = '_export'
+      OR substr(action_name, length(action_name) - 8) IN ('_download', '_validate') THEN 'read'
+    ELSE 'write'
+END";
+
+macro_rules! audit_action_name_sql {
+    ($position:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $position,
+            " > 1 AND substr(admin_action, length(admin_action), 1) = ')' ",
+            "THEN substr(admin_action, 1, ",
+            $position,
+            " - 1) ",
+            "ELSE admin_action END AS action_name",
+        )
+    };
+}
+
+// Split only complete name(args) forms, at the first opening parenthesis.
+#[doc(hidden)]
+pub const SQLITE_AUDIT_ACTION_NAME_SQL: &str = audit_action_name_sql!("instr(admin_action, '(')");
+#[doc(hidden)]
+pub const POSTGRES_AUDIT_ACTION_NAME_SQL: &str =
+    audit_action_name_sql!("strpos(admin_action, '(')");
+
+/// Exclusive boundary for newest-first pagination, even when timestamps tie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditCursor {
+    pub ts: u64,
+    pub id: i64,
+}
+
+#[derive(Debug, Default)]
+pub struct AuditPage {
+    pub entries: Vec<AuditPageEntry>,
+    pub next_cursor: Option<AuditCursor>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AuditPageEntry {
+    #[serde(flatten)]
+    pub entry: AuditEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category: Option<AuditCategory>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
