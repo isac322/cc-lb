@@ -543,8 +543,8 @@ async fn write_dispatched_frame(
         return (result.dispatches, result.errors);
     };
     let frame = match gateway.frame_for_send(&dispatch) {
-        Ok(frame) => match String::from_utf8(frame.to_vec()) {
-            Ok(frame) => UpstreamMessage::Text(frame.into()),
+        Ok(frame) => match frame.try_into() {
+            Ok(frame) => UpstreamMessage::Text(frame),
             Err(_) => {
                 let error = WebSocketError::new(
                     502,
@@ -687,8 +687,8 @@ async fn send_responses_dispatch(
             );
         }
         let frame = match gateway.frame_for_send(&dispatch) {
-            Ok(frame) => match String::from_utf8(frame.to_vec()) {
-                Ok(frame) => UpstreamMessage::Text(frame.into()),
+            Ok(frame) => match frame.try_into() {
+                Ok(frame) => UpstreamMessage::Text(frame),
                 Err(_) => {
                     return (
                         Vec::new(),

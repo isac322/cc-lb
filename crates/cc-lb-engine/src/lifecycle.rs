@@ -4242,7 +4242,9 @@ impl Lifecycle {
     /// Shape one WebSocket frame for its selected upstream.
     ///
     /// `codex_backend` forwards native Codex frames unchanged;
-    /// public frames use the Responses compatibility contract.
+    /// public frames use the Responses compatibility contract. `parsed_body`
+    /// must correspond to `ingress.frame` before plugin shaping.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn shape_websocket_frame_with_surface(
         &self,
         auth: &crate::Authenticated,
@@ -4251,6 +4253,7 @@ impl Lifecycle {
         request_id: &str,
         observer: Option<&LifecycleContext>,
         codex_backend: bool,
+        parsed_body: &Value,
     ) -> Result<Option<WebSocketPluginRequest>, WebSocketError> {
         let view = self.dynamic_view.load();
         let cached = view
@@ -4347,8 +4350,21 @@ impl Lifecycle {
         let mut oauth_compat = false;
         let mut echo_metadata = None;
         if openai_oauth && !codex_backend {
+            // Reuse the admitted body when the plugin preserved the byte range.
+            let body =
+                if frame.as_ptr() == ingress.frame.as_ptr() && frame.len() == ingress.frame.len() {
+                    Cow::Borrowed(parsed_body)
+                } else {
+                    Cow::Owned(sonic_rs::from_slice(&frame).map_err(|_| {
+                        WebSocketError::new(
+                            400,
+                            "invalid_request_error",
+                            "WebSocket frame must be JSON",
+                        )
+                    })?)
+                };
             let (shaped_frame, public_shape, normalized_echo_metadata) =
-                self.normalize_oauth_websocket_frame(cached, &frame)?;
+                self.normalize_oauth_websocket_frame(cached, &frame, body)?;
             frame = shaped_frame;
             oauth_compat = public_shape;
             echo_metadata = normalized_echo_metadata;
@@ -4388,10 +4404,8 @@ impl Lifecycle {
         &self,
         cached: &PrincipalSpecCached,
         frame: &Bytes,
+        body: Cow<'_, Value>,
     ) -> Result<(Bytes, bool, Option<Value>), WebSocketError> {
-        let body: Value = sonic_rs::from_slice(frame).map_err(|_| {
-            WebSocketError::new(400, "invalid_request_error", "WebSocket frame must be JSON")
-        })?;
         let policy = cached
             .openai_oauth_compat()
             .map(|override_policy| override_policy.resolve(&self.config.openai_oauth_compat))
@@ -4414,7 +4428,7 @@ impl Lifecycle {
         if !public_shape && body.get("stream_id").is_none() {
             return Ok((frame.clone(), false, None));
         }
-        let mut out = normalized.body.unwrap_or(body);
+        let mut out = normalized.body.unwrap_or_else(|| body.into_owned());
         if let Some(object) = out.as_object_mut() {
             object.remove("stream_id");
             if store_missing {

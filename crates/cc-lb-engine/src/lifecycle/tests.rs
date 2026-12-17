@@ -7524,6 +7524,7 @@ async fn websocket_shape_failure_fails_closed_with_502_or_503() {
             .expect("request authenticates");
         let (observer, request_id) = lifecycle.websocket_observer("/v1/responses");
         let frame = Bytes::from_static(br#"{"model":"gpt-test","store":false}"#);
+        let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
         let err = match lifecycle.shape_websocket_frame_with_surface(
             &auth,
             WebSocketIngress {
@@ -7535,12 +7536,147 @@ async fn websocket_shape_failure_fails_closed_with_502_or_503() {
             &request_id,
             observer.as_ref(),
             false,
+            &parsed,
         ) {
             Ok(_) => panic!("websocket frame shaping failure must fail closed"),
             Err(err) => err,
         };
         assert_eq!(err.status, expected_status);
         assert_eq!(err.code, expected_code);
+    }
+}
+
+#[tokio::test]
+async fn oauth_websocket_shape_uses_plugin_output_and_preserves_passthrough_wire() {
+    use cc_lb_control::api_keys::principal_view::{DialectCache, ShapePluginCache};
+
+    struct ReplaceFrame(&'static [u8]);
+    impl UpstreamDialect for ReplaceFrame {
+        fn shape(
+            &self,
+            context: &DialectShapeContext,
+            upstream: &Upstream,
+            principal: &Principal,
+            builder: &mut ShapedRequestBuilder,
+        ) -> Result<ShapedRequest, DialectError> {
+            let mut context = context.clone();
+            context.body_bytes = Bytes::from_static(self.0);
+            RawPassthroughDialect {
+                base_url: Url::parse("https://chatgpt.com/backend-api/codex")
+                    .expect("test URL parses"),
+                openai_oauth: true,
+            }
+            .shape(&context, upstream, principal, builder)
+        }
+    }
+
+    let frame = Bytes::from_static(
+        br#"{ "type": "response.create", "service_tier": "priority", "store": false, "input": [] }"#,
+    );
+    let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
+    let replacement = concat!(
+        r#"{ "type": "response.create", "input": "plugin", "service_tier": "flex", "#,
+        r#""metadata": {"from":"plugin"}, "stream_id": "lane" }"#,
+    )
+    .as_bytes();
+    let normalized_wire = concat!(
+        r#"{"input":[{"content":[{"text":"plugin","type":"input_text"}],"role":"user","type":"message"}],"#,
+        r#""service_tier":"default","store":false,"type":"response.create"}"#,
+    )
+    .as_bytes();
+    let unchanged_plugin = Arc::new(RawPassthroughDialect {
+        base_url: Url::parse("https://chatgpt.com/backend-api/codex").expect("test URL parses"),
+        openai_oauth: true,
+    });
+    let rewrite_plugin = Arc::new(ReplaceFrame(replacement));
+    let invalid_plugin = Arc::new(ReplaceFrame(b"{"));
+    let invalid_utf8_plugin = Arc::new(ReplaceFrame(b"{\"input\":\"\xff\"}"));
+
+    for (dialect, codex_backend, expected) in [
+        (None, false, Some(frame.as_ref())),
+        (
+            Some(unchanged_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            Some(frame.as_ref()),
+        ),
+        (
+            Some(rewrite_plugin.clone() as Arc<dyn UpstreamDialect>),
+            false,
+            Some(normalized_wire),
+        ),
+        (
+            Some(rewrite_plugin as Arc<dyn UpstreamDialect>),
+            true,
+            Some(replacement),
+        ),
+        (
+            Some(invalid_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            None,
+        ),
+        (
+            Some(invalid_utf8_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            None,
+        ),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let record = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        let upstream_id = record.id;
+        let dialect = dialect.map_or(DialectCache::Inherit, |dialect| {
+            DialectCache::Explicit(ShapePluginCache { dialect })
+        });
+        let view = provenance_view(
+            failure_principal_view("principal-test", (None, dialect)),
+            Arc::new(TestSignerFactory),
+            vec![record],
+        );
+        let lifecycle = provenance_lifecycle(view, Arc::new(QueueDispatch::new(vec![])), &bus);
+        let request = failure_request(Bytes::new());
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("request authenticates");
+        let result = lifecycle.shape_websocket_frame_with_surface(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &frame,
+                query: None,
+            },
+            upstream_id,
+            "req-ws-shape",
+            None,
+            codex_backend,
+            &parsed,
+        );
+        if let Some(expected) = expected {
+            let shaped = result
+                .expect("frame shapes successfully")
+                .expect("OAuth upstream supplies a shaped frame");
+            assert_eq!(shaped.frame.as_ref(), expected);
+            let normalized = !codex_backend && expected != frame.as_ref();
+            assert_eq!(shaped.oauth_compat, normalized);
+            if normalized {
+                assert_eq!(shaped.echo_metadata, Some(json!({"from":"plugin"})));
+                assert_eq!(shaped.sent_service_tier.as_deref(), Some("default"));
+            } else {
+                assert!(shaped.echo_metadata.is_none());
+                if codex_backend {
+                    assert_eq!(shaped.sent_service_tier.as_deref(), Some("flex"));
+                } else {
+                    assert_eq!(shaped.frame.as_ptr(), frame.as_ptr());
+                    assert_eq!(shaped.sent_service_tier.as_deref(), Some("priority"));
+                }
+            }
+        } else {
+            let Err(error) = result else {
+                panic!("invalid plugin body must fail closed");
+            };
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code, "invalid_request_error");
+            assert_eq!(error.message, "WebSocket frame must be JSON");
+        }
     }
 }
 
@@ -9650,17 +9786,20 @@ async fn failed_shape_instantiation_fails_closed_for_http_and_websocket() {
         .authenticate(request.headers())
         .await
         .expect("request authenticates");
+    let frame = Bytes::from_static(br#"{"type":"response.create","model":"claude-3"}"#);
+    let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
     let ws_err = match lifecycle.shape_websocket_frame_with_surface(
         &auth,
         WebSocketIngress {
             headers: &HeaderMap::new(),
-            frame: &Bytes::from_static(br#"{"type":"response.create","model":"claude-3"}"#),
+            frame: &frame,
             query: None,
         },
         up_id,
         "req-ws-fail-closed",
         None,
         false,
+        &parsed,
     ) {
         Ok(_) => panic!("WS shaping must fail closed when shape instantiation failed"),
         Err(err) => err,

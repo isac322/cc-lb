@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use cc_lb_domain::{
     CoerceOrReject, DropOrReject, EmulateDropOrReject, HostedToolHandling, MetadataHandling,
 };
@@ -36,18 +38,17 @@ fn reject(p: &str) -> super::CompatReject {
     super::CompatReject::unsupported_parameter(p)
 }
 fn drop_or_reject(
-    v: &mut Map<String, Value>,
+    v: &mut Cow<'_, Map<String, Value>>,
     key: &str,
     p: DropOrReject,
-) -> Result<bool, super::CompatReject> {
-    if v.get(key).is_some_and(|value| !value.is_null()) {
-        v.remove(key);
+) -> Result<(), super::CompatReject> {
+    if has_non_null(v, key) {
         if p == DropOrReject::Reject {
             return Err(reject(key));
         }
-        return Ok(true);
+        v.to_mut().remove(key);
     }
-    Ok(false)
+    Ok(())
 }
 
 fn has_non_null(v: &Map<String, Value>, key: &str) -> bool {
@@ -57,197 +58,145 @@ fn has_non_null(v: &Map<String, Value>, key: &str) -> bool {
 pub fn normalize_responses_request(
     input: NormalizeInput<'_>,
 ) -> Result<Normalized, super::CompatReject> {
-    let mut b = input.body.clone();
-    let mut changed = false;
     let mut aggregate = false;
     let mut echo = None;
     let mut trunc_emulate = false;
-    let obj = match b.as_object_mut() {
-        Some(x) => x,
-        None => {
-            return Ok(Normalized {
-                body: None,
-                aggregate_to_json: false,
-                echo_metadata: None,
-                truncation_emulate: false,
-            });
-        }
+    let Some(original) = input.body.as_object() else {
+        return Ok(Normalized {
+            body: None,
+            aggregate_to_json: false,
+            echo_metadata: None,
+            truncation_emulate: false,
+        });
     };
-    if let Some(s) = obj.get("input").and_then(Value::as_str).map(str::to_owned) {
-        obj.insert(
-            "input".into(),
-            json!([{"type":"message","role":"user","content":[{"type":"input_text","text":s}]}]),
-        );
-        changed = true;
+    let mut obj = Cow::Borrowed(original);
+    if let Some(s) = obj.get("input").and_then(Value::as_str) {
+        let messages =
+            json!([{"type":"message","role":"user","content":[{"type":"input_text","text":s}]}]);
+        obj.to_mut().insert("input".into(), messages);
     }
     if input.transport == Transport::Http {
         if obj.get("stream").and_then(Value::as_bool) != Some(true) {
-            obj.insert("stream".into(), Value::Bool(true));
-            changed = true;
+            obj.to_mut().insert("stream".into(), Value::Bool(true));
             aggregate = true;
         }
-        if !has_non_null(obj, "store") {
-            obj.insert("store".into(), Value::Bool(false));
-            changed = true;
+        if !has_non_null(&obj, "store") {
+            obj.to_mut().insert("store".into(), Value::Bool(false));
         }
     }
     if obj.get("store").and_then(Value::as_bool) == Some(true) {
         match input.policy.store_true {
             CoerceOrReject::Coerce => {
-                obj.insert("store".into(), Value::Bool(false));
-                changed = true;
+                obj.to_mut().insert("store".into(), Value::Bool(false));
             }
             CoerceOrReject::Reject => return Err(reject("store")),
         }
     }
     for key in ["temperature", "top_p"] {
-        if drop_or_reject(obj, key, input.policy.sampling)? {
-            changed = true;
-        }
+        drop_or_reject(&mut obj, key, input.policy.sampling)?;
     }
-    if has_non_null(obj, "top_logprobs") {
-        if input.policy.logprobs == DropOrReject::Reject {
-            return Err(reject("top_logprobs"));
-        }
-        obj.remove("top_logprobs");
-        changed = true;
-    }
-    if let Some(a) = obj.get_mut("include").and_then(Value::as_array_mut)
-        && let Some(i) = a
-            .iter()
+    drop_or_reject(&mut obj, "top_logprobs", input.policy.logprobs)?;
+    if let Some(i) = obj.get("include").and_then(Value::as_array).and_then(|a| {
+        a.iter()
             .position(|x| x.as_str() == Some("message.output_text.logprobs"))
-    {
+    }) {
         if input.policy.logprobs == DropOrReject::Reject {
             return Err(reject(&format!("include[{i}]")));
         }
-        a.remove(i);
-        changed = true;
+        if let Some(a) = obj
+            .to_mut()
+            .get_mut("include")
+            .and_then(Value::as_array_mut)
+        {
+            a.remove(i);
+        }
     }
-    if let Some(t) = obj
-        .get("truncation")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    {
-        match t.as_str() {
-            "disabled" => {
-                obj.remove("truncation");
-                changed = true;
+    match obj.get("truncation").and_then(Value::as_str) {
+        Some("disabled") => {
+            obj.to_mut().remove("truncation");
+        }
+        Some("auto") => match input.policy.truncation_auto {
+            EmulateDropOrReject::Emulate => {
+                obj.to_mut().remove("truncation");
+                trunc_emulate = true;
             }
-            "auto" => match input.policy.truncation_auto {
-                EmulateDropOrReject::Emulate => {
-                    obj.remove("truncation");
-                    changed = true;
-                    trunc_emulate = true;
-                }
-                EmulateDropOrReject::Drop => {
-                    obj.remove("truncation");
-                    changed = true;
-                }
-                EmulateDropOrReject::Reject => return Err(reject("truncation")),
-            },
-            _ => {}
+            EmulateDropOrReject::Drop => {
+                obj.to_mut().remove("truncation");
+            }
+            EmulateDropOrReject::Reject => return Err(reject("truncation")),
+        },
+        _ => {}
+    }
+    match obj.get("prompt_cache_retention").and_then(Value::as_str) {
+        Some("24h") => {
+            obj.to_mut().remove("prompt_cache_retention");
         }
-    }
-    if obj.get("prompt_cache_retention").and_then(Value::as_str) == Some("24h") {
-        obj.remove("prompt_cache_retention");
-        changed = true;
-    } else if obj.get("prompt_cache_retention").and_then(Value::as_str) == Some("in_memory")
-        && drop_or_reject(
-            obj,
-            "prompt_cache_retention",
-            input.policy.prompt_cache_in_memory,
-        )?
-    {
-        changed = true;
-    }
-    if let Some(t) = obj
-        .get("service_tier")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    {
-        match t.as_str() {
-            "auto" | "flex" => match input.policy.service_tier {
-                CoerceOrReject::Coerce => {
-                    obj.insert("service_tier".into(), json!("default"));
-                    changed = true
-                }
-                CoerceOrReject::Reject => {
-                    return Err(super::CompatReject::unsupported_value("service_tier", &t));
-                }
-            },
-            "scale" => return Err(super::CompatReject::unsupported_value("service_tier", &t)),
-            _ => {}
+        Some("in_memory") => {
+            drop_or_reject(
+                &mut obj,
+                "prompt_cache_retention",
+                input.policy.prompt_cache_in_memory,
+            )?;
         }
+        _ => {}
     }
-    if let Some(tools) = obj.get_mut("tools").and_then(Value::as_array_mut) {
-        for (i, t) in tools.iter_mut().enumerate() {
-            let Some(o) = t.as_object_mut() else { continue };
-            let typ = o.get("type").and_then(Value::as_str).unwrap_or("");
-            if [
-                "web_search_preview",
-                "web_search_preview_2025_03_11",
-                "web_search_2025_08_26",
-            ]
-            .contains(&typ)
-            {
-                match input.policy.web_search_preview {
-                    CoerceOrReject::Coerce => {
-                        o.insert("type".into(), json!("web_search"));
-                        changed = true
-                    }
-                    CoerceOrReject::Reject => {
-                        return Err(super::CompatReject::unsupported_value(
-                            format!("tools[{i}].type"),
-                            typ,
-                        ));
-                    }
+    match obj.get("service_tier").and_then(Value::as_str) {
+        Some(t @ ("auto" | "flex")) => match input.policy.service_tier {
+            CoerceOrReject::Coerce => {
+                obj.to_mut().insert("service_tier".into(), json!("default"));
+            }
+            CoerceOrReject::Reject => {
+                return Err(super::CompatReject::unsupported_value("service_tier", t));
+            }
+        },
+        Some("scale") => {
+            return Err(super::CompatReject::unsupported_value(
+                "service_tier",
+                "scale",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(tools) = original.get("tools").and_then(Value::as_array) {
+        for (i, tool) in tools.iter().enumerate() {
+            let Some(typ) = tool.get("type").and_then(Value::as_str) else {
+                continue;
+            };
+            if matches!(
+                typ,
+                "web_search_preview" | "web_search_preview_2025_03_11" | "web_search_2025_08_26"
+            ) {
+                if input.policy.web_search_preview == CoerceOrReject::Reject {
+                    return Err(super::CompatReject::unsupported_value(
+                        format!("tools[{i}].type"),
+                        typ,
+                    ));
+                }
+                if let Some(tool_type) = obj
+                    .to_mut()
+                    .get_mut("tools")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|tools| tools.get_mut(i))
+                    .and_then(|tool| tool.get_mut("type"))
+                {
+                    *tool_type = json!("web_search");
                 }
             }
         }
     }
-    if has_non_null(obj, "metadata")
-        || has_non_null(obj, "user")
-        || has_non_null(obj, "safety_identifier")
-    {
-        match input.policy.metadata {
-            MetadataHandling::Reject => {
-                return Err(reject(if has_non_null(obj, "metadata") {
-                    "metadata"
-                } else if has_non_null(obj, "user") {
-                    "user"
-                } else {
-                    "safety_identifier"
-                }));
+    for key in ["metadata", "user", "safety_identifier"] {
+        if has_non_null(&obj, key) {
+            if input.policy.metadata == MetadataHandling::Reject {
+                return Err(reject(key));
             }
-            MetadataHandling::Drop => {
-                for k in ["metadata", "user", "safety_identifier"] {
-                    if has_non_null(obj, k) {
-                        obj.remove(k);
-                        changed = true
-                    }
-                }
-            }
-            MetadataHandling::DropEcho => {
-                echo = obj
-                    .get("metadata")
-                    .filter(|value| !value.is_null())
-                    .cloned();
-                for k in ["metadata", "user", "safety_identifier"] {
-                    if has_non_null(obj, k) {
-                        obj.remove(k);
-                        changed = true
-                    }
-                }
-                if echo.is_some() {
-                    changed = true
-                }
+            let removed = obj.to_mut().remove(key);
+            if key == "metadata" && input.policy.metadata == MetadataHandling::DropEcho {
+                echo = removed;
             }
         }
     }
-    if drop_or_reject(obj, "max_tool_calls", input.policy.max_tool_calls)? {
-        changed = true;
-    }
-    if changed {
+    drop_or_reject(&mut obj, "max_tool_calls", input.policy.max_tool_calls)?;
+    let body = if let Cow::Owned(obj) = obj {
         // Public-shaped frames with unsupported hosted tool types are rejected
         // only when another normalization applies.
         if let Some((i, typ)) = obj
@@ -274,9 +223,12 @@ pub fn normalize_responses_request(
                 typ,
             ));
         }
-    }
+        Some(Value::Object(obj))
+    } else {
+        None
+    };
     Ok(Normalized {
-        body: if changed { Some(b) } else { None },
+        body,
         aggregate_to_json: aggregate,
         echo_metadata: echo,
         truncation_emulate: trunc_emulate,
@@ -583,6 +535,69 @@ mod tests {
         .unwrap();
         assert!(w.body.as_ref().unwrap().get("stream").is_none());
         assert!(w.body.as_ref().unwrap().get("store").is_none());
+    }
+
+    #[test]
+    fn normalization_preserves_nested_values_and_policy_precedence() {
+        let body = json!({
+            "input": [{"type":"function_call_output","call_id":"call_1","output":"payload"}],
+            "include": ["reasoning.encrypted_content", "message.output_text.logprobs"],
+            "tools": [
+                {"type":"function","name":"lookup"},
+                {"type":"web_search_preview","search_context_size":"low"},
+                null,
+                {"type":"web_search_2025_08_26"}
+            ],
+            "metadata": {"job":"test"},
+            "user": null,
+            "truncation": "auto",
+            "service_tier": "flex",
+            "max_tool_calls": 2
+        });
+        let default_policy = OpenaiOauthCompatPolicy::default();
+        let strict = OpenaiOauthCompatPolicy {
+            logprobs: DropOrReject::Reject,
+            web_search_preview: CoerceOrReject::Reject,
+            ..default_policy
+        };
+        let rejected = normalize_responses_request(NormalizeInput {
+            body: &body,
+            policy: &strict,
+            transport: Transport::WebSocket,
+        })
+        .err()
+        .expect("logprobs reject before tools");
+        assert_eq!(rejected.param, "include[1]");
+        assert_eq!(rejected.code, "unsupported_parameter");
+
+        let normalized = normalize_responses_request(NormalizeInput {
+            body: &body,
+            policy: &default_policy,
+            transport: Transport::WebSocket,
+        })
+        .expect("default normalization succeeds");
+        assert_eq!(
+            normalized.body,
+            Some(json!({
+                "input": [{"type":"function_call_output","call_id":"call_1","output":"payload"}],
+                "include": ["reasoning.encrypted_content"],
+                "tools": [
+                    {"type":"function","name":"lookup"},
+                    {"type":"web_search","search_context_size":"low"},
+                    null,
+                    {"type":"web_search"}
+                ],
+                "user": null,
+                "service_tier": "default"
+            }))
+        );
+        assert_eq!(normalized.echo_metadata, Some(json!({"job":"test"})));
+        assert!(normalized.truncation_emulate);
+        assert!(!normalized.aggregate_to_json);
+        assert_eq!(
+            body.pointer("/tools/1/type").and_then(Value::as_str),
+            Some("web_search_preview")
+        );
     }
 
     #[test]
