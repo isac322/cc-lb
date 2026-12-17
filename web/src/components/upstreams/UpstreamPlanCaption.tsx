@@ -34,7 +34,9 @@ export function UpstreamPlanCaption({
             className="shrink-0 text-text-muted"
           />
         ) : null}
-        <span className="truncate">{upstreamTypeLabel(upstream.kind)}</span>
+        <span className="truncate">
+          {upstreamTypeLabel(upstream.kind, upstream.credential_mode)}
+        </span>
       </span>
     );
   }

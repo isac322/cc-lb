@@ -43,6 +43,8 @@ cc-lb-routing-trace = { path = "crates/cc-lb-routing-trace", version = "2.2.1" }
 cc-lb-runtime-sync = { path = "crates/cc-lb-runtime-sync", version = "2.2.1" }
 cc-lb-oidc = { path = "crates/cc-lb-oidc", version = "2.2.1" }
 cc-lb-credential-runtime = { path = "crates/cc-lb-credential-runtime", version = "2.2.1" }
+cc-lb-wif = { path = "crates/cc-lb-wif", version = "2.2.1" }
+cc-lb-wif-runtime = { path = "crates/cc-lb-wif-runtime", version = "2.2.1" }
 cc-lb-signers = { path = "crates/cc-lb-signers", version = "2.2.1" }
 cc-lb-vertex-auth = { path = "crates/cc-lb-vertex-auth", version = "2.2.1" }
 cc-lb-vertex-rewrite = { path = "crates/cc-lb-vertex-rewrite", version = "2.2.1" }

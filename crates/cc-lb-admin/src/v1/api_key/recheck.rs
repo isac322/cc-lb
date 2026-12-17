@@ -8,7 +8,7 @@ use axum::{
     Extension,
     extract::{Path, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse as _, Response},
 };
 use cc_lb_control::AuditPayload;
 use cc_lb_control::anthropic_api_key::{
@@ -113,6 +113,44 @@ pub(crate) async fn recheck_upstream_api_key(
 ) -> Result<Response, UpstreamError> {
     let storage = storage(&state)?;
     let record = load_api_key_or_provider_upstream(storage, &id).await?;
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        let wif_config = record
+            .wif_config
+            .as_ref()
+            .ok_or(UpstreamError::ApiKeyCredentialDecrypt)?;
+        crate::v1::wif::validate_and_preflight_wif(
+            &state,
+            record.kind,
+            wif_config,
+            record.base_url.as_ref(),
+            false,
+        )
+        .await?;
+        let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
+        let payload = AuditPayload::UpstreamRecheck {
+            upstream_id: record.id.to_string(),
+            key_hint: None,
+            verdict: "ok".to_owned(),
+            remediation: Vec::new(),
+        };
+        audit_upstream_action(
+            &state,
+            &identity,
+            &payload,
+            &route,
+            Some(&record.name),
+            StatusCode::OK,
+        )
+        .await?;
+        return Ok(no_store(
+            axum::Json(serde_json::json!({
+                "verdict": "ok",
+                "credential_mode": "wif",
+                "checked_at_unix_secs": cc_lb_clock::unix_secs(state.clock.now()),
+            }))
+            .into_response(),
+        ));
+    }
     let key = if record.kind == UpstreamKind::VertexCredential {
         normalize_api_key("vertex-credential")
             .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?

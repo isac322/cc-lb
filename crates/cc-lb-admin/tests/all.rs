@@ -114,5 +114,7 @@ mod v1_upstreams_api_key_read;
 mod v1_upstreams_api_key_write;
 #[path = "v1_upstreams_vertex.rs"]
 mod v1_upstreams_vertex;
+#[path = "v1_upstreams_wif.rs"]
+mod v1_upstreams_wif;
 #[path = "wasm_upload.rs"]
 mod wasm_upload;

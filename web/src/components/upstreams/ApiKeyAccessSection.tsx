@@ -87,6 +87,7 @@ export function ApiKeyAccessSection({
   endpointEditing,
   onEndpointEditingChange,
   onReplace,
+  onSwitchToWif,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
 }: {
@@ -102,6 +103,8 @@ export function ApiKeyAccessSection({
   onEndpointEditingChange?: (editing: boolean) => void;
   /** Opens the pane's Replace key dialog (one dialog for the whole pane). */
   onReplace: () => void;
+  /** Switches a stored-secret upstream to two-stage WIF in place. */
+  onSwitchToWif?: () => void;
   /** Anthropic usage reports worked before and now fail. */
   usageReportsStopped?: boolean;
   /** Whose figures Anthropic reports: this key's, or the whole workspace's. */
@@ -180,6 +183,11 @@ export function ApiKeyAccessSection({
           {canReplace ? 'Replace key' : 'Edit target'}
         </Button>
       )}
+      {onSwitchToWif && canReplace ? (
+        <Button size="sm" variant="ghost" onClick={onSwitchToWif}>
+          Switch to WIF
+        </Button>
+      ) : null}
     </div>
   );
 

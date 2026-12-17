@@ -124,6 +124,10 @@ pub(crate) fn router() -> ProtectedRouter {
             post(create_upstream).get(list_upstreams),
         )
         .route(
+            "/admin/v1/upstreams/catalog",
+            get(super::wif::get_upstream_catalog),
+        )
+        .route(
             PREFLIGHT_ROUTE,
             post(super::api_key::preflight::preflight_candidate),
         )
@@ -149,6 +153,10 @@ pub(crate) fn router() -> ProtectedRouter {
         .route(
             "/admin/v1/upstreams/{id}/oauth-credential",
             put(put_upstream_oauth_credential),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/wif-credential",
+            put(super::wif::put_upstream_wif_credential),
         )
         .route(
             "/admin/v1/upstreams/{id}/destination",
@@ -221,6 +229,10 @@ struct CredentialFields {
     oauth_tokens: bool,
     #[serde(deserialize_with = "field_present")]
     google_credential: bool,
+    #[serde(deserialize_with = "field_present")]
+    wif_config: bool,
+    #[serde(deserialize_with = "field_present")]
+    credential_mode: bool,
 }
 
 fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -229,6 +241,10 @@ fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bo
 
 impl CredentialFields {
     fn reject(&self) -> Result<(), UpstreamError> {
+        self.reject_with_base_url(true)
+    }
+
+    fn reject_with_base_url(&self, forbid_base_url: bool) -> Result<(), UpstreamError> {
         let (field, reason) = if self.api_key_value {
             ("api_key_value", "Use PUT /admin/v1/upstreams/{id}/api-key")
         } else if self.oauth_token_bundle {
@@ -246,7 +262,7 @@ impl CredentialFields {
                 "google_credential",
                 "Use PUT /admin/v1/upstreams/{id}/google-credential",
             )
-        } else if self.base_url {
+        } else if forbid_base_url && self.base_url {
             (
                 "base_url",
                 "Use PUT /admin/v1/upstreams/{id}/destination or set base_url when installing credentials",
@@ -255,6 +271,16 @@ impl CredentialFields {
             (
                 "clear_base_url",
                 "Use PUT /admin/v1/upstreams/{id}/destination",
+            )
+        } else if self.wif_config {
+            (
+                "wif_config",
+                "Use PUT /admin/v1/upstreams/{id}/wif-credential",
+            )
+        } else if self.credential_mode {
+            (
+                "credential_mode",
+                "Use PUT /admin/v1/upstreams/{id}/wif-credential or credential endpoints",
             )
         } else {
             return Ok(());
@@ -278,6 +304,10 @@ struct UpstreamCreateBody {
     warmup_enabled: Option<bool>,
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     workspace_id: Option<String>,
+    credential_mode: Option<cc_lb_domain::CredentialMode>,
+    wif_config: Option<cc_lb_domain::WifConfig>,
+    base_url: Option<String>,
+    skip_preflight: Option<bool>,
     #[serde(flatten)]
     forbidden: CredentialFields,
 }
@@ -395,10 +425,11 @@ struct VertexResponse {
     quota_project_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
-struct UpstreamResponse {
+pub(super) struct UpstreamResponse {
     id: String,
     name: String,
     kind: UpstreamKind,
+    credential_mode: cc_lb_domain::CredentialMode,
     base_url: Option<Url>,
     enabled: bool,
     warmup_enabled: bool,
@@ -413,6 +444,8 @@ struct UpstreamResponse {
     key_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vertex: Option<VertexResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_config: Option<cc_lb_domain::WifConfig>,
 }
 
 #[derive(Debug, Serialize)]
@@ -814,7 +847,7 @@ impl From<PostCommitAborted> for UpstreamError {
     }
 }
 
-fn destination_update(
+pub(super) fn destination_update(
     kind: UpstreamKind,
     base_url: Option<&str>,
     clear_base_url: bool,
@@ -908,20 +941,54 @@ async fn validate_warmup_plugin(
 async fn create_upstream(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
-    Json(body): Json<UpstreamCreateBody>,
+    Json(mut body): Json<UpstreamCreateBody>,
 ) -> Result<Response, UpstreamError> {
-    body.forbidden.reject()?;
+    let is_wif_create = body.credential_mode == Some(cc_lb_domain::CredentialMode::Wif);
+    if is_wif_create {
+        // WIF creation accepts `wif_config`, `credential_mode`, and optional `base_url`;
+        // still forbid stored secrets / `clear_base_url`.
+        body.forbidden.credential_mode = false;
+        body.forbidden.wif_config = false;
+        body.forbidden.reject_with_base_url(false)?;
+    } else {
+        if body.base_url.is_some() {
+            body.forbidden.base_url = true;
+        }
+        if body.wif_config.is_some() {
+            body.forbidden.wif_config = true;
+        }
+        if let Some(requested_mode) = body.credential_mode
+            && requested_mode != body.kind.default_credential_mode()
+        {
+            return Err(UpstreamError::InvalidInput {
+                field: "credential_mode".to_owned(),
+                reason: format!(
+                    "credential_mode `{}` does not match `{}`",
+                    requested_mode.as_str(),
+                    body.kind.as_str()
+                ),
+            });
+        }
+        body.forbidden.credential_mode = false;
+        body.forbidden.reject()?;
+    }
     let storage = storage(&state)?;
     let kind = body.kind;
-    match (kind, body.vertex_credential_type) {
-        (UpstreamKind::VertexCredential, None) => {
+    match (kind, body.vertex_credential_type, is_wif_create) {
+        (UpstreamKind::VertexCredential, None, false) => {
             return Err(UpstreamError::InvalidInput {
                 field: "vertex_credential_type".to_owned(),
                 reason: "Select a Vertex credential type".to_owned(),
             });
         }
-        (UpstreamKind::VertexCredential, Some(_)) | (_, None) => {}
-        (_, Some(_)) => {
+        (UpstreamKind::VertexCredential, Some(_), true) => {
+            return Err(UpstreamError::InvalidInput {
+                field: "vertex_credential_type".to_owned(),
+                reason: "Vertex WIF upstreams do not use static vertex_credential_type".to_owned(),
+            });
+        }
+        (UpstreamKind::VertexCredential, _, _) | (_, None, _) => {}
+        (_, Some(_), _) => {
             return Err(UpstreamError::InvalidInput {
                 field: "vertex_credential_type".to_owned(),
                 reason: "Only Vertex credential upstreams have a credential type".to_owned(),
@@ -936,6 +1003,40 @@ async fn create_upstream(
         body.api_version,
     )?;
     validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
+    let supports_warmup = !WarmupLane::lanes_for_kind(kind).is_empty();
+    if !supports_warmup
+        && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
+    {
+        return Err(UpstreamError::BadRequest {
+            error: "warmup_unsupported_kind",
+            detail: warmup_unsupported_detail(kind),
+        });
+    }
+    validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
+
+    if is_wif_create {
+        let wif_config = body.wif_config.ok_or_else(|| UpstreamError::InvalidInput {
+            field: "wif_config".to_owned(),
+            reason: "WIF upstream creation requires wif_config".to_owned(),
+        })?;
+        return super::wif::create_wif_upstream(
+            state,
+            identity,
+            super::wif::CreateWifParams {
+                name: body.name,
+                kind,
+                base_url: body.base_url,
+                workspace_id: body.workspace_id,
+                vertex,
+                warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
+                warmup_dialect_plugin: body.warmup_dialect_plugin,
+                wif_config,
+                skip_preflight: body.skip_preflight.unwrap_or(false),
+            },
+        )
+        .await;
+    }
+
     let api_key_access = if vertex.is_none() {
         configured_project_id(kind, body.project_id.as_deref())?.map(|project_id| {
             KeyCheck::unverified(
@@ -950,16 +1051,6 @@ async fn create_upstream(
     } else {
         None
     };
-    let supports_warmup = !WarmupLane::lanes_for_kind(kind).is_empty();
-    if !supports_warmup
-        && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
-    {
-        return Err(UpstreamError::BadRequest {
-            error: "warmup_unsupported_kind",
-            detail: warmup_unsupported_detail(kind),
-        });
-    }
-    validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
 
     let name = body.name.clone();
     let record = match UpstreamStore::create(
@@ -1080,15 +1171,16 @@ async fn list_upstreams(
     let api_key_ids = page
         .iter()
         .filter(|record| {
-            matches!(
-                record.kind,
-                UpstreamKind::AnthropicApiKey
-                    | UpstreamKind::OpenaiApiKey
-                    | UpstreamKind::GeminiApiKey
-                    | UpstreamKind::XaiApiKey
-                    | UpstreamKind::VertexApiKey
-                    | UpstreamKind::VertexCredential
-            )
+            record.credential_mode != cc_lb_domain::CredentialMode::Wif
+                && matches!(
+                    record.kind,
+                    UpstreamKind::AnthropicApiKey
+                        | UpstreamKind::OpenaiApiKey
+                        | UpstreamKind::GeminiApiKey
+                        | UpstreamKind::XaiApiKey
+                        | UpstreamKind::VertexApiKey
+                        | UpstreamKind::VertexCredential
+                )
         })
         .map(|record| record.id)
         .collect::<Vec<_>>();
@@ -2514,6 +2606,10 @@ async fn update_upstream_destination(
     let mut reset_api_key_poll_state = false;
     let check = if base_url == current.base_url {
         None
+    } else if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        super::wif::validate_wif_base_url_for_state(&state, current.kind, base_url.as_ref())?;
+        reset_api_key_poll_state = true;
+        None
     } else {
         match current.kind {
             UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
@@ -2836,7 +2932,7 @@ async fn put_upstream_oauth_credential(
     no_store(result.into_response())
 }
 
-fn credential_body_error(rejection: JsonRejection, error: &'static str) -> Response {
+pub(super) fn credential_body_error(rejection: JsonRejection, error: &'static str) -> Response {
     let status = match rejection.status() {
         StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
         other => other,
@@ -3185,7 +3281,7 @@ fn require_vertex_probe_ok(
     Ok(KeyCheck::from_outcome(outcome, None))
 }
 
-async fn upstream_for_write(
+pub(super) async fn upstream_for_write(
     state: &AdminState,
     id: &str,
     headers: &HeaderMap,
@@ -3305,7 +3401,7 @@ async fn write_upstream(
 
 /// Create and update answers for an API-key upstream follow a key check, so
 /// they are never cacheable, like the preflight and re-check answers.
-fn key_handling_response(record: &UpstreamRecord, response: Response) -> Response {
+pub(super) fn key_handling_response(record: &UpstreamRecord, response: Response) -> Response {
     if matches!(
         record.kind,
         UpstreamKind::AnthropicApiKey
@@ -3527,7 +3623,7 @@ async fn delete_upstream_warmup_dialect_plugin(
     }
 }
 
-async fn stale_or_conflict(
+pub(super) async fn stale_or_conflict(
     state: &AdminState,
     id: &str,
     expected_revision: u64,
@@ -3545,7 +3641,7 @@ async fn stale_or_conflict(
     }
 }
 
-fn respond_with_etag(
+pub(super) fn respond_with_etag(
     record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> Response {
@@ -3568,15 +3664,17 @@ async fn api_key_details(
     storage: &dyn Storage,
     record: &UpstreamRecord,
 ) -> Result<Option<UpstreamApiKeyDetailsRecord>, UpstreamError> {
-    if !matches!(
-        record.kind,
-        UpstreamKind::AnthropicApiKey
-            | UpstreamKind::OpenaiApiKey
-            | UpstreamKind::GeminiApiKey
-            | UpstreamKind::XaiApiKey
-            | UpstreamKind::VertexApiKey
-            | UpstreamKind::VertexCredential
-    ) {
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif
+        || !matches!(
+            record.kind,
+            UpstreamKind::AnthropicApiKey
+                | UpstreamKind::OpenaiApiKey
+                | UpstreamKind::GeminiApiKey
+                | UpstreamKind::XaiApiKey
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
+        )
+    {
         return Ok(None);
     }
     Ok(UpstreamApiKeyStore::get_api_key_details(storage, record.id).await?)
@@ -3586,7 +3684,7 @@ async fn api_key_details(
 /// already durable, so a transient read failure drops only the display-only
 /// `api_key_access`/`key_hint` fields of this response; the response is still
 /// built and the serving-view rebuild still runs.
-async fn api_key_details_after_commit(
+pub(super) async fn api_key_details_after_commit(
     storage: &dyn Storage,
     record: &UpstreamRecord,
 ) -> Option<UpstreamApiKeyDetailsRecord> {
@@ -3730,12 +3828,15 @@ pub(super) async fn metadata_user_agent(storage: &dyn Storage) -> Result<String,
     Ok(claude_code_user_agent(&version))
 }
 
-fn upstream_response(
+pub(super) fn upstream_response(
     record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> UpstreamResponse {
-    let api_key_access = api_key_access_response(record, details);
-    let key_hint = (record.kind != UpstreamKind::VertexCredential)
+    let api_key_access = (record.credential_mode != cc_lb_domain::CredentialMode::Wif)
+        .then(|| api_key_access_response(record, details))
+        .flatten();
+    let key_hint = (record.credential_mode != cc_lb_domain::CredentialMode::Wif
+        && record.kind != UpstreamKind::VertexCredential)
         .then_some(api_key_access.as_ref().and(details))
         .flatten()
         .map(|details| details.key_hint.as_str())
@@ -3766,6 +3867,7 @@ fn upstream_response(
         id: record.id.to_string(),
         name: record.name.clone(),
         kind: record.kind,
+        credential_mode: record.credential_mode,
         base_url: record.base_url.clone(),
         enabled: record.enabled,
         warmup_enabled: record.warmup_enabled,
@@ -3782,6 +3884,7 @@ fn upstream_response(
         api_key_access,
         key_hint,
         vertex,
+        wif_config: record.wif_config.clone(),
     }
 }
 
@@ -3809,7 +3912,7 @@ fn parse_if_match(headers: &HeaderMap) -> Result<u64, UpstreamError> {
         })
 }
 
-fn etag_value(revision: u64) -> Result<HeaderValue, UpstreamError> {
+pub(super) fn etag_value(revision: u64) -> Result<HeaderValue, UpstreamError> {
     HeaderValue::from_str(&format!("W/\"{revision}\"")).map_err(|error| UpstreamError::BadRequest {
         error: "invalid_etag",
         detail: error.to_string(),

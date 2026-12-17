@@ -342,6 +342,19 @@ export const FORBIDDEN_NORMAL_DEPS = new Map([
       'cc-lb-storage-postgres',
     ]),
   ],
+  [
+    'crates/cc-lb-wif-runtime/Cargo.toml',
+    new Set([
+      'reqwest',
+      'sqlx',
+      'axum',
+      'cc-lb-admin',
+      'cc-lb-server',
+      'cc-lb-storage-api',
+      'cc-lb-storage-sqlite',
+      'cc-lb-storage-postgres',
+    ]),
+  ],
 ]);
 
 export const FORBIDDEN_TRANSITIVE_NORMAL_DEPS = new Map([
@@ -397,6 +410,10 @@ export const FORBIDDEN_TRANSITIVE_NORMAL_DEPS = new Map([
   [
     'crates/cc-lb-wif/Cargo.toml',
     FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-wif/Cargo.toml'),
+  ],
+  [
+    'crates/cc-lb-wif-runtime/Cargo.toml',
+    FORBIDDEN_NORMAL_DEPS.get('crates/cc-lb-wif-runtime/Cargo.toml'),
   ],
   [
     'crates/cc-lb-signers/Cargo.toml',

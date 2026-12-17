@@ -30,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use crate::vertex_status::{ReportingCredentialSource, VertexStatusSink};
-use crate::vertex_transport::production_transport;
 use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 
 use cc_lb_signers::{VertexCredentialSource, VertexSigner};
@@ -61,11 +60,21 @@ use crate::subscription_quota_cache::SubscriptionQuotaCache;
 use cc_lb_control::PromptCacheObservationSinkLike;
 use cc_lb_storage_api::MAX_ROUTER_CHAIN_DEPTH;
 
-static VERTEX_TOKEN_TRANSPORT: LazyLock<Arc<dyn TokenTransport>> =
-    LazyLock::new(production_transport);
+static SHARED_HARDENED_HTTPS_TRANSPORT: LazyLock<Arc<cc_lb_wif_runtime::HardenedHttpsTransport>> =
+    LazyLock::new(|| Arc::new(cc_lb_wif_runtime::HardenedHttpsTransport::new()));
+static SHARED_LOCAL_PLATFORM_TRANSPORT: LazyLock<Arc<cc_lb_wif_runtime::LocalPlatformTransport>> =
+    LazyLock::new(|| Arc::new(cc_lb_wif_runtime::LocalPlatformTransport::new()));
 
 fn vertex_token_transport() -> Arc<dyn TokenTransport> {
-    VERTEX_TOKEN_TRANSPORT.clone()
+    SHARED_HARDENED_HTTPS_TRANSPORT.clone()
+}
+
+fn wif_stage2_transport() -> Arc<dyn cc_lb_wif::Stage2Transport> {
+    SHARED_HARDENED_HTTPS_TRANSPORT.clone()
+}
+
+fn wif_stage1_transport() -> Arc<cc_lb_wif_runtime::LocalPlatformTransport> {
+    SHARED_LOCAL_PLATFORM_TRANSPORT.clone()
 }
 
 #[derive(Clone)]
@@ -102,6 +111,9 @@ impl SharedSignerState {
 pub struct CredentialRuntime {
     pub(crate) token_registry: Arc<CredentialRegistry>,
     pub(crate) token_transport: Arc<dyn TokenTransport>,
+    pub(crate) wif_config: cc_lb_config::UpstreamWifConfig,
+    pub(crate) wif_stage1_transport: Arc<cc_lb_wif_runtime::LocalPlatformTransport>,
+    pub(crate) wif_stage2_transport: Arc<dyn cc_lb_wif::Stage2Transport>,
     pub(crate) status_sink: Arc<VertexStatusSink>,
     pub(crate) shared_signer_state: Arc<SharedSignerState>,
 }
@@ -110,9 +122,19 @@ pub type VertexState = CredentialRuntime;
 
 impl CredentialRuntime {
     pub fn new(store: Arc<dyn UpstreamStore>) -> Self {
+        Self::new_with_wif(store, cc_lb_config::UpstreamWifConfig::default())
+    }
+
+    pub fn new_with_wif(
+        store: Arc<dyn UpstreamStore>,
+        wif_config: cc_lb_config::UpstreamWifConfig,
+    ) -> Self {
         Self {
             token_registry: Arc::new(CredentialRegistry::new()),
             token_transport: vertex_token_transport(),
+            wif_config,
+            wif_stage1_transport: wif_stage1_transport(),
+            wif_stage2_transport: wif_stage2_transport(),
             status_sink: Arc::new(VertexStatusSink::new(store)),
             shared_signer_state: Arc::new(SharedSignerState::new()),
         }
@@ -615,8 +637,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let vertex_sources = Arc::new(build_vertex_sources(
         &upstreams,
         &aead,
-        &stores.vertex_state.token_registry,
-        &stores.vertex_state.token_transport,
+        &stores.vertex_state,
         &clock,
     ));
 
@@ -1608,21 +1629,23 @@ async fn apply_upstreams(
 ) -> StorageResult<HashMap<String, UpstreamStatusEntry>> {
     let mut statuses = HashMap::new();
     for upstream in upstreams {
-        let is_oauth = matches!(
-            upstream.kind,
-            UpstreamKind::AnthropicOauth
-                | UpstreamKind::OpenaiOauth
-                | UpstreamKind::GeminiOauth
-                | UpstreamKind::XaiOauth
-                | UpstreamKind::VertexCredential
-        );
+        let is_wif = upstream.credential_mode == cc_lb_domain::CredentialMode::Wif;
+        let is_oauth = !is_wif
+            && matches!(
+                upstream.kind,
+                UpstreamKind::AnthropicOauth
+                    | UpstreamKind::OpenaiOauth
+                    | UpstreamKind::GeminiOauth
+                    | UpstreamKind::XaiOauth
+                    | UpstreamKind::VertexCredential
+            );
         let mut last_apply_error = if is_oauth {
             upstream.last_apply_error.clone()
         } else {
             None
         };
         if !upstream.enabled {
-            if !is_oauth && upstream.last_apply_error.is_some() {
+            if !is_oauth && !is_wif && upstream.last_apply_error.is_some() {
                 stores
                     .upstreams
                     .set_last_apply_error(upstream.id, None)
@@ -1639,7 +1662,8 @@ async fn apply_upstreams(
             continue;
         }
 
-        if upstream.kind == UpstreamKind::VertexCredential
+        if !is_wif
+            && upstream.kind == UpstreamKind::VertexCredential
             && cc_lb_domain::vertex::vertex_credential_requires_replacement(
                 upstream.last_apply_error.as_deref(),
             )
@@ -1654,8 +1678,35 @@ async fn apply_upstreams(
             );
             continue;
         }
-        if let Err(message) = cc_lb_control::validate_upstream(upstream, aead) {
-            let reconnect_required = if upstream.kind == UpstreamKind::VertexCredential {
+        let wif_policy_err = if is_wif {
+            if upstream.kind == UpstreamKind::GeminiApiKey {
+                Some("gemini direct WIF is enabled in PR 4".to_owned())
+            } else if let Some(wif) = upstream.wif_config.as_ref() {
+                cc_lb_wif_runtime::ensure_source_allowed_by_config(
+                    &stores.vertex_state.wif_config,
+                    &wif.subject_source,
+                )
+                .and_then(|()| {
+                    cc_lb_wif_runtime::validate_wif_base_url(
+                        upstream.kind,
+                        upstream.base_url.as_ref(),
+                        &stores.vertex_state.wif_config.allowed_upstream_hosts,
+                    )
+                })
+                .err()
+                .map(|e| e.to_string())
+            } else {
+                Some("WIF upstream missing wif_config".to_owned())
+            }
+        } else {
+            None
+        };
+        let validation_result = cc_lb_control::validate_upstream(upstream, aead)
+            .and(wif_policy_err.map_or(Ok(()), Err));
+        if let Err(message) = validation_result {
+            let reconnect_required = if is_wif {
+                false
+            } else if upstream.kind == UpstreamKind::VertexCredential {
                 cc_lb_domain::vertex::vertex_credential_requires_replacement(
                     last_apply_error.as_deref(),
                 )
@@ -1711,9 +1762,10 @@ async fn apply_upstreams(
         }
 
         // A successful validation clears stale non-terminal Vertex credential
-        // errors, while terminal replacement markers remain authoritative.
-        if (!is_oauth && upstream.last_apply_error.is_some())
-            || (upstream.kind == UpstreamKind::VertexCredential
+        // errors and WIF errors, while terminal replacement markers remain authoritative.
+        if ((!is_oauth || is_wif) && upstream.last_apply_error.is_some())
+            || (!is_wif
+                && upstream.kind == UpstreamKind::VertexCredential
                 && last_apply_error.is_some()
                 && !cc_lb_domain::vertex::vertex_credential_requires_replacement(
                     last_apply_error.as_deref(),
@@ -1740,16 +1792,45 @@ async fn apply_upstreams(
 fn build_vertex_sources(
     upstreams: &[UpstreamRecord],
     aead: &AeadService,
-    registry: &CredentialRegistry,
-    transport: &Arc<dyn TokenTransport>,
+    runtime: &CredentialRuntime,
     clock: &cc_lb_clock::ClockHandle,
 ) -> HashMap<Uuid, Arc<CachedCredentialSource>> {
+    let registry = &runtime.token_registry;
+    let transport = &runtime.token_transport;
     upstreams
         .iter()
-        .filter(|record| record.kind == UpstreamKind::VertexCredential)
+        .filter(|record| {
+            record.credential_mode == cc_lb_domain::CredentialMode::Wif
+                || record.kind == UpstreamKind::VertexCredential
+        })
         .filter_map(|record| {
-            let ciphertext = record.api_key_ciphertext.as_deref()?;
             let upstream_id = record.id.to_string();
+            if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                if !record.kind.supports_wif() || record.kind == UpstreamKind::GeminiApiKey {
+                    return None;
+                }
+                cc_lb_wif_runtime::validate_wif_base_url(
+                    record.kind,
+                    record.base_url.as_ref(),
+                    &runtime.wif_config.allowed_upstream_hosts,
+                )
+                .ok()?;
+                let wif_config = record.wif_config.as_ref()?;
+                let material_hash = record.wif_config_hash.as_deref()?.as_bytes();
+                let source = registry.get(&upstream_id, material_hash).or_else(|| {
+                    let minter = cc_lb_wif_runtime::build_wif_minter(
+                        record.kind,
+                        wif_config,
+                        &runtime.wif_config,
+                        Arc::clone(&runtime.wif_stage1_transport),
+                        Arc::clone(&runtime.wif_stage2_transport),
+                    )
+                    .ok()?;
+                    Some(registry.source_for(upstream_id, material_hash, minter, clock.clone()))
+                })?;
+                return Some((record.id, source));
+            }
+            let ciphertext = record.api_key_ciphertext.as_deref()?;
             let source = registry.get(&upstream_id, ciphertext).or_else(|| {
                 let plaintext = aead
                     .decrypt(ciphertext, &vertex_credential_aad(&upstream_id))
@@ -1786,6 +1867,7 @@ struct DbCompositeSignerFactoryInner {
     token_registry: Arc<CredentialRegistry>,
     vertex_sources: Arc<HashMap<Uuid, Arc<CachedCredentialSource>>>,
     vertex_status_sink: Arc<VertexStatusSink>,
+    wif_config: cc_lb_config::UpstreamWifConfig,
 }
 
 #[derive(Clone)]
@@ -1855,6 +1937,7 @@ impl DbCompositeSignerFactory {
                         &vertex_sources,
                         &vertex_state.token_registry,
                         &vertex_state.status_sink,
+                        &vertex_state.wif_config,
                     ) {
                         prebuilt_static_signers.insert(record.id, signer);
                     }
@@ -1969,6 +2052,7 @@ impl DbCompositeSignerFactory {
                 token_registry: vertex_state.token_registry.clone(),
                 vertex_sources,
                 vertex_status_sink: vertex_state.status_sink.clone(),
+                wif_config: vertex_state.wif_config.clone(),
             }),
             router_chosen_upstream_name: None,
         }
@@ -2043,13 +2127,113 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
     }
 }
 
+fn build_wif_signer_for_record(
+    record: &UpstreamRecord,
+    vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
+    token_registry: &CredentialRegistry,
+    vertex_status_sink: &VertexStatusSink,
+    wif_config: &cc_lb_config::UpstreamWifConfig,
+) -> Result<Arc<dyn Signer>, SignerError> {
+    if record.kind == UpstreamKind::GeminiApiKey {
+        return Err(SignerError::MissingCredentials {
+            reason: "gemini direct WIF is enabled in PR 4".to_owned(),
+        });
+    }
+    if !record.kind.supports_wif() {
+        return Err(SignerError::MissingCredentials {
+            reason: format!(
+                "upstream kind `{}` does not support WIF",
+                record.kind.as_str()
+            ),
+        });
+    }
+    cc_lb_wif_runtime::validate_wif_base_url(
+        record.kind,
+        record.base_url.as_ref(),
+        &wif_config.allowed_upstream_hosts,
+    )
+    .map_err(|error| SignerError::MissingCredentials {
+        reason: error.to_string(),
+    })?;
+    let source = vertex_sources
+        .get(&record.id)
+        .cloned()
+        .or_else(|| {
+            let hash = record.wif_config_hash.as_deref()?;
+            token_registry.get(&record.id.to_string(), hash.as_bytes())
+        })
+        .ok_or_else(|| SignerError::MissingCredentials {
+            reason: "WIF credential source unavailable".to_owned(),
+        })?;
+    let source: Arc<dyn cc_lb_upstream::DynamicCredentialSource> = ReportingCredentialSource::new(
+        source,
+        vertex_status_sink.clone(),
+        record.id,
+        record.revision,
+    );
+    match record.kind {
+        UpstreamKind::AnthropicApiKey => {
+            Ok(Arc::new(cc_lb_signers::AnthropicKeySigner::new_dynamic(
+                source,
+                record.workspace_id.as_deref(),
+                Some("oauth-2025-04-20"),
+            )?))
+        }
+        UpstreamKind::OpenaiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
+            cc_lb_signers::ProviderKeyKind::Openai,
+            source,
+        )?)),
+        UpstreamKind::VertexCredential => {
+            let cfg = record
+                .vertex
+                .clone()
+                .ok_or_else(|| SignerError::MissingCredentials {
+                    reason: "vertex WIF upstream missing Vertex configuration".to_owned(),
+                })?;
+            let quota_project = record.vertex_quota_project_id.clone().or_else(|| {
+                record.wif_config.as_ref().and_then(|w| match &w.exchange {
+                    cc_lb_domain::WifExchangeConfig::GoogleSts {
+                        quota_project_id, ..
+                    }
+                    | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        quota_project_id,
+                        ..
+                    } => quota_project_id.clone(),
+                    _ => None,
+                })
+            });
+            Ok(Arc::new(VertexSigner::new(
+                &record.id.to_string(),
+                record.kind,
+                cfg,
+                record.base_url.clone(),
+                quota_project,
+                VertexCredentialSource::Bearer(source),
+            )))
+        }
+        _ => Err(SignerError::MissingCredentials {
+            reason: format!("WIF mode is unsupported for {}", record.kind.as_str()),
+        }),
+    }
+}
+
 fn build_static_signer_for_record(
     record: &UpstreamRecord,
     aead: &AeadService,
     vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
     token_registry: &CredentialRegistry,
     vertex_status_sink: &VertexStatusSink,
+    wif_config: &cc_lb_config::UpstreamWifConfig,
 ) -> Result<Arc<dyn Signer>, SignerError> {
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        return build_wif_signer_for_record(
+            record,
+            vertex_sources,
+            token_registry,
+            vertex_status_sink,
+            wif_config,
+        );
+    }
     match record.kind {
         UpstreamKind::AnthropicApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
@@ -2392,6 +2576,7 @@ impl SignerFactory for DbCompositeSignerFactory {
                 &self.inner.vertex_sources,
                 &self.inner.token_registry,
                 &self.inner.vertex_status_sink,
+                &self.inner.wif_config,
             ),
             UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
                 if record.oauth_credentials.is_some()
@@ -5218,8 +5403,7 @@ mod tests {
         let sources = Arc::new(build_vertex_sources(
             std::slice::from_ref(&record),
             &aead,
-            &state.token_registry,
-            &state.token_transport,
+            &state,
             &clock,
         ));
         DbCompositeSignerFactory::new_with_vertex_state(

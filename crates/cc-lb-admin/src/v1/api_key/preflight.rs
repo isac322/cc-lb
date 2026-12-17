@@ -5,7 +5,6 @@
 //! normalized and prefix-gated, `base_url` must be http(s) without userinfo,
 //! and a workspace id must be well formed. Only then does the probe chain run.
 
-use async_trait::async_trait;
 use axum::{
     Extension, Json,
     extract::{State, rejection::JsonRejection},
@@ -28,9 +27,10 @@ use cc_lb_storage_api::{
     RemediationCode, UpstreamApiKeyDetailsRecord, UpstreamKind, UpstreamRecord,
 };
 use cc_lb_vertex_auth::{
-    CanonicalCredential, MintError, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
-    mint_once, parse_credential,
+    CanonicalCredential, MintError, TokenTransport, mint_once, parse_credential,
 };
+#[cfg(test)]
+use cc_lb_vertex_auth::{TokenEndpoint, TokenRequest, TokenResponse};
 use http_body_util::{BodyExt, Full, Limited};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -85,88 +85,6 @@ impl std::fmt::Debug for PreflightRequest {
             .finish()
     }
 }
-struct AdminTokenTransport {
-    http: cc_lb_control::anthropic_api_key::ProbeHttpClient,
-    max_body_bytes: usize,
-    timeout: std::time::Duration,
-}
-
-#[async_trait]
-impl TokenTransport for AdminTokenTransport {
-    async fn post(
-        &self,
-        endpoint: TokenEndpoint,
-        request: TokenRequest,
-    ) -> Result<TokenResponse, cc_lb_vertex_auth::TransportError> {
-        let endpoint_kind = match endpoint {
-            TokenEndpoint::OAuth2Token => "oauth2_token",
-            TokenEndpoint::IamGenerateAccessToken { .. } => "iam_generate_access_token",
-        };
-        let url = match endpoint {
-            TokenEndpoint::OAuth2Token => "https://oauth2.googleapis.com/token".to_owned(),
-            TokenEndpoint::IamGenerateAccessToken { email } => format!(
-                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{email}:generateAccessToken"
-            ),
-        };
-        let mut builder = axum::http::Request::builder().method(Method::POST).uri(url);
-        for (name, value) in request.headers {
-            builder = builder.header(name, value);
-        }
-        let outbound = builder
-            .header(header::CONTENT_TYPE, request.content_type)
-            .body(Full::new(Bytes::from(request.body)))
-            .map_err(|_| cc_lb_vertex_auth::TransportError::InvalidEndpoint)?;
-        let deadline = tokio::time::Instant::now() + self.timeout;
-        let response = tokio::time::timeout(self.timeout, async {
-            self.http.request(outbound).await
-        })
-        .await
-        .map_err(|_| {
-            tracing::warn!(%endpoint_kind, error_kind = "timeout", "Vertex credential token request timed out");
-            cc_lb_vertex_auth::TransportError::Timeout
-        })?
-        .map_err(|error| {
-            let error_kind = if error.is_connect() {
-                "connect"
-            } else {
-                "transport"
-            };
-            tracing::warn!(%endpoint_kind, %error_kind, error = ?error, "Vertex credential token request failed");
-            cc_lb_vertex_auth::TransportError::Network
-        })?;
-        let status = response.status().as_u16();
-        tracing::debug!(%endpoint_kind, status, "Vertex credential token endpoint responded");
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| {
-                Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-            })
-            .collect();
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let body = tokio::time::timeout(
-            remaining,
-            Limited::new(response.into_body(), self.max_body_bytes).collect(),
-        )
-        .await
-        .map_err(|_| {
-            tracing::warn!(%endpoint_kind, error_kind = "timeout", "Vertex credential token response read timed out");
-            cc_lb_vertex_auth::TransportError::Timeout
-        })?
-        .map_err(|error| {
-            tracing::warn!(%endpoint_kind, error_kind = "response_body", error = ?error, "Vertex credential token response read failed");
-            cc_lb_vertex_auth::TransportError::Network
-        })?
-        .to_bytes()
-        .to_vec();
-        Ok(TokenResponse {
-            status,
-            headers,
-            body,
-        })
-    }
-}
-
 /// `POST /admin/v1/upstreams/preflight`: probes a pasted key. The verdict is
 /// data (always 200); only request-shape errors are 4xx. Nothing but the
 /// audit row is persisted. Every answer carries `Cache-Control: no-store`.
@@ -366,12 +284,8 @@ pub(crate) async fn vertex_preflight(
     vertex_preflight_with_transport(state, body, kind, || vertex_token_transport(state)).await
 }
 
-fn vertex_token_transport(state: &AdminState) -> std::sync::Arc<dyn TokenTransport> {
-    std::sync::Arc::new(AdminTokenTransport {
-        http: state.anthropic_org_api.http().clone(),
-        max_body_bytes: state.anthropic_org_api.limits().max_body_bytes,
-        timeout: state.anthropic_org_api.limits().per_probe,
-    })
+fn vertex_token_transport(_state: &AdminState) -> std::sync::Arc<dyn TokenTransport> {
+    std::sync::Arc::new(cc_lb_wif_runtime::HardenedHttpsTransport::new())
 }
 
 pub(in crate::v1) async fn vertex_api_key_preflight(

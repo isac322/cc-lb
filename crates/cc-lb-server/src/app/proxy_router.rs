@@ -590,6 +590,12 @@ pub(crate) fn compute_upstream_readiness_summary(
             .entries
             .get(&upstream.name)
             .is_some_and(|entry| entry.status == cc_lb_control::ApplyStatus::Active);
+        if upstream.credential_mode == cc_lb_domain::CredentialMode::Wif {
+            if applied {
+                has_usable_upstream = true;
+            }
+            continue;
+        }
         match upstream.kind {
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey

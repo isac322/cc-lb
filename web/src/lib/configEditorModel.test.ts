@@ -506,7 +506,7 @@ describe('resolved editor model', () => {
     );
 
     expect(CONFIG_EDITOR_CATEGORIES).toHaveLength(7);
-    expect(new Set(roots).size).toBe(24);
+    expect(new Set(roots).size).toBe(25);
     expect(roots).toEqual(
       expect.arrayContaining([
         'listener',
@@ -524,6 +524,7 @@ describe('resolved editor model', () => {
         'admin',
         'event_bus',
         'federation',
+        'upstream_wif',
         'proxy_keys',
         'oauth',
         'openai_oauth_compat',

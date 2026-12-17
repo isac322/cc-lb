@@ -705,7 +705,7 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
     const radios = within(dialog).getAllByRole('radio');
-    expect(radios).toHaveLength(2);
+    expect(radios).toHaveLength(3);
     const subscription = within(dialog)
       .getByText('Subscription')
       .closest('label');

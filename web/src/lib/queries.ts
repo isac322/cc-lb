@@ -31,6 +31,7 @@ import {
   type ConfigValidationReport,
   type CreateFederationIssuerInput,
   type CreateFederationRuleInput,
+  type CredentialMode,
   type CreditHistoryResponse,
   completeOauthDraft,
   createFederationIssuer,
@@ -77,6 +78,7 @@ import {
   triggerSubscriptionMetadataRefresh,
   type UpdateFederationIssuerInput,
   type UpdateFederationRuleInput,
+  type UpstreamCatalog,
   type UpstreamDestinationRequest,
   type UpstreamKeyUsageResponse,
   type UpstreamOAuthStatusResponse,
@@ -85,6 +87,7 @@ import {
   updateFederationRule,
   updateUpstreamDestination,
   type VertexCredentialType,
+  type WifConfig,
 } from './api';
 
 import {
@@ -379,6 +382,7 @@ export const qk = {
       principalId ?? null,
     ] as const,
   upstreams: ['upstreams'] as const,
+  upstreamCatalog: ['upstream-catalog'] as const,
   upstreamWorkspaces: (id: string) => ['upstream-workspaces', id] as const,
   upstreamKeyUsage: (id: string, range: string, step: string) =>
     ['upstream-key-usage', id, range, step] as const,
@@ -1177,9 +1181,23 @@ export function useCreditHistory(
 // ─────────────────────────────────────────────────────────────────────────────
 // Mutations
 
+export function useUpstreamCatalog(enabled = true) {
+  return useQuery({
+    queryKey: qk.upstreamCatalog,
+    enabled,
+    retry: false,
+    meta: { inlineError: true },
+    queryFn: () => getJson<UpstreamCatalog>('/admin/v1/upstreams/catalog'),
+  });
+}
+
 export interface CreateUpstreamRequest {
   name: string;
   kind: string;
+  credential_mode?: CredentialMode;
+  wif_config?: WifConfig;
+  base_url?: string | null;
+  skip_preflight?: boolean;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
@@ -1362,6 +1380,40 @@ export function useInstallUpstreamGoogleCredential() {
     }) =>
       putJson<Upstream, InstallUpstreamGoogleCredentialRequest>(
         `/admin/v1/upstreams/${id}/google-credential`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
+      ]);
+    },
+  });
+}
+
+export interface InstallUpstreamWifCredentialRequest {
+  wif_config: WifConfig;
+  base_url?: string;
+  clear_base_url?: boolean;
+  skip_preflight?: boolean;
+}
+
+export function useInstallUpstreamWifCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamWifCredentialRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamWifCredentialRequest>(
+        `/admin/v1/upstreams/${id}/wif-credential`,
         body,
         { ifMatch: spec_revision },
       ),
