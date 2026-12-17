@@ -925,6 +925,10 @@ pub(super) async fn build_runtime_with_storage_core(
     } else {
         DynamicViewPluginScope::All
     };
+    let stop_changes = storage.subscribe().await?;
+    let stops = Arc::new(cc_lb_control::api_key_stops::ApiKeyStops::with_store(
+        storage.clone(),
+    ));
     let initial_view = build_dynamic_view_with_scope(
         &stores,
         config.oauth.gemini.as_ref(),
@@ -939,6 +943,7 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observation_sink.clone(),
         config.subscription_quota.routing_max_staleness_secs,
         clock.clone(),
+        stops.clone(),
         plugin_scope,
     )
     .await?;
@@ -977,8 +982,16 @@ pub(super) async fn build_runtime_with_storage_core(
     let notifier_task = {
         let notifier = Arc::clone(&notifier);
         let cancel = notify_cancel.clone();
+        let stop_storage = storage.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) = notifier.run(cancel).await {
+            let sync = crate::api_key_recovery::synchronize(
+                stops,
+                stop_storage,
+                stop_changes,
+                cancel.clone(),
+            );
+            let (result, ()) = tokio::join!(notifier.run(cancel), sync);
+            if let Err(error) = result {
                 tracing::error!(error = %error, "runtime change notifier task failed");
             }
         }))
@@ -1520,9 +1533,17 @@ pub(super) async fn build_runtime_with_storage_core(
     let scheduler_tasks = if role == ProxyRole::ProxyOnly {
         Vec::new()
     } else {
-        opened_scheduler
+        let mut tasks = opened_scheduler
             .spawn(scheduler_ctx, scheduler_cancel.clone())
-            .await?
+            .await?;
+        tasks.push(tokio::spawn(crate::api_key_recovery::run(
+            initial_view.api_key_stops.clone(),
+            storage.clone(),
+            anthropic_org_api.clone(),
+            aead.clone(),
+            scheduler_cancel.clone(),
+        )));
+        tasks
     };
     *scheduler_tasks_slot.lock().await = scheduler_tasks;
     let reconcile_cancel = CancellationToken::new();

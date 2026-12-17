@@ -29,6 +29,12 @@ Each operation is described with one of three classes, or with a hybrid that nam
 | Subscription quotas | Observations from upstream headers | Async best-effort for the serving replica's cache and for persistence | Nothing at proxy response time | Lifecycle subscriber updates the cache; batched writer (256 rows or 100 ms); Postgres peers hydrate on a single best-effort `NOTIFY`; every reconcile pass also attempts a hydrate from storage, independent of the view hash |
 | Upstream availability | Overload isolation (503/529, connect, bulkhead, in-band overload) & cooldowns | Serving replica memory-first (zero DB I/O on proxy path); async best-effort persistence & cluster fanout | In-memory state on the handling replica | `UpstreamHealthSync` coalesced store write + compact `cclb_upstream_health_changed` `pg_notify`; Postgres `try_acquire_upstream_probe_lease` coordinates single-probe Half-Open recovery across replicas |
 
+### API-key routing exclusions
+
+The serving replica excludes an invalid or unfunded API key in memory before selecting a fallback. It persists the stop asynchronously and retries failed writes. A crash before that write can lose the observation. Peer replicas refresh on notification and reconcile every 30 seconds. Startup loads persisted stops before accepting traffic. Requests already in flight can still finish.
+
+A recovery check claims a database lease for a billing stop. The result applies only to the same stop, lease and upstream revision. A late client success cannot clear the stop. Replacing the key clears its stored stop in the credential transaction. A successful manual authentication check can clear an invalid key or schedule an earlier billing check. Routing observes these changes through the shared cache after publication.
+
 ## Admin mutations and audit records
 
 Code: `crates/cc-lb-admin/src/audit.rs`, `crates/cc-lb-admin/src/v1/`, `crates/cc-lb-admin/src/routes.rs`.

@@ -87,6 +87,15 @@ enum Reply {
         content_type: &'static str,
         body: Bytes,
     },
+    DelayedJson(StatusCode, &'static str, &'static [u8]),
+    /// A JSON body sent with a `Content-Encoding`.
+    EncodedBody {
+        status: StatusCode,
+        content_encoding: &'static str,
+        body: Bytes,
+    },
+    /// A response whose body fails before yielding any byte.
+    BodyError(StatusCode),
     Transport,
     /// An SSE 200 that yields `first`, then the upstream connection resets.
     SseThenDisconnect(Bytes),
@@ -578,6 +587,46 @@ impl UpstreamDispatch for ScriptedDispatch {
                 response
                     .headers_mut()
                     .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                return Ok(response);
+            }
+            Reply::DelayedJson(status, content_type, bytes) => {
+                let stream = async_stream::stream! {
+                    tokio::task::yield_now().await;
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(&bytes[..10]));
+                    tokio::task::yield_now().await;
+                    yield Ok(Bytes::from_static(&bytes[10..]));
+                    tokio::task::yield_now().await;
+                };
+                return Ok(Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Body::from_stream(stream))
+                    .unwrap());
+            }
+            Reply::EncodedBody {
+                status,
+                content_encoding,
+                body,
+            } => {
+                let mut response = Response::new(Body::from(body));
+                *response.status_mut() = status;
+                let headers = response.headers_mut();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                headers.insert(
+                    http::header::CONTENT_ENCODING,
+                    HeaderValue::from_static(content_encoding),
+                );
+                return Ok(response);
+            }
+            Reply::BodyError(status) => {
+                let stream = async_stream::stream! {
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other("body reset"));
+                };
+                let mut response = Response::new(Body::from_stream(stream));
+                *response.status_mut() = status;
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
                 return Ok(response);
             }
             Reply::Transport => {
@@ -5531,4 +5580,422 @@ async fn responses_websocket_interrupt_rejects_invalid_and_unowned_targets_and_r
         .unwrap_err();
     assert_eq!(closed_err.status, 400);
     assert_eq!(closed_err.code, "response_not_found");
+}
+
+// QA: API-key stops. An explicit billing or invalid-key rejection excludes
+// the key for this and every later request; ordinary and malformed 4xx bodies
+// relay unchanged and never stop a key.
+
+const CREDIT_BALANCE_BODY: &[u8] = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+const ANTHROPIC_BILLING_402_BODY: &[u8] =
+    br#"{"type":"error","error":{"type":"billing_error","message":"billing issue"}}"#;
+const OPENAI_INVALID_KEY_BODY: &[u8] = br#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+
+fn json_reply(status: StatusCode, body: &'static [u8]) -> Reply {
+    Reply::Body {
+        status,
+        content_type: "application/json",
+        body: Bytes::from_static(body),
+    }
+}
+
+fn api_key_stop(fixture: &Fixture, id: u128) -> Option<cc_lb_storage_api::ApiKeyStop> {
+    fixture
+        .dynamic_view
+        .load()
+        .api_key_stops
+        .pending()
+        .into_iter()
+        .find(|stop| stop.upstream_id == Uuid::from_u128(id))
+}
+
+#[tokio::test]
+async fn billing_400_stops_key_and_later_requests_skip_it() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![json_reply(
+            StatusCode::BAD_REQUEST,
+            CREDIT_BALANCE_BODY,
+        )]),
+        api_key(2, "key-b"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    let stop = api_key_stop(&fixture, 1).expect("billing stop recorded");
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+    assert_eq!(stop.revision, 1);
+    assert_eq!(stop.model, "claude-test");
+    assert!(api_key_stop(&fixture, 2).is_none());
+
+    // key-a has no scripted failure left: dispatching to it again would
+    // succeed, so only the stop keeps the next request away from it.
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("key-a"), host("key-b"), host("key-b")]
+    );
+}
+
+#[tokio::test]
+async fn delayed_event_stream_billing_error_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::DelayedJson(
+            StatusCode::BAD_REQUEST,
+            "text/event-stream",
+            CREDIT_BALANCE_BODY,
+        )]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
+async fn delayed_quota_without_a_peer_stops_the_key() {
+    let body = br#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#;
+    for content_type in ["application/json", "text/event-stream"] {
+        let fixture = Fixture::new(vec![openai_api_key(1, "key-a").replies(vec![
+            Reply::DelayedJson(StatusCode::TOO_MANY_REQUESTS, content_type, body),
+        ])]);
+        let (status, relayed) = fixture.send_request(openai_responses_request()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(relayed.as_ref(), body);
+        assert_eq!(
+            api_key_stop(&fixture, 1).unwrap().reason,
+            cc_lb_storage_api::ApiKeyStopReason::Billing
+        );
+        assert_eq!(
+            fixture.send_request(openai_responses_request()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    }
+}
+
+#[tokio::test]
+async fn event_stream_labeled_billing_json_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::Body {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "text/event-stream",
+            body: Bytes::from_static(CREDIT_BALANCE_BODY),
+        }]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
+async fn ordinary_and_malformed_400_relay_unchanged_without_stop() {
+    for body in [
+        br#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}"#.as_slice(),
+        b"credit balance is too low (not json)".as_slice(),
+        br#"{"type":"error","error":{"type":"invalid_request_error","message":"credit balance"#.as_slice(),
+    ] {
+        let fixture = Fixture::new(vec![
+            api_key(1, "key-a").replies(vec![Reply::Body {
+                status: StatusCode::BAD_REQUEST,
+                content_type: "application/json",
+                body: Bytes::from_static(body),
+            }]),
+            api_key(2, "key-b"),
+        ]);
+
+        let (status, relayed) = fixture.send().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(relayed, Bytes::from_static(body));
+        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+        assert!(api_key_stop(&fixture, 1).is_none());
+    }
+}
+
+#[tokio::test]
+async fn sole_billing_400_relays_native_429_with_retry_after() {
+    let fixture = Fixture::new(vec![api_key(1, "key-a").replies(vec![json_reply(
+        StatusCode::BAD_REQUEST,
+        CREDIT_BALANCE_BODY,
+    )])]);
+    let request = messages_request(Bytes::from_static(REQUEST_BODY));
+    let auth = fixture
+        .lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("test request authenticates");
+    let response = fixture
+        .lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("lifecycle handles request");
+    let (status, headers, body) = collect_body(response).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("300")
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&body).expect("native JSON error");
+    assert_eq!(envelope["type"], "error");
+    assert_eq!(envelope["error"]["type"], "rate_limit_error");
+    assert!(
+        !String::from_utf8_lossy(&body).contains("credit balance is too low"),
+        "the provider body is not echoed"
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+
+    // Even as the only candidate, the stopped key is never dispatched again.
+    let (status, _body) = fixture.send().await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a")]);
+}
+
+#[tokio::test]
+async fn billing_402_exhaustion_keeps_provider_status_and_stops_every_key() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![json_reply(
+            StatusCode::PAYMENT_REQUIRED,
+            ANTHROPIC_BILLING_402_BODY,
+        )]),
+        api_key(2, "key-b").replies(vec![json_reply(
+            StatusCode::PAYMENT_REQUIRED,
+            ANTHROPIC_BILLING_402_BODY,
+        )]),
+    ]);
+
+    let (status, body) = fixture.send().await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(body, Bytes::from_static(ANTHROPIC_BILLING_402_BODY));
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert!(api_key_stop(&fixture, 1).is_some());
+    assert!(api_key_stop(&fixture, 2).is_some());
+}
+
+#[tokio::test]
+async fn openai_invalid_key_401_stops_key_and_later_requests_skip_it() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![json_reply(
+            StatusCode::UNAUTHORIZED,
+            OPENAI_INVALID_KEY_BODY,
+        )]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let stop = api_key_stop(&fixture, 1).expect("invalid stop recorded");
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Invalid);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![
+            host("openai-key-1"),
+            host("openai-key-2"),
+            host("openai-key-2")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gzip_encoded_invalid_key_401_is_classified() {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(OPENAI_INVALID_KEY_BODY)
+        .expect("gzip encodes");
+    let compressed = Bytes::from(encoder.finish().expect("gzip finishes"));
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![Reply::EncodedBody {
+            status: StatusCode::UNAUTHORIZED,
+            content_encoding: "gzip",
+            body: compressed,
+        }]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn generic_401_fails_over_without_stopping_key() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::Status(StatusCode::UNAUTHORIZED)]),
+        api_key(2, "key-b"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api_key_stop(&fixture, 1).is_none());
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("key-a"), host("key-b"), host("key-a")]
+    );
+}
+
+#[tokio::test]
+async fn openai_billing_429_stops_key_across_requests() {
+    const BILLING_BODY: &[u8] = br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota."}}"#;
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![json_reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            BILLING_BODY,
+        )]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![
+            host("openai-key-1"),
+            host("openai-key-2"),
+            host("openai-key-2")
+        ]
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+}
+
+/// A stored key's 429 body is observed off the failover path: a stalled body
+/// never spends the collection deadline before the fallback is dispatched.
+#[tokio::test(start_paused = true)]
+async fn stalled_api_key_429_fails_over_without_waiting_for_body() {
+    for chunks_before_stall in [0, 1] {
+        let probe = BodyProbe::default();
+        let fixture = Fixture::new(vec![
+            openai_api_key(1, "openai-key-1").replies(vec![Reply::Unending {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                chunks_before_stall,
+                probe: probe.clone(),
+            }]),
+            openai_api_key(2, "openai-key-2"),
+        ]);
+
+        let started = tokio::time::Instant::now();
+        let (status, _body) = tokio::time::timeout(
+            Duration::from_secs(600),
+            fixture.send_request(openai_responses_request()),
+        )
+        .await
+        .expect("the stalled 429 body never holds the fallback");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "chunks {chunks_before_stall}: fallback waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fixture.hosts(),
+            vec![host("openai-key-1"), host("openai-key-2")]
+        );
+        assert!(api_key_stop(&fixture, 1).is_none());
+    }
+}
+
+#[tokio::test]
+async fn api_key_429_body_error_still_fails_over() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1")
+            .replies(vec![Reply::BodyError(StatusCode::TOO_MANY_REQUESTS)]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("openai-key-1"), host("openai-key-2")]
+    );
+    assert!(api_key_stop(&fixture, 1).is_none());
+}
+
+#[tokio::test]
+async fn ordinary_openai_429_is_not_a_billing_stop() {
+    const RATE_BODY: &[u8] = br#"{"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#;
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1")
+            .replies(vec![json_reply(StatusCode::TOO_MANY_REQUESTS, RATE_BODY)]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api_key_stop(&fixture, 1).is_none());
+}
+
+#[tokio::test]
+async fn xai_spending_limit_403_stops_key_within_xai() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key"),
+        TestUpstream::new(2, "xai-first", UpstreamKind::XaiApiKey).replies(vec![json_reply(
+            StatusCode::FORBIDDEN,
+            br#"{"code":"spending-limit","error":"Monthly spend limit reached"}"#,
+        )]),
+        TestUpstream::new(3, "xai-second", UpstreamKind::XaiApiKey),
+    ]);
+    let xai_request = || {
+        let mut request = openai_responses_request();
+        request
+            .extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        request
+    };
+
+    let (status, _body) = fixture.send_request(xai_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _body) = fixture.send_request(xai_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("xai-first"), host("xai-second"), host("xai-second")]
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 2).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+}
+
+#[tokio::test]
+async fn wif_api_key_rejection_is_not_stopped() {
+    let mut wif = api_key(1, "key-a").replies(vec![json_reply(
+        StatusCode::BAD_REQUEST,
+        CREDIT_BALANCE_BODY,
+    )]);
+    wif.record.credential_mode = cc_lb_domain::CredentialMode::Wif;
+    let fixture = Fixture::new(vec![wif, api_key(2, "key-b")]);
+
+    let (status, body) = fixture.send().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, Bytes::from_static(CREDIT_BALANCE_BODY));
+    assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    assert!(api_key_stop(&fixture, 1).is_none());
 }

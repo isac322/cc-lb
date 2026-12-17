@@ -49,6 +49,12 @@ impl BillingStopKind {
 
 /// Maps a proxied request's final status and provider error fields to a billing stop.
 /// Vertex records do not treat generic `FAILED_PRECONDITION` as billing.
+///
+/// This is the diagnostic (display) classifier. Routing exclusion reuses it
+/// for Gemini payment-required and xAI spending-limit stops through
+/// `crate::api_key_stop::classify`, which applies stricter Anthropic
+/// envelope/prefix matching and never stops on Gemini `FAILED_PRECONDITION`
+/// or xAI zero-RPM.
 pub fn classify_billing_stop(
     kind: cc_lb_storage_api::UpstreamKind,
     status: u16,

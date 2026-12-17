@@ -142,6 +142,70 @@ pub fn decode_upstream_health_notify_payload(payload: &str) -> Option<UpstreamHe
     })
 }
 
+/// `ChangeChannel::UpstreamHealth` payload announcing that the replicated API-key stop set
+/// changed. It is not a health snapshot; listeners reload `list_api_key_stops()` instead.
+pub const API_KEY_STOP_NOTIFY_PAYLOAD: &str = "api_key_stop";
+
+/// Seconds between recording a billing stop and its first recovery probe.
+pub const API_KEY_STOP_FIRST_PROBE_DELAY_SECS: u64 = 300;
+
+/// Seconds a claimed recovery probe stays leased to its claimer.
+pub const API_KEY_STOP_PROBE_LEASE_SECS: u64 = 60;
+
+/// Why an API-key upstream is excluded from routing until the stop clears.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiKeyStopReason {
+    /// The provider explicitly reported exhausted credit or billing. Probed periodically.
+    Billing,
+    /// The provider explicitly rejected the credential. Never probed; cleared only by
+    /// secret replacement or a verified recheck.
+    Invalid,
+}
+
+impl ApiKeyStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Billing => "billing",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "billing" => Some(Self::Billing),
+            "invalid" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+
+/// Replicated stop for one API-key upstream. `revision` is the upstream's current spec
+/// revision when read and the expected one when written; `generation` identifies one stop
+/// occurrence so stale probe outcomes and duplicate reports are fenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeyStop {
+    pub upstream_id: Uuid,
+    pub revision: u64,
+    pub reason: ApiKeyStopReason,
+    pub model: String,
+    pub generation: Uuid,
+    pub failures: u32,
+}
+
+/// Result of one leased billing-recovery probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyProbeOutcome {
+    /// The key works again; the stop is removed.
+    Recovered,
+    /// The probe proved the credential invalid; the stop becomes a never-probed invalid stop.
+    Invalid,
+    /// The probe did not recover the key (billing still exhausted or the probe proved
+    /// nothing); count a failure and probe again after this many seconds. Callers back off
+    /// progressively from `failures`.
+    RetryAfter(u64),
+}
+
 #[async_trait]
 pub trait UpstreamHealthStateStore: Send + Sync {
     async fn upsert_upstream_health(
@@ -159,6 +223,43 @@ pub trait UpstreamHealthStateStore: Send + Sync {
     ) -> StorageResult<ProbeLeaseResult>;
 
     async fn delete_upstream_health(&self, upstream_id: Uuid) -> StorageResult<()>;
+
+    /// Active stops for enabled, non-deleted upstreams, each carrying the current spec revision.
+    async fn list_api_key_stops(&self) -> StorageResult<Vec<ApiKeyStop>>;
+
+    /// Records a stop when `stop.revision` is the live, enabled upstream's spec revision and the
+    /// upstream holds an API-key secret. Inserts a new stop, or upgrades a billing stop to
+    /// invalid; any other existing stop is kept unchanged. A billing stop is first due for a
+    /// probe [`API_KEY_STOP_FIRST_PROBE_DELAY_SECS`] after storage time; an invalid stop is
+    /// never due. Returns whether the stop set changed.
+    async fn record_api_key_stop(&self, stop: &ApiKeyStop) -> StorageResult<bool>;
+
+    /// Atomically leases one due billing stop of an enabled, live upstream to `token` for
+    /// [`API_KEY_STOP_PROBE_LEASE_SECS`] of storage time.
+    async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>>;
+
+    /// Applies a probe outcome when `token` still holds an unexpired lease on the same stop
+    /// generation and the upstream is enabled, live, and still at `stop.revision`.
+    async fn finish_api_key_probe(
+        &self,
+        stop: &ApiKeyStop,
+        token: Uuid,
+        outcome: ApiKeyProbeOutcome,
+    ) -> StorageResult<bool>;
+
+    /// Makes a billing stop due now (never later than its current schedule) without touching
+    /// an active lease, guarded by the live spec revision.
+    async fn expedite_api_key_probe(&self, upstream_id: Uuid, revision: u64)
+    -> StorageResult<bool>;
+
+    /// Clears an invalid stop after a verified recheck, guarded by the live spec revision and
+    /// the stop generation observed before the recheck.
+    async fn clear_invalid_api_key_stop(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        generation: Uuid,
+    ) -> StorageResult<bool>;
 }
 
 #[cfg(test)]

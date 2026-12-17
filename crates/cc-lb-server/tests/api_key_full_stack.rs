@@ -1297,70 +1297,22 @@ fn acc_03_canonical_serves_and_legacy_shapes_fail_closed_postgres() {
 
 // ---------------------------------------------------------------- BIL-12
 
-/// BIL-12: a 400 credit-balance and a 402 answer are relayed after one
-/// dispatch with another upstream available (not failover reasons);
-/// `/usage` shows the billing stop, and a later 2xx on the same upstream
-/// clears it.
+/// BIL-12: a failed attempt must exclude its key even when the final
+/// request event reports success on a different upstream.
 #[tokio::test]
-async fn bil_12_billing_stops_relay_without_failover_and_clear_on_success() {
+async fn bil_12_billing_stops_fail_over_and_exclude_subsequent_dispatches() {
     let mut stage = Stage::sqlite().await;
-    let fake_url = stage.fake.url.clone();
+    let url = stage.fake.url.clone();
     let first = stage
-        .upstream("billing-a", Some(fake_url.clone()), None, KEY_1, canonical)
+        .upstream("billing-a", Some(url.clone()), None, KEY_1, canonical)
         .await;
     let second = stage
-        .upstream("billing-b", Some(fake_url), None, KEY_2, canonical)
+        .upstream("billing-b", Some(url), None, KEY_2, canonical)
         .await;
     let only_first = stage.pin(&[first.id]);
+    let only_second = stage.pin(&[second.id]);
     let stack = stage.boot().await;
     let mut events = stack.events().await;
-    let upstream_by_key = |key: Option<&str>| match key {
-        Some(KEY_1) => first.id,
-        Some(KEY_2) => second.id,
-        other => panic!("unexpected upstream key {other:?}"),
-    };
-    let usage = |id: Uuid| stack.billing_stop(id);
-
-    for (status, error_type, message, kind) in [
-        (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            CREDIT_BALANCE,
-            "credits_exhausted",
-        ),
-        (
-            StatusCode::PAYMENT_REQUIRED,
-            "billing_error",
-            "Payment required",
-            "billing_error",
-        ),
-    ] {
-        let dispatched_before = stack.fake().requests(MESSAGES).len();
-        stack
-            .fake()
-            .script
-            .push_response(ScriptedMessageResponse::error(status, error_type, message));
-
-        assert_eq!(stack.send(0, &[]).await, status.as_u16(), "{kind}: relayed");
-        let dispatched = stack.fake().requests(MESSAGES);
-        assert_eq!(
-            dispatched.len(),
-            dispatched_before + 1,
-            "{kind}: one dispatch"
-        );
-        let target = upstream_by_key(
-            dispatched
-                .last()
-                .and_then(|request| request.header("x-api-key")),
-        );
-        let event = events.next_final().await;
-        assert_eq!(event["status"], status.as_u16(), "{kind}");
-        assert_eq!(event["upstream_id"], target.to_string(), "{kind}");
-        assert_eq!(usage(target).await["kind"], kind, "{kind}");
-    }
-
-    // The credit stop was on whichever upstream took the first request;
-    // make the first upstream's latest outcome a stop, then clear it.
     stack
         .fake()
         .script
@@ -1369,16 +1321,173 @@ async fn bil_12_billing_stops_relay_without_failover_and_clear_on_success() {
             "invalid_request_error",
             CREDIT_BALANCE,
         ));
-    assert_eq!(stack.send(only_first, &[]).await, 400);
-    events.next_final().await;
-    assert_eq!(usage(first.id).await["kind"], "credits_exhausted");
-
-    assert_eq!(stack.send(only_first, &[]).await, 200);
+    assert_eq!(stack.send(0, &[]).await, 200);
+    let sent = stack.fake().requests(MESSAGES);
+    assert_eq!(sent.len(), 2);
+    let (healthy_key, healthy_id) = match sent[0].header("x-api-key") {
+        Some(KEY_1) => (KEY_2, second.id),
+        Some(KEY_2) => (KEY_1, first.id),
+        _ => panic!("unexpected credential"),
+    };
+    assert_eq!(sent[1].header("x-api-key"), Some(healthy_key));
     let event = events.next_final().await;
     assert_eq!(event["status"], 200);
-    assert_eq!(event["upstream_id"], first.id.to_string());
-    assert!(
-        usage(first.id).await.is_null(),
-        "a later 2xx clears the stop"
+    assert_eq!(event["upstream_id"], healthy_id.to_string());
+
+    let only_rejected = if healthy_id == first.id {
+        only_second
+    } else {
+        only_first
+    };
+    assert_eq!(stack.send(only_rejected, &[]).await, 503);
+    assert_eq!(stack.fake().requests(MESSAGES).len(), 2);
+    assert_eq!(events.next_final().await["status"], 503);
+
+    stack
+        .fake()
+        .script
+        .push_response(ScriptedMessageResponse::error(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "Payment required",
+        ));
+    assert_eq!(stack.send(0, &[]).await, 402);
+    let event = events.next_final().await;
+    assert_eq!(event["upstream_id"], healthy_id.to_string());
+    assert_eq!(
+        stack.billing_stop(healthy_id).await["kind"],
+        "billing_error"
     );
+    assert_eq!(stack.send(0, &[]).await, 503);
+    let sent = stack.fake().requests(MESSAGES);
+    assert_eq!(sent.len(), 3, "exhaustion must not retry a stopped key");
+    assert_eq!(sent[2].header("x-api-key"), Some(healthy_key));
+}
+
+#[tokio::test]
+async fn invalid_then_unfunded_keys_cost_only_the_first_request_two_extra_hops() {
+    let mut stage = Stage::sqlite().await;
+    for (name, key) in [
+        ("a", KEY_1),
+        ("b", KEY_2),
+        ("c", "sk-ant-api03-FULLSTACKthree333333333333333-0003"),
+    ] {
+        stage
+            .upstream(name, Some(stage.fake.url.clone()), None, key, canonical)
+            .await;
+    }
+    let stack = stage.boot().await;
+    for (status, kind, message) in [
+        (
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid x-api-key",
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            CREDIT_BALANCE,
+        ),
+    ] {
+        stack
+            .fake()
+            .script
+            .push_response(ScriptedMessageResponse::error(status, kind, message));
+    }
+    assert_eq!(stack.send(0, &[]).await, 200);
+    assert_eq!(stack.send(0, &[]).await, 200);
+    let sent = stack.fake().requests(MESSAGES);
+    assert_eq!(sent.len(), 4);
+    let keys: Vec<_> = sent
+        .iter()
+        .map(|request| request.header("x-api-key").unwrap())
+        .collect();
+    assert_ne!(keys[0], keys[1]);
+    assert!(!keys[..2].contains(&keys[2]));
+    assert_eq!(keys[2], keys[3]);
+}
+
+#[tokio::test]
+async fn startup_hydrates_rejections_and_verified_recheck_clears_invalid_only() {
+    use cc_lb_storage_api::{ApiKeyStop, ApiKeyStopReason};
+
+    let mut stage = Stage::sqlite().await;
+    let url = stage.fake.url.clone();
+    let mut keys = Vec::new();
+    for (name, secret, reason) in [
+        ("invalid", KEY_1, ApiKeyStopReason::Invalid),
+        ("billing", KEY_2, ApiKeyStopReason::Billing),
+    ] {
+        let upstream = stage
+            .upstream(name, Some(url.clone()), None, secret, canonical)
+            .await;
+        let stop = ApiKeyStop {
+            upstream_id: upstream.id,
+            revision: upstream.revision,
+            reason,
+            generation: Uuid::new_v4(),
+            failures: 0,
+            model: "claude-3-5-sonnet-20241022".to_owned(),
+        };
+        assert!(stage.storage.record_api_key_stop(&stop).await.unwrap());
+        keys.push(upstream.id);
+    }
+    let stack = stage.boot().await;
+    assert_eq!(stack.send(0, &[]).await, 503);
+    assert!(stack.fake().requests(MESSAGES).is_empty());
+    let reply = stack
+        .admin(
+            Method::POST,
+            &format!("{UPSTREAMS}/{}/preflight", keys[0]),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body["verdict"], "ok");
+    let stops = stack.stage.storage.list_api_key_stops().await.unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].upstream_id, keys[1]);
+    assert_eq!(stops[0].reason, ApiKeyStopReason::Billing);
+    assert!(stack.fake().requests(MESSAGES).is_empty());
+}
+
+#[tokio::test]
+async fn invalid_key_is_excluded_until_replaced() {
+    let mut stage = Stage::sqlite().await;
+    let upstream = stage
+        .upstream(
+            "invalid",
+            Some(stage.fake.url.clone()),
+            None,
+            KEY_1,
+            canonical,
+        )
+        .await;
+    let stack = stage.boot().await;
+    stack
+        .fake()
+        .script
+        .push_response(ScriptedMessageResponse::error(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid x-api-key",
+        ));
+    assert_eq!(stack.send(0, &[]).await, 401);
+    assert_eq!(stack.send(0, &[]).await, 503);
+    assert_eq!(stack.fake().requests(MESSAGES).len(), 1);
+    let before = stack.detail(upstream.id).await;
+    let put = stack
+        .admin(
+            Method::PUT,
+            &format!("{UPSTREAMS}/{}/api-key", upstream.id),
+            Some(json!({"api_key_value": KEY_2})),
+            Some(&before.etag()),
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::OK);
+    assert_eq!(stack.send(0, &[]).await, 200);
+    let sent = stack.fake().requests(MESSAGES);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].header("x-api-key"), Some(KEY_2));
 }

@@ -947,53 +947,190 @@ async fn collect_xai_error_matching(
     target_status: StatusCode,
     predicate: fn(&[u8]) -> bool,
 ) -> Option<CollectedResponse> {
-    if capability.provider() != cc_lb_domain::Provider::Xai
-        || response.status() != target_status
-        || http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64
-    {
+    if capability.provider() != cc_lb_domain::Provider::Xai || response.status() != target_status {
         return None;
     }
+    match collect_error_classified(response, false, |body| predicate(body).then_some(())).await {
+        ErrorInspection::Matched((), collected) => Some(collected),
+        _ => None,
+    }
+}
+
+/// Only a stored static key can be stopped: a WIF-minted credential is
+/// replaced by the next exchange, so its rejection proves nothing durable.
+pub(super) fn api_key_stop_applies(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
+    record.kind.credential_kind() == cc_lb_domain::CredentialKind::ApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::StoredSecret
+}
+
+/// 401 and xAI's invalid-key 400 already pass through the signer path.
+pub(super) fn is_api_key_stop_candidate(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    status: StatusCode,
+) -> bool {
+    use cc_lb_domain::Provider;
+    api_key_stop_applies(record)
+        && matches!(
+            (record.kind.provider(), status.as_u16()),
+            (Provider::Anthropic, 400 | 402 | 429)
+                | (Provider::Openai, 429)
+                | (Provider::Gemini, 400 | 402 | 403)
+                | (Provider::Xai, 403)
+        )
+}
+
+pub(super) enum ErrorInspection<T> {
+    Matched(T, CollectedResponse),
+    Unmatched,
+    /// Inspection yielded to a potential 429 failover. Resume if no peer exists.
+    Pending,
+    Incomplete,
+}
+
+pub(super) async fn collect_api_key_stop(
+    response: &mut Response<Body>,
+    record: &cc_lb_storage_api::UpstreamRecord,
+    nonblocking: bool,
+) -> ErrorInspection<cc_lb_storage_api::ApiKeyStopReason> {
+    let status = response.status();
+    let kind = record.kind;
+    collect_error_classified(response, nonblocking, |body| {
+        cc_lb_control::api_key_stop::classify(kind, status.as_u16(), body)
+    })
+    .await
+}
+
+/// Classifies an error body another path already collected, decoding any
+/// content encoding first.
+pub(super) fn classify_collected_api_key_stop(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    collected: &CollectedResponse,
+) -> Option<cc_lb_storage_api::ApiKeyStopReason> {
+    if !api_key_stop_applies(record) {
+        return None;
+    }
+    let body = collected.body.as_deref()?;
+    let decoded = crate::usage_decoder::decode_full_body(
+        &collected.headers,
+        body,
+        ERROR_BODY_COLLECT_CAP_BYTES,
+    )
+    .ok()
+    .flatten()?;
+    cc_lb_control::api_key_stop::classify(record.kind, collected.status.as_u16(), &decoded)
+}
+
+/// Reads an error body within the collection bounds and hands the decoded
+/// bytes to `classify`. A match returns the collected response; otherwise the
+/// body is restored unchanged (an inconclusive read keeps streaming).
+async fn collect_error_classified<T>(
+    response: &mut Response<Body>,
+    nonblocking: bool,
+    classify: impl FnOnce(&[u8]) -> Option<T>,
+) -> ErrorInspection<T> {
+    let size = http_body::Body::size_hint(response.body());
+    if size.lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
+        return ErrorInspection::Incomplete;
+    }
+    // The first non-whitespace byte, not the HTTP content type or packet
+    // boundaries, distinguishes a JSON object from an event stream.
+    let mut decoder = UsageDecoder::from_headers(response.headers(), ERROR_BODY_COLLECT_CAP_BYTES);
+    if !decoder.is_active() {
+        return ErrorInspection::Incomplete;
+    }
+    let encoded = !matches!(decoder, UsageDecoder::Identity);
+    let mut decoded = Vec::new();
+    let mut sniff = true;
+    let mut deferred = false;
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
     let mut frames = Vec::new();
     let mut len = 0usize;
     let inspected = tokio::time::timeout(ERROR_BODY_COLLECT_DEADLINE, async {
-        while let Some(frame) = body.frame().await {
-            let frame = frame?;
+        loop {
+            let frame = if nonblocking {
+                tokio::select! {
+                    biased;
+                    frame = body.frame() => frame,
+                    () = std::future::ready(()) => {
+                        deferred = true;
+                        return false;
+                    },
+                }
+            } else {
+                body.frame().await
+            };
+            let Some(frame) = frame else { return true };
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    frames.push(Err(error));
+                    return false;
+                }
+            };
             if let Some(data) = frame.data_ref() {
                 if data.is_empty() {
                     continue;
                 }
                 len = len.saturating_add(data.len());
+                if len > ERROR_BODY_COLLECT_CAP_BYTES {
+                    frames.push(Ok(frame));
+                    return false;
+                }
+                // Inspect plaintext while retaining the exact compressed frames for relay.
+                let plaintext = if encoded {
+                    let Ok(chunk) = decoder.push(data) else {
+                        frames.push(Ok(frame));
+                        return false;
+                    };
+                    let offset = decoded.len();
+                    if offset == 0 {
+                        decoded = chunk;
+                    } else {
+                        decoded.extend_from_slice(&chunk);
+                    }
+                    &decoded[offset..]
+                } else {
+                    data.as_ref()
+                };
+                if sniff && let Some(first) = plaintext.iter().find(|b| !b.is_ascii_whitespace()) {
+                    if *first != b'{' {
+                        frames.push(Ok(frame));
+                        return false;
+                    }
+                    sniff = false;
+                }
             }
-            frames.push(frame);
-            if len > ERROR_BODY_COLLECT_CAP_BYTES {
-                break;
-            }
+            frames.push(Ok(frame));
         }
-        Ok::<(), axum::Error>(())
     })
     .await;
-    if matches!(inspected, Ok(Err(_))) {
-        *response = failed_buffered_error_response(capability);
-        return None;
-    }
-    if inspected.is_err() || len > ERROR_BODY_COLLECT_CAP_BYTES {
-        // An inconclusive inspection must not replace the upstream response.
+    if !matches!(inspected, Ok(true)) {
+        // Replay the exact frames, including transport errors, to the normal
+        // relay so streaming errors retain their original classification.
+        let outcome = if deferred {
+            ErrorInspection::Pending
+        } else {
+            ErrorInspection::Incomplete
+        };
+        if frames.is_empty() {
+            *response.body_mut() = body;
+            return outcome;
+        }
         let stream = async_stream::stream! {
             for frame in frames {
-                yield Ok(frame);
+                yield frame;
             }
             while let Some(frame) = body.frame().await {
                 yield frame;
             }
         };
         *response.body_mut() = Body::new(http_body_util::StreamBody::new(stream));
-        return None;
+        return outcome;
     }
 
     let mut chunks = frames
         .into_iter()
-        .filter_map(|frame| frame.into_data().ok());
+        .filter_map(|frame| frame.ok()?.into_data().ok());
     let first = chunks.next().unwrap_or_default();
     let bytes = if first.len() == len {
         first
@@ -1006,24 +1143,26 @@ async fn collect_xai_error_matching(
         joined.freeze()
     };
     strip_hop_by_hop(response.headers_mut());
-    let matched = crate::usage_decoder::decode_full_body(
-        response.headers(),
-        &bytes,
-        ERROR_BODY_COLLECT_CAP_BYTES,
-    )
-    .ok()
-    .flatten()
-    .as_deref()
-    .is_some_and(predicate);
-    if !matched {
+    let matched = if encoded {
+        decoder.finish().ok().and_then(|tail| {
+            decoded.extend_from_slice(&tail);
+            classify(&decoded)
+        })
+    } else {
+        classify(&bytes)
+    };
+    let Some(matched) = matched else {
         *response.body_mut() = Body::from(bytes);
-        return None;
-    }
-    Some(CollectedResponse {
-        status: response.status(),
-        headers: std::mem::take(response.headers_mut()),
-        body: Some(bytes),
-    })
+        return ErrorInspection::Unmatched;
+    };
+    ErrorInspection::Matched(
+        matched,
+        CollectedResponse {
+            status: response.status(),
+            headers: std::mem::take(response.headers_mut()),
+            body: Some(bytes),
+        },
+    )
 }
 
 pub(super) fn response_from_collected(
@@ -1217,6 +1356,145 @@ pub(super) fn is_sse_response(
 mod xai_bad_request_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test(start_paused = true)]
+    async fn event_stream_label_requires_complete_json_and_never_waits_for_eof() {
+        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind, UpstreamRecord};
+
+        let record = UpstreamRecord {
+            kind: UpstreamKind::OpenaiApiKey,
+            ..Default::default()
+        };
+        let payload = Bytes::from_static(br#"{"error":{"code":"credit_balance_exhausted"}}"#);
+        for open in [true, false] {
+            let chunk = payload.clone();
+            let stream = async_stream::stream! {
+                yield Ok::<_, Infallible>(chunk.slice(..12));
+                yield Ok(chunk.slice(12..));
+                if open {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let result = collect_api_key_stop(&mut response, &record, true).await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            if open {
+                assert!(matches!(result, ErrorInspection::Pending));
+                let first = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                let second = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                assert_eq!([first, second].concat(), payload);
+            } else {
+                assert!(matches!(
+                    result,
+                    ErrorInspection::Matched(ApiKeyStopReason::Billing, _)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn genuine_sse_error_replays_the_first_frame_without_waiting_for_eof() {
+        let chunk = Bytes::from_static(b"event: error\ndata: {}\n\n");
+        let first = chunk.clone();
+        let stream = async_stream::stream! {
+            tokio::task::yield_now().await;
+            yield Ok::<_, Infallible>(first);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), chunk);
+    }
+
+    #[tokio::test]
+    async fn compressed_billing_error_classifies_across_packets_and_preserves_wire_bytes() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(br#"{"type":"error","error":{"type":"billing_error"}}"#)
+            .unwrap();
+        let compressed = Bytes::from(encoder.finish().unwrap());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            for part in chunk.chunks(7) {
+                yield Ok::<_, Infallible>(Bytes::copy_from_slice(part));
+            }
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::PAYMENT_REQUIRED)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let ErrorInspection::Matched(cc_lb_storage_api::ApiKeyStopReason::Billing, result) =
+            collect_api_key_stop(&mut response, &Default::default(), false).await
+        else {
+            panic!("compressed billing rejection not recognized")
+        };
+        assert_eq!(result.body.unwrap(), compressed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gzip_sse_error_replays_compressed_bytes_without_waiting_for_eof() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"event: error\ndata: {}\n\n").unwrap();
+        encoder.flush().unwrap();
+        let compressed = Bytes::copy_from_slice(encoder.get_ref());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            yield Ok::<_, Infallible>(chunk);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            response
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            compressed
+        );
+    }
 
     #[tokio::test]
     async fn xai_bad_request_replays_chunked_validation_errors_after_the_inspection_cap() {

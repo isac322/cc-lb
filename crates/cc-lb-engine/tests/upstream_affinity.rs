@@ -1315,6 +1315,188 @@ async fn stateless_openai_reasoning_replay_stays_with_owner_and_fails_closed_whe
     assert_eq!(fail_closed_dispatch.call_count(), 0);
 }
 
+/// Learns `rs-origin` on `origin` and returns the replay body that names it.
+async fn learn_openai_reasoning_owner(store: &Arc<MemoryAffinityStore>, origin: Uuid) -> Value {
+    let learning = lifecycle(
+        vec![openai_upstream_record(origin, "origin", true)],
+        RecordingDispatch::with_response(ResponseSpec::Json(json!({
+            "id": "resp-origin",
+            "object": "response",
+            "status": "completed",
+            "output": [{
+                "type": "reasoning",
+                "id": "rs-origin",
+                "summary": [],
+                "encrypted_content": "opaque-origin-reasoning"
+            }]
+        }))),
+        Some(store.clone()),
+    );
+    let first = handle_authenticated(
+        &learning,
+        responses_request(json!({
+            "model": "gpt-5",
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "input": [{"role": "user", "content": "first"}]
+        })),
+    )
+    .await
+    .expect("OpenAI learning request handled");
+    assert_eq!(first.status(), StatusCode::OK);
+    json!({
+        "model": "gpt-5",
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "input": [{
+            "type": "reasoning",
+            "id": "rs-origin",
+            "summary": [],
+            "encrypted_content": "opaque-origin-reasoning"
+        }, {
+            "role": "user",
+            "content": "second"
+        }]
+    })
+}
+
+/// A lifecycle whose signers never refresh on 401, with its view exposed so
+/// a test can seed or inspect API-key stops.
+fn lifecycle_without_refresh(
+    records: Vec<cc_lb_storage_api::UpstreamRecord>,
+    dispatcher: Arc<RecordingDispatch>,
+    store: Arc<MemoryAffinityStore>,
+) -> (Lifecycle, Arc<DynamicViewHolder>) {
+    let mut authn = TestAuthn::new(TestState::default());
+    authn.refresh_allowed = false;
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(authn.principal_view.clone())
+        .upstream_records(records)
+        .build();
+    let holder = Arc::new(DynamicViewHolder::new(view));
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        holder.clone(),
+        dispatcher,
+        LifecycleConfig::default(),
+        Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS)),
+    )
+    .with_upstream_affinity_store(store);
+    (lifecycle, holder)
+}
+
+/// An invalid-key 401 from the encrypted-reasoning owner stops the key, but
+/// the stop never justifies stripping the client's reasoning onto another key.
+#[tokio::test]
+async fn invalid_api_key_reasoning_owner_401_is_not_stripped_onto_fallback() {
+    let origin = Uuid::from_u128(0xa);
+    let fallback = Uuid::from_u128(0xb);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let replay = learn_openai_reasoning_owner(&store, origin).await;
+    let invalid_key = json!({"error": {
+        "message": "Incorrect API key provided.",
+        "type": "invalid_request_error",
+        "code": "invalid_api_key"
+    }});
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Status(StatusCode::UNAUTHORIZED, invalid_key.clone()),
+        ResponseSpec::Json(json!({"id": "resp-fallback", "object": "response", "output": []})),
+    ]);
+    let (proxy, view) = lifecycle_without_refresh(
+        vec![
+            openai_upstream_record(origin, "origin", true),
+            openai_upstream_record(fallback, "fallback", true),
+        ],
+        dispatch.clone(),
+        store,
+    );
+
+    let response = handle_authenticated(&proxy, responses_request(replay))
+        .await
+        .expect("owner 401 handled");
+
+    assert_eq!(
+        dispatch.urls.lock().expect("dispatch URL lock").as_slice(),
+        &["http://origin.local/v1/responses".to_owned()],
+        "the reasoning must not be stripped onto another key"
+    );
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), invalid_key);
+    let owner = openai_upstream_record(origin, "origin", true);
+    assert!(view.load().api_key_stops.is_blocked(&owner));
+}
+
+#[tokio::test]
+async fn event_stream_labeled_quota_json_never_strips_owner_reasoning() {
+    let origin = Uuid::from_u128(0xa);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let replay = learn_openai_reasoning_owner(&store, origin).await;
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::StatusWithHeaders(
+            StatusCode::TOO_MANY_REQUESTS,
+            vec![("content-type", "text/event-stream")],
+            json!({"error":{"type":"insufficient_quota","code":"credit_balance_exhausted"}}),
+        ),
+        ResponseSpec::Json(json!({"id":"resp-fallback","object":"response","output":[]})),
+    ]);
+    let owner = openai_upstream_record(origin, "origin", true);
+    let (proxy, view) = lifecycle_without_refresh(
+        vec![
+            owner.clone(),
+            openai_upstream_record(Uuid::from_u128(0xb), "fallback", true),
+        ],
+        dispatch.clone(),
+        store,
+    );
+    let response = handle_authenticated(&proxy, responses_request(replay))
+        .await
+        .unwrap();
+    assert_eq!(dispatch.call_count(), 1);
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(view.load().api_key_stops.is_blocked(&owner));
+}
+
+/// A later request whose reasoning owner is API-key stopped is not routed
+/// through the generic unavailable-owner strip-and-failover path either.
+#[tokio::test]
+async fn api_key_stopped_reasoning_owner_is_not_stripped_on_later_requests() {
+    let origin = Uuid::from_u128(0xa);
+    let fallback = Uuid::from_u128(0xb);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let replay = learn_openai_reasoning_owner(&store, origin).await;
+    for reason in [
+        cc_lb_storage_api::ApiKeyStopReason::Billing,
+        cc_lb_storage_api::ApiKeyStopReason::Invalid,
+    ] {
+        let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(
+            json!({"id": "resp-fallback", "object": "response", "output": []}),
+        ));
+        let owner = openai_upstream_record(origin, "origin", true);
+        let (proxy, view) = lifecycle_without_refresh(
+            vec![
+                owner.clone(),
+                openai_upstream_record(fallback, "fallback", true),
+            ],
+            dispatch.clone(),
+            store.clone(),
+        );
+        view.load().api_key_stops.record(&owner, reason, "gpt-5");
+
+        let response = handle_authenticated(&proxy, responses_request(replay.clone()))
+            .await
+            .expect("stopped owner replay handled");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{reason:?}");
+        assert_eq!(
+            dispatch.call_count(),
+            0,
+            "{reason:?}: nothing is dispatched"
+        );
+    }
+}
+
 #[tokio::test]
 async fn no_failover_when_request_affinity_pinned() {
     let first = Uuid::parse_str("00000000-0000-0000-0000-000000000001").unwrap();

@@ -250,18 +250,22 @@ async fn sec_07_metric_labels_never_carry_key_or_workspace() {
     let upstream = harness
         .api_key_upstream("key", Some(WORKSPACE), None, harness.fake_url.clone())
         .await;
-    harness.script.push_response(ScriptedMessageResponse::error(
-        StatusCode::UNAUTHORIZED,
-        "authentication_error",
-        &format!("invalid x-api-key: {KEY}"),
-    ));
     let mut proxy = harness
         .proxy(&[&upstream])
         .await
         .recording(harness.storage.clone());
 
-    let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
     let (ok_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
+    harness.script.push_response(ScriptedMessageResponse::error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        &format!("invalid x-api-key: {KEY}"),
+    ));
+    let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
+    assert_eq!(
+        proxy.send(MESSAGE_BODY, &[]).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 
     assert_eq!(error_status, StatusCode::UNAUTHORIZED);
     assert_eq!(ok_status, StatusCode::OK);

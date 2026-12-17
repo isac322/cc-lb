@@ -620,6 +620,7 @@ impl Lifecycle {
             }
             Ok(RealtimeWebSocketSession {
                 upstream_kind: record.kind,
+                credential_revision: record.revision,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
                     upstream_name: record.name.clone(),

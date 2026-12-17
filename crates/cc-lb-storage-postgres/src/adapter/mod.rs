@@ -32,6 +32,7 @@ pub mod request_events;
 pub mod retry;
 pub mod upstream_affinity;
 pub mod upstream_api_key;
+mod upstream_api_key_stop;
 pub mod upstream_health;
 pub mod upstream_rate_limit;
 pub mod upstream_subscription_metadata;

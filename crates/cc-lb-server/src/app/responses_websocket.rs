@@ -216,6 +216,7 @@ pub(super) async fn connect_provider_websocket(
     upstream_id: uuid::Uuid,
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    record_rejection: &HandshakeRejectionRecorder<'_>,
 ) -> Result<
     (
         WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -236,6 +237,7 @@ pub(super) async fn connect_provider_websocket(
             request,
             bulkhead_guard,
             DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT.min(state.upstream_connect_timeout),
+            record_rejection,
         )
         .await?;
     if let Some(guard) = probe_guard {
@@ -260,6 +262,10 @@ enum WsDialOutcome {
     Failed(WebSocketError),
 }
 
+/// Receives a provider handshake rejection's status and body and returns
+/// whether it durably stopped the upstream's API key.
+pub(super) type HandshakeRejectionRecorder<'a> = dyn Fn(u16, &[u8]) -> bool + Sync + 'a;
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_provider_websocket_attempt(
     upstream_id: uuid::Uuid,
@@ -270,6 +276,7 @@ async fn connect_provider_websocket_attempt(
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
     connect_timeout: Duration,
+    record_rejection: &HandshakeRejectionRecorder<'_>,
 ) -> WsDialOutcome {
     let Some(host) = request.uri().host().map(str::to_owned) else {
         drop(probe_guard);
@@ -357,8 +364,14 @@ async fn connect_provider_websocket_attempt(
                 response.headers(),
                 cc_lb_clock::unix_secs(availability.clock().now()) as i64,
             );
+            let api_key_stopped = response.status().is_client_error()
+                && record_rejection(
+                    response.status().as_u16(),
+                    response.body().as_deref().unwrap_or_default(),
+                );
             let error = provider_websocket_error_from_http(*response);
-            if error.status == 401 {
+            // A key the provider just declared invalid is never re-signed and redialed.
+            if error.status == 401 && !api_key_stopped {
                 return WsDialOutcome::UnauthorizedRetryable {
                     error,
                     bulkhead_guard,
@@ -439,6 +452,7 @@ async fn connect_provider_websocket_with_permit(
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
     connect_timeout: Duration,
+    record_rejection: &HandshakeRejectionRecorder<'_>,
 ) -> Result<
     (
         WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -458,6 +472,7 @@ async fn connect_provider_websocket_with_permit(
         request,
         bulkhead_guard,
         connect_timeout,
+        record_rejection,
     )
     .await
     {
@@ -981,6 +996,7 @@ struct ConnectedAttempt {
     upstream_name: String,
     lane: Option<String>,
     signer: Arc<dyn cc_lb_upstream::Signer>,
+    credential_revision: Option<u64>,
     prepare_signer_ms: f64,
     sign_ms: u64,
     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings,
@@ -1737,6 +1753,7 @@ async fn advance_one_dispatch(
 
             // External auth / quota checks and OAuth token refresh run off the relay
             // loop inside the bounded connect task.
+            let model = prepare_job.model().to_owned();
             let signed = match tokio::time::timeout_at(attempt_deadline, prepare_job.run()).await {
                 Ok(Ok(signed)) => signed,
                 Ok(Err(error)) => {
@@ -1792,6 +1809,18 @@ async fn advance_one_dispatch(
                     }),
                 };
             }
+            let credential_revision = signed.credential_revision;
+            let record_rejection = |status: u16, body: &[u8]| {
+                credential_revision.is_some_and(|revision| {
+                    state.lifecycle.record_websocket_api_key_stop(
+                        upstream_id,
+                        revision,
+                        &model,
+                        status,
+                        body,
+                    )
+                })
+            };
             let dial = connect_provider_websocket_attempt(
                 upstream_id,
                 state.lifecycle.upstream_availability(),
@@ -1801,6 +1830,7 @@ async fn advance_one_dispatch(
                 request,
                 bulkhead_guard,
                 remaining_attempt.min(state.upstream_connect_timeout),
+                &record_rejection,
             )
             .await;
             let result = match dial {
@@ -1818,6 +1848,7 @@ async fn advance_one_dispatch(
                     upstream_name,
                     lane,
                     signer: signed.signer,
+                    credential_revision: signed.credential_revision,
                     prepare_signer_ms: signed.prepare_signer_ms,
                     sign_ms: signed.sign_ms,
                     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
@@ -1861,6 +1892,7 @@ async fn advance_one_dispatch(
                                         retry_request,
                                         bulkhead_guard,
                                         retry_remaining.min(state.upstream_connect_timeout),
+                                        &record_rejection,
                                     )
                                     .await
                                     {
@@ -1878,6 +1910,8 @@ async fn advance_one_dispatch(
                                             upstream_name,
                                             lane,
                                             signer: retry_signed.signer,
+                                            credential_revision: retry_signed
+                                                .credential_revision,
                                             prepare_signer_ms: retry_signed.prepare_signer_ms,
                                             sign_ms: retry_signed.sign_ms,
                                             dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
@@ -2097,6 +2131,7 @@ async fn handle_connect_outcome(
                                 entry.dispatch.turn_id,
                                 attempt.upstream_id,
                                 attempt.signer,
+                                attempt.credential_revision,
                                 attempt.prepare_signer_ms,
                                 attempt.sign_ms,
                             );
@@ -4179,6 +4214,124 @@ mod tests {
     ) {
         spawn_status_handshake_listener(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             .await
+    }
+
+    #[tokio::test]
+    async fn provider_handshake_rejection_records_api_key_stop_without_resign() {
+        use cc_lb_storage_api::ApiKeyStopReason;
+
+        // The listener closes after writing, which delimits each body.
+        const INVALID: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}";
+        const BILLING: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
+        const MALFORMED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Unknown parameter\",\"type\":\"invalid_request_error\",\"code\":\"unknown_parameter\"}}";
+        let (invalid, billing, malformed) = (INVALID, BILLING, MALFORMED);
+        // (case, response, revision offset of the signed credential, expected stop, resign allowed)
+        let cases = [
+            (
+                "invalid key",
+                invalid,
+                0,
+                Some(ApiKeyStopReason::Invalid),
+                false,
+            ),
+            (
+                "invalid key on a rotated credential",
+                invalid,
+                1,
+                None,
+                true,
+            ),
+            (
+                "billing stop",
+                billing,
+                0,
+                Some(ApiKeyStopReason::Billing),
+                false,
+            ),
+            ("malformed request", malformed, 0, None, false),
+        ];
+        for (case, response, stale_by, expected, resign_allowed) in cases {
+            let (addr, accepts, task) = spawn_status_handshake_listener(response).await;
+            let upstream = crate::app::tests::websocket_upstream(
+                1,
+                "api-key-stop",
+                url::Url::parse(&format!("http://{addr}/")).unwrap(),
+            );
+            let state = crate::app::tests::websocket_test_state(
+                vec![upstream.clone()],
+                cc_lb_domain::TerminalStrategy::FirstPick,
+                DrainController::new(),
+                Arc::new(crate::app::tests::WebSocketTestSignerFactory),
+                Arc::new(crate::app::tests::FixtureKeyStore),
+                vec!["*".to_owned()],
+            )
+            .await;
+            let request = responses_websocket_request(
+                url::Url::parse(&format!("ws://{addr}/v1/responses")).unwrap(),
+                HeaderMap::new(),
+            )
+            .expect("provider request builds");
+            let bulkhead = state
+                .websocket_bulkheads
+                .semaphore_only_bulkhead(
+                    websocket_breaker_key(upstream.id),
+                    state.websocket_bulkhead_config,
+                )
+                .acquire_owned()
+                .await
+                .expect("bulkhead permit");
+            let signed_revision = upstream.revision.wrapping_sub(stale_by);
+            let record_rejection = |status: u16, body: &[u8]| {
+                state.lifecycle.record_websocket_api_key_stop(
+                    upstream.id,
+                    signed_revision,
+                    "gpt-4.1",
+                    status,
+                    body,
+                )
+            };
+            let outcome = connect_provider_websocket_attempt(
+                upstream.id,
+                state.lifecycle.upstream_availability(),
+                None,
+                state.body_caps.messages,
+                state.dns_resolver.clone(),
+                request,
+                bulkhead,
+                Duration::from_secs(5),
+                &record_rejection,
+            )
+            .await;
+            match outcome {
+                WsDialOutcome::UnauthorizedRetryable { .. } => {
+                    assert!(
+                        resign_allowed,
+                        "{case}: a stopped key must not be re-signed"
+                    )
+                }
+                WsDialOutcome::Failed(error) => {
+                    assert!(!resign_allowed, "{case}: expected a resign opportunity");
+                    // Non-fatal, so the dispatcher may still fail over pre-commit.
+                    assert!(!is_fatal_ws_connect_error(&error), "{case}");
+                }
+                WsDialOutcome::Connected { .. } => panic!("{case}: handshake must be rejected"),
+            }
+            let stop = state
+                .lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .pending()
+                .into_iter()
+                .find(|row| row.upstream_id == upstream.id);
+            assert_eq!(stop.as_ref().map(|stop| stop.reason), expected, "{case}");
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{case}"
+            );
+            task.abort();
+        }
     }
 
     async fn ws_affinity_test_state(

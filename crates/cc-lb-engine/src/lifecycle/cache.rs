@@ -511,6 +511,9 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
 /// Excludes upstreams whose credentials are known dead: OAuth accounts that
 /// need an operator reconnect and any upstream whose last apply failed.
 pub(super) fn upstream_credentials_routable(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
+    if view.api_key_stops.is_blocked(upstream) {
+        return false;
+    }
     if matches!(
         upstream.kind,
         StorageUpstreamKind::AnthropicOauth
