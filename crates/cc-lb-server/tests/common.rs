@@ -1575,10 +1575,10 @@ pub async fn build_app_for_testing(
 }
 
 #[cfg(feature = "postgres")]
-const POSTGRES_TEST_SCHEMA: &str = "cc_lb_app_test";
+pub(crate) const POSTGRES_TEST_SCHEMA: &str = "cc_lb_app_test";
 
 #[cfg(feature = "postgres")]
-async fn reset_app_testing_postgres_schema(
+pub(crate) async fn reset_app_testing_postgres_schema(
     database_url: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use sqlx::postgres::PgPoolOptions;
