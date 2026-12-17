@@ -147,6 +147,7 @@ import {
   QuotaFreshnessCaption,
   upstreamHealth,
 } from '../components/upstreams/upstreamHealth';
+import { WifDetailSection } from '../components/upstreams/WifDetailSection';
 import { WarmupCardMinimal } from '../components/upstreams/warmup/WarmupCardMinimal';
 import {
   ApiError,
@@ -923,11 +924,24 @@ function UpstreamsPage() {
         all: () => true,
         attention: (row) => needsAttention(row, nowUnixSecs),
         disabled: (row) => !row.upstream.enabled,
-        oauth: (row) => upstreamMatchesAuthFilter(row.upstream.kind, 'oauth'),
+        oauth: (row) =>
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'oauth',
+            row.upstream.credential_mode,
+          ),
         api_key: (row) =>
-          upstreamMatchesAuthFilter(row.upstream.kind, 'api_key'),
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'api_key',
+            row.upstream.credential_mode,
+          ),
         credential: (row) =>
-          upstreamMatchesAuthFilter(row.upstream.kind, 'credential'),
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'credential',
+            row.upstream.credential_mode,
+          ),
       },
       sorts: {
         attention: (a, b) =>
@@ -967,7 +981,11 @@ function UpstreamsPage() {
       if (effectiveStatus === 'disabled' && row.upstream.enabled) return false;
       if (
         effectiveAuth !== 'all' &&
-        !upstreamMatchesAuthFilter(row.upstream.kind, effectiveAuth)
+        !upstreamMatchesAuthFilter(
+          row.upstream.kind,
+          effectiveAuth,
+          row.upstream.credential_mode,
+        )
       ) {
         return false;
       }
@@ -1775,10 +1793,11 @@ export function DetailView({
   const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
   const capabilities = capabilitiesOf(upstream.kind);
+  const isWif = upstream.credential_mode === 'wif';
   const authMode = upstreamAuthMode(upstream.kind);
   const isSubscription = authMode === 'subscription';
-  const isApiKey = authMode === 'api_key';
-  const isVertexCredential = authMode === 'google_credential';
+  const isApiKey = authMode === 'api_key' && !isWif;
+  const isVertexCredential = authMode === 'google_credential' && !isWif;
   const navigate = useNavigate({ from: Route.fullPath });
   const toggle = useUpdateUpstreamWarmupSettings();
   const del = useDeleteUpstream();
@@ -2182,6 +2201,7 @@ export function DetailView({
             : null;
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
+  const [wifSwitchOpen, setWifSwitchOpen] = useState(false);
   const keyUsage =
     keyAccess && apiUsageQ.data
       ? keyUsageProvenance(apiUsageQ.data, keyAccess)
@@ -2205,7 +2225,7 @@ export function DetailView({
       : isSubscription
         ? (providerPlanLabel(upstreamProvider, subscriptionMetadataQ.data) ??
           'Subscription')
-        : upstreamTypeLabel(upstream.kind);
+        : upstreamTypeLabel(upstream.kind, upstream.credential_mode);
   // The header carries plan, account and organization; the collapsed
 
   const vertexCredentialHealth = isVertexCredential
@@ -3136,7 +3156,7 @@ export function DetailView({
               <p role="status" className="text-body-sm font-medium text-text">
                 Provider quota not collected for{' '}
                 {PROVIDER_LABELS[providerOf(upstream.kind)]}{' '}
-                {upstreamTypeLabel(upstream.kind)}.
+                {upstreamTypeLabel(upstream.kind, upstream.credential_mode)}.
               </p>
               <p className="mt-2 text-body-sm text-text-muted">
                 <Link
@@ -3499,6 +3519,14 @@ export function DetailView({
                 />
               ) : null}
             </>
+          ) : isWif ? (
+            <WifDetailSection
+              upstream={upstream}
+              canEdit={canReplace}
+              endpointEditing={activeEditor === 'endpoint'}
+              onEndpointEditingChange={editorToggle('endpoint')}
+              onEditWif={() => setReplaceOpen(true)}
+            />
           ) : isVertexCredential ? (
             <DetailSection
               span="full"
@@ -3534,15 +3562,24 @@ export function DetailView({
               }
               action={
                 canReplace && vertexCredentialHealth !== 'rejected' ? (
-                  <Button
-                    size="sm"
-                    iconLeft={<KeyRound />}
-                    onClick={() => setReplaceOpen(true)}
-                  >
-                    {upstream.api_key_access
-                      ? 'Replace credential'
-                      : 'Install credential'}
-                  </Button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      iconLeft={<KeyRound />}
+                      onClick={() => setReplaceOpen(true)}
+                    >
+                      {upstream.api_key_access
+                        ? 'Replace credential'
+                        : 'Install credential'}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setWifSwitchOpen(true)}
+                    >
+                      Switch to WIF
+                    </Button>
+                  </div>
                 ) : !canReplace && canEditVertexTarget ? (
                   <Button size="sm" onClick={() => setReplaceOpen(true)}>
                     Edit target
@@ -3586,6 +3623,13 @@ export function DetailView({
               endpointEditing={activeEditor === 'endpoint'}
               onEndpointEditingChange={editorToggle('endpoint')}
               onReplace={() => setReplaceOpen(true)}
+              onSwitchToWif={
+                !isWif &&
+                (upstream.kind === 'anthropic_api_key' ||
+                  upstream.kind === 'openai_api_key')
+                  ? () => setWifSwitchOpen(true)
+                  : undefined
+              }
               usageReportsStopped={usageReportsStopped}
               usageAttribution={keyUsage?.attribution}
             />
@@ -3596,12 +3640,22 @@ export function DetailView({
       {isSubscription ? null : (
         <UpstreamConnectDialog
           target={
-            (canReplace || canEditVertexTarget) && replaceOpen
-              ? { mode: 'replace', upstream }
-              : null
+            wifSwitchOpen && canReplace
+              ? { mode: 'wif-replace', upstream }
+              : (canReplace || canEditVertexTarget) && replaceOpen
+                ? isWif
+                  ? { mode: 'wif-replace', upstream }
+                  : { mode: 'replace', upstream }
+                : null
           }
-          onClose={() => setReplaceOpen(false)}
-          onCreated={() => setReplaceOpen(false)}
+          onClose={() => {
+            setReplaceOpen(false);
+            setWifSwitchOpen(false);
+          }}
+          onCreated={() => {
+            setReplaceOpen(false);
+            setWifSwitchOpen(false);
+          }}
         />
       )}
 

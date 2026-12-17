@@ -701,7 +701,10 @@ pub(super) async fn build_runtime_with_storage_core(
     ensure_wasm_cache_dirs(&data_dir)?;
     let stores = Arc::new(DynamicStores {
         upstreams: storage_for_dynamic.clone(),
-        vertex_state: Arc::new(VertexState::new(storage_for_dynamic.clone())),
+        vertex_state: Arc::new(VertexState::new_with_wif(
+            storage_for_dynamic.clone(),
+            config.upstream_wif.clone(),
+        )),
         principals: storage_for_dynamic.clone(),
         plugin_registry: storage_for_dynamic.clone(),
         upstream_rate_limits: storage_for_dynamic.clone(),

@@ -1,0 +1,37 @@
+[package]
+name = "cc-lb-wif-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+cc-lb-config = { path = "../cc-lb-config" }
+cc-lb-credential-runtime.workspace = true
+cc-lb-domain.workspace = true
+cc-lb-upstream.workspace = true
+cc-lb-wif.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client", "client-legacy", "http1", "http2", "tokio"] }
+rustls.workspace = true
+rustls-pemfile = "2"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "sync", "time"] }
+url.workspace = true
+zeroize = { workspace = true, features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["fs", "std"] }
+
+[dev-dependencies]
+cc-lb-workspace-hack.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

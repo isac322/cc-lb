@@ -1442,15 +1442,144 @@ export const VertexResponseSchema = z.object({
 });
 export type VertexResponse = z.infer<typeof VertexResponseSchema>;
 
+export const CredentialModeSchema = z.enum(['stored_secret', 'oauth', 'wif']);
+export type CredentialMode = z.infer<typeof CredentialModeSchema>;
+
+export const OpenaiSubjectTokenTypeSchema = z.enum(['jwt', 'id_token']);
+export type OpenaiSubjectTokenType = z.infer<
+  typeof OpenaiSubjectTokenTypeSchema
+>;
+
+export const WifSubjectSourceSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('file'),
+    path: z.string(),
+  }),
+  z.object({
+    kind: z.literal('k8s_token_request'),
+    namespace: z.string(),
+    service_account: z.string(),
+    audience: z.string(),
+    expiration_seconds: z.number().int().positive().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('gcp_metadata'),
+    service_account: z.string().nullable().optional(),
+    audience: z.string().optional().default(''),
+  }),
+  z.object({
+    kind: z.literal('aws_sts'),
+    audience: z.string(),
+    region: z.string().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('azure_imds'),
+    resource: z.string(),
+    client_id: z.string().nullable().optional(),
+    object_id: z.string().nullable().optional(),
+    msi_res_id: z.string().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('spiffe_socket'),
+    audience: z.array(z.string()),
+    spiffe_id: z.string().nullable().optional(),
+  }),
+]);
+export type WifSubjectSource = z.infer<typeof WifSubjectSourceSchema>;
+
+export const WifExchangeConfigSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('anthropic_rfc7523'),
+    federation_rule_id: z.string(),
+    organization_id: z.string(),
+    service_account_id: z.string(),
+    workspace_id: z.string().nullable().optional(),
+    expected_audience: z.string(),
+  }),
+  z.object({
+    kind: z.literal('openai_rfc8693'),
+    identity_provider_id: z.string(),
+    service_account_id: z.string(),
+    subject_token_type: OpenaiSubjectTokenTypeSchema.optional().default('jwt'),
+    expected_audience: z.string(),
+  }),
+  z.object({
+    kind: z.literal('google_sts'),
+    workload_identity_provider: z.string(),
+    service_account_email: z.string().nullable().optional(),
+    quota_project_id: z.string().nullable().optional(),
+    scopes: z.array(z.string()).optional().default([]),
+  }),
+  z.object({
+    kind: z.literal('google_direct_metadata'),
+    service_account: z.string().nullable().optional(),
+    quota_project_id: z.string().nullable().optional(),
+    scopes: z.array(z.string()).optional().default([]),
+  }),
+]);
+export type WifExchangeConfig = z.infer<typeof WifExchangeConfigSchema>;
+
+export const WifConfigSchema = z.object({
+  version: z.number().int().positive().optional().default(1),
+  subject_source: WifSubjectSourceSchema,
+  exchange: WifExchangeConfigSchema,
+});
+export type WifConfig = z.infer<typeof WifConfigSchema>;
+
+export const WifRuntimeCapabilitiesSchema = z.object({
+  enabled: z.boolean(),
+  file_roots_configured: z.boolean(),
+  k8s_token_request_enabled: z.boolean(),
+  cloud_metadata_enabled: z.boolean(),
+  spiffe_socket_enabled: z.boolean(),
+  preflight_supported: z.boolean(),
+});
+export type WifRuntimeCapabilities = z.infer<
+  typeof WifRuntimeCapabilitiesSchema
+>;
+
+export const CatalogWifDescriptorSchema = z.object({
+  auth_kind_id: z.string(),
+  exchange_kinds: z.array(z.string()),
+  token_endpoint: z.string().nullable().optional(),
+  default_audience: z.string().nullable().optional(),
+  supports_live_websocket: z.boolean(),
+  default_upstream_hosts: z.array(z.string()),
+  summary: z.string(),
+});
+export type CatalogWifDescriptor = z.infer<typeof CatalogWifDescriptorSchema>;
+
+export const UpstreamCatalogKindEntrySchema = z.object({
+  kind: UpstreamKindSchema,
+  provider: z.string(),
+  default_mode: CredentialModeSchema,
+  supported_modes: z.array(CredentialModeSchema),
+  supports_wif: z.boolean(),
+  supports_warmup: z.boolean(),
+  wif_descriptors: z.array(CatalogWifDescriptorSchema),
+});
+export type UpstreamCatalogKindEntry = z.infer<
+  typeof UpstreamCatalogKindEntrySchema
+>;
+
+export const UpstreamCatalogSchema = z.object({
+  wif_runtime: WifRuntimeCapabilitiesSchema,
+  kinds: z.array(UpstreamCatalogKindEntrySchema),
+});
+export type UpstreamCatalog = z.infer<typeof UpstreamCatalogSchema>;
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: UpstreamKindSchema,
+  credential_mode: CredentialModeSchema.optional(),
   enabled: z.boolean(),
 
   base_url: z.string().nullable(),
 
   vertex: VertexResponseSchema.nullable().optional(),
+
+  wif_config: WifConfigSchema.nullable().optional(),
 
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
@@ -1489,9 +1618,10 @@ export const API_KEY_ACCESS_NOT_CHECKED: ApiKeyAccess = {
 
 /**
  * An API-key upstream's capability snapshot; a missing one reads as never
- * checked (unverified). `null` for OAuth upstreams.
+ * checked (unverified). `null` for OAuth and WIF upstreams.
  */
 export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
+  if (upstream.credential_mode === 'wif') return null;
   switch (upstream.kind) {
     case 'anthropic_api_key':
     case 'openai_api_key':

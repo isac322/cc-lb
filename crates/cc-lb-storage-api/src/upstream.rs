@@ -246,6 +246,24 @@ pub trait UpstreamStore: Send + Sync {
             message: "set_wif_credential requires a WIF-aware storage implementation".to_owned(),
         })
     }
+    async fn set_wif_credential_with_destination(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        base_url_update: Option<Option<Url>>,
+    ) -> StorageResult<UpstreamRecord> {
+        if base_url_update.is_none() {
+            return self
+                .set_wif_credential(id, expected_revision, wif_config)
+                .await;
+        }
+        Err(crate::StorageError::Fatal {
+            message:
+                "set_wif_credential_with_destination requires a WIF-aware storage implementation"
+                    .to_owned(),
+        })
+    }
     /// Returns the live (non-soft-deleted) record with this name.
     ///
     /// Soft-deleted rows are never returned; look them up by id with [`Self::get_by_id`].

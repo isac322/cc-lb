@@ -1,0 +1,53 @@
+# ADR 0019: Two-Stage Upstream Workload Identity Federation (WIF)
+
+- Status: Accepted
+- Date: 2026-12-17
+- Related: [ADR 0015](0015-vertex-ai-gemini-upstreams.md) (Vertex AI Gemini upstreams), [ADR 0016](0016-federated-proxy-authentication-and-minimal-auth-cli.md) (Federated proxy authentication)
+
+## Context
+
+Previously, non-subscription upstreams in `cc-lb` relied on static long-lived secrets encrypted at rest (API keys for Anthropic, OpenAI, Gemini, xAI, Vertex API keys, or static JSON credentials for `vertex_credential`). Only `VertexCredential` had limited ambient GCP support, tightly coupled to Google-specific types.
+
+Operators running `cc-lb` in Kubernetes (GKE, EKS, AKS, self-hosted clusters), cloud VMs (GCE, EC2, Azure VM), or SPIFFE-enabled hosts need **upstream Workload Identity Federation (WIF)**: exchanging short-lived local workload assertions for short-lived upstream provider tokens across **Anthropic**, **OpenAI**, and **Google Cloud (Vertex AI / Gemini)** without storing long-lived upstream API keys or static service account JSON files.
+
+## Decision
+
+### 1. Orthogonal Model 2A (`UpstreamKind x CredentialMode`)
+
+Preserve the wire-stable `UpstreamKind` enum (`cc-lb-plugin-wire` ABI stability) and introduce an orthogonal `credential_mode: StoredSecret | Oauth | Wif` plus non-secret `wif_config: Option<WifConfig>` (`upstream_wif_config_v1` + `upstream_spec_v1`):
+
+- **WIF-enabled combinations**:
+  - `(AnthropicApiKey, Wif)`: uses `AnthropicRfc7523` (`POST https://api.anthropic.com/v1/oauth/token`, JSON RFC 7523 `jwt-bearer`), sending `Authorization: Bearer <token>` on `/v1/messages`.
+  - `(OpenaiApiKey, Wif)`: uses `OpenaiRfc8693` (`POST https://auth.openai.com/oauth/token`, JSON RFC 8693), sending `Authorization: Bearer <token>` on `/v1/responses`, `/v1/chat/completions`, and Realtime WebSockets.
+  - `(VertexCredential, Wif)`: `live_eligible() == true` (Gemini Live WebSocket eligible), uses `GoogleSts` (`POST https://sts.googleapis.com/v1/token` + optional IAM `:generateAccessToken`) or `GoogleDirectMetadata` (`169.254.169.254` `/token` without STS hop).
+  - `(GeminiApiKey, Wif)`: `live_eligible() == false` (Gemini Live WebSocket does not accept WIF OAuth bearer tokens cleanly on Gemini API key upstreams; standard Gemini REST paths use the bearer minter when enabled).
+  - `xAI`: WIF is not offered (`wif_descriptors` empty).
+
+### 2. Two-Stage Crate & Runtime Split
+
+Split WIF into pure HTTP-less signing/protocol builders (`crates/cc-lb-wif`, runtime-agnostic types in `crates/cc-lb-domain/src/wif.rs` and `crates/cc-lb-provider-spi/src/wif.rs`) and sandboxed/local I/O runtime sources (`crates/cc-lb-wif-runtime`):
+
+- **Stage 1 (`WifSubjectSource` -> `SubjectProof`)**: Acquires a short-lived local workload proof:
+  - `file`: Root-jailed reader (`[upstream_wif.allowed_file_roots]`). On Unix uses `rustix::fs::openat` with `O_NOFOLLOW | O_CLOEXEC` for final leaves and resolves symlinks strictly confined inside `allowed_file_roots` (up to 8 hops, supporting Kubernetes projected ServiceAccount volume symlinks) while blocking escaping symlinks; non-Unix verifies canonical containment within `allowed_file_roots`.
+  - `k8s_token_request`: In-cluster Kubernetes ServiceAccount `TokenRequest` API (`/var/run/secrets/kubernetes.io/serviceaccount/token` + `ca.crt`).
+  - `gcp_metadata`: Metadata server (`169.254.169.254`) `/identity` (for `GoogleSts` / Anthropic / OpenAI) or direct `/token` (`GoogleDirectMetadata`).
+  - `aws_sts`: IMDSv2-only (`PUT /latest/api/token`, no IMDSv1 fallback) / IRSA / ECS / env credentials -> `ring::hmac` + `sha2` SigV4 presigned `GetCallerIdentity`.
+  - `azure_imds`: Azure IMDS (`169.254.169.254/metadata/identity/oauth2/token`, `Metadata: true`).
+  - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over `[upstream_wif.spiffe_socket_path]`.
+- **Stage 2 (`WifExchangeConfig` -> cached token)**: Single-flight coalesced `TwoStageWifMinter` with `SecretString` / `Zeroizing`, TTL refresh before expiry, and `FailurePolicy::ReplicaLocalBackoffOnly` (transient Stage 1/2 errors back off per replica without writing terminal latches to shared DB).
+
+### 3. Security Guardrails
+
+1. **`DeploymentOwned` runtime policy**: `[upstream_wif]` host/filesystem/socket settings are editable only in `config.toml` and rejected at runtime admin config writes.
+2. **Confused-deputy audience check**: `verify_jwt_audience` verifies Stage 1 JWT `aud` matches `expected_audience` before transmitting the assertion to Stage 2.
+3. **Hardcoded Stage 2 HTTPS transport**: Stage 2 HTTP client rejects redirects (`Policy::none()`), caps responses at 64 KiB, enforces a 30 s timeout, and requires HTTPS (`HardenedHttpsTransport`, loopback HTTP permitted only when explicitly listed in `[upstream_wif.allowed_upstream_hosts]`).
+4. **Validated `base_url`**: Custom upstream `base_url` is validated both at Admin API write time and runtime signer build time (`validate_wif_base_url`).
+5. **Isolated Stage 1 transport**: Local metadata/K8s/socket Stage 1 calls use `LocalPlatformTransport`, physically separate from upstream egress.
+6. **Zero secret persistence & atomic `stored_secret -> wif` transition**: `PUT /admin/v1/upstreams/{id}/wif-credential` atomically deletes `upstream_secrets`, updates `credential_mode = 'wif'` + `wif_config`, bumps `revision` / `owner_epoch`, and excludes `credential_mode = 'wif'` from API-key usage polling (`AND spec.credential_mode = 'stored_secret'`).
+7. **Hotpath & authn rail isolation**: `authn_rail` and hot-path routing (`check-hotpath-firewall.mjs`) remain untouched; token minting stays behind `dynamic_view_builder` and the signer trait.
+8. **Fail-closed split admin preflight**: `cc-lb-admin-server` (without local proxy host roots/metadata access) refuses live preflight and requires `skip_preflight = true` or integrated deployment preflight.
+
+## Consequences
+
+- Operators manage Anthropic, OpenAI, and Google WIF upstreams uniformly via `GET /admin/v1/upstreams/catalog`, `POST /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}/wif-credential`, and Admin Web (`/upstreams`).
+- Switching a stored-secret upstream to WIF removes its encrypted API key immediately with no downtime while old dynamic views finish draining.

@@ -70,6 +70,7 @@ export const CONFIG_EDITOR_CATEGORIES = [
       'admin',
       'proxy_keys',
       'federation',
+      'upstream_wif',
       'oauth',
       'openai_oauth_compat',
     ],
@@ -491,6 +492,27 @@ export const CONFIG_EDITOR_SECTIONS = [
         path: 'federation.allow_loopback_jwks_http',
         impact:
           'Allowing loopback HTTP OIDC/JWKS URLs is intended for local testing only.',
+      },
+    ],
+  },
+  {
+    id: 'upstream-wif',
+    categoryId: 'identity',
+    label: 'Upstream workload identity (WIF)',
+    description:
+      'Deployment-owned security boundaries for two-stage upstream workload identity federation.',
+    paths: ['upstream_wif.**'],
+    advancedPaths: [],
+    danger: [
+      {
+        path: 'upstream_wif.allow_cloud_metadata',
+        impact:
+          'Allows reading cloud instance metadata endpoints for workload tokens.',
+      },
+      {
+        path: 'upstream_wif.allowed_upstream_hosts',
+        impact:
+          'Permits overriding default upstream provider HTTPS token/API hosts.',
       },
     ],
   },

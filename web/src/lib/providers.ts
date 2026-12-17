@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   apiKeyAccessOf,
+  type CredentialMode,
   type RequestEventKind,
   type Upstream,
   type UpstreamKind,
@@ -96,7 +97,11 @@ export type UpstreamAuthFilter = 'oauth' | 'api_key' | 'credential';
 export function upstreamMatchesAuthFilter(
   kind: UpstreamKind,
   filter: UpstreamAuthFilter,
+  credentialMode: CredentialMode = 'stored_secret',
 ): boolean {
+  if (credentialMode === 'wif') {
+    return filter === 'credential';
+  }
   const mode = upstreamAuthMode(kind);
   return (
     (filter === 'oauth' && mode === 'subscription') ||
@@ -128,7 +133,13 @@ export function isOAuthUpstreamKind(kind: UpstreamKind): boolean {
 
 export function upstreamTypeLabel(
   kind: UpstreamKind,
-): 'Subscription' | 'API key' | 'Google credential' {
+  credentialMode: CredentialMode = 'stored_secret',
+):
+  | 'Subscription'
+  | 'API key'
+  | 'Google credential'
+  | 'Workload identity (WIF)' {
+  if (credentialMode === 'wif') return 'Workload identity (WIF)';
   switch (upstreamAuthMode(kind)) {
     case 'subscription':
       return 'Subscription';

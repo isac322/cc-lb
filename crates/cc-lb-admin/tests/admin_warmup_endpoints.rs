@@ -520,6 +520,7 @@ async fn upstream_list_and_detail_show_only_dialect_identity() {
             "id",
             "name",
             "kind",
+            "credential_mode",
             "base_url",
             "enabled",
             "warmup_enabled",
