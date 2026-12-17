@@ -329,6 +329,52 @@ pub fn derive_pricing_completeness(input: PricingCompletenessInput) -> Option<Pr
     }
 }
 
+/// Upstream selection for a principal totals projection.
+#[derive(Debug, Clone, Copy)]
+pub enum PrincipalUsageScope<'a> {
+    All,
+    Upstreams(&'a [Uuid]),
+    /// One caller-defined partition per upstream. Each upstream may appear only once.
+    Partitioned(&'a [(Uuid, i16)]),
+}
+
+/// One principal's range totals within an optional caller-defined partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalUsageTotal {
+    pub principal_id: String,
+    pub partition: Option<i16>,
+    pub pricing: PricingCompletenessInput,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_write_input_tokens: Option<u64>,
+    pub cache_write_input_tokens_30m: Option<u64>,
+    pub cache_write_input_tokens_12h: Option<u64>,
+    pub error_count: u64,
+    pub latency_count: u64,
+    pub latency_ms_sum: u64,
+    pub latency_ms_min: Option<u64>,
+    pub latency_ms_max: Option<u64>,
+    pub proxy_setup_ms_count: u64,
+    pub proxy_setup_ms_sum: u64,
+    pub shape_ms_count: u64,
+    pub shape_ms_sum: u64,
+    pub sign_ms_count: u64,
+    pub sign_ms_sum: u64,
+    pub upstream_ttfb_ms_count: u64,
+    pub upstream_ttfb_ms_sum: u64,
+    pub upstream_body_ms_count: u64,
+    pub upstream_body_ms_sum: u64,
+    pub cost_input_micros: Option<u64>,
+    pub cost_output_micros: Option<u64>,
+    pub cost_cache_creation_5m_micros: Option<u64>,
+    pub cost_cache_creation_1h_micros: Option<u64>,
+    pub cost_cache_read_micros: Option<u64>,
+    pub cost_cache_write_30m_micros: Option<u64>,
+    pub cost_cache_write_12h_micros: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRollup {
     pub resolution: UsageRollupResolution,

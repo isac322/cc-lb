@@ -186,6 +186,22 @@ impl Fixture {
         Ok((status, serde_json::from_slice(&body)?))
     }
 
+    async fn inventory_plan(&self, id: Uuid) -> Result<Value, Box<dyn std::error::Error>> {
+        let (status, inventory) = self.get("/admin/v1/upstreams").await?;
+        assert_eq!(status, StatusCode::OK, "{inventory}");
+        let id = id.to_string();
+        let row = inventory["upstreams"]
+            .as_array()
+            .ok_or("missing upstream inventory")?
+            .iter()
+            .find(|row| row["id"] == id)
+            .ok_or("upstream not in inventory")?;
+        Ok(row
+            .get("subscription_plan")
+            .ok_or("missing subscription plan projection")?
+            .clone())
+    }
+
     async fn start(&self, provider: &str) -> Value {
         let (status, body) = self
             .post("/admin/v1/oauth/draft/start", json!({"provider": provider}))
@@ -2269,29 +2285,33 @@ async fn gemini_load_code_assist_failure_reports_status_and_redacts_access_token
 #[tokio::test]
 async fn background_identity_reads_remain_bound_to_current_credentials()
 -> Result<(), Box<dyn std::error::Error>> {
-    for kind in [UpstreamKind::OpenaiOauth, UpstreamKind::GeminiOauth] {
+    for kind in [
+        UpstreamKind::OpenaiOauth,
+        UpstreamKind::GeminiOauth,
+        UpstreamKind::XaiOauth,
+    ] {
         let mock = MockServer::start().await;
         let fixture = Fixture::new(&mock).await;
-        let account = if kind == UpstreamKind::OpenaiOauth {
-            "synthetic-workspace"
-        } else {
+        let account = if kind == UpstreamKind::GeminiOauth {
             "member@example.test"
+        } else {
+            "synthetic-workspace"
         };
         let upstream = fixture.existing(kind, account).await;
         let mut identity = json!({
             "account_email": "member@example.test",
             "account_name": "Synthetic Member",
-            "account_id": (kind == UpstreamKind::OpenaiOauth).then_some(account),
+            "account_id": (kind != UpstreamKind::GeminiOauth).then_some(account),
             "project_id": (kind == UpstreamKind::GeminiOauth).then_some("old-project"),
             "plan": "future-plan",
             "plan_name": (kind == UpstreamKind::GeminiOauth).then_some("Provider Future Plan")
         });
         for stale in [false, true] {
             if stale {
-                if kind == UpstreamKind::OpenaiOauth {
-                    identity["account_id"] = json!("another-workspace");
-                } else {
+                if kind == UpstreamKind::GeminiOauth {
                     identity["project_id"] = json!("another-project");
+                } else {
+                    identity["account_id"] = json!("another-workspace");
                 }
             }
             fixture
@@ -2309,6 +2329,16 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
                     },
                 )
                 .await?;
+            assert_eq!(
+                fixture.inventory_plan(upstream.id).await?,
+                if stale {
+                    Value::Null
+                } else if kind == UpstreamKind::GeminiOauth {
+                    json!({"plan":"future-plan","plan_name":"Provider Future Plan"})
+                } else {
+                    json!({"plan":"future-plan"})
+                },
+            );
             for surface in ["subscription-metadata", "oauth/status"] {
                 let (status, body) = fixture
                     .get(&format!("/admin/v1/upstreams/{}/{surface}", upstream.id))
@@ -2328,6 +2358,55 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
             }
         }
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn openai_inventory_uses_token_claims_without_a_metadata_row()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mock = MockServer::start().await;
+    let fixture = Fixture::new(&mock).await;
+    let upstream = fixture
+        .existing(UpstreamKind::OpenaiOauth, "fixture-account")
+        .await;
+    let mut bundle = fixture.bundle(&upstream);
+    let claims = URL_SAFE_NO_PAD.encode(
+        json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "fixture-account",
+                "chatgpt_plan_type": "pro",
+            }
+        })
+        .to_string(),
+    );
+    bundle.access_token = format!("header.{claims}.signature");
+    let ciphertext = AeadEncryptedField::encrypt(&fixture.aead, &bundle, upstream.id.as_bytes())?;
+    fixture
+        .storage
+        .store_oauth_tokens(upstream.id, upstream.revision, ciphertext, false)
+        .await?;
+
+    assert_eq!(
+        fixture.inventory_plan(upstream.id).await?,
+        json!({"plan":"pro"})
+    );
+    let (status, detail) = fixture
+        .get(&format!(
+            "/admin/v1/upstreams/{}/subscription-metadata",
+            upstream.id
+        ))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["subscription_metadata"], Value::Null);
+    assert_eq!(detail["plan"], "pro");
+
+    // Making only the optional metadata store unavailable must not blank
+    // inventory or turn its successful read into a storage error.
+    sqlx::query("ALTER TABLE upstream_subscription_metadata_v1 RENAME TO unavailable_metadata")
+        .execute(fixture.storage.pool())
+        .await?;
+    assert_eq!(fixture.inventory_plan(upstream.id).await?, Value::Null);
+    assert!(mock.received_requests().await.unwrap().is_empty());
     Ok(())
 }
 
@@ -2398,6 +2477,14 @@ async fn project_only_gemini_credential_reads_generation_bound_metadata()
                 .store_oauth_tokens(id, current.revision, encrypted, false)
                 .await?;
         }
+        assert_eq!(
+            fixture.inventory_plan(id).await?,
+            if replacement.is_some() {
+                Value::Null
+            } else {
+                json!({"plan":"g1-ultra-tier","plan_name":"Google AI Ultra"})
+            },
+        );
         for surface in ["subscription-metadata", "oauth/status"] {
             let (status, body) = fixture
                 .get(&format!("/admin/v1/upstreams/{id}/{surface}"))

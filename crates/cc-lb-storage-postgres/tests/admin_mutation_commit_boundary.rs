@@ -65,7 +65,7 @@ fn codex_catalog_commit_notifies_reader_without_document() {
                 notice.payload().to_owned()
             };
             drop(reader);
-            fixture.drop_schema().await?;
+            fixture.drop().await?;
             ensure!(
                 notice.payload() == id.to_string(),
                 "catalog commit emitted no UUID-only invalidation"
@@ -91,7 +91,7 @@ fn codex_catalog_fenced_commit_and_legacy_recovery() {
         .block_on(async {
             let fixture = Fixture::create(&url).await?;
             let result = codex_catalog_fenced_roundtrip(&fixture).await;
-            fixture.drop_schema().await?;
+            fixture.drop().await?;
             result
         })
         .expect("fenced catalog roundtrip");
@@ -437,7 +437,7 @@ async fn run_test(url: &str) -> Result<()> {
     upstream_and_plan_metadata_emit_notifications(&fixture.pool, &storage).await?;
     concurrent_principal_updates_return_conflict_not_fatal(&storage).await?;
 
-    fixture.drop_schema().await
+    fixture.drop().await
 }
 
 async fn upstream_mutations_return_committed_row(storage: &PostgresStorage) -> Result<()> {
@@ -1134,10 +1134,19 @@ struct Fixture {
 
 impl Fixture {
     async fn create(url: &str) -> Result<Self> {
-        let isolated = crate::pg_test_support::IsolatedPg::create_templated(url).await?;
+        let shared_options: PgConnectOptions = url.parse()?;
+        let isolated =
+            crate::pg_test_support::IsolatedPg::create_templated_or_empty_db(url).await?;
         // `pg_catalog` follows the test schema so a schema-local function can
         // deterministically shadow `pg_notify` for the rollback case.
         let options = isolated.connect_options_with_pg_catalog();
+        // LISTEN/NOTIFY channels are database-wide; a schema fallback leaks events.
+        if options.get_database() == shared_options.get_database() {
+            isolated.drop().await?;
+            anyhow::bail!(
+                "notification tests require CI_POSTGRES_URL to allow creating a database"
+            );
+        }
         let pool = match PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options.clone())
@@ -1164,7 +1173,7 @@ impl Fixture {
             .await?)
     }
 
-    async fn drop_schema(self) -> Result<()> {
+    async fn drop(self) -> Result<()> {
         self.pool.close().await;
         self.isolated.drop().await
     }

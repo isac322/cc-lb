@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use anyhow::{Context, Result, ensure};
 
 use cc_lb_storage_api::{
-    MetaStore, RequestEvent, RequestEventHistogramQuery, RequestEventKind, RequestEventListQuery,
-    RequestEventStore, RequestEventStreamFilters,
+    MetaStore, RequestEvent, RequestEventHistogramQuery, RequestEventKeyLastUsedQuery,
+    RequestEventKind, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::{AssertSqlSafe, PgPool};
@@ -65,6 +65,95 @@ async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
     }
     .await;
     isolated.drop().await?;
+    result
+}
+
+#[tokio::test]
+async fn single_key_last_used_respects_exact_bounds_and_principal() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!(
+            "skip: CI_POSTGRES_URL or PG_URL not set; requires isolated local/test postgres DSN"
+        );
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let result = async {
+        let storage =
+            PostgresStorage::new(fixture.pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+        storage.initialize().await?;
+        let since = BASE_TS_SECS;
+        let until = since + 2;
+        for (i, (principal, key, ts)) in [
+            ("target", "used", since - 1),
+            ("target", "used", since),
+            ("target", "used", until),
+            ("target", "used", until + 1),
+            ("target", "other-key", until),
+            ("other-principal", "unused", until),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000),
+                    request_id: format!("key-last-used-request-{i}"),
+                    event_id: Some(format!("key-last-used-event-{i}")),
+                    principal_id: Some(principal.to_owned()),
+                    key_id: Some(key.to_owned()),
+                    status: 200,
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let mut query = RequestEventKeyLastUsedQuery {
+            principal_id: "target".to_owned(),
+            since_unix_secs: since,
+            until_unix_secs: until,
+        };
+        assert_eq!(
+            storage
+                .request_event_last_used_for_key(&query, "used")
+                .await?,
+            Some(until)
+        );
+        assert_eq!(
+            storage
+                .request_event_last_used_for_key(&query, "unused")
+                .await?,
+            None
+        );
+
+        let grouped = storage.request_event_key_last_used(&query).await?;
+        assert_eq!(grouped.len(), 2);
+        assert!(grouped.iter().any(|row| row.key_id == "other-key"));
+
+        query.until_unix_secs = since;
+        assert_eq!(
+            storage
+                .request_event_last_used_for_key(&query, "used")
+                .await?,
+            Some(since)
+        );
+        query.until_unix_secs = since - 1;
+        assert_eq!(
+            storage
+                .request_event_last_used_for_key(&query, "used")
+                .await?,
+            None
+        );
+        query.until_unix_secs = u64::MAX;
+        assert_eq!(
+            storage
+                .request_event_last_used_for_key(&query, "used")
+                .await?,
+            Some(until + 1)
+        );
+        Ok(())
+    }
+    .await;
+    fixture.drop_schema().await?;
     result
 }
 

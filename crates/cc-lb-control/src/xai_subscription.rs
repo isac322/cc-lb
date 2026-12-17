@@ -417,7 +417,15 @@ impl XaiBootstrap {
         account_id: Option<&str>,
         generation: u64,
     ) -> Option<Self> {
-        let parsed: Self = serde_json::from_str(record.raw_bootstrap.as_deref()?).ok()?;
+        Self::bound_from_raw(record.raw_bootstrap.as_deref()?, account_id, generation)
+    }
+
+    pub fn bound_from_raw(
+        raw_bootstrap: &str,
+        account_id: Option<&str>,
+        generation: u64,
+    ) -> Option<Self> {
+        let parsed: Self = serde_json::from_str(raw_bootstrap).ok()?;
         let stored_subject = parsed.oauth_account.account_id.as_deref();
         (stored_subject == account_id
             && (account_id.is_some() || parsed.oauth_account_generation == Some(generation)))

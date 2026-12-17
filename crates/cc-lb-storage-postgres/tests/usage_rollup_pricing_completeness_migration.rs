@@ -5,8 +5,8 @@ use std::{
 };
 
 use cc_lb_storage_api::{
-    MetaStore, PricingCompleteness, PricingCompletenessInput, RequestEventStore,
-    UsageRollupResolution, UsageRollupStore, derive_pricing_completeness,
+    MetaStore, PricingCompleteness, PricingCompletenessInput, PrincipalUsageScope,
+    RequestEventStore, UsageRollupResolution, UsageRollupStore, derive_pricing_completeness,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::{
@@ -140,7 +140,19 @@ async fn gemini_normal_and_nested_merges_preserve_pricing_classification() -> Te
             }
             sqlx::query("UPDATE usage_rollup_reconciliations_v1 SET status=$1,cursor=0,event_upper_bound=0,rollup_upper_bound=(SELECT FLOOR(EXTRACT(EPOCH FROM MAX(updated_at))*1000)::BIGINT FROM usage_rollups_v2)")
                 .bind(if nested { "rewriting_nested" } else { "rewriting" }).execute(pool).await?;
+            let read_totals = || {
+                fixture.storage.query_principal_usage_totals(
+                    UsageRollupResolution::Minute,
+                    (1_800_000_000, 1_800_000_060),
+                    PrincipalUsageScope::All,
+                    Some("pricing"),
+                )
+            };
+            let before = read_totals().await?.expect("PostgreSQL principal totals");
             for _ in 0..4 { fixture.storage.rollup_usage_once().await?; }
+            let after = read_totals().await?.expect("PostgreSQL principal totals");
+            assert_eq!(before.len(), 1);
+            assert_eq!(after, before, "model merge must not double count or lose principal usage");
             let rows = fixture.storage.query_usage_rollups_in_range(UsageRollupResolution::Minute,1800000000,1800000060).await?;
             assert_eq!(rows.len(),1);
             assert_eq!(rows[0].model,target);

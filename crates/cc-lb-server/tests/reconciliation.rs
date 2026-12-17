@@ -18,8 +18,8 @@ use cc_lb_storage_api::{
     SubscriptionQuotaSample, UpstreamCreate, UpstreamPlanTierRecord,
     UpstreamRateLimitObservationRecord, UpstreamRateLimitStateStore, UpstreamRecord, UpstreamStore,
     UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
-    UpstreamSubscriptionQuotaStore, UpstreamUpdate, WasmBlob, WasmRegistryEntry,
-    WasmRegistryEntryInput,
+    UpstreamSubscriptionPlanInputs, UpstreamSubscriptionQuotaStore, UpstreamUpdate, WasmBlob,
+    WasmRegistryEntry, WasmRegistryEntryInput,
 };
 
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamStatusUpdate};
@@ -803,6 +803,14 @@ impl UpstreamSubscriptionMetadataStore for EmptyUpstreamSubscriptionMetadataStor
     async fn list_upstream_subscription_metadata(
         &self,
     ) -> StorageResult<Vec<UpstreamSubscriptionMetadataRecord>> {
+        Ok(Vec::new())
+    }
+
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        _anthropic_ids: &[Uuid],
+        _identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>> {
         Ok(Vec::new())
     }
 }

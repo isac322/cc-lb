@@ -1628,6 +1628,20 @@ export const UpstreamSchema = z.object({
   key_hint: z.string().optional(),
   /** Inventory only, omitted without permission to read OAuth account status. */
   oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
+  /** Inventory only. Null means no known plan; omission also covers older servers. */
+  subscription_plan: z
+    .object({
+      plan: z.string().optional(),
+      plan_name: z.string().optional(),
+      organization_metadata: z
+        .object({
+          organization_type: z.string().nullable(),
+          rate_limit_tier: z.string().nullable(),
+        })
+        .optional(),
+    })
+    .nullable()
+    .optional(),
   warmup_enabled: z.boolean(),
   warmup_dialect_plugin: z
     .object({

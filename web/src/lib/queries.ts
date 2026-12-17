@@ -355,6 +355,9 @@ function hasSameEventFilters(
 // Query keys
 
 const UPSTREAM_OAUTH_STATUS_KEY = ['upstream-oauth-status'] as const;
+const UPSTREAM_SUBSCRIPTION_METADATA_KEY = [
+  'upstream-subscription-metadata',
+] as const;
 
 export const qk = {
   health: ['health'] as const,
@@ -405,7 +408,8 @@ export const qk = {
   upstreamOauthStatus: (id: string) =>
     [...UPSTREAM_OAUTH_STATUS_KEY, id] as const,
   upstreamSubscriptionMetadata: (id: string) =>
-    ['upstream-subscription-metadata', id] as const,
+    [...UPSTREAM_SUBSCRIPTION_METADATA_KEY, id] as const,
+  upstreamSubscriptionMetadataAll: UPSTREAM_SUBSCRIPTION_METADATA_KEY,
   configEditor: ['config', 'editor'] as const,
   configHistory: ['config', 'history'] as const,
   subscriptionQuotaLatest: (params: Record<string, any>) =>
@@ -912,31 +916,25 @@ export function useUpstreamOAuthStatus(id: string | null | undefined) {
     enabled: Boolean(id),
   });
 }
-export function upstreamSubscriptionMetadataQueryOptions(
-  upstreamId: string | null | undefined,
-) {
-  return queryOptions({
-    queryKey: qk.upstreamSubscriptionMetadata(upstreamId ?? ''),
-    staleTime: POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
-    queryFn: ({ signal }) =>
-      getJson<SubscriptionMetadataResponse>(
-        `/admin/v1/upstreams/${upstreamId}/subscription-metadata`,
-        { signal },
-      ),
-    placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[0] === 'upstream-subscription-metadata' &&
-      previousQuery.queryKey[1] === upstreamId
-        ? previousData
-        : undefined,
-    enabled: !!upstreamId,
-  });
-}
-
 export function useUpstreamSubscriptionMetadata(
   upstreamId: string | null | undefined,
 ) {
   return usePolledData(
-    upstreamSubscriptionMetadataQueryOptions(upstreamId),
+    {
+      queryKey: qk.upstreamSubscriptionMetadata(upstreamId ?? ''),
+      staleTime: POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
+      queryFn: ({ signal }) =>
+        getJson<SubscriptionMetadataResponse>(
+          `/admin/v1/upstreams/${upstreamId}/subscription-metadata`,
+          { signal },
+        ),
+      placeholderData: (previousData, previousQuery) =>
+        previousQuery?.queryKey[0] === UPSTREAM_SUBSCRIPTION_METADATA_KEY[0] &&
+        previousQuery.queryKey[1] === upstreamId
+          ? previousData
+          : undefined,
+      enabled: !!upstreamId,
+    },
     POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
   );
 }
@@ -948,6 +946,7 @@ export function useTriggerSubscriptionMetadataRefresh() {
       triggerSubscriptionMetadataRefresh(upstreamId),
     onSuccess: (data, upstreamId) => {
       qc.setQueryData(qk.upstreamSubscriptionMetadata(upstreamId), data);
+      qc.invalidateQueries({ queryKey: qk.upstreams });
       qc.invalidateQueries({
         queryKey: qk.upstreamSubscriptionMetadata(upstreamId),
       });
@@ -1670,7 +1669,11 @@ export function useOAuthStart() {
     meta: { inlineError: true },
   });
 }
-export function useOAuthComplete() {
+export function useOAuthComplete({
+  deferInventoryRefresh = false,
+}: {
+  deferInventoryRefresh?: boolean;
+} = {}) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
@@ -1696,9 +1699,11 @@ export function useOAuthComplete() {
         | OAuthCompletePendingResponse,
         { state_token: string; code?: string }
       >(`/admin/v1/upstreams/${id}/oauth/complete`, { state_token, code }),
-    onSuccess: async (_data, { id }) => {
+    onSuccess: async (data, { id }) => {
       await Promise.all([
-        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        deferInventoryRefresh && data.status !== 'pending'
+          ? undefined
+          : qc.invalidateQueries({ queryKey: qk.upstreams }),
         qc.invalidateQueries({ queryKey: qk.status }),
         qc.invalidateQueries({ queryKey: qk.upstreamOauthStatus(id) }),
         qc.invalidateQueries({

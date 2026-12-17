@@ -215,10 +215,19 @@ fn has(value: &Value, permission: &str) -> bool {
 #[tokio::test]
 async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission() {
     use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
-    use cc_lb_storage_api::UpstreamStore;
+    use cc_lb_storage_api::{
+        OrganizationMetadataRecord, OrganizationMetadataStore, UpstreamStore,
+        UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+    };
     use uuid::Uuid;
 
     const INVENTORY: &str = "/admin/v1/upstreams";
+    let claude_plan = json!({
+        "organization_metadata": {
+            "organization_type": "claude_max",
+            "rate_limit_tier": "default_claude_max_20x",
+        },
+    });
     const FIELDS: [&str; 7] = [
         "status",
         "has_credentials",
@@ -246,6 +255,13 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
             &account_role,
             false,
         )
+        .await;
+    let probe_role = fixture
+        .create(None, "probe-only", &["upstreams:probe_stored"])
+        .await;
+    let prober = fixture.human("metadata-prober");
+    fixture
+        .assign(&fixture.session(Some(&prober)).await, &probe_role, false)
         .await;
     let mut rows = Vec::new();
     let now = unix_secs();
@@ -312,6 +328,49 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
                 .await
                 .expect("store fixture credential");
         }
+        if expected == "active" {
+            fixture
+                .server
+                .storage
+                .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+                    upstream_id: id,
+                    organization_uuid: Some("synthetic-organization".to_owned()),
+                    organization_role: Some("synthetic-role".to_owned()),
+                    workspace_role: None,
+                    observed_at_unix_millis: 42,
+                    last_error: None,
+                    raw_roles: Some("synthetic-roles".to_owned()),
+                    raw_bootstrap: None,
+                })
+                .await
+                .unwrap();
+            fixture
+                .server
+                .storage
+                .put_organization_metadata(&OrganizationMetadataRecord {
+                    organization_uuid: "synthetic-organization".to_owned(),
+                    organization_type: Some("claude_max".to_owned()),
+                    rate_limit_tier: Some("default_claude_max_20x".to_owned()),
+                    organization_name: Some("Synthetic Organization".to_owned()),
+                    seat_tier: None,
+                    has_extra_usage_enabled: None,
+                    billing_type: None,
+                    subscription_created_at_unix_secs: None,
+                    account_email: Some("member@example.test".to_owned()),
+                    account_display_name: None,
+                    account_uuid: None,
+                    overage_credit_amount_minor_units: None,
+                    overage_credit_currency: None,
+                    overage_credit_granted: None,
+                    overage_credit_eligible: None,
+                    observed_at_unix_millis: 42,
+                    last_error: None,
+                    raw_profile: Some("synthetic-profile".to_owned()),
+                    raw_overage_grant: None,
+                })
+                .await
+                .unwrap();
+        }
         rows.push((id, expected));
     }
 
@@ -334,7 +393,9 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
                 .expect("inventory")
                 .iter()
                 .any(|row| {
-                    row["name"] == "yearly" && row["oauth_reconnect"]["mode"] == "long_lived_365d"
+                    row["name"] == "yearly"
+                        && row["oauth_reconnect"]["mode"] == "long_lived_365d"
+                        && row["subscription_plan"] == claude_plan
                 })
         );
     }
@@ -349,10 +410,44 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
             .as_array()
             .expect("inventory")
             .iter()
-            .all(|row| { row.get("oauth_reconnect").is_none() })
+            .all(|row| {
+                row.get("oauth_reconnect").is_none() && row.get("subscription_plan").is_none()
+            })
     );
     let yearly_uri = format!("{INVENTORY}/{}", rows.first().expect("yearly case").0);
     let oauth_uri = format!("{yearly_uri}/oauth/status");
+    let metadata_uri = format!("{yearly_uri}/subscription-metadata");
+    for (token, expected) in [
+        (&reader, StatusCode::FORBIDDEN),
+        (&account_reader, StatusCode::OK),
+        (&prober, StatusCode::FORBIDDEN),
+    ] {
+        let (status, _, body) = fixture
+            .request(Some(token), "GET", &metadata_uri, None, None)
+            .await;
+        assert_eq!(status, expected);
+        if status == StatusCode::OK {
+            assert_eq!(
+                body["organization_metadata"]["account_email"],
+                "member@example.test"
+            );
+            assert_eq!(
+                body["subscription_metadata"]["raw_roles"],
+                "synthetic-roles"
+            );
+        }
+    }
+    // The valid-but-missing ID exercises refresh admission without provider I/O.
+    let refresh_uri = format!("{INVENTORY}/{}/subscription-metadata/refresh", Uuid::nil());
+    for (token, expected) in [
+        (&account_reader, StatusCode::FORBIDDEN),
+        (&prober, StatusCode::NOT_FOUND),
+    ] {
+        let (status, _, _) = fixture
+            .request(Some(token), "POST", &refresh_uri, None, None)
+            .await;
+        assert_eq!(status, expected);
+    }
     let (status, _, detail) = fixture
         .request(Some(&reader), "GET", &yearly_uri, None, None)
         .await;
@@ -390,6 +485,30 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
         .await;
     assert_eq!(status, StatusCode::OK);
     assert!(detail.get("oauth_reconnect").is_none());
+    let (status, headers, filtered) = fixture
+        .request(
+            Some(&reader),
+            "GET",
+            &format!("{INVENTORY}?providers=anthropic&limit=1"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["X-Total-Count"], "1");
+    assert_eq!(filtered["upstreams"][0]["subscription_plan"], claude_plan);
+    let (status, _, page) = fixture
+        .request(
+            Some(&reader),
+            "GET",
+            &format!("{INVENTORY}?providers=anthropic&after={}", rows[0].0),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["upstreams"], json!([]));
+
     let result = allowed["upstreams"].as_array().expect("inventory");
     for (id, expected) in rows {
         let id = id.to_string();
@@ -411,8 +530,17 @@ async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission
         assert_eq!(detail["status"], expected);
         if expected == "wrong_kind" {
             assert!(row.get("oauth_reconnect").is_none());
+            assert!(row.get("subscription_plan").is_none());
             continue;
         }
+        assert_eq!(
+            row.get("subscription_plan"),
+            Some(if expected == "active" {
+                &claude_plan
+            } else {
+                &Value::Null
+            }),
+        );
         let projection = row["oauth_reconnect"]
             .as_object()
             .expect("inventory OAuth projection");

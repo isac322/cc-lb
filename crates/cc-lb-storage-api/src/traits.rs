@@ -150,6 +150,24 @@ pub trait RequestEventStore: Send + Sync {
         })
     }
 
+    /// Returns the latest event timestamp for one key in the same window as
+    /// [`Self::request_event_key_last_used`].
+    async fn request_event_last_used_for_key(
+        &self,
+        query: &RequestEventKeyLastUsedQuery,
+        key_id: &str,
+    ) -> StorageResult<Option<u64>> {
+        if key_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .request_event_key_last_used(query)
+            .await?
+            .into_iter()
+            .find(|row| row.key_id == key_id)
+            .map(|row| row.last_used_at_unix_secs))
+    }
+
     async fn request_event_histogram(
         &self,
         query: &RequestEventHistogramQuery,
@@ -244,6 +262,19 @@ pub trait UsageRollupStore: Send + Sync {
                 && principal_id.is_none_or(|id| id == row.principal)
         });
         Ok(rows)
+    }
+
+    /// Optional optimized projection of the same rows selected by the filtered read.
+    /// `None` uses that raw read instead. `Some(vec![])` means no rows matched.
+    /// Results are not ranked; costs must still be sanitized against virtual cost.
+    async fn query_principal_usage_totals(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _scope: crate::PrincipalUsageScope<'_>,
+        _principal_id: Option<&str>,
+    ) -> StorageResult<Option<Vec<crate::PrincipalUsageTotal>>> {
+        Ok(None)
     }
 
     async fn query_overview_excluded_error_buckets_in_range(

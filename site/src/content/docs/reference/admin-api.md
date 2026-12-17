@@ -10,6 +10,11 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 
 ## Core resources
 
+`GET /admin/v1/upstreams` includes `subscription_plan` for subscription
+accounts when the caller has `upstreams:read_account`. A `null` plan means
+the information is unavailable. For account details, use
+`GET /admin/v1/upstreams/{id}/subscription-metadata`.
+
 | Resource | Common endpoints |
 | --- | --- |
 | Upstreams | `POST /admin/v1/upstreams`, `GET /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}`, `DELETE /admin/v1/upstreams/{id}` |

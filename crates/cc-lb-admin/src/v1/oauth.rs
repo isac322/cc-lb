@@ -163,17 +163,20 @@ fn read_oauth_bundle(
         })
 }
 
-pub(super) fn oauth_reconnect_projection(
+pub(super) fn oauth_inventory_credential(
     state: &AdminState,
     upstream: &UpstreamRecord,
     now: u64,
-) -> Option<OAuthReconnectProjection> {
+) -> Option<(OAuthReconnectProjection, Option<OAuthTokenBundle>)> {
     if upstream.kind.credential_kind() != cc_lb_domain::CredentialKind::Oauth {
         return None;
     }
     Some(match read_oauth_bundle(state, upstream) {
-        Ok(bundle) => OAuthReconnectProjection::from_bundle(&bundle, now),
-        Err(projection) => projection,
+        Ok(bundle) => (
+            OAuthReconnectProjection::from_bundle(&bundle, now),
+            Some(bundle),
+        ),
+        Err(projection) => (projection, None),
     })
 }
 
@@ -2068,13 +2071,23 @@ pub(super) async fn provider_account_identity(
         .await
         .ok()
         .flatten();
-    let (mut identity, metadata_generation) = oauth_account_from_bootstrap(
+    provider_account_identity_from_bootstrap(
+        upstream,
+        bundle,
         metadata
             .as_ref()
             .and_then(|record| record.raw_bootstrap.as_deref()),
-    );
+    )
+}
+
+pub(super) fn provider_account_identity_from_bootstrap(
+    upstream: &UpstreamRecord,
+    bundle: &OAuthTokenBundle,
+    raw_bootstrap: Option<&str>,
+) -> OAuthAccountIdentity {
     match upstream.kind {
         UpstreamKind::OpenaiOauth => {
+            let (mut identity, _) = oauth_account_from_bootstrap(raw_bootstrap);
             let claims = openai_identity_from_token(&bundle.access_token);
             let account_id = bundle
                 .account_id
@@ -2089,25 +2102,24 @@ pub(super) async fn provider_account_identity(
                 identity.plan = identity.plan.or(claims.plan);
             }
             identity.account_id = account_id;
+            identity
         }
-        UpstreamKind::XaiOauth => {
-            identity = metadata
-                .as_ref()
-                .and_then(|record| {
-                    XaiBootstrap::bound(
-                        record,
-                        bundle.account_id.as_deref(),
-                        upstream.oauth_token_generation,
-                    )
-                })
-                .map(|bootstrap| bootstrap.oauth_account)
-                .unwrap_or_else(|| {
-                    let mut claims = xai_identity_from_token(&bundle.access_token);
-                    claims.account_id.clone_from(&bundle.account_id);
-                    claims
-                });
-        }
+        UpstreamKind::XaiOauth => raw_bootstrap
+            .and_then(|raw| {
+                XaiBootstrap::bound_from_raw(
+                    raw,
+                    bundle.account_id.as_deref(),
+                    upstream.oauth_token_generation,
+                )
+            })
+            .map(|bootstrap| bootstrap.oauth_account)
+            .unwrap_or_else(|| {
+                let mut claims = xai_identity_from_token(&bundle.access_token);
+                claims.account_id.clone_from(&bundle.account_id);
+                claims
+            }),
         UpstreamKind::GeminiOauth => {
+            let (mut identity, metadata_generation) = oauth_account_from_bootstrap(raw_bootstrap);
             if !gemini_identity_is_bound(
                 &identity,
                 bundle.account_id.as_deref(),
@@ -2126,10 +2138,10 @@ pub(super) async fn provider_account_identity(
                     .map(str::to_owned)
             });
             identity.project_id = bundle.project_id.clone();
+            identity
         }
-        _ => {}
+        _ => oauth_account_from_bootstrap(raw_bootstrap).0,
     }
-    identity
 }
 
 #[allow(clippy::result_large_err)]

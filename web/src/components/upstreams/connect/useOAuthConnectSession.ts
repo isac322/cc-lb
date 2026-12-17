@@ -267,9 +267,12 @@ export function useOAuthConnectSession(
   const startDraft = useStartOauthDraft();
   const completeDraft = useCompleteOauthDraft();
   const startUpstream = useOAuthStart();
-  const completeUpstream = useOAuthComplete();
   const { provider } = target;
   const upstreamId = target.mode === 'reconnect' ? target.upstreamId : null;
+  const refreshAfterExchange = upstreamId !== null && provider === 'anthropic';
+  const completeUpstream = useOAuthComplete({
+    deferInventoryRefresh: refreshAfterExchange,
+  });
   const [session, setSession] = useState<Session | null>(null);
   const [phase, setPhase] = useState<SessionPhase>('starting');
   const [startError, setStartError] = useState<string | null>(null);
@@ -392,6 +395,7 @@ export function useOAuthConnectSession(
       const completionGeneration = generation.current;
       setCompleting(true);
       setCompleteError(null);
+      let refreshInventory = false;
       try {
         const response =
           upstreamId === null
@@ -404,8 +408,10 @@ export function useOAuthConnectSession(
                 state_token: session.stateToken,
                 code,
               });
+        const pending = isPending(response);
+        refreshInventory = refreshAfterExchange && !pending;
         if (completionGeneration !== generation.current) return null;
-        if (isPending(response)) {
+        if (pending) {
           const pollIntervalMs =
             Math.max(
               1,
@@ -488,6 +494,11 @@ export function useOAuthConnectSession(
         }
         return null;
       } finally {
+        // Anthropic changes account data twice. Read the inventory once,
+        // after the follow-up refresh, even if that request failed.
+        if (refreshInventory) {
+          void qc.invalidateQueries({ queryKey: qk.upstreams });
+        }
         setCompleting(false);
       }
     },
@@ -501,6 +512,7 @@ export function useOAuthConnectSession(
       qc,
       previousAccount,
       provider,
+      refreshAfterExchange,
     ],
   );
 

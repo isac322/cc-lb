@@ -136,6 +136,11 @@ other dispatch errors.
 
 ## 3. DB Pool Isolation
 
+Each PostgreSQL scheduler checks its three queues together once per second
+to find scheduled work, retries and missed notifications. A notification
+can wake a queue immediately. Workers still claim jobs independently, so
+draining a backlog does not require waiting for the next check.
+
 To prevent background tasks from starving the main request-handling path, the scheduler uses a separate connection pool configured via `scheduler.separate_pool`. On PostgreSQL, the pooled application and scheduler query pools use `storage.url`, while session-pinned direct connections (`LISTEN/NOTIFY` runtime change listener, live-tail fanout, shared scheduler `PostgresInsertFanout` listener, startup migrations, and advisory locks) use `storage.pool.listener_url` (defaulting to `storage.url` when omitted). Both `storage.url` and `storage.pool.listener_url` must resolve to the same PostgreSQL database and application schema. On SQLite, the application pool uses the configured database file, while the scheduler pool uses the derived `path.with_extension("scheduler.sqlite")` file. Application-owned tables such as `cache_keepalive_sessions` stay in the application database; Apalis `Jobs` and `Workers` stay in the derived scheduler database.
 
 When deploying behind PgBouncer in transaction pooling mode (`storage.pool.pgbouncer_transaction_pooling = true`):
