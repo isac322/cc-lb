@@ -82,4 +82,54 @@ describe('WifConfigForm', () => {
     const okGcp = buildWifConfig(gcpDraft);
     expect(okGcp.ok).toBe(true);
   });
+
+  test('supports aws_sts, azure_imds, spiffe_socket, and gemini_api_key WIF targets', () => {
+    const awsDraft = initialWifDraft('gemini_api_key');
+    awsDraft.subjectKind = 'aws_sts';
+    awsDraft.awsAudience = '//iam.googleapis.com/projects/1/providers/aws';
+    awsDraft.awsRegion = 'us-west-2';
+    awsDraft.googleWorkloadIdentityProvider = awsDraft.awsAudience;
+    const awsBuilt = buildWifConfig(awsDraft);
+    expect(awsBuilt.ok).toBe(true);
+    if (awsBuilt.ok) {
+      expect(awsBuilt.config.subject_source).toEqual({
+        kind: 'aws_sts',
+        audience: awsDraft.awsAudience,
+        region: 'us-west-2',
+      });
+    }
+
+    const azureDraft = initialWifDraft('openai_api_key');
+    azureDraft.subjectKind = 'azure_imds';
+    azureDraft.azureResource = 'api://AzureADTokenExchange';
+    azureDraft.azureClientId = 'cid-1';
+    azureDraft.openaiIdentityProviderId = 'idp_1';
+    azureDraft.openaiServiceAccountId = 'sa_1';
+    const azureBuilt = buildWifConfig(azureDraft);
+    expect(azureBuilt.ok).toBe(true);
+    if (azureBuilt.ok) {
+      expect(azureBuilt.config.subject_source).toEqual({
+        kind: 'azure_imds',
+        resource: 'api://AzureADTokenExchange',
+        client_id: 'cid-1',
+      });
+    }
+
+    const spiffeDraft = initialWifDraft('anthropic_api_key');
+    spiffeDraft.subjectKind = 'spiffe_socket';
+    spiffeDraft.spiffeAudience = 'https://api.anthropic.com, custom-aud';
+    spiffeDraft.spiffeId = 'spiffe://example.org/wl';
+    spiffeDraft.anthropicFederationRuleId = 'fdrl_1';
+    spiffeDraft.anthropicOrganizationId = 'org_1';
+    spiffeDraft.anthropicServiceAccountId = 'svac_1';
+    const spiffeBuilt = buildWifConfig(spiffeDraft);
+    expect(spiffeBuilt.ok).toBe(true);
+    if (spiffeBuilt.ok) {
+      expect(spiffeBuilt.config.subject_source).toEqual({
+        kind: 'spiffe_socket',
+        audience: ['https://api.anthropic.com', 'custom-aud'],
+        spiffe_id: 'spiffe://example.org/wl',
+      });
+    }
+  });
 });

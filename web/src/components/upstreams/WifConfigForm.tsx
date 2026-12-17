@@ -23,6 +23,14 @@ export interface WifFormDraft {
   k8sExpirationSeconds: string;
   gcpServiceAccount: string;
   gcpAudience: string;
+  awsAudience: string;
+  awsRegion: string;
+  azureResource: string;
+  azureClientId: string;
+  azureObjectId: string;
+  azureMsiResId: string;
+  spiffeAudience: string;
+  spiffeId: string;
   exchangeKind: WifExchangeKind;
   anthropicFederationRuleId: string;
   anthropicOrganizationId: string;
@@ -64,13 +72,7 @@ export function initialWifDraft(
   const ex = existing?.exchange;
   const exchangeKind = ex ? ex.kind : defaultExchangeKindFor(kind);
   return {
-    subjectKind:
-      src &&
-      (src.kind === 'file' ||
-        src.kind === 'k8s_token_request' ||
-        src.kind === 'gcp_metadata')
-        ? src.kind
-        : 'file',
+    subjectKind: src ? src.kind : 'file',
     filePath: src?.kind === 'file' ? src.path : '',
     k8sNamespace: src?.kind === 'k8s_token_request' ? src.namespace : 'default',
     k8sServiceAccount:
@@ -95,6 +97,21 @@ export function initialWifDraft(
             : ''))
         : '',
     gcpAudience: src?.kind === 'gcp_metadata' ? (src.audience ?? '') : '',
+    awsAudience: src?.kind === 'aws_sts' ? src.audience : '',
+    awsRegion: src?.kind === 'aws_sts' ? (src.region ?? '') : '',
+    azureResource: src?.kind === 'azure_imds' ? src.resource : '',
+    azureClientId: src?.kind === 'azure_imds' ? (src.client_id ?? '') : '',
+    azureObjectId: src?.kind === 'azure_imds' ? (src.object_id ?? '') : '',
+    azureMsiResId: src?.kind === 'azure_imds' ? (src.msi_res_id ?? '') : '',
+    spiffeAudience:
+      src?.kind === 'spiffe_socket'
+        ? src.audience.join(', ')
+        : exchangeKind === 'anthropic_rfc7523'
+          ? DEFAULT_ANTHROPIC_AUDIENCE
+          : exchangeKind === 'openai_rfc8693'
+            ? DEFAULT_OPENAI_AUDIENCE
+            : '',
+    spiffeId: src?.kind === 'spiffe_socket' ? (src.spiffe_id ?? '') : '',
     exchangeKind,
     anthropicFederationRuleId:
       ex?.kind === 'anthropic_rfc7523' ? ex.federation_rule_id : '',
@@ -216,11 +233,75 @@ export function buildWifConfig(
       };
       break;
     }
-    default:
-      return {
-        ok: false,
-        error: `Unsupported subject source kind: ${draft.subjectKind}`,
+    case 'aws_sts': {
+      const audience = draft.awsAudience.trim();
+      if (!audience) {
+        return {
+          ok: false,
+          error: 'AWS STS assertion requires an audience resource name.',
+        };
+      }
+      subjectSource = {
+        kind: 'aws_sts',
+        audience,
+        ...(optionalTrim(draft.awsRegion)
+          ? { region: optionalTrim(draft.awsRegion) }
+          : {}),
       };
+      break;
+    }
+    case 'azure_imds': {
+      const resource = draft.azureResource.trim();
+      if (!resource) {
+        return {
+          ok: false,
+          error: 'Azure IMDS requires a target Entra resource URI.',
+        };
+      }
+      const selectors = [
+        optionalTrim(draft.azureClientId),
+        optionalTrim(draft.azureObjectId),
+        optionalTrim(draft.azureMsiResId),
+      ].filter(Boolean);
+      if (selectors.length > 1) {
+        return {
+          ok: false,
+          error:
+            'Specify at most one of Azure client ID, object ID, or resource ID.',
+        };
+      }
+      subjectSource = {
+        kind: 'azure_imds',
+        resource,
+        ...(optionalTrim(draft.azureClientId)
+          ? { client_id: optionalTrim(draft.azureClientId) }
+          : {}),
+        ...(optionalTrim(draft.azureObjectId)
+          ? { object_id: optionalTrim(draft.azureObjectId) }
+          : {}),
+        ...(optionalTrim(draft.azureMsiResId)
+          ? { msi_res_id: optionalTrim(draft.azureMsiResId) }
+          : {}),
+      };
+      break;
+    }
+    case 'spiffe_socket': {
+      const audience = parseScopes(draft.spiffeAudience);
+      if (audience.length === 0) {
+        return {
+          ok: false,
+          error: 'SPIFFE Workload API requires at least one audience.',
+        };
+      }
+      subjectSource = {
+        kind: 'spiffe_socket',
+        audience,
+        ...(optionalTrim(draft.spiffeId)
+          ? { spiffe_id: optionalTrim(draft.spiffeId) }
+          : {}),
+      };
+      break;
+    }
   }
 
   let exchange: WifExchangeConfig;
@@ -347,6 +428,21 @@ const SOURCE_OPTIONS: SelectOption[] = [
     label: 'GCP metadata server',
     hint: 'GKE / GCE',
   },
+  {
+    value: 'aws_sts',
+    label: 'AWS STS GetCallerIdentity',
+    hint: 'IMDSv2 / IRSA / ECS',
+  },
+  {
+    value: 'azure_imds',
+    label: 'Azure IMDS Managed Identity',
+    hint: 'Azure VM / AKS',
+  },
+  {
+    value: 'spiffe_socket',
+    label: 'SPIFFE Workload API',
+    hint: 'Unix socket SVID',
+  },
 ];
 
 const OPENAI_TOKEN_TYPE_OPTIONS: SelectOption[] = [
@@ -383,7 +479,7 @@ export function WifConfigForm({
   endpointHint?: string;
 }) {
   const runtime = catalog?.wif_runtime;
-  const isGoogle = kind === 'vertex_credential';
+  const isGoogle = kind === 'vertex_credential' || kind === 'gemini_api_key';
 
   const sourceCapabilityNote = useMemo(() => {
     if (!runtime) return null;
@@ -400,10 +496,18 @@ export function WifConfigForm({
       return 'Kubernetes TokenRequest is disabled on this server.';
     }
     if (
-      draft.subjectKind === 'gcp_metadata' &&
+      (draft.subjectKind === 'gcp_metadata' ||
+        draft.subjectKind === 'aws_sts' ||
+        draft.subjectKind === 'azure_imds') &&
       !runtime.cloud_metadata_enabled
     ) {
       return 'Cloud metadata access is disabled on this server.';
+    }
+    if (
+      draft.subjectKind === 'spiffe_socket' &&
+      !runtime.spiffe_socket_enabled
+    ) {
+      return 'SPIFFE Workload API socket access is disabled on this server.';
     }
     return null;
   }, [runtime, draft.subjectKind]);
@@ -512,7 +616,7 @@ export function WifConfigForm({
             />
           </Field>
         </div>
-      ) : (
+      ) : draft.subjectKind === 'gcp_metadata' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Metadata service account" hint="Optional (default)">
             <input
@@ -538,6 +642,104 @@ export function WifConfigForm({
               />
             </Field>
           ) : null}
+        </div>
+      ) : draft.subjectKind === 'aws_sts' ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field
+            label="AWS STS audience"
+            hint="x-goog-cloud-target-resource value"
+          >
+            <input
+              aria-label="AWS STS audience"
+              className={INPUT_CLASS}
+              value={draft.awsAudience}
+              placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/aws"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('awsAudience', e.target.value)}
+            />
+          </Field>
+          <Field label="AWS region (optional)">
+            <input
+              aria-label="AWS region"
+              className={INPUT_CLASS}
+              value={draft.awsRegion}
+              placeholder="us-east-1"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('awsRegion', e.target.value)}
+            />
+          </Field>
+        </div>
+      ) : draft.subjectKind === 'azure_imds' ? (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="Azure Entra resource URI">
+            <input
+              aria-label="Azure Entra resource URI"
+              className={INPUT_CLASS}
+              value={draft.azureResource}
+              placeholder="api://AzureADTokenExchange"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('azureResource', e.target.value)}
+            />
+          </Field>
+          <Field label="Client ID (optional)">
+            <input
+              aria-label="Azure client ID"
+              className={INPUT_CLASS}
+              value={draft.azureClientId}
+              placeholder="00000000-..."
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('azureClientId', e.target.value)}
+            />
+          </Field>
+          <Field label="Object ID (optional)">
+            <input
+              aria-label="Azure object ID"
+              className={INPUT_CLASS}
+              value={draft.azureObjectId}
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('azureObjectId', e.target.value)}
+            />
+          </Field>
+          <Field label="MSI resource ID (optional)">
+            <input
+              aria-label="Azure MSI resource ID"
+              className={INPUT_CLASS}
+              value={draft.azureMsiResId}
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('azureMsiResId', e.target.value)}
+            />
+          </Field>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="SPIFFE audiences" hint="Comma-separated">
+            <input
+              aria-label="SPIFFE audiences"
+              className={INPUT_CLASS}
+              value={draft.spiffeAudience}
+              placeholder={DEFAULT_ANTHROPIC_AUDIENCE}
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('spiffeAudience', e.target.value)}
+            />
+          </Field>
+          <Field label="SPIFFE ID selector (optional)">
+            <input
+              aria-label="SPIFFE ID selector"
+              className={INPUT_CLASS}
+              value={draft.spiffeId}
+              placeholder="spiffe://trust.domain/workload"
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('spiffeId', e.target.value)}
+            />
+          </Field>
         </div>
       )}
 

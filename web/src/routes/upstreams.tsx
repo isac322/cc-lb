@@ -3626,7 +3626,8 @@ export function DetailView({
               onSwitchToWif={
                 !isWif &&
                 (upstream.kind === 'anthropic_api_key' ||
-                  upstream.kind === 'openai_api_key')
+                  upstream.kind === 'openai_api_key' ||
+                  upstream.kind === 'gemini_api_key')
                   ? () => setWifSwitchOpen(true)
                   : undefined
               }

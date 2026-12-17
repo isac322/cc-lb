@@ -384,7 +384,7 @@ fn custom_ca_client(ca_pem: &[u8]) -> Result<HttpsClient, WifError> {
     Ok(Client::builder(TokioExecutor::new()).build(connector))
 }
 
-fn is_local_metadata_or_loopback(url: &Url) -> bool {
+pub(crate) fn is_local_metadata_or_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(domain)) => {
             domain.eq_ignore_ascii_case("localhost")
@@ -395,11 +395,16 @@ fn is_local_metadata_or_loopback(url: &Url) -> bool {
             ip_addr.is_loopback()
                 || ip == std::net::Ipv4Addr::new(169, 254, 169, 254)
                 || ip == std::net::Ipv4Addr::new(169, 254, 170, 2)
+                || ip == std::net::Ipv4Addr::new(169, 254, 170, 23)
         }
         Some(Host::Ipv6(ip)) => {
             ip.is_loopback()
                 || ip
                     == "fd00:ec2::254"
+                        .parse::<Ipv6Addr>()
+                        .unwrap_or(Ipv6Addr::UNSPECIFIED)
+                || ip
+                    == "fd00:ec2::23"
                         .parse::<Ipv6Addr>()
                         .unwrap_or(Ipv6Addr::UNSPECIFIED)
         }

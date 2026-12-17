@@ -1679,9 +1679,7 @@ async fn apply_upstreams(
             continue;
         }
         let wif_policy_err = if is_wif {
-            if upstream.kind == UpstreamKind::GeminiApiKey {
-                Some("gemini direct WIF is enabled in PR 4".to_owned())
-            } else if let Some(wif) = upstream.wif_config.as_ref() {
+            if let Some(wif) = upstream.wif_config.as_ref() {
                 cc_lb_wif_runtime::build_two_stage_minter(
                     upstream.kind,
                     wif,
@@ -1809,7 +1807,7 @@ fn build_vertex_sources(
         .filter_map(|record| {
             let upstream_id = record.id.to_string();
             if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
-                if !record.kind.supports_wif() || record.kind == UpstreamKind::GeminiApiKey {
+                if !record.kind.supports_wif() {
                     return None;
                 }
                 cc_lb_wif_runtime::validate_wif_base_url(
@@ -2137,11 +2135,6 @@ fn build_wif_signer_for_record(
     vertex_status_sink: &VertexStatusSink,
     wif_config: &cc_lb_config::UpstreamWifConfig,
 ) -> Result<Arc<dyn Signer>, SignerError> {
-    if record.kind == UpstreamKind::GeminiApiKey {
-        return Err(SignerError::MissingCredentials {
-            reason: "gemini direct WIF is enabled in PR 4".to_owned(),
-        });
-    }
     if !record.kind.supports_wif() {
         return Err(SignerError::MissingCredentials {
             reason: format!(
@@ -2184,6 +2177,10 @@ fn build_wif_signer_for_record(
         }
         UpstreamKind::OpenaiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
             cc_lb_signers::ProviderKeyKind::Openai,
+            source,
+        )?)),
+        UpstreamKind::GeminiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
+            cc_lb_signers::ProviderKeyKind::Gemini,
             source,
         )?)),
         UpstreamKind::VertexCredential => {
