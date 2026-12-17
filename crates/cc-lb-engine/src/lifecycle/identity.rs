@@ -512,7 +512,9 @@ fn gemini_body_session_identity(value: &Value) -> Option<(String, &'static str)>
             ("/labels/session_id", "labels.session_id"),
             ("/labels/sessionId", "labels.sessionId"),
             ("/metadata/session_id", "metadata.session_id"),
+            ("/metadata/sessionId", "metadata.sessionId"),
             ("/session_id", "session_id"),
+            ("/sessionId", "sessionId"),
         ]
         .into_iter()
         .find_map(|(pointer, source)| {
@@ -685,7 +687,13 @@ mod gemini_request_identity_tests {
                 json!({"metadata": {"session_id": "id"}}),
                 "metadata.session_id",
             ),
+            (
+                json!({"metadata": {"sessionId": "id"}}),
+                "metadata.sessionId",
+            ),
             (json!({"request": {"session_id": "id"}}), "session_id"),
+            (json!({"request": {"sessionId": "id"}}), "sessionId"),
+            (json!({"sessionId": "id"}), "sessionId"),
         ] {
             let identity = request_identity_metadata(
                 &HeaderMap::new(),
