@@ -1262,14 +1262,87 @@ async fn postgres_all_worker_queues_claim_future_run_at_after_idle() -> Result<(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_recovery_wake_drains_more_than_two_claim_batches() -> Result<()> {
+    with_isolated_database(|pool| async move {
+        let backend = postgres_backend(&pool);
+        let (adaptive_tx, mut adaptive_rx) = mpsc::channel(25);
+        let ctx = scheduler_ctx(adaptive_tx, mpsc::channel(1).0);
+        let (cancel, worker) = start_worker(&backend, ctx)?;
+        wait_for_adaptive_worker(&pool).await?;
+        wait_for_listen(&pool, 1).await?;
+
+        let mut expected = std::collections::BTreeSet::new();
+        let mut keys = Vec::new();
+        let future_run_at = unix_secs(SystemClock.now()) + 60;
+        for _ in 0..25 {
+            let upstream_id = Uuid::new_v4();
+            let key = format!("qa-backlog:{upstream_id}");
+            backend
+                .push_adaptive_task(SchedulerPushTask {
+                    args: AdaptiveJob::OAuthRefresh(OAuthRefreshJob::new(upstream_id)),
+                    idempotency_key: Some(key.clone()),
+                    run_at_unix_secs: Some(future_run_at),
+                    max_attempts: Some(1),
+                })
+                .await?;
+            expected.insert(upstream_id);
+            keys.push(key);
+        }
+
+        // Neither the future inserts nor this UPDATE emits the insert notification.
+        sqlx::query(
+            "UPDATE apalis.jobs SET run_at = clock_timestamp() WHERE idempotency_key = ANY($1)",
+        )
+        .bind(&keys)
+        .execute(&pool)
+        .await?;
+        timeout(QA_TIMEOUT, async {
+            while !expected.is_empty() {
+                let Some(AdaptiveJob::OAuthRefresh(item)) = adaptive_rx.recv().await else {
+                    bail!("unexpected backlog dispatch");
+                };
+                ensure!(
+                    expected.remove(&item.upstream_id),
+                    "duplicate or unrelated dispatch"
+                );
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("backlog did not drain")??;
+
+        let (last_claim_ms, drain_ms): (f64, f64) = sqlx::query_as(
+            "SELECT (extract(epoch FROM max(lock_at - run_at)) * 1000)::float8,
+                    (extract(epoch FROM (max(lock_at) - min(lock_at))) * 1000)::float8
+             FROM apalis.jobs WHERE idempotency_key = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_one(&pool)
+        .await?;
+        ensure!(
+            last_claim_ms < 1_500.0,
+            "backlog exceeded the due-to-claim deadline: {last_claim_ms}ms"
+        );
+        ensure!(
+            drain_ms < 900.0,
+            "backlog waited for extra recovery ticks: first-to-last claim was {drain_ms}ms"
+        );
+        cancel_and_join(cancel, worker).await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn postgres_concurrent_workers_claim_distinct_due_jobs() -> Result<()> {
     with_isolated_database(|pool| async move {
         let backend = postgres_backend(&pool);
+        let replica = postgres_backend(&pool);
         let (adaptive_tx, mut adaptive_rx) = mpsc::channel(4);
         let ctx = scheduler_ctx(adaptive_tx, mpsc::channel(1).0);
         let (cancel_a, worker_a) = start_worker(&backend, ctx.clone())?;
-        let (cancel_b, worker_b) = start_worker(&backend, ctx)?;
+        let (cancel_b, worker_b) = start_worker(&replica, ctx)?;
         wait_for_adaptive_worker_count(&pool, 2).await?;
+        wait_for_listen(&pool, 2).await?;
 
         let now_secs = unix_secs(SystemClock.now());
         let job_a = Uuid::new_v4();
@@ -1393,7 +1466,7 @@ async fn postgres_worker_registers_heartbeat_and_claims_retryable_failed_row() -
         sqlx::query(
             "INSERT INTO apalis.jobs
                 (job, id, job_type, status, attempts, max_attempts, run_at, idempotency_key)
-             VALUES ($1, $2, $3, 'Failed', 1, 3, now() - interval '1 second', $4)",
+             VALUES ($1, $2, $3, 'Failed', 1, 3, now() + interval '1 minute', $4)",
         )
         .bind(payload)
         .bind(&job_id)
@@ -1401,6 +1474,10 @@ async fn postgres_worker_registers_heartbeat_and_claims_retryable_failed_row() -
         .bind(&idempotency_key)
         .execute(&pool)
         .await?;
+        sqlx::query("UPDATE apalis.jobs SET run_at = clock_timestamp() WHERE id = $1")
+            .bind(&job_id)
+            .execute(&pool)
+            .await?;
         let dispatched = wait_for_dispatch(&mut adaptive_rx, QA_TIMEOUT, |job| {
             matches!(job, AdaptiveJob::OAuthRefresh(item) if item.upstream_id == upstream_id)
         })
