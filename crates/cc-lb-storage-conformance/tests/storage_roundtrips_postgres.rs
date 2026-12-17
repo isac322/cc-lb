@@ -22,9 +22,8 @@ use cc_lb_storage_conformance::{
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
         rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
-        thread_sticky_subagent_store, upstream_api_key_store, upstream_rate_limit_store,
-        upstream_subscription_metadata_store, upstream_subscription_quota_store,
-        usage_rollup_principal_costs, warmup_attempts_store,
+        upstream_api_key_store, upstream_rate_limit_store, upstream_subscription_metadata_store,
+        upstream_subscription_quota_store, usage_rollup_principal_costs, warmup_attempts_store,
     },
 };
 use cc_lb_storage_postgres::PostgresStorage;
@@ -86,7 +85,7 @@ impl ConformanceBackend for PostgresConformanceBackend {
                  overview_excluded_error_rollups_v1, pool_subscription_quota_history_v1, \
                  pool_subscription_quota_history_v2, \
                  price_catalog_overlays_v1, price_catalog_snapshots_v1, principals_v1, prompt_cache_observations, \
-                 provider_native_cache_observations, request_events_v1, thread_sticky_subagent_v1, \
+                 provider_native_cache_observations, request_events_v1, \
                  upstream_plan_tier_history_v1, upstream_rate_limit_state_v1, \
                  upstream_subscription_metadata_v1, upstream_subscription_quota_checkpoints_v1, \
                  upstream_subscription_quota_latest_v1, usage_rollup_checkpoints_v1, \
@@ -376,6 +375,14 @@ fn request_event_latency_stage_round_trip_postgres() {
 }
 
 #[test]
+fn request_event_harness_identity_round_trip_postgres() {
+    run_postgres_scenario(
+        "request_event_harness_identity_round_trip",
+        request_event_list::request_event_harness_identity_round_trip,
+    );
+}
+
+#[test]
 fn request_event_list_projects_rows_and_preserves_detail_postgres() {
     run_postgres_scenario(
         "request_event_list_projects_rows_and_preserves_detail",
@@ -606,14 +613,6 @@ fn upstream_rate_limit_empty_list_for_unknown_id_postgres() {
     run_postgres_scenario(
         "upstream_rate_limit_empty_list_for_unknown_id",
         upstream_rate_limit_store::empty_list_for_unknown_id,
-    );
-}
-
-#[test]
-fn thread_sticky_subagent_store_postgres() {
-    run_postgres_scenario(
-        "thread_sticky_subagent_store",
-        thread_sticky_subagent_store::run_all,
     );
 }
 

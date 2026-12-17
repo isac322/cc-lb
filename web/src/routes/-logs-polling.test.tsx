@@ -950,6 +950,32 @@ describe('logs polling surfaces', () => {
     ).toBe('true');
   });
 
+  test('keeps identity filters in history, histogram, and live queries', async () => {
+    const expected = {
+      principal_id: 'p1',
+      harness: 'codex',
+      harness_session_id: 'session-logical',
+      thread_id: 'thread-raw',
+      request_kind: 'review',
+      missing_identity: 'session',
+    };
+    routeState.search = { ...expected, event_kind: 'all' };
+    routeState.recent = {
+      data: pageFromEvents([]),
+      isPlaceholderData: false,
+      isPending: false,
+      refetch: vi.fn(),
+    };
+
+    renderLogs();
+
+    await waitFor(() => {
+      expect(routeState.recentCalls.at(-1)?.filters).toMatchObject(expected);
+      expect(routeState.histogramCalls.at(-1)).toMatchObject(expected);
+      expect(routeState.liveCalls.at(-1)).toMatchObject(expected);
+    });
+  });
+
   test('lists generation requests when the URL names no kind', async () => {
     routeState.search = {};
     routeState.recent = {
@@ -986,7 +1012,7 @@ describe('logs polling surfaces', () => {
     }
     // The default kind is not an applied filter: no chip.
     expect(
-      screen.queryByRole('button', { name: 'Remove kind filter' }),
+      screen.queryByRole('button', { name: 'Remove endpoint kind filter' }),
     ).toBeNull();
   });
 

@@ -12,6 +12,7 @@ use crate::SqliteStorage;
 use crate::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
+use super::request_event_row::HarnessIdentityRow;
 use super::request_events::{u64_to_i64, u64_to_i64_upper, usize_to_i64};
 
 const LIST_REQUEST_EVENTS_SQL_HEAD: &str = "\
@@ -29,6 +30,9 @@ SELECT \
     thread_id, \
     observed_session_id, \
     request_kind, \
+    harness_detection, harness, harness_version, harness_source, harness_session_id, \
+    harness_thread_id, harness_parent_thread_id, harness_api_session_id, \
+    harness_session_role, harness_kind, harness_kind_source, \
     claude_agent_id, \
     claude_parent_agent_id, \
     parent_session_id, \
@@ -120,6 +124,22 @@ const LIST_REQUEST_EVENTS_SQL_FILTERS: &str = "\
      OR (?12 IS NULL AND ?14 IS NOT NULL) \
      OR (?12 IS NULL AND (source_kind IS NULL OR source_kind <> 'renewal')) \
   )";
+
+macro_rules! harness_filter_sql {
+    ($harness:literal, $session:literal, $kind:literal, $missing:literal) => {
+        concat!(
+            " AND (?", $harness, " IS NULL OR harness = ?", $harness, ")",
+            " AND (?", $session, " IS NULL OR harness_session_id = ?", $session, ")",
+            " AND (?", $kind, " IS NULL OR COALESCE(harness_kind, request_kind) = ?", $kind, ")",
+            " AND (?", $missing, " IS NULL OR CASE ?", $missing,
+            " WHEN 'harness' THEN harness IS NULL OR harness_detection IS NOT 'identified'",
+            " WHEN 'session' THEN COALESCE(harness_session_id, thread_id, harness_api_session_id) IS NULL",
+            " WHEN 'kind' THEN COALESCE(harness_kind, request_kind, 'unknown') = 'unknown'",
+            " ELSE 0 END)"
+        )
+    };
+}
+pub(super) use harness_filter_sql;
 
 // Emitted only when `event_kind` is `Some`: a direct equality against the
 // effective kind so the query can seek
@@ -239,6 +259,8 @@ pub(super) struct ListRow {
     pub(super) thread_id: Option<String>,
     pub(super) observed_session_id: Option<String>,
     pub(super) request_kind: Option<String>,
+    #[sqlx(flatten)]
+    pub(super) harness_identity: HarnessIdentityRow,
     pub(super) claude_agent_id: Option<String>,
     pub(super) claude_parent_agent_id: Option<String>,
     pub(super) parent_session_id: Option<String>,
@@ -390,7 +412,11 @@ fn bind_list_query<'q>(
         .bind(event_kinds_json)
         .bind(i64::from(query.filters.errors_only))
         // Parameter `?16`: second arm of the model-pattern disjunction.
-        .bind(model_contains_pattern);
+        .bind(model_contains_pattern)
+        .bind(query.filters.harness.as_deref())
+        .bind(query.filters.harness_session_id.as_deref())
+        .bind(query.filters.request_kind.as_deref())
+        .bind(query.filters.missing_identity.as_deref());
     for value in provider_filter.json_binds() {
         statement = statement.bind(value?);
     }
@@ -418,10 +444,12 @@ fn list_request_events_sql(
     } else {
         (all, "")
     };
-    sql.statement(provider_filter, 17, |provider_predicate| {
+    const HARNESS_FILTERS: &str = harness_filter_sql!("17", "18", "19", "20");
+    sql.statement(provider_filter, 21, |provider_predicate| {
         format!(
             "{LIST_REQUEST_EVENTS_SQL_HEAD}{time_predicate} \
-             {LIST_REQUEST_EVENTS_SQL_FILTERS}{event_kind_predicate}{provider_predicate}{LIST_REQUEST_EVENTS_SQL_TAIL}"
+             {LIST_REQUEST_EVENTS_SQL_FILTERS}{HARNESS_FILTERS}{event_kind_predicate}\
+             {provider_predicate}{LIST_REQUEST_EVENTS_SQL_TAIL}"
         )
     })
 }
@@ -432,8 +460,9 @@ pub(super) async fn get_request_event(
 ) -> StorageResult<Option<RequestEvent>> {
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "SELECT {} FROM request_events_v1 WHERE event_id = ?",
+            "SELECT {}, {} FROM request_events_v1 WHERE event_id = ?",
             super::request_event_row::REQUEST_EVENT_COLUMNS,
+            super::request_event_row::HARNESS_EVENT_COLUMNS,
         )
     });
     let row = sqlx::query(SQL.as_str())

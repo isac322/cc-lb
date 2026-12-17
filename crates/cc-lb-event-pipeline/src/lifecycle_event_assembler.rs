@@ -10,9 +10,9 @@ use cc_lb_lifecycle::{
 };
 use cc_lb_observability::EngineMetricsHook;
 use cc_lb_request_log::{
-    CostBreakdown as LifecycleCostBreakdown, RequestCacheBreakpoint, RequestDiagnostics,
-    RequestDiagnosticsRecord, RequestDiagnosticsSource, RequestEventKind, RequestEventPartial,
-    RequestEventUpdate, RequestProtocol,
+    CostBreakdown as LifecycleCostBreakdown, HarnessIdentity, RequestCacheBreakpoint,
+    RequestDiagnostics, RequestDiagnosticsRecord, RequestDiagnosticsSource, RequestEventKind,
+    RequestEventPartial, RequestEventUpdate, RequestProtocol,
 };
 use cc_lb_routing_trace::RoutingTrace;
 use cc_lb_storage_api::{CacheKeepaliveEvidenceRow, RequestEvent, RequestEventStore};
@@ -57,6 +57,7 @@ const OVERFLOW_DRAIN_GRACE: Duration = Duration::from_secs(2);
 struct ParseIdentity {
     thread_id: Option<String>,
     observed_session_id: Option<String>,
+    harness_identity: Option<HarnessIdentity>,
     request_kind: Option<String>,
     claude_agent_id: Option<String>,
     claude_parent_agent_id: Option<String>,
@@ -367,6 +368,10 @@ impl Partial {
                 .parse
                 .as_ref()
                 .and_then(|parse| parse.observed_session_id.clone()),
+            harness_identity: self
+                .parse
+                .as_ref()
+                .and_then(|parse| parse.harness_identity.clone()),
             request_kind: self
                 .parse
                 .as_ref()
@@ -1875,6 +1880,7 @@ fn finalize_base(
         .map(|p| ParseIdentity {
             thread_id: p.thread_id.clone(),
             observed_session_id: p.observed_session_id.clone(),
+            harness_identity: p.harness_identity.clone(),
             request_kind: p.request_kind.clone(),
             claude_agent_id: p.claude_agent_id.clone(),
             claude_parent_agent_id: p.claude_parent_agent_id.clone(),
@@ -1987,6 +1993,7 @@ fn finalize_base(
         },
         thread_id: identity.thread_id,
         observed_session_id: identity.observed_session_id,
+        harness_identity: identity.harness_identity,
         request_kind: identity.request_kind,
         claude_agent_id: identity.claude_agent_id,
         claude_parent_agent_id: identity.claude_parent_agent_id,
@@ -5709,12 +5716,22 @@ mod tests {
         })
         .await
         .unwrap();
+        let harness_identity = HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: Some("claude_code".to_owned()),
+            session_id: Some("logical-session".to_owned()),
+            thread_id: Some("internal-thread".to_owned()),
+            kind: Some("main".to_owned()),
+            ..HarnessIdentity::default()
+        };
         tx.send(LifecycleEvent::ParseCompleted {
             event_id: event_id.clone(),
             result: Ok(ParseInfo {
                 path: "/v1/messages".to_owned(),
                 method: "POST".to_owned(),
+                thread_id: Some("raw-thread".to_owned()),
                 observed_session_id: Some("session-123".to_owned()),
+                harness_identity: Some(harness_identity.clone()),
                 request_kind: Some("subagent".to_owned()),
                 claude_agent_id: Some("agent-123".to_owned()),
                 claude_parent_agent_id: Some("agent-parent".to_owned()),
@@ -5783,6 +5800,16 @@ mod tests {
                 RequestEventUpdate::Partial(_) | RequestEventUpdate::Final(_) => None,
             })
             .expect("final request event");
+        assert_eq!(
+            parse_partial.harness_identity.as_ref(),
+            Some(&harness_identity)
+        );
+        assert_eq!(
+            final_event.harness_identity.as_ref(),
+            Some(&harness_identity)
+        );
+        assert_eq!(parse_partial.thread_id.as_deref(), Some("raw-thread"));
+        assert_eq!(final_event.thread_id.as_deref(), Some("raw-thread"));
         assert_eq!(
             parse_partial.observed_session_id.as_deref(),
             Some("session-123")

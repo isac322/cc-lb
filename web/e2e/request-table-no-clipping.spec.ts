@@ -480,7 +480,9 @@ for (const theme of ['dark', 'light'] as const) {
           }
 
           if (isTableMode) {
-            const ths = [...table.querySelectorAll('thead th')];
+            const ths = [...table.querySelectorAll('thead th')].filter(
+              (cell) => getComputedStyle(cell).display !== 'none',
+            );
             const thRects = ths.map((th) => {
               const r = th.getBoundingClientRect();
               const range = document.createRange();
@@ -519,8 +521,9 @@ for (const theme of ['dark', 'light'] as const) {
 
             // 3. Check rows (partial + completed) for cell bounds, Cost alignment,
             // spinner clearance, Token overlaps, and Model badge half-slices.
-            const isTenCol = thRects.length === 10;
-            const minCostEdgeInset = isTenCol
+            const showsBothEntities = thRects.some((th) => th.text === 'Principal') &&
+              thRects.some((th) => th.text === 'Upstream');
+            const minCostEdgeInset = showsBothEntities
               ? containerWidth < 52 * 16
                 ? 6
                 : containerWidth < 64.25 * 16
@@ -532,7 +535,9 @@ for (const theme of ['dark', 'light'] as const) {
             const costHeaderRight = thRects[thRects.length - 1].textRight;
 
             for (const row of requestRows.slice(0, 6)) {
-              const cells = [...row.querySelectorAll('td')];
+              const cells = [...row.querySelectorAll('td')].filter(
+                (cell) => getComputedStyle(cell).display !== 'none',
+              );
               for (const cell of cells) {
                 const cr = cell.getBoundingClientRect();
                 if (

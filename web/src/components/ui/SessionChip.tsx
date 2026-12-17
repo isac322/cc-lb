@@ -28,14 +28,16 @@ const CHIP_COMPACT_CLASSES = {
 export function SessionChip({
   sessionId,
   compactVariant,
+  colorKey,
 }: {
   sessionId: string | null;
   compactVariant?: CompactVariant;
+  colorKey?: string;
 }) {
   if (!sessionId) {
     return <span className="text-text-faint">{DASH}</span>;
   }
-  const color = getSessionColor(sessionId);
+  const color = getSessionColor(colorKey ?? sessionId);
   const compact =
     compactVariant == null ? null : CHIP_COMPACT_CLASSES[compactVariant];
   const head = sessionId.length <= 8 ? sessionId : sessionId.slice(0, -4);

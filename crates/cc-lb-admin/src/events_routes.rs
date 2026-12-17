@@ -225,7 +225,9 @@ pub async fn handle_events_stream(
         let start_cursor = last_event_id.unwrap_or(cursor_hi);
         let mut stream_state = StreamEmitState::new(
             start_cursor,
-            filters.upstream_id.is_some() || filters.provider_upstream_ids.is_some(),
+            filters.upstream_id.is_some()
+                || filters.provider_upstream_ids.is_some()
+                || filters.has_identity_filter(),
         );
         let storage_filters = filters.storage_filters();
 
@@ -272,17 +274,22 @@ pub async fn handle_events_stream(
                     match bus_result {
                         BusUpdateResult::Update(update) => {
                             if !apply_filters_to_update(&update, &filters) {
-                                if let RequestEventUpdate::Final(final_update) = &update {
-                                    stream_state.mark_finalized_out_of_scope(
-                                        &final_update.event,
-                                        final_update.cursor,
-                                    );
-                                    if let Some(sse) = stream_state.remove_partial_event(
-                                        &final_update.event,
-                                        stream_state.last_finalized_cursor,
-                                    ) {
-                                        yield Ok::<Event, Infallible>(sse);
+                                let (event_id, finalized) = match &update {
+                                    RequestEventUpdate::Final(final_update) => {
+                                        stream_state.mark_finalized_out_of_scope(
+                                            &final_update.event,
+                                            final_update.cursor,
+                                        );
+                                        (final_event_id(&final_update.event), true)
                                     }
+                                    RequestEventUpdate::Partial(partial) => (Some(partial.event_id.as_str()), false),
+                                };
+                                if let Some(sse) = stream_state.remove_partial_event(
+                                    event_id,
+                                    stream_state.last_finalized_cursor,
+                                    finalized,
+                                ) {
+                                    yield Ok::<Event, Infallible>(sse);
                                 }
                                 continue;
                             }
@@ -310,7 +317,7 @@ pub async fn handle_events_stream(
                                 stream_state
                                     .mark_finalized_out_of_scope(&update.event, update.cursor);
                                 if let Some(sse) =
-                                    stream_state.remove_partial_event(&update.event, update.cursor)
+                                    stream_state.remove_partial_event(final_event_id(&update.event), update.cursor, true)
                                 {
                                     yield Ok::<Event, Infallible>(sse);
                                 }
@@ -369,7 +376,7 @@ struct StreamEmitState {
     emitted_order: VecDeque<String>,
     filtered_final_ids: HashSet<String>,
     filtered_final_order: VecDeque<String>,
-    // Only scoped streams need lifecycle retractions after an upstream failover.
+    // Track partials when enrichment or failover can move them out of scope.
     active_partials: Option<HashSet<String>>,
 }
 
@@ -477,19 +484,28 @@ impl StreamEmitState {
         })
     }
 
-    // A request is attributed to its final upstream, which can differ from the
-    // upstream in a previously emitted partial. Retract that partial without
-    // exposing the out-of-scope final payload or changing history attribution.
-    fn remove_partial_event(&mut self, event: &RequestEvent, sse_cursor: u64) -> Option<Event> {
-        let event_id = final_event_id(event)?;
+    // Only a final closes the stream for this ID. A later matching partial
+    // may re-enter the filter after a removal.
+    fn remove_partial_event(
+        &mut self,
+        event_id: Option<&str>,
+        sse_cursor: u64,
+        finalized: bool,
+    ) -> Option<Event> {
+        let event_id = event_id?;
         if !self.active_partials.as_mut()?.remove(event_id) {
             return None;
         }
+        let data = if finalized {
+            json!({ "event_id": event_id })
+        } else {
+            json!({ "event_id": event_id, "finalized": false })
+        };
         Some(
             Event::default()
                 .event("remove")
                 .id(sse_id_from_cursor(sse_cursor))
-                .data(json!({ "event_id": event_id }).to_string()),
+                .data(data.to_string()),
         )
     }
 
@@ -574,6 +590,13 @@ fn apply_filters_to_partial(partial: &RequestEventPartial, filters: &StreamFilte
     if let Some(thread_id) = filters.thread_id.as_deref()
         && partial.thread_id.as_deref() != Some(thread_id)
     {
+        return false;
+    }
+    if !filters.matches_identity(
+        partial.harness_identity.as_ref(),
+        partial.thread_id.as_deref(),
+        partial.request_kind.as_deref(),
+    ) {
         return false;
     }
     if let Some(model) = filters.model.as_deref()
@@ -690,6 +713,55 @@ fn internal_error(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_tail_matches_observed_identity_separately_from_raw_fields() {
+        let identity = cc_lb_request_log::HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: Some("omp".to_owned()),
+            session_id: Some("logical".to_owned()),
+            kind: Some("child".to_owned()),
+            ..Default::default()
+        };
+        let partial = RequestEventUpdate::partial(RequestEventPartial {
+            harness_identity: Some(identity.clone()),
+            thread_id: Some("raw".to_owned()),
+            request_kind: Some("main".to_owned()),
+            ..Default::default()
+        });
+        let final_ = RequestEventUpdate::final_(
+            RequestEvent {
+                harness_identity: Some(identity),
+                thread_id: Some("raw".to_owned()),
+                request_kind: Some("main".to_owned()),
+                ..Default::default()
+            },
+            1,
+        );
+        for (query, expected) in [
+            (
+                "harness=omp&harness_session_id=logical&request_kind=child&thread_id=raw",
+                true,
+            ),
+            ("harness=codex", false),
+            ("harness_session_id=raw", false),
+            ("request_kind=main", false),
+            ("thread_id=logical", false),
+        ] {
+            let filters = parse_stream_filters(&crate::events::parse_query_map(Some(query)))
+                .expect("valid identity filters");
+            assert_eq!(
+                apply_filters_to_update(&partial, &filters),
+                expected,
+                "{query}"
+            );
+            assert_eq!(
+                apply_filters_to_update(&final_, &filters),
+                expected,
+                "{query}"
+            );
+        }
+    }
 
     #[test]
     fn provider_scoped_tail_includes_matching_unrouted_finals() {
@@ -901,7 +973,11 @@ mod tests {
             ..Default::default()
         };
         state.mark_finalized_out_of_scope(&final_evt, 11);
-        assert!(state.remove_partial_event(&final_evt, 11).is_some());
+        assert!(
+            state
+                .remove_partial_event(final_event_id(&final_evt), 11, true)
+                .is_some()
+        );
         state.advance_bookmark(11);
 
         // A delayed PG NOTIFY partial carrying the same `event_id` must not resurrect it.

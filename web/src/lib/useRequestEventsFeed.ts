@@ -219,16 +219,29 @@ function addEventKindFilter(
   }
 }
 
+function sharedEventFilters(filters: LogRowFilters): Record<string, string> {
+  const base: Record<string, string> = {};
+  if (filters.principal_id) base.principal_id = filters.principal_id;
+  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
+  const rawThread = filters.thread_id ?? filters.session;
+  if (rawThread) base.thread_id = rawThread;
+  if (filters.harness) base.harness = filters.harness;
+  if (filters.harness_session_id) {
+    base.harness_session_id = filters.harness_session_id;
+  }
+  if (filters.request_kind) base.request_kind = filters.request_kind;
+  if (filters.missing_identity)
+    base.missing_identity = filters.missing_identity;
+  if (filters.model) base.model = filters.model;
+  return base;
+}
+
 /** Convert the shared row filters into the historical list API query. */
 export function buildRequestEventsHistoryFilters(
   input: RequestEventsFeedFilters = {},
 ): Record<string, string> {
   const filters = normalizeFilters(input);
-  const base: Record<string, string> = {};
-  if (filters.principal_id) base.principal_id = filters.principal_id;
-  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
-  if (filters.session) base.thread_id = filters.session;
-  if (filters.model) base.model = filters.model;
+  const base = sharedEventFilters(filters);
   if (filters.status) base.status_class = filters.status;
   addEventKindFilter(base, input, filters);
   if (filters.since_unix_secs != null) {
@@ -245,11 +258,7 @@ export function buildRequestEventsLiveFilters(
   input: RequestEventsFeedFilters = {},
 ): Record<string, string> {
   const filters = normalizeFilters(input);
-  const base: Record<string, string> = {};
-  if (filters.principal_id) base.principal_id = filters.principal_id;
-  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
-  if (filters.session) base.thread_id = filters.session;
-  if (filters.model) base.model = filters.model;
+  const base = sharedEventFilters(filters);
   // Errors are intentionally client-side. A partial row can be corrected from
   // an upstream 4xx to a successful final response and must keep streaming.
   if (filters.status && filters.status !== 'errors') {
@@ -262,11 +271,7 @@ export function buildRequestEventsLiveFilters(
 function rowFiltersFrom(input: RequestEventsFeedFilters): LogRowFilters {
   const normalized = normalizeFilters(input);
   return {
-    principal_id: normalized.principal_id,
-    upstream_id: normalized.upstream_id,
-    session: normalized.session,
-    model: normalized.model,
-    status: normalized.status,
+    ...normalized,
     event_kind:
       input.event_kind === 'generation'
         ? 'generation'
@@ -329,6 +334,11 @@ export function useRequestEventsFeed(
     principal_id,
     upstream_id,
     session,
+    thread_id,
+    harness,
+    harness_session_id,
+    request_kind,
+    missing_identity,
     model,
     status: statusFilter,
     event_kind,
@@ -343,6 +353,11 @@ export function useRequestEventsFeed(
       principal_id,
       upstream_id,
       session,
+      thread_id,
+      harness,
+      harness_session_id,
+      request_kind,
+      missing_identity,
       model,
       status: statusFilter,
       event_kind,
@@ -357,6 +372,11 @@ export function useRequestEventsFeed(
       principal_id,
       upstream_id,
       session,
+      thread_id,
+      harness,
+      harness_session_id,
+      request_kind,
+      missing_identity,
       model,
       statusFilter,
       event_kind,

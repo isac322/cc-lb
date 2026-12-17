@@ -7,14 +7,17 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use cc_lb_config::Config;
 use cc_lb_control::RequestEventBus;
-use cc_lb_request_log::RequestEventKind;
+use cc_lb_request_log::{
+    HarnessIdentity, RequestEventKind, RequestEventPartial, RequestEventUpdate,
+};
 use cc_lb_storage_api::{RequestEvent, RequestEventStore};
 use config_admin_common::{app, authed_json, temp_storage, test_state};
 use events_request_log_contracts_support::{
     BROAD_REQUEST_ID, CANCELED_REQUEST_ID, DROPPED_REQUEST_ID, EVENT_ID, MODEL,
     STRUCTURED_REQUEST_ID, SUCCESSFUL_CLOSED_REQUEST_ID, THREAD_ID, UPSTREAM_ID, UPSTREAM_NAME,
-    event_bus, publish_enriched, publish_recent_contracts, publish_source_kind_contracts,
-    read_message_updates_through_final_window, stream_response, wait_for_initial_cursor,
+    event_bus, next_frame_text, publish_enriched, publish_recent_contracts,
+    publish_source_kind_contracts, read_message_updates_through_final_window, stream_response,
+    stream_response_with_query, wait_for_initial_cursor,
 };
 
 #[tokio::test]
@@ -372,6 +375,262 @@ async fn events_endpoints_reject_unknown_event_kind_consistently() {
                 "{uri}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn identity_filters_return_the_same_events_in_history_delta_and_histogram() {
+    let (_dir, storage) = temp_storage().await;
+    let identified = HarnessIdentity {
+        detection: "identified".to_owned(),
+        harness: Some("omp".to_owned()),
+        session_id: Some("logical".to_owned()),
+        kind: Some("child".to_owned()),
+        ..HarnessIdentity::default()
+    };
+    let other_harness = HarnessIdentity {
+        harness: Some("codex".to_owned()),
+        ..identified.clone()
+    };
+    let ambiguous = HarnessIdentity {
+        detection: "ambiguous".to_owned(),
+        thread_id: Some("internal".to_owned()),
+        kind: Some("unknown".to_owned()),
+        ..HarnessIdentity::default()
+    };
+    let api_only = HarnessIdentity {
+        detection: "unknown".to_owned(),
+        api_session_id: Some("api".to_owned()),
+        ..HarnessIdentity::default()
+    };
+    for (offset, (id, raw_thread, raw_kind, harness_identity)) in [
+        ("no-identity", None, None, None),
+        ("historical", Some("historical-raw"), Some("main"), None),
+        ("observed", Some("raw"), Some("main"), Some(identified)),
+        ("other-harness", Some("raw"), None, Some(other_harness)),
+        ("ambiguous", None, Some("main"), Some(ambiguous)),
+        ("api-only", None, None, Some(api_only)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        storage
+            .append_request_event(&RequestEvent {
+                ts: 1_800_000_000 + offset as u64,
+                ts_ms: Some((1_800_000_000 + offset as u64) * 1_000),
+                request_id: id.to_owned(),
+                event_id: Some(id.to_owned()),
+                principal_id: Some("principal".to_owned()),
+                thread_id: raw_thread.map(str::to_owned),
+                request_kind: raw_kind.map(str::to_owned),
+                harness_identity,
+                status: 200,
+                ..RequestEvent::default()
+            })
+            .await
+            .expect("persist request event");
+    }
+    let state = test_state(Config::default(), Some(storage));
+    let range = "since_unix_secs=1800000000&until_unix_secs=1800000005";
+
+    for (filter, expected) in [
+        (
+            "principal_id=principal&harness=omp&harness_session_id=logical&request_kind=child&thread_id=raw",
+            &["observed"][..],
+        ),
+        ("harness=OMP", &[]),
+        ("harness_session_id=raw", &[]),
+        ("thread_id=logical", &[]),
+        ("thread_id=historical-raw", &["historical"]),
+        ("request_kind=main", &["historical"]),
+        ("request_kind=unknown", &["ambiguous"]),
+        (
+            "missing_identity=harness",
+            &["ambiguous", "api-only", "historical", "no-identity"],
+        ),
+        ("missing_identity=session", &["ambiguous", "no-identity"]),
+        (
+            "missing_identity=kind",
+            &["ambiguous", "api-only", "no-identity"],
+        ),
+    ] {
+        for uri in [
+            format!("/admin/v1/events/recent?{range}&{filter}"),
+            format!("/admin/v1/events/delta?since_cursor=0&{filter}"),
+        ] {
+            let (status, _, body, _) = authed_json(app(state.clone()), "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let events = body["events"].as_array().expect("request events");
+            let mut ids: Vec<_> = events
+                .iter()
+                .map(|event| event["request_id"].as_str().expect("request id"))
+                .collect();
+            ids.sort_unstable();
+            assert_eq!(ids.as_slice(), expected, "{uri}");
+            if filter.starts_with("principal_id=") {
+                let event = event_by_request_id(events, "observed");
+                assert_eq!(event["thread_id"], "raw");
+                assert_eq!(event["request_kind"], "main");
+                assert_eq!(event["harness_identity"]["session_id"], "logical");
+                assert_eq!(event["harness_identity"]["kind"], "child");
+            } else if filter == "thread_id=historical-raw" {
+                let event = event_by_request_id(events, "historical");
+                assert!(event.get("harness_identity").is_none());
+            }
+        }
+
+        let uri = format!("/admin/v1/events/histogram?{range}&bucket_ms=1000&{filter}");
+        let (status, _, body, _) = authed_json(app(state.clone()), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let buckets = body["buckets"].as_array().expect("histogram buckets");
+        for (offset, request_id) in [
+            "no-identity",
+            "historical",
+            "observed",
+            "other-harness",
+            "ambiguous",
+            "api-only",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = 1_800_000_000 + offset as u64;
+            let bucket = buckets
+                .iter()
+                .find(|bucket| bucket["bucket_start_unix_secs"] == ts)
+                .expect("histogram bucket");
+            assert_eq!(
+                bucket["total_count"].as_u64(),
+                Some(if expected.contains(&request_id) { 1 } else { 0 }),
+                "{uri}: {request_id}",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn events_stream_retracts_a_partial_when_final_kind_is_identified() {
+    let (_dir, storage) = temp_storage().await;
+    let bus = event_bus();
+    let mut state = test_state(Config::default(), Some(Arc::clone(&storage)));
+    state.event_bus = Some(Arc::clone(&bus) as Arc<dyn RequestEventBus>);
+    let response = stream_response_with_query(state, "missing_identity=kind").await;
+    let mut body = response.into_body();
+    wait_for_initial_cursor(&mut body).await;
+
+    bus.publish(RequestEventUpdate::partial(RequestEventPartial {
+        event_id: "enriched".to_owned(),
+        ..RequestEventPartial::default()
+    }));
+    for (id, kind) in [("enriched", "main"), ("unclassified", "unknown")] {
+        let event = RequestEvent {
+            event_id: Some(id.to_owned()),
+            request_id: id.to_owned(),
+            ts: 1_800_000_000,
+            ts_ms: Some(1_800_000_000_000),
+            status: 200,
+            harness_identity: Some(HarnessIdentity {
+                kind: Some(kind.to_owned()),
+                ..HarnessIdentity::default()
+            }),
+            ..RequestEvent::default()
+        };
+        let cursor = storage
+            .append_request_event(&event)
+            .await
+            .expect("persist final");
+        bus.publish(RequestEventUpdate::final_(event, cursor));
+    }
+
+    let mut frames = Vec::new();
+    for _ in 0..5 {
+        let frame = next_frame_text(&mut body).await;
+        if !frame
+            .lines()
+            .any(|line| matches!(line, "event: message" | "event: remove"))
+        {
+            continue;
+        }
+        frames.push(frame);
+        if frames.len() == 3 {
+            break;
+        }
+    }
+    let [partial, removed, final_event] = frames.as_slice() else {
+        panic!("expected partial, remove and final frames, got {frames:?}");
+    };
+    assert!(partial.contains(r#""phase":"partial""#));
+    assert!(partial.contains(r#""event_id":"enriched""#));
+    assert!(removed.lines().any(|line| line == "event: remove"));
+    assert!(removed.contains(r#""event_id":"enriched""#));
+    assert!(final_event.contains(r#""phase":"final""#));
+    assert!(final_event.contains(r#""event_id":"unclassified""#));
+}
+
+#[tokio::test]
+async fn events_stream_retracts_enriched_partial_before_finalization() {
+    let (_dir, storage) = temp_storage().await;
+    let bus = event_bus();
+    let mut state = test_state(Config::default(), Some(storage));
+    state.event_bus = Some(Arc::clone(&bus) as Arc<dyn RequestEventBus>);
+    let mut body = stream_response_with_query(state, "missing_identity=kind")
+        .await
+        .into_body();
+    wait_for_initial_cursor(&mut body).await;
+
+    for (id, kind) in [
+        ("pending", None),
+        ("pending", Some("main")),
+        ("pending", Some("main")),
+        ("other", None),
+    ] {
+        bus.publish(RequestEventUpdate::partial(RequestEventPartial {
+            event_id: id.to_owned(),
+            request_kind: kind.map(str::to_owned),
+            ..RequestEventPartial::default()
+        }));
+    }
+    let mut frames = Vec::new();
+    while frames.len() < 3 {
+        let frame = next_frame_text(&mut body).await;
+        if frame.contains("event: message") || frame.contains("event: remove") {
+            frames.push(frame);
+        }
+        if frames
+            .last()
+            .is_some_and(|frame| frame.contains(r#""event_id":"other""#))
+        {
+            break;
+        }
+    }
+    let [first, removal, next] = frames.as_slice() else {
+        panic!("expected a single removal before the next partial, got {frames:?}");
+    };
+    assert!(first.contains(r#""event_id":"pending""#));
+    assert!(removal.contains("event: remove"));
+    assert!(removal.contains(r#""event_id":"pending""#));
+    assert!(removal.contains(r#""finalized":false"#));
+    assert!(!removal.contains("main"));
+    assert!(next.contains(r#""event_id":"other""#));
+}
+
+#[tokio::test]
+async fn events_endpoints_reject_invalid_missing_identity() {
+    let (_dir, storage) = temp_storage().await;
+    let state = test_state(Config::default(), Some(storage));
+    for endpoint in [
+        "/admin/v1/events/recent?",
+        "/admin/v1/events/histogram?since_unix_secs=1&until_unix_secs=2&bucket_ms=1000&",
+        "/admin/v1/events/delta?since_cursor=0&",
+        "/admin/v1/events/stream?",
+    ] {
+        let uri = format!("{endpoint}missing_identity=all");
+        let (status, _, body, _) = authed_json(app(state.clone()), "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "invalid_missing_identity" })
+        );
     }
 }
 

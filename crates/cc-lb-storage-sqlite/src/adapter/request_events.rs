@@ -9,8 +9,12 @@ use cc_lb_storage_api::{
 use sqlx::{AssertSqlSafe, Row};
 use std::time::Instant;
 
-use super::request_event_list_sql::{self, ProviderEventFilter, ProviderEventSql};
-use super::request_event_row::{REQUEST_EVENT_COLUMNS, row_to_request_event};
+use super::request_event_list_sql::{
+    self, ProviderEventFilter, ProviderEventSql, harness_filter_sql,
+};
+use super::request_event_row::{
+    HARNESS_EVENT_COLUMNS, REQUEST_EVENT_COLUMNS, row_to_request_event,
+};
 use crate::{SqliteStorage, map_sqlx_error};
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
@@ -137,9 +141,10 @@ impl RequestEventStore for SqliteStorage {
             return Ok(Vec::new());
         };
         static SQL: ProviderEventSql = ProviderEventSql::new();
-        let sql = SQL.statement(&provider_filter, 15, |provider_predicate| {
+        const HARNESS_FILTERS: &str = harness_filter_sql!("15", "16", "17", "18");
+        let sql = SQL.statement(&provider_filter, 19, |provider_predicate| {
             format!(
-                "SELECT {REQUEST_EVENT_COLUMNS} FROM request_events_v1 \
+                "SELECT {REQUEST_EVENT_COLUMNS}, {HARNESS_EVENT_COLUMNS} FROM request_events_v1 \
                      WHERE id > ?1 AND id <= ?2 \
                        AND (?3 IS NULL OR principal_id = ?3) \
                        AND (?4 IS NULL OR thread_id = ?4) \
@@ -154,7 +159,7 @@ impl RequestEventStore for SqliteStorage {
                             (SELECT value FROM json_each(?11))) \
                        AND (?12 IS NULL OR source_kind = ?12) \
                        AND (?13 = 0 OR source_kind IS NULL OR source_kind <> 'renewal') \
-                       {provider_predicate} \
+                       {HARNESS_FILTERS}{provider_predicate} \
                      ORDER BY id ASC LIMIT ?14"
             )
         });
@@ -188,7 +193,11 @@ impl RequestEventStore for SqliteStorage {
             .bind(event_kinds_json)
             .bind(filters.source_kind.as_deref())
             .bind(i64::from(filters.exclude_renewal))
-            .bind(usize_to_i64(limit.min(500), "request event cursor limit")?);
+            .bind(usize_to_i64(limit.min(500), "request event cursor limit")?)
+            .bind(filters.harness.as_deref())
+            .bind(filters.harness_session_id.as_deref())
+            .bind(filters.request_kind.as_deref())
+            .bind(filters.missing_identity.as_deref());
         for value in provider_filter.json_binds() {
             statement = statement.bind(value?);
         }
@@ -397,9 +406,11 @@ async fn request_event_histogram(
     } else {
         (all, "")
     };
-    let sql = sql.statement(&provider_filter, 19, |provider_predicate| {
+    const HARNESS_FILTERS: &str = harness_filter_sql!("19", "20", "21", "22");
+    let sql = sql.statement(&provider_filter, 23, |provider_predicate| {
         format!(
-            "{HISTOGRAM_SQL_HEAD}{event_kind_predicate}{provider_predicate}{HISTOGRAM_SQL_TAIL}"
+            "{HISTOGRAM_SQL_HEAD}{HARNESS_FILTERS}{event_kind_predicate}\
+             {provider_predicate}{HISTOGRAM_SQL_TAIL}"
         )
     });
 
@@ -451,7 +462,11 @@ async fn request_event_histogram(
         ))
         .bind(event_kinds_json)
         .bind(i64::from(query.filters.errors_only))
-        .bind(model_contains_pattern);
+        .bind(model_contains_pattern)
+        .bind(query.filters.harness.as_deref())
+        .bind(query.filters.harness_session_id.as_deref())
+        .bind(query.filters.request_kind.as_deref())
+        .bind(query.filters.missing_identity.as_deref());
     for value in provider_filter.json_binds() {
         statement = statement.bind(value?);
     }
@@ -510,6 +525,7 @@ async fn insert_request_event_in_tx(
         .map_err(|error| StorageError::Corrupted {
             message: format!("failed to serialize request event server_side_tool_usage: {error}"),
         })?;
+    let identity = event.harness_identity.as_ref();
     sqlx::query_scalar::<_, i64>(concat!(
         "INSERT INTO request_events_v1 (",
         "request_id, ts, source_kind, source_ref_id, upstream_id, principal_id, ",
@@ -543,7 +559,10 @@ async fn insert_request_event_in_tx(
         "ping_count, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, upstream_http_version, upstream_request_id, upstream_content_encoding, ",
         "upstream_content_length, upstream_body_bytes, upstream_body_end, ",
         "upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, ",
-        "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json",
+        "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json, ",
+        "harness_detection, harness, harness_version, harness_source, harness_session_id, ",
+        "harness_thread_id, harness_parent_thread_id, harness_api_session_id, ",
+        "harness_session_role, harness_kind, harness_kind_source",
         ") VALUES (",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
@@ -553,7 +572,8 @@ async fn insert_request_event_in_tx(
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
         ") ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING ",
         "RETURNING id",
     ))
@@ -810,6 +830,17 @@ async fn insert_request_event_in_tx(
     .bind(event.protocol.map(|value| value.as_str()))
     .bind(event.cost_source.as_deref())
     .bind(server_side_tool_usage_json)
+    .bind(identity.map(|value| value.detection.as_str()))
+    .bind(identity.and_then(|value| value.harness.as_deref()))
+    .bind(identity.and_then(|value| value.version.as_deref()))
+    .bind(identity.and_then(|value| value.source.as_deref()))
+    .bind(identity.and_then(|value| value.session_id.as_deref()))
+    .bind(identity.and_then(|value| value.thread_id.as_deref()))
+    .bind(identity.and_then(|value| value.parent_thread_id.as_deref()))
+    .bind(identity.and_then(|value| value.api_session_id.as_deref()))
+    .bind(identity.and_then(|value| value.session_role.as_deref()))
+    .bind(identity.and_then(|value| value.kind.as_deref()))
+    .bind(identity.and_then(|value| value.kind_source.as_deref()))
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

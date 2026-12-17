@@ -28,7 +28,7 @@ pub use request_diagnostics::{
     REQUEST_DIAGNOSTICS_SCHEMA, RequestDiagnostics, RequestDiagnosticsRecord,
     RequestDiagnosticsSource, render_request_diagnostics_line,
 };
-pub use request_event::RequestEvent;
+pub use request_event::{HarnessIdentity, RequestEvent};
 pub use request_event_update::{
     FinalRequestEventUpdate, RequestEventPartial, RequestEventPhase, RequestEventUpdate,
 };

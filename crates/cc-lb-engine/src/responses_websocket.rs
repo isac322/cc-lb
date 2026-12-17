@@ -7264,6 +7264,7 @@ fn observe_admission_parsed_frame(
             parent_session_id: None,
             client_app: None,
             session_id_source: None,
+            harness_identity: None,
             message_id: None,
             message_index: None,
             message_count: None,

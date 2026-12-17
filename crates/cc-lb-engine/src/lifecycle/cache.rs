@@ -1646,8 +1646,22 @@ pub(super) fn plugin_cache_breakpoint_from_v3(
     }
 }
 
+/// Cache ownership is fixed before ParseCompleted moves the display metadata
+/// into the event bus. Routing always uses the original request thread.
+#[derive(Clone, Default)]
+pub(crate) enum KeepaliveScope {
+    #[default]
+    Shared,
+    Hermes,
+    Independent,
+    CodexThread(String),
+    Unresolved,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RequestCacheMetadata {
+    pub(super) harness_identity: Option<Box<cc_lb_request_log::HarnessIdentity>>,
+    pub(crate) keepalive_scope: KeepaliveScope,
     pub(crate) thread_id: Option<String>,
     pub(crate) observed_session_id: Option<String>,
     pub(crate) request_kind: Option<String>,
@@ -2024,19 +2038,25 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     path_model: Option<&str>,
 ) -> RequestCacheMetadata {
     let identity = request_identity_metadata(headers, value, capability);
-    let thread_id = identity.thread_id.clone();
-    let observed_session_id = identity.observed_session_id.clone();
-    let request_kind = identity.request_kind.clone();
-    let explicit_request_class = identity.explicit_request_class.clone();
-    let explicit_auxiliary = identity.explicit_auxiliary;
-    let claude_agent_id = identity.claude_agent_id.clone();
-    let claude_parent_agent_id = identity.claude_parent_agent_id.clone();
-    let parent_session_id = identity.parent_session_id.clone();
-    let client_app = identity.client_app.clone();
-    let session_id_source = identity.session_id_source.clone();
+    let super::identity::RequestIdentityMetadata {
+        harness_identity,
+        keepalive_scope,
+        thread_id,
+        observed_session_id,
+        request_kind,
+        explicit_request_class,
+        explicit_auxiliary,
+        claude_agent_id,
+        claude_parent_agent_id,
+        parent_session_id,
+        client_app,
+        session_id_source,
+    } = identity;
 
     let Some(value) = value else {
         return RequestCacheMetadata {
+            harness_identity,
+            keepalive_scope,
             thread_id,
             observed_session_id,
             request_kind,
@@ -2202,6 +2222,8 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         })
         .flatten();
     RequestCacheMetadata {
+        harness_identity,
+        keepalive_scope,
         thread_id,
         observed_session_id,
         request_kind,

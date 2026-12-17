@@ -50,6 +50,8 @@ mod request_events_thinking_budget_tokens;
 mod request_events_tool_use_prompt_tokens;
 #[path = "router_singleton_dropped.rs"]
 mod router_singleton_dropped;
+#[path = "thread_sticky_subagent_drop_migration.rs"]
+mod thread_sticky_subagent_drop_migration;
 #[path = "upstream_affinity.rs"]
 mod upstream_affinity;
 #[path = "usage_rollup_pricing_completeness_migration.rs"]

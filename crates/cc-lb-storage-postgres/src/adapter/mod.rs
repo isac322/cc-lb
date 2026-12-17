@@ -30,7 +30,6 @@ mod request_event_list_row;
 mod request_event_list_sql;
 pub mod request_events;
 pub mod retry;
-pub mod thread_sticky_subagent;
 pub mod upstream_affinity;
 pub mod upstream_api_key;
 pub mod upstream_health;

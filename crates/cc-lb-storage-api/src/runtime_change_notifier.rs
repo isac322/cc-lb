@@ -15,7 +15,6 @@ pub enum ChangeChannel {
     Upstream,
     Principal,
     ManagedKey,
-    ThreadStickySubagent,
     PluginRegistry,
     PluginChain,
     UpstreamRateLimit,
@@ -26,11 +25,10 @@ pub enum ChangeChannel {
 }
 
 impl ChangeChannel {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Upstream,
         Self::Principal,
         Self::ManagedKey,
-        Self::ThreadStickySubagent,
         Self::PluginRegistry,
         Self::PluginChain,
         Self::UpstreamRateLimit,
@@ -45,7 +43,6 @@ impl ChangeChannel {
             Self::Upstream => "cclb_upstream_changed",
             Self::Principal => "cclb_principal_changed",
             Self::ManagedKey => "cclb_managed_key_changed",
-            Self::ThreadStickySubagent => "cclb_thread_sticky_subagent_changed",
             Self::PluginRegistry => "cclb_plugin_changed",
             Self::PluginChain => "cclb_plugin_chain_changed",
             Self::UpstreamRateLimit => "cclb_upstream_rate_limit_changed",
@@ -61,7 +58,6 @@ impl ChangeChannel {
             "cclb_upstream_changed" => Some(Self::Upstream),
             "cclb_principal_changed" => Some(Self::Principal),
             "cclb_managed_key_changed" => Some(Self::ManagedKey),
-            "cclb_thread_sticky_subagent_changed" => Some(Self::ThreadStickySubagent),
             "cclb_plugin_changed" => Some(Self::PluginRegistry),
             "cclb_plugin_chain_changed" => Some(Self::PluginChain),
             "cclb_upstream_rate_limit_changed" => Some(Self::UpstreamRateLimit),

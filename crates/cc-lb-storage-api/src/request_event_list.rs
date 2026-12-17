@@ -4,7 +4,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::storage_types_common::RequestEventStreamFilters;
-use cc_lb_request_log::{RequestEventKind, RequestProtocol};
+use cc_lb_request_log::{HarnessIdentity, RequestEventKind, RequestProtocol};
 
 /// Slim projection of a [`cc_lb_request_log::RequestEvent`] limited to the
 /// fields the admin request-event LIST view displays. Backends may populate
@@ -29,6 +29,8 @@ pub struct RequestEventListItem {
     pub upstream_name: Option<String>,
     pub thread_id: Option<String>,
     pub observed_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness_identity: Option<HarnessIdentity>,
     pub request_kind: Option<String>,
     pub claude_agent_id: Option<String>,
     pub claude_parent_agent_id: Option<String>,
@@ -195,7 +197,7 @@ pub struct RequestEventHistogramBucket {
 
 #[cfg(test)]
 mod tests {
-    use super::RequestEventListItem;
+    use super::{HarnessIdentity, RequestEventListItem};
 
     fn empty_list_item() -> RequestEventListItem {
         RequestEventListItem {
@@ -211,6 +213,7 @@ mod tests {
             upstream_name: None,
             thread_id: None,
             observed_session_id: None,
+            harness_identity: None,
             request_kind: None,
             claude_agent_id: None,
             claude_parent_agent_id: None,
@@ -286,6 +289,47 @@ mod tests {
             cost_source: None,
             server_side_tool_usage: None,
         }
+    }
+
+    #[test]
+    fn request_event_list_item_serializes_identity_without_replacing_raw_fields() {
+        let missing = serde_json::to_value(empty_list_item()).expect("serialize list item");
+        assert!(missing.get("harness_identity").is_none());
+
+        let observed = serde_json::to_value(RequestEventListItem {
+            thread_id: Some("raw-thread".to_owned()),
+            request_kind: Some("subagent".to_owned()),
+            harness_identity: Some(HarnessIdentity {
+                detection: "identified".to_owned(),
+                harness: Some("omp".to_owned()),
+                session_id: Some("logical-session".to_owned()),
+                kind: Some("main".to_owned()),
+                ..HarnessIdentity::default()
+            }),
+            ..empty_list_item()
+        })
+        .expect("serialize list item");
+        assert_eq!(
+            observed.get("harness_identity"),
+            Some(&serde_json::json!({
+                "detection": "identified",
+                "harness": "omp",
+                "session_id": "logical-session",
+                "kind": "main"
+            }))
+        );
+        assert_eq!(
+            observed
+                .get("thread_id")
+                .and_then(serde_json::Value::as_str),
+            Some("raw-thread")
+        );
+        assert_eq!(
+            observed
+                .get("request_kind")
+                .and_then(serde_json::Value::as_str),
+            Some("subagent")
+        );
     }
 
     #[test]

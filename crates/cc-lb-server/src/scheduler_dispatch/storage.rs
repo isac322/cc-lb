@@ -8,8 +8,7 @@ use cc_lb_scheduler::jobs::upstream_affinity_purge::UpstreamAffinityPurgeStore;
 use cc_lb_scheduler::jobs::usage_prune::UsagePruneRunner;
 use cc_lb_storage_api::{
     ApiKeyUsageBucketStore, ApiKeyUsageCompactionRun, PromptCacheObservationStore, Storage,
-    StorageError, StorageResult, ThreadStickySubagentStore, UpstreamAffinityStore, UpstreamRecord,
-    UpstreamStore,
+    StorageError, StorageResult, UpstreamAffinityStore, UpstreamRecord, UpstreamStore,
     usage_pruner::{PruneResult, UsagePruner},
 };
 use uuid::Uuid;
@@ -61,19 +60,6 @@ impl UpstreamAffinityPurgeStore for StorageHandle {
             self.storage.as_ref(),
             now_unix_secs,
             ttl_secs,
-            batch_size,
-        )
-        .await
-    }
-
-    async fn purge_expired_thread_sticky_subagents(
-        &self,
-        now_unix_secs: u64,
-        batch_size: usize,
-    ) -> StorageResult<u64> {
-        ThreadStickySubagentStore::purge_expired_thread_sticky_subagents(
-            self.storage.as_ref(),
-            now_unix_secs,
             batch_size,
         )
         .await

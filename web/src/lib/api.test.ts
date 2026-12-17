@@ -464,6 +464,43 @@ describe('FinalRequestEventUpdateSchema', () => {
     expect(result.success).toBe(false);
   });
 
+  it('accepts observed identities and old snapshots in both live phases', () => {
+    const base = {
+      event_id: 'e1',
+      request_id: 'r1',
+      ts: 1,
+      ts_ms: 1_000,
+      thread_id: 'thread-raw',
+      request_kind: 'main',
+    };
+    const identity = {
+      detection: 'identified',
+      harness: 'codex',
+      version: '1.2.3',
+      session_id: 'logical-id',
+      thread_id: 'client-thread',
+      parent_thread_id: null,
+      api_session_id: 'api-thread',
+      session_role: 'main',
+      kind: 'review',
+      kind_source: 'client_metadata',
+    };
+    for (const harness_identity of [identity, undefined]) {
+      const snapshot = { ...base, harness_identity };
+      const partial = RequestEventPartialSchema.parse(snapshot);
+      const final = FinalRequestEventUpdateSchema.parse({
+        event: { ...snapshot, status: 200, duration_ms: 15 },
+        cursor: 2,
+      }).event;
+
+      for (const event of [partial, final]) {
+        expect(event.thread_id).toBe('thread-raw');
+        expect(event.request_kind).toBe('main');
+        expect(event.harness_identity).toEqual(harness_identity);
+      }
+    }
+  });
+
   it('parses cost_source and server_side_tool_usage on partial and final events', () => {
     const partial = RequestEventPartialSchema.safeParse({
       event_id: 'e1',

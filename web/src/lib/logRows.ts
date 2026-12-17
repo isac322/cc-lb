@@ -4,6 +4,11 @@ import {
   RequestEventKindSchema,
   type RequestEventPartial,
 } from './api';
+import {
+  effectiveObservedKind,
+  identifiedHarness,
+  type MissingIdentity,
+} from './harnessIdentity';
 import type { RequestEventWithPhase } from './RequestEventTypes';
 import type { LiveEventMap } from './upsertReducer';
 
@@ -25,6 +30,11 @@ export interface LogRowFilters {
   readonly principal_id?: string;
   readonly upstream_id?: string;
   readonly session?: string;
+  readonly thread_id?: string;
+  readonly harness?: string;
+  readonly harness_session_id?: string;
+  readonly request_kind?: string;
+  readonly missing_identity?: MissingIdentity;
   readonly model?: string;
   readonly status?: LogStatusFilter;
   readonly event_kind?: RequestEventFilterKind;
@@ -213,8 +223,40 @@ export function filterLogRows(
     if (filters.upstream_id && row.upstream_id !== filters.upstream_id) {
       return false;
     }
-    if (filters.session && row.thread_id !== filters.session) {
+    const rawThread = filters.thread_id ?? filters.session;
+    if (rawThread && row.thread_id !== rawThread) {
       return false;
+    }
+    const identity = row.harness_identity;
+    if (filters.harness && identity?.harness !== filters.harness) {
+      return false;
+    }
+    if (
+      filters.harness_session_id &&
+      identity?.session_id !== filters.harness_session_id
+    ) {
+      return false;
+    }
+    const requestKind = effectiveObservedKind(row);
+    if (filters.request_kind && requestKind !== filters.request_kind) {
+      return false;
+    }
+    switch (filters.missing_identity) {
+      case 'harness':
+        if (identifiedHarness(row) != null) return false;
+        break;
+      case 'session':
+        if (
+          identity?.session_id != null ||
+          row.thread_id != null ||
+          identity?.api_session_id != null
+        ) {
+          return false;
+        }
+        break;
+      case 'kind':
+        if (requestKind != null && requestKind !== 'unknown') return false;
+        break;
     }
     if (!modelFilterMatches(filters.model, row.model)) {
       return false;

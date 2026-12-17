@@ -14,12 +14,22 @@ const HERMES_COMPACTION_USER_PREFIX: &str =
 
 pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     view.session_id()?;
+    auxiliary_kind(view)
+}
 
+pub(crate) fn auxiliary_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view
+        .markers
+        .hermes_auxiliary
+        .get_or_init(|| scan_auxiliary(view))
+}
+
+fn scan_auxiliary(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view.any_system_starts_with(HERMES_SUBAGENT_SYSTEM_PREFIX)
         || view.any_system_contains(HERMES_SUBAGENT_SYSTEM_PREFIX)
         || view.any_system_tail_contains(HERMES_SUBAGENT_SYSTEM_PREFIX)
         || view.any_system_contains(HERMES_SUBAGENT_SYSTEM_MARKER)
-        || view.first_user_starts_with("You are running as Hermes' background skill CURATOR.")
+        || is_curator(view)
     {
         return Some(ClientRequestKind::Subagent);
     }
@@ -54,11 +64,29 @@ pub(crate) fn classify_auxiliary(view: &RequestView<'_>) -> Option<ClientRequest
 }
 
 pub(crate) fn classify_main(view: &RequestView<'_>) -> Option<ClientRequestKind> {
-    (view.session_id().is_some()
-        && HERMES_MAIN_SYSTEM_PREFIXES
-            .iter()
-            .any(|prefix| view.any_system_starts_with(prefix)))
-    .then_some(ClientRequestKind::Main)
+    view.session_id()?;
+    main_kind(view)
+}
+
+pub(crate) fn main_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    view.markers
+        .hermes_main
+        .get_or_init(|| {
+            HERMES_MAIN_SYSTEM_PREFIXES
+                .iter()
+                .any(|prefix| view.any_system_starts_with(prefix))
+        })
+        .then_some(ClientRequestKind::Main)
+}
+
+fn is_curator(view: &RequestView<'_>) -> bool {
+    *view.markers.hermes_curator.get_or_init(|| {
+        view.first_user_starts_with("You are running as Hermes' background skill CURATOR.")
+    })
+}
+
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    main_kind(view).is_some() || is_curator(view)
 }
 
 #[cfg(test)]

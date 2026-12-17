@@ -20,13 +20,145 @@ use super::cache::{
     request_cache_breakpoint_from_plugin, request_cache_metadata,
     request_cache_metadata_from_value, resolve_longest_warm_match,
 };
-use super::identity::{
-    MAX_IDENTITY_VALUE_BYTES, MAX_THREAD_STICKY_SUBAGENTS_PER_SHARD, ThreadStickySubagentKey,
-};
+use super::identity::MAX_IDENTITY_VALUE_BYTES;
 use super::streaming::{ANTHROPIC_PROVIDER_STATE_MARKERS, SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES};
 use super::types::DEFAULT_MESSAGES_CAP_BYTES;
 use super::*;
 use cc_lb_routing_eval::prompt_cache_simulator::V3_TOKEN_ESTIMATE_SOURCE;
+
+fn renewal_key(
+    headers: &HeaderMap,
+    body: &Value,
+    capability: ProviderCapability,
+) -> Option<String> {
+    let mut metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+        headers,
+        Some(body),
+        None,
+        Some(capability),
+        None,
+    );
+    // ParseCompleted transfers ownership to the event bus before dispatch.
+    metadata.harness_identity.take();
+    let principal = Principal {
+        id: "caller".to_owned(),
+        kind: PrincipalKind::InternalKey,
+    };
+    crate::cache_keepalive::follow_up_session_key_hash(&principal, &metadata)
+}
+
+#[test]
+fn renewal_identity_survives_delegation_marker_loss() {
+    for (system, assignment) in [
+        (
+            "You are omp's trusted coding assistant.",
+            "Complete the assignment below, thoroughly:\ninspect",
+        ),
+        ("You are senpi, a coding agent.", "Task: inspect"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("child"));
+        let child = json!({"system":system,"messages":[{"role":"user","content":assignment}]});
+        let follow = json!({"system":system,"messages":[{"role":"user","content":"Continue"}]});
+        let cap = ProviderCapability::AnthropicMessages;
+        let first = renewal_key(&headers, &child, cap).expect("child identity");
+        assert!(first.ends_with("/thread:child"));
+        assert_eq!(
+            renewal_key(&headers, &follow, cap).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            request_identity_metadata(&headers, Some(&follow), Some(cap))
+                .request_kind
+                .as_deref(),
+            Some("main")
+        );
+        headers.insert("x-session-id", HeaderValue::from_static("root"));
+        let parent = renewal_key(&headers, &follow, cap).expect("parent identity");
+        assert_ne!(first, parent);
+    }
+}
+
+#[test]
+fn renewal_identity_preserves_worker_threads_and_shared_agent_scopes() {
+    let cap = ProviderCapability::AnthropicMessages;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-aside-provider-session-id",
+        HeaderValue::from_static("aside:worker:root:review"),
+    );
+    let aside = renewal_key(&headers, &json!({}), cap).expect("Aside worker");
+    assert!(aside.ends_with("/thread:aside:worker:root:review"));
+
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("opencode/1.19.6"));
+    headers.insert("x-opencode-session-id", HeaderValue::from_static("task"));
+    headers.insert(
+        "x-opencode-parent-session-id",
+        HeaderValue::from_static("root"),
+    );
+    let open = renewal_key(&headers, &json!({"tools":[{}]}), cap).expect("OpenCode child");
+    assert!(open.ends_with("/thread:task"));
+
+    let hermes = json!({"session_id":"root","tags":["product=hermes-agent"],"messages":[
+        {"role":"system","content":"You are a focused subagent working on a specific delegated task."}
+    ]});
+    let child = renewal_key(
+        &HeaderMap::new(),
+        &hermes,
+        ProviderCapability::OpenaiChatCompletions,
+    )
+    .expect("Hermes child");
+    assert!(child.ends_with("/thread:root/agent:subagent"));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-claude-code-session-id", HeaderValue::from_static("root"));
+    headers.insert(
+        "x-claude-code-agent-id",
+        HeaderValue::from_static("worker-a"),
+    );
+    let claude = renewal_key(&headers, &json!({}), cap).expect("Claude child");
+    assert!(claude.ends_with("/thread:root/agent:worker-a"));
+    headers.remove("x-claude-code-agent-id");
+    headers.insert("x-aside-session-id", HeaderValue::from_static("a"));
+    headers.insert("x-hermes-session-id", HeaderValue::from_static("b"));
+    assert_eq!(renewal_key(&headers, &json!({}), cap), None);
+}
+
+#[test]
+fn renewal_identity_isolates_codex_siblings_without_overwriting_affinity() {
+    let cap = ProviderCapability::OpenaiResponses;
+    let mut headers = HeaderMap::new();
+    headers.insert("originator", HeaderValue::from_static("codex_exec"));
+    headers.insert("session-id", HeaderValue::from_static("shared"));
+    headers.insert("x-codex-parent-thread-id", HeaderValue::from_static("root"));
+    let body = json!({"input":"hello"});
+    assert_eq!(renewal_key(&headers, &body, cap), None);
+    for thread in ["child-a", "child-b"] {
+        headers.insert("thread-id", HeaderValue::from_static(thread));
+        assert_eq!(
+            request_identity_metadata(&headers, Some(&body), Some(cap))
+                .thread_id
+                .as_deref(),
+            Some("shared")
+        );
+        let key = renewal_key(&headers, &body, cap).expect("child key");
+        assert!(key.ends_with(&format!("/thread:{thread}")));
+        let conflicting = json!({"client_metadata":{"thread_id":"other"}});
+        assert_eq!(renewal_key(&headers, &conflicting, cap), None);
+    }
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_static(r#"{"request_kind":"compaction"}"#),
+    );
+    assert_eq!(renewal_key(&headers, &body, cap), None);
+    headers.remove("x-codex-turn-metadata");
+    headers.remove("session-id");
+    assert!(
+        renewal_key(&headers, &body, cap)
+            .expect("thread-only")
+            .ends_with("/thread:child-b")
+    );
+}
 
 #[test]
 fn has_json_content_type_matches_semantic_json_media_types() {
@@ -9312,174 +9444,6 @@ fn provider_state_marker_probe_detects_split_keys_and_skips_stateless_events() {
         &buffer[probe_start..]
     ));
 }
-fn sticky_metadata(
-    session_id: &str,
-    request_kind: &str,
-    claude_agent_id: Option<&str>,
-) -> RequestCacheMetadata {
-    RequestCacheMetadata {
-        thread_id: Some(session_id.to_owned()),
-        observed_session_id: Some(session_id.to_owned()),
-        request_kind: Some(request_kind.to_owned()),
-        claude_agent_id: claude_agent_id.map(ToOwned::to_owned),
-        ..RequestCacheMetadata::default()
-    }
-}
-
-#[test]
-fn thread_sticky_subagent_latch_seeds_omp_and_senpi_and_rewrites_main() {
-    let latch = ThreadStickySubagentLatch::default();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        HeaderName::from_static("x-session-affinity"),
-        HeaderValue::from_static("sticky-thread"),
-    );
-    let omp = json!({
-        "system": "You are omp's trusted coding assistant.",
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut omp_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&omp),
-        None,
-        None,
-        None,
-    );
-    assert_eq!(omp_metadata.request_kind.as_deref(), Some("subagent"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&omp), &mut omp_metadata);
-
-    let senpi = json!({
-        "system": "You are senpi, a coding agent.",
-        "messages": [{"role": "user", "content": "Task: Review the auth change"}]
-    });
-    let mut senpi_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&senpi),
-        None,
-        None,
-        None,
-    );
-    assert_eq!(senpi_metadata.request_kind.as_deref(), Some("subagent"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-b", Some(&senpi), &mut senpi_metadata);
-
-    let ordinary = json!({
-        "system": "You are omp's trusted coding assistant.",
-        "messages": [{"role": "user", "content": "continue"}]
-    });
-    let mut ordinary_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&ordinary),
-        None,
-        None,
-        None,
-    );
-    apply_thread_sticky_subagent_latch(
-        &latch,
-        "principal-a",
-        Some(&ordinary),
-        &mut ordinary_metadata,
-    );
-    assert_eq!(ordinary_metadata.request_kind.as_deref(), Some("subagent"));
-
-    let mut isolated_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&ordinary),
-        None,
-        None,
-        None,
-    );
-    apply_thread_sticky_subagent_latch(
-        &latch,
-        "principal-c",
-        Some(&ordinary),
-        &mut isolated_metadata,
-    );
-    assert_eq!(isolated_metadata.request_kind.as_deref(), Some("main"));
-}
-
-#[test]
-fn thread_sticky_subagent_latch_preserves_one_shot_and_exclusion_results() {
-    let latch = ThreadStickySubagentLatch::default();
-    let seed = json!({
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut seed_metadata = sticky_metadata("sticky-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut seed_metadata);
-    for request_kind in [
-        "compaction",
-        "recap",
-        "session_title",
-        "auto_thinking",
-        "side",
-        "advisor",
-        "notification",
-        "look_at",
-    ] {
-        let mut metadata = sticky_metadata("sticky-thread", request_kind, None);
-        apply_thread_sticky_subagent_latch(&latch, "principal-a", None, &mut metadata);
-        assert_eq!(metadata.request_kind.as_deref(), Some(request_kind));
-    }
-    let mut explicit_main = sticky_metadata("sticky-thread", "main", None);
-    explicit_main.explicit_request_class = Some("main".to_owned());
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", None, &mut explicit_main);
-    assert_eq!(explicit_main.request_kind.as_deref(), Some("main"));
-
-    let hermes = json!({
-        "system": "You are Hermes Agent, an intelligent AI assistant created by Nous Research.",
-        "messages": [{"role": "user", "content": "Review the conversation above and consider saving to memory if appropriate."}]
-    });
-    let mut hermes_metadata = sticky_metadata("hermes-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&hermes), &mut hermes_metadata);
-    let mut hermes_ordinary = sticky_metadata("hermes-thread", "main", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&hermes), &mut hermes_ordinary);
-    assert_eq!(hermes_ordinary.request_kind.as_deref(), Some("main"));
-
-    let mut claude_seed = sticky_metadata("claude-thread", "subagent", Some("agent-1"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut claude_seed);
-    let mut claude_ordinary = sticky_metadata("claude-thread", "main", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut claude_ordinary);
-    assert_eq!(claude_ordinary.request_kind.as_deref(), Some("main"));
-
-    let mut no_thread = RequestCacheMetadata {
-        request_kind: Some("subagent".to_owned()),
-        ..RequestCacheMetadata::default()
-    };
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut no_thread);
-    assert!(!latch.observe(
-        ThreadStickySubagentKey {
-            principal_id: "principal-a".to_owned(),
-            observed_session_id: "no-thread".to_owned(),
-        },
-        false,
-    ));
-}
-
-#[test]
-fn thread_sticky_subagent_latch_evicts_oldest_entry_per_shard() {
-    let latch = ThreadStickySubagentLatch::default();
-    let first = ThreadStickySubagentKey {
-        principal_id: "principal".to_owned(),
-        observed_session_id: "thread-0".to_owned(),
-    };
-    let shard = ThreadStickySubagentLatch::shard_index(&first);
-    let mut keys = vec![first];
-    let mut index = 1;
-    while keys.len() <= MAX_THREAD_STICKY_SUBAGENTS_PER_SHARD {
-        let key = ThreadStickySubagentKey {
-            principal_id: "principal".to_owned(),
-            observed_session_id: format!("thread-{index}"),
-        };
-        index += 1;
-        if ThreadStickySubagentLatch::shard_index(&key) == shard {
-            keys.push(key);
-        }
-    }
-    for key in &keys {
-        assert!(latch.observe(key.clone(), true));
-    }
-    assert!(!latch.observe(keys[0].clone(), false));
-    assert!(latch.observe(keys[1].clone(), false));
-}
 
 #[tokio::test]
 async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_reachable_behind_16_oauth()
@@ -9638,171 +9602,6 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
             .any(|c| c.upstream_id == api_key_2 && c.is_api_key),
         "second API-key fallback must remain reachable when 15 OAuth + 1 API key already fill ordinary fallbacks"
     );
-}
-
-#[tokio::test]
-async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_without_repeat_reads() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct StubStickyStore {
-        rows: std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
-        lookups: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl cc_lb_storage_api::ThreadStickySubagentStore for StubStickyStore {
-        async fn seed_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-            ttl_secs: u64,
-        ) -> cc_lb_storage_api::StorageResult<()> {
-            let expires_at = now_unix_secs.saturating_add(ttl_secs);
-            self.rows
-                .lock()
-                .unwrap()
-                .entry((principal_id.to_owned(), observed_session_id.to_owned()))
-                .and_modify(|existing| *existing = (*existing).max(expires_at))
-                .or_insert(expires_at);
-            Ok(())
-        }
-
-        async fn is_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&(principal_id.to_owned(), observed_session_id.to_owned()))
-                .copied()
-                .filter(|expires_at| *expires_at > now_unix_secs))
-        }
-
-        async fn purge_expired_thread_sticky_subagents(
-            &self,
-            _now_unix_secs: u64,
-            _batch_size: usize,
-        ) -> cc_lb_storage_api::StorageResult<u64> {
-            Ok(0)
-        }
-    }
-
-    let clock = cc_lb_clock::TestClock::new_at_secs(1_700_000_000);
-    let shared_store = StubStickyStore {
-        rows: std::sync::Mutex::new(std::collections::HashMap::new()),
-        lookups: AtomicUsize::new(0),
-    };
-    let replica_a = ThreadStickySubagentLatch::default();
-    let replica_b = ThreadStickySubagentLatch::default();
-
-    // Negative miss on Replica B before Replica A seeds gets cached in L1.
-    let mut pre_seed = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut pre_seed,
-    )
-    .await;
-    assert_eq!(pre_seed.request_kind.as_deref(), Some("main"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Repeat miss on Replica B hits negative L1 with 0 DB lookups.
-    let mut pre_seed_2 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut pre_seed_2,
-    )
-    .await;
-    assert_eq!(pre_seed_2.request_kind.as_deref(), Some("main"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Replica A seeds L1 + L2.
-    let seed = json!({
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut seed_meta = sticky_metadata("cross-replica-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_a,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        Some(&seed),
-        &mut seed_meta,
-    )
-    .await;
-
-    // Even if notification was dropped (only clearing negatives), Replica B consults L2 and promotes to L1.
-    replica_b.clear_negative_entries();
-    let mut follow_1 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut follow_1,
-    )
-    .await;
-    assert_eq!(follow_1.request_kind.as_deref(), Some("subagent"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 2);
-
-    // Next turn on Replica B hits positive L1 with 0 DB queries.
-    let mut follow_2 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut follow_2,
-    )
-    .await;
-    assert_eq!(follow_2.request_kind.as_deref(), Some("subagent"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 2);
-
-    // Advancing past the stored expiry must expire Replica B's positive L1 entry instead of
-    // extending it by another 24h from Replica B's lookup timestamp.
-    shared_store.rows.lock().unwrap().insert(
-        ("principal-a".to_owned(), "expiring-thread".to_owned()),
-        1_700_000_010,
-    );
-    let mut before_expiry = sticky_metadata("expiring-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut before_expiry,
-    )
-    .await;
-    assert_eq!(before_expiry.request_kind.as_deref(), Some("subagent"));
-
-    clock.set_unix_secs(1_700_000_011);
-    let mut after_expiry = sticky_metadata("expiring-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut after_expiry,
-    )
-    .await;
-    assert_eq!(after_expiry.request_kind.as_deref(), Some("main"));
 }
 
 #[tokio::test]

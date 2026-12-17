@@ -25,7 +25,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
   1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
   2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, admin access, and startup settings.
   3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
-- Incident diagnosis through live request logs and audit trails supports the jobs above.
+- Incident diagnosis through live request logs and audit trails supports the jobs above. Logs distinguish the observed client harness and its logical session from the raw thread ID used by the proxy, so operators can follow a session without joining unrelated requests.
 - Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
 - Routes:
   - `/` (Overview)

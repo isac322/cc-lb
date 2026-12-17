@@ -18,6 +18,8 @@ const REQUEST_KIND_BADGE_TEXT: Readonly<Record<string, string>> = {
   unknown: 'unk',
 };
 
+export const KNOWN_REQUEST_KINDS = Object.keys(REQUEST_KIND_BADGE_TEXT);
+
 export function requestKindBadgeText(
   requestKind: string | null | undefined,
 ): string | null {

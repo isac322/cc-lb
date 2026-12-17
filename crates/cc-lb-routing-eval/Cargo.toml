@@ -17,6 +17,7 @@ cc-lb-provider-spi.workspace = true
 cc-lb-providers.workspace = true
 cc-lb-routing.workspace = true
 cc-lb-routing-trace.workspace = true
+http.workspace = true
 metrics.workspace = true
 parking_lot = "0.13"
 serde.workspace = true
@@ -29,6 +30,5 @@ uuid.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 cc-lb-workspace-hack.workspace = true
-http.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }

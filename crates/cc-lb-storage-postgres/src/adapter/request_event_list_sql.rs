@@ -9,6 +9,7 @@ use crate::adapter::{PostgresStorage, u64_to_i64, unix_secs_to_datetime_opt};
 use crate::error_map::map_sqlx_error;
 
 use super::request_event_list_row::list_row_to_item;
+use super::request_events::row::HarnessIdentityRow;
 
 const LIST_REQUEST_EVENTS_SELECT: &str = "\
 SELECT \
@@ -70,6 +71,9 @@ SELECT \
     r.thread_id, \
     r.observed_session_id, \
     r.request_kind, \
+    r.harness_detection, r.harness, r.harness_version, r.harness_source, r.harness_session_id, \
+    r.harness_thread_id, r.harness_parent_thread_id, r.harness_api_session_id, \
+    r.harness_session_role, r.harness_kind, r.harness_kind_source, \
     r.claude_agent_id, \
     r.claude_parent_agent_id, \
     r.parent_session_id, \
@@ -161,6 +165,8 @@ pub(super) struct ListRow {
     pub(super) thread_id: Option<String>,
     pub(super) observed_session_id: Option<String>,
     pub(super) request_kind: Option<String>,
+    #[sqlx(flatten)]
+    pub(super) harness_identity: HarnessIdentityRow,
     pub(super) claude_agent_id: Option<String>,
     pub(super) claude_parent_agent_id: Option<String>,
     pub(super) parent_session_id: Option<String>,
@@ -257,6 +263,63 @@ pub(super) fn push_provider_event_filter(
     true
 }
 
+pub(super) fn push_harness_filters(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    prefix: &str,
+) {
+    for (column, value) in [
+        ("harness", filters.harness.as_deref()),
+        ("harness_session_id", filters.harness_session_id.as_deref()),
+    ] {
+        if let Some(value) = value {
+            builder.push(" AND ").push(prefix).push(column).push(" = ");
+            builder.push_bind(value);
+        }
+    }
+    if let Some(kind) = filters.request_kind.as_deref() {
+        builder
+            .push(" AND COALESCE(")
+            .push(prefix)
+            .push("harness_kind, ")
+            .push(prefix)
+            .push("request_kind) = ")
+            .push_bind(kind);
+    }
+    match filters.missing_identity.as_deref() {
+        None => {}
+        Some("harness") => {
+            builder
+                .push(" AND (")
+                .push(prefix)
+                .push("harness IS NULL OR ")
+                .push(prefix)
+                .push("harness_detection IS DISTINCT FROM 'identified')");
+        }
+        Some("session") => {
+            builder
+                .push(" AND COALESCE(")
+                .push(prefix)
+                .push("harness_session_id, ")
+                .push(prefix)
+                .push("thread_id, ")
+                .push(prefix)
+                .push("harness_api_session_id) IS NULL");
+        }
+        Some("kind") => {
+            builder
+                .push(" AND COALESCE(")
+                .push(prefix)
+                .push("harness_kind, ")
+                .push(prefix)
+                .push("request_kind, 'unknown') = 'unknown'");
+        }
+        Some(_) => {
+            builder.push(" AND FALSE");
+        }
+    }
+}
+
 /// Builds the list statement behind `prefix` (empty for execution,
 /// `EXPLAIN …` for plan inspection), so plan tests see the exact production
 /// SQL. `None` means the page is empty without querying.
@@ -307,6 +370,7 @@ pub(super) fn list_request_events_query(
         builder.push(" AND r.thread_id = ");
         builder.push_bind(thread_id);
     }
+    push_harness_filters(&mut builder, &query.filters, "r.");
     if let Some(status_class) = query.filters.status_class {
         let (status_min, status_max) = status_class_range(status_class);
         builder.push(" AND r.list_status BETWEEN ");

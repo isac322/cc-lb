@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{RequestEvent, RequestEventKind, RequestProtocol};
+use crate::{HarnessIdentity, RequestEvent, RequestEventKind, RequestProtocol};
 
 /// In-flight snapshot of an active request, emitted by the lifecycle event
 /// assembler while the request is still executing (before finalization).
@@ -66,6 +66,8 @@ pub struct RequestEventPartial {
     pub thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_identity: Option<HarnessIdentity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

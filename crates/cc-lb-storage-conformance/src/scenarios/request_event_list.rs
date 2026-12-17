@@ -2,12 +2,239 @@ use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::Result;
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventHistogramQuery, RequestEventKind, RequestEventListItem,
-    RequestEventListQuery, RequestEventStore, RequestEventStreamFilters, StatusClass,
+    HarnessIdentity, RequestEvent, RequestEventHistogramQuery, RequestEventKind,
+    RequestEventListItem, RequestEventListQuery, RequestEventStore, RequestEventStreamFilters,
+    StatusClass,
 };
 use uuid::Uuid;
 
 use crate::harness::{ConformanceBackend, ConformanceFixture};
+
+pub async fn request_event_harness_identity_round_trip<B: ConformanceBackend>(
+    backend: Arc<B>,
+) -> Result<()> {
+    with_fixture(backend, |storage| async move {
+        let text = |value: &str| Some(value.to_owned());
+        let event = |ts: u64, thread_id, request_kind, harness_identity| RequestEvent {
+            ts,
+            ts_ms: Some(ts * 1_000),
+            request_id: format!("identity-request-{ts}"),
+            event_id: Some(format!("identity-event-{ts}")),
+            thread_id,
+            request_kind,
+            harness_identity,
+            status: 200,
+            ..Default::default()
+        };
+        let observed = HarnessIdentity {
+            detection: "identified".to_owned(),
+            harness: text("omp"),
+            version: text("1.2.3"),
+            source: text("request_metadata"),
+            session_id: text("logical-session"),
+            thread_id: text("internal-thread"),
+            parent_thread_id: text("parent-thread"),
+            api_session_id: text("api-session"),
+            session_role: text("subagent"),
+            kind: text("interaction"),
+            kind_source: text("request_body"),
+        };
+        let fixtures = [
+            event(1, text("raw-thread"), text("policy-kind"), Some(observed)),
+            event(2, text("logical-session"), text("policy-kind"), None),
+            event(
+                3,
+                None,
+                text("policy-kind"),
+                Some(HarnessIdentity {
+                    detection: "ambiguous".to_owned(),
+                    harness: text("hermes"),
+                    thread_id: text("internal-only"),
+                    kind: text("unknown"),
+                    ..Default::default()
+                }),
+            ),
+            event(
+                4,
+                None,
+                None,
+                Some(HarnessIdentity {
+                    detection: "identified".to_owned(),
+                    harness: text("codex"),
+                    api_session_id: text("api-only"),
+                    ..Default::default()
+                }),
+            ),
+            RequestEvent {
+                observed_session_id: text("legacy-observed-session-only"),
+                ..event(5, None, None, None)
+            },
+            event(
+                6,
+                None,
+                None,
+                Some(HarnessIdentity {
+                    detection: "identified".to_owned(),
+                    harness: text("omp"),
+                    session_id: text("logical-session-suffix"),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for fixture in &fixtures {
+            storage.append_request_event(fixture).await?;
+            let id = fixture.event_id.as_deref().unwrap_or_default();
+            let detail = storage
+                .get_request_event(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("missing identity fixture {id}"))?;
+            assert_eq!(detail.thread_id, fixture.thread_id);
+            assert_eq!(detail.request_kind, fixture.request_kind);
+            assert_eq!(detail.harness_identity, fixture.harness_identity);
+        }
+        let high = storage
+            .request_event_stable_seq_ceiling(std::time::Duration::from_secs(5))
+            .await?;
+        let cases: [(RequestEventStreamFilters, &[u64]); 12] = [
+            (RequestEventStreamFilters::default(), &[1, 2, 3, 4, 5, 6]),
+            (
+                RequestEventStreamFilters {
+                    harness: text("omp"),
+                    ..Default::default()
+                },
+                &[1, 6],
+            ),
+            (
+                RequestEventStreamFilters {
+                    harness: text("OMP"),
+                    ..Default::default()
+                },
+                &[],
+            ),
+            (
+                RequestEventStreamFilters {
+                    harness_session_id: text("logical-session"),
+                    ..Default::default()
+                },
+                &[1],
+            ),
+            (
+                RequestEventStreamFilters {
+                    thread_id: text("logical-session"),
+                    ..Default::default()
+                },
+                &[2],
+            ),
+            (
+                RequestEventStreamFilters {
+                    request_kind: text("policy-kind"),
+                    ..Default::default()
+                },
+                &[2],
+            ),
+            (
+                RequestEventStreamFilters {
+                    request_kind: text("unknown"),
+                    ..Default::default()
+                },
+                &[3],
+            ),
+            (
+                RequestEventStreamFilters {
+                    missing_identity: text("harness"),
+                    ..Default::default()
+                },
+                &[2, 3, 5],
+            ),
+            (
+                RequestEventStreamFilters {
+                    missing_identity: text("session"),
+                    ..Default::default()
+                },
+                &[3, 5],
+            ),
+            (
+                RequestEventStreamFilters {
+                    missing_identity: text("kind"),
+                    ..Default::default()
+                },
+                &[3, 4, 5, 6],
+            ),
+            (
+                RequestEventStreamFilters {
+                    harness: text("omp"),
+                    harness_session_id: text("logical-session"),
+                    request_kind: text("interaction"),
+                    ..Default::default()
+                },
+                &[1],
+            ),
+            (
+                RequestEventStreamFilters {
+                    harness: text("omp"),
+                    harness_session_id: text("logical-session"),
+                    request_kind: text("interaction"),
+                    missing_identity: text("session"),
+                    ..Default::default()
+                },
+                &[],
+            ),
+        ];
+        for (filters, expected) in cases {
+            let mut query = list_query(filters.clone(), None, 10, None, None);
+            query.since_unix_secs = 1;
+            query.until_unix_secs = 6;
+            let list = storage.list_request_events(&query).await?;
+            assert_eq!(
+                list.iter().map(|row| row.ts).collect::<Vec<_>>(),
+                expected.iter().rev().copied().collect::<Vec<_>>(),
+                "list: {filters:?}"
+            );
+            assert_list_matches_details(storage.as_ref(), &list).await?;
+
+            let cursor = storage
+                .query_request_events_between_cursors(0, high, 10, &filters)
+                .await?;
+            assert_eq!(
+                cursor.iter().map(|(_, event)| event.ts).collect::<Vec<_>>(),
+                expected,
+                "cursor: {filters:?}"
+            );
+            for (_, event) in cursor {
+                let fixture = fixtures
+                    .iter()
+                    .find(|fixture| fixture.event_id == event.event_id)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("unexpected cursor event {:?}", event.event_id)
+                    })?;
+                assert_eq!(event.harness_identity, fixture.harness_identity);
+            }
+
+            let buckets = storage
+                .request_event_histogram(&RequestEventHistogramQuery {
+                    since_unix_secs: 1,
+                    until_unix_secs: 6,
+                    bucket_ms: 1_000,
+                    bucket_count: 6,
+                    filters: filters.clone(),
+                    source_kind: None,
+                })
+                .await?;
+            assert_eq!(
+                buckets
+                    .iter()
+                    .map(|bucket| bucket.total_count)
+                    .collect::<Vec<_>>(),
+                (1..=6)
+                    .map(|ts| u64::from(expected.contains(&ts)))
+                    .collect::<Vec<_>>(),
+                "histogram: {filters:?}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
 
 pub async fn request_event_list_projects_rows_and_preserves_detail<B: ConformanceBackend>(
     backend: Arc<B>,
@@ -66,11 +293,8 @@ pub async fn request_event_list_projects_rows_and_preserves_detail<B: Conformanc
             upstream_id: Some(upstream_id),
             provider_upstream_ids: None,
             provider_unrouted_event_kinds: None,
-            event_kinds: None,
             status_class: Some(StatusClass::TwoXx),
-            errors_only: false,
-            source_kind: None,
-            exclude_renewal: false,
+            ..Default::default()
         };
 
         let default_page = storage
@@ -789,8 +1013,7 @@ async fn assert_cursor_pages_filter_before_limit<B: ConformanceBackend>(
                 status_class: Some(StatusClass::FiveXx),
                 errors_only: true,
                 event_kinds: Some(vec![RequestEventKind::Messages]),
-                source_kind: None,
-                exclude_renewal: false,
+                ..Default::default()
             },
             (502..999).collect(),
         ),
@@ -1164,6 +1387,7 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         thread_id: event.thread_id.clone(),
         observed_session_id: event.observed_session_id.clone(),
         request_kind: event.request_kind.clone(),
+        harness_identity: event.harness_identity.clone(),
         claude_agent_id: event.claude_agent_id.clone(),
         claude_parent_agent_id: event.claude_parent_agent_id.clone(),
         parent_session_id: event.parent_session_id.clone(),

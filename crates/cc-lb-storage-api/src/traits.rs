@@ -14,7 +14,6 @@ use crate::{
     oauth_pkce::OAuthPkceStore,
     organization_metadata::OrganizationMetadataStore,
     prompt_cache_observation::PromptCacheObservationStore,
-    thread_sticky_subagent::ThreadStickySubagentStore,
     upstream_affinity::UpstreamAffinityStore,
     upstream_health::UpstreamHealthStateStore,
     upstream_rate_limit::UpstreamRateLimitStateStore,
@@ -525,7 +524,6 @@ pub trait Storage:
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
     + UpstreamHealthStateStore
-    + ThreadStickySubagentStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
     + UpstreamRateLimitStateStore
@@ -565,7 +563,6 @@ impl<T> Storage for T where
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
         + UpstreamHealthStateStore
-        + ThreadStickySubagentStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore
         + UpstreamRateLimitStateStore

@@ -28,6 +28,46 @@ fn postgres_url() -> Option<String> {
         .or_else(|| std::env::var("PG_URL").ok())
 }
 
+#[tokio::test]
+async fn request_event_harness_migration_preserves_legacy_rows() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!(
+            "skip: CI_POSTGRES_URL or PG_URL not set; requires isolated local/test postgres DSN"
+        );
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_empty(&url).await?;
+    let result: Result<()> = async {
+        let pool = isolated.pool(1).await?;
+        let migrator = sqlx::migrate!("./migrations");
+        let mut connection = pool.acquire().await?;
+        migrator.run_direct(Some(193), &mut *connection, false).await?;
+        sqlx::query(
+            "INSERT INTO request_events_v1 \
+             (request_id, event_id, ts, list_ts_ms, list_status, duration_ms, thread_id, request_kind) \
+             VALUES ('legacy-request', 'legacy-event', to_timestamp(1), 1000, 200, 1, \
+                     'legacy-thread', 'legacy-kind')",
+        )
+        .execute(&mut *connection)
+        .await?;
+        migrator.run_direct(Some(194), &mut *connection, false).await?;
+        drop(connection);
+
+        let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
+        let detail = storage
+            .get_request_event("legacy-event")
+            .await?
+            .context("legacy request event was lost during migration")?;
+        assert_eq!(detail.harness_identity, None);
+        assert_eq!(detail.thread_id.as_deref(), Some("legacy-thread"));
+        assert_eq!(detail.request_kind.as_deref(), Some("legacy-kind"));
+        Ok(())
+    }
+    .await;
+    isolated.drop().await?;
+    result
+}
+
 #[test]
 fn request_event_history_uses_materialized_cursor_columns_and_index() {
     let Some(url) = postgres_url() else {
