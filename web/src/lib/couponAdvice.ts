@@ -9,12 +9,7 @@ import {
 import type { LimitResetGrant } from './limitResets';
 
 export type CouponAdviceKind =
-  | 'scope'
-  | 'nothing_to_restore'
-  | 'wait'
-  | 'save'
-  | 'expiry'
-  | 'unknown';
+  'scope' | 'nothing_to_restore' | 'wait' | 'save' | 'expiry' | 'unknown';
 
 export interface CouponAdvice {
   kind: CouponAdviceKind;

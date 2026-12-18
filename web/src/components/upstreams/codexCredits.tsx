@@ -203,8 +203,7 @@ function hasNonZeroCreditBalance(raw: string | null | undefined): boolean {
 }
 
 type CodexCreditEvaluation =
-  | { noCredits: true }
-  | { noCredits: false; facts: CodexCreditFacts };
+  { noCredits: true } | { noCredits: false; facts: CodexCreditFacts };
 
 /** Keep each fact attached to its own observation; a fresh balance is not a fresh availability flag. */
 export function selectCodexCredits(

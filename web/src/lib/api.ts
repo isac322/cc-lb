@@ -439,12 +439,7 @@ export function downloadConfigDraft(
 }
 
 export type PricingCompleteness =
-  | 'priced'
-  | 'known_zero'
-  | 'partial'
-  | 'unpriced'
-  | 'unmetered'
-  | 'unknown';
+  'priced' | 'known_zero' | 'partial' | 'unpriced' | 'unmetered' | 'unknown';
 
 export interface SummaryTotals {
   request_count: number;
@@ -519,11 +514,7 @@ export interface UsageSeries {
  * request-event list/delta/stream/histogram endpoints; absent means no filter.
  */
 export type DashboardUsageGroup =
-  | 'none'
-  | 'model'
-  | 'principal'
-  | 'upstream'
-  | 'provider';
+  'none' | 'model' | 'principal' | 'upstream' | 'provider';
 
 export interface DashboardUsageResponse {
   range: string;
@@ -537,8 +528,7 @@ export interface DashboardUsageResponse {
 }
 
 export type PrincipalProviderTotals =
-  | { data: DashboardUsageResponse }
-  | { status: number; error: string };
+  { data: DashboardUsageResponse } | { status: number; error: string };
 
 export interface PrincipalTotalsByProviderResponse {
   providers: Partial<Record<ProviderFamily, PrincipalProviderTotals>>;
@@ -1181,10 +1171,7 @@ export interface PreflightRequest {
 }
 
 export type PreflightVerdict =
-  | 'ok'
-  | 'needs_workspace'
-  | 'rejected'
-  | 'unreachable';
+  'ok' | 'needs_workspace' | 'rejected' | 'unreachable';
 
 const ApiKeyOrgCapabilitySchema = z.enum([
   'ok',
@@ -2084,10 +2071,7 @@ export function windowLabel(
 }
 
 export type SubscriptionQuotaDataState =
-  | 'fresh'
-  | 'stale'
-  | 'absent'
-  | 'unobserved';
+  'fresh' | 'stale' | 'absent' | 'unobserved';
 
 export interface QuotaCredits {
   has_credits: boolean | null;

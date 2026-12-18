@@ -564,7 +564,7 @@ jobs:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: auth-cli-*
           merge-multiple: true
@@ -671,7 +671,7 @@ jobs:
             sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
           )
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
         with:
           pattern: auth-cli-*

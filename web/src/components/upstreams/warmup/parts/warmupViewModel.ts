@@ -152,12 +152,7 @@ export function detectActiveIncident(
 }
 
 export type WarmupStatusLabel =
-  | 'Down'
-  | 'Unavailable'
-  | 'Degraded'
-  | 'Pending'
-  | 'Idle'
-  | 'Healthy';
+  'Down' | 'Unavailable' | 'Degraded' | 'Pending' | 'Idle' | 'Healthy';
 
 export interface WarmupStatus {
   label: WarmupStatusLabel;

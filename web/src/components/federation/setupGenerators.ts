@@ -6,10 +6,7 @@ import type {
 
 export type SetupAudience = 'user' | 'admin';
 export type UserAuthMode =
-  | 'proxy_header'
-  | 'cloudflare_access'
-  | 'oidc'
-  | 'workload_file';
+  'proxy_header' | 'cloudflare_access' | 'oidc' | 'workload_file';
 export type AdminIdpPreset =
   | 'cloudflare_access'
   | 'google_workspace'

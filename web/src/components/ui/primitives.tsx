@@ -54,11 +54,7 @@ export function CardBody({
  * - `danger-solid`: only the confirm button of a destructive `ConfirmDialog`.
  */
 type ButtonVariant =
-  | 'primary'
-  | 'secondary'
-  | 'ghost'
-  | 'danger'
-  | 'danger-solid';
+  'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-solid';
 type ButtonSize = 'sm' | 'md' | 'lg';
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: ButtonVariant;

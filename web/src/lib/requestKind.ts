@@ -74,9 +74,7 @@ function customKindHue(requestKind: string): number {
 }
 
 export type RequestKindTone =
-  | { kind: 'main' }
-  | { kind: 'unknown' }
-  | { kind: 'hue'; hue: number };
+  { kind: 'main' } | { kind: 'unknown' } | { kind: 'hue'; hue: number };
 
 export function requestKindTone(requestKind: string): RequestKindTone {
   if (requestKind === 'main') return { kind: 'main' };

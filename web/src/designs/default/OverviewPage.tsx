@@ -419,7 +419,7 @@ export function ValueTile({
     if (!onActiveIndexChange || points.length === 0) return;
     const rect = event.currentTarget.getBoundingClientRect();
     const ratio = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
-    const clamped = ratio < 0 ? 0 : ratio > 1 ? 1 : ratio;
+    const clamped = Math.min(Math.max(ratio, 0), 1);
     onActiveIndexChange(Math.round(clamped * (points.length - 1)));
   };
 

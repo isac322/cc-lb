@@ -499,11 +499,7 @@ function schemaAtConfigPath(
 }
 
 type CompoundKind =
-  | 'specialized'
-  | 'union'
-  | 'nullable-object'
-  | 'object'
-  | 'scalar';
+  'specialized' | 'union' | 'nullable-object' | 'object' | 'scalar';
 
 function compoundKindAt(
   rootSchema: ConfigSchema,

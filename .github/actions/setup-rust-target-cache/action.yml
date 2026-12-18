@@ -54,7 +54,7 @@ runs:
         LOCK_HASH: ${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tools/workspace-hack/Cargo.toml') }}
       run: |
         set -euo pipefail
-        base_prefix="target-ws-v4-${RUNNER_OS}-${RUNNER_ARCH}-${JOB_KEY}-1.99.1"
+        base_prefix="target-ws-v4-${RUNNER_OS}-${RUNNER_ARCH}-${JOB_KEY}-1.100.1"
         lock_prefix="${base_prefix}-${LOCK_HASH}"
         target_key="${lock_prefix}-${GITHUB_SHA}"
 
