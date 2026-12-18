@@ -21,9 +21,10 @@ const CONSOLE_WORKLOAD_IDENTITY_URL =
 const RECHECK_FAST_MS = 10_000;
 const RECHECK_SLOW_MS = 30_000;
 const RECHECK_FAST_FOR_MS = 5 * 60_000;
-/** How long the last step waits for the first report before calling it done. */
+/** Brisk usage refreshes after the scope lands, then the card's own cadence. */
 const REPORT_WAIT_MS = 90_000;
 const REPORT_REFRESH_MS = 4_000;
+const REPORT_REFRESH_SLOW_MS = 30_000;
 
 /** The usage card should nudge: Anthropic WIF, estimate only, scope missing. */
 export function needsUsageReportScope(
@@ -132,7 +133,8 @@ const STEPS = [
   'Confirm',
 ] as const;
 
-type LinkPhase = 'waiting' | 'fetching' | 'linked';
+/** `delayed`: the scope is in, but the first report hasn't arrived yet. */
+type LinkPhase = 'waiting' | 'fetching' | 'delayed' | 'linked';
 
 function CopyValue({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false);
@@ -341,12 +343,12 @@ export function UsageReportLinkGuide({
   canRecheck: boolean;
 }) {
   const [step, setStep] = useState(0);
-  const [linked, setLinked] = useState(false);
+  const [settled, setSettled] = useState(false);
   // Reopening starts over: the guide is a fresh walk-through each time.
   useEffect(() => {
     if (open) {
       setStep(0);
-      setLinked(false);
+      setSettled(false);
     }
   }, [open]);
 
@@ -358,12 +360,6 @@ export function UsageReportLinkGuide({
   const scopes = principal?.scopes ?? [];
   const hasScope = scopes.includes(USAGE_REPORT_SCOPE);
   const role = principal?.service_account?.organization_role ?? null;
-  const ruleScope = [
-    USAGE_REPORT_SCOPE,
-    ...scopes.filter((scope) => scope !== USAGE_REPORT_SCOPE),
-  ];
-  if (ruleScope.length === 1) ruleScope.push('workspace:developer');
-  const ruleScopeText = ruleScope.join(' ');
   const last = STEPS.length - 1;
 
   return (
@@ -375,7 +371,7 @@ export function UsageReportLinkGuide({
       scrollResetKey={step}
       footer={
         step === last ? (
-          linked ? (
+          settled ? (
             <Button variant="primary" onClick={() => onOpenChange(false)}>
               Done
             </Button>
@@ -479,7 +475,8 @@ export function UsageReportLinkGuide({
         <div className="space-y-4 text-body-sm text-text-muted">
           <p className="text-text">
             Add <code className="font-mono">{USAGE_REPORT_SCOPE}</code> to the
-            rule&apos;s OAuth scope and keep the scope requests use today.
+            rule&apos;s OAuth scope. Keep every scope already there; requests
+            use them.
           </p>
           <ol className="list-decimal space-y-3 pl-5 marker:text-text-faint">
             <li>
@@ -498,12 +495,12 @@ export function UsageReportLinkGuide({
               ) : null}
             </li>
             <li className="space-y-1.5">
-              <span className="block">Set its OAuth scope to:</span>
-              <CopyValue value={ruleScopeText} label="OAuth scope" />
+              <span className="block">Add this to its OAuth scope:</span>
+              <CopyValue value={USAGE_REPORT_SCOPE} label="scope" />
             </li>
           </ol>
           <p>
-            Today the rule grants{' '}
+            cc-lb last saw{' '}
             {scopes.length ? (
               scopes.map((scope) => (
                 <Badge key={scope} tone="mono">
@@ -512,8 +509,9 @@ export function UsageReportLinkGuide({
               ))
             ) : (
               <span className="text-text">no scope cc-lb could read</span>
-            )}
-            . Tokens cc-lb already holds keep working until they expire.
+            )}{' '}
+            on this upstream&apos;s token; the rule itself may hold more. Tokens
+            cc-lb already holds keep working until they expire.
           </p>
         </div>
       ) : null}
@@ -525,7 +523,7 @@ export function UsageReportLinkGuide({
           canRecheck={canRecheck}
           hasScope={hasScope}
           scopes={scopes}
-          onLinked={() => setLinked(true)}
+          onSettled={() => setSettled(true)}
         />
       ) : null}
     </Modal>
@@ -545,7 +543,7 @@ function LinkWatch({
   canRecheck,
   hasScope,
   scopes,
-  onLinked,
+  onSettled,
 }: {
   open: boolean;
   upstream: Upstream;
@@ -553,7 +551,8 @@ function LinkWatch({
   canRecheck: boolean;
   hasScope: boolean;
   scopes: readonly string[];
-  onLinked: () => void;
+  /** The scope is in: linked, or granted with the first report pending. */
+  onSettled: () => void;
 }) {
   const recheck = useRecheckApiKey();
   const qc = useQueryClient();
@@ -571,15 +570,16 @@ function LinkWatch({
     if (hasScope && scopeSeenAt === null) setScopeSeenAt(Date.now());
   }, [hasScope, scopeSeenAt]);
 
-  const phase: LinkPhase =
-    hasScope && (reported || reportTimedOut)
+  const phase: LinkPhase = !hasScope
+    ? 'waiting'
+    : reported
       ? 'linked'
-      : hasScope
-        ? 'fetching'
-        : 'waiting';
+      : reportTimedOut
+        ? 'delayed'
+        : 'fetching';
   useEffect(() => {
-    if (phase === 'linked') onLinked();
-  }, [phase, onLinked]);
+    if (phase === 'linked' || phase === 'delayed') onSettled();
+  }, [phase, onSettled]);
 
   // Re-check loop: only while open, permitted, and the scope is still missing.
   const mutate = recheck.mutateAsync;
@@ -617,28 +617,35 @@ function LinkWatch({
   }, [open, canRecheck, hasScope, mutate, upstream.id]);
 
   // After the scope lands: refresh the usage card until the first report.
+  // Success waits for a report actually observed; a slow one only slows
+  // the refresh and says so.
   useEffect(() => {
-    if (!open || scopeSeenAt === null || reported || reportTimedOut) return;
-    const refresh = window.setInterval(() => {
-      void qc.invalidateQueries({
-        queryKey: ['upstream-key-usage', upstream.id],
-      });
-    }, REPORT_REFRESH_MS);
-    const giveUp = window.setTimeout(
-      () => setReportTimedOut(true),
-      Math.max(0, scopeSeenAt + REPORT_WAIT_MS - Date.now()),
+    if (!open || scopeSeenAt === null || reported) return;
+    const refresh = window.setInterval(
+      () => {
+        void qc.invalidateQueries({
+          queryKey: ['upstream-key-usage', upstream.id],
+        });
+      },
+      reportTimedOut ? REPORT_REFRESH_SLOW_MS : REPORT_REFRESH_MS,
     );
+    const slowDown = reportTimedOut
+      ? undefined
+      : window.setTimeout(
+          () => setReportTimedOut(true),
+          Math.max(0, scopeSeenAt + REPORT_WAIT_MS - Date.now()),
+        );
     return () => {
       window.clearInterval(refresh);
-      window.clearTimeout(giveUp);
+      window.clearTimeout(slowDown);
     };
   }, [open, scopeSeenAt, reported, reportTimedOut, qc, upstream.id]);
 
   const statusLine =
     phase === 'linked'
       ? null
-      : phase === 'fetching'
-        ? `${USAGE_REPORT_SCOPE} granted. Fetching Anthropic’s figures…`
+      : phase === 'fetching' || phase === 'delayed'
+        ? `${USAGE_REPORT_SCOPE} granted. Checking for Anthropic’s first report…`
         : !canRecheck
           ? null
           : recheck.isPending && lastCheckAt === null
@@ -657,9 +664,8 @@ function LinkWatch({
               Usage reports linked
             </p>
             <p className="usage-link-rise text-body-sm text-text-muted [animation-delay:120ms]">
-              {reported
-                ? 'The usage card now shows Anthropic’s figures for this service account.'
-                : 'The scope is in place. Anthropic’s figures replace the estimate within 5 min.'}
+              The usage card now shows Anthropic&apos;s figures for this service
+              account.
             </p>
           </>
         ) : (
@@ -667,13 +673,24 @@ function LinkWatch({
             <p className="text-title-section text-text">
               {phase === 'fetching'
                 ? 'Scope found'
-                : 'Waiting for the new scope'}
+                : phase === 'delayed'
+                  ? 'Scope granted · first report pending'
+                  : 'Waiting for the new scope'}
             </p>
-            {canRecheck ? (
+            {phase === 'delayed' ? (
+              <p className="max-w-sm text-body-sm text-text-muted">
+                Anthropic hasn&apos;t sent the first report yet. The card
+                switches to Reported on its own; if it still says Estimated
+                after 10 min, check Last error in the WIF section.
+              </p>
+            ) : phase === 'fetching' ? (
               <p className="text-body-sm text-text-muted">
-                {phase === 'waiting'
-                  ? 'Keep this open. cc-lb re-checks the rule and finishes on its own once Anthropic grants the scope.'
-                  : 'Linking the usage card.'}
+                Linking the usage card.
+              </p>
+            ) : canRecheck ? (
+              <p className="text-body-sm text-text-muted">
+                Keep this open. cc-lb re-checks the rule and finishes on its own
+                once Anthropic grants the scope.
               </p>
             ) : (
               <p className="text-body-sm text-text-muted">

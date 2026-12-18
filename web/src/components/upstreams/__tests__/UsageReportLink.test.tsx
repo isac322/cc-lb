@@ -141,8 +141,10 @@ test('the guide re-checks only on its last step, then on a cadence', async () =>
   render(guide({}));
   fireEvent.click(screen.getByRole('button', { name: 'Next' }));
   fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-  // The scope to paste keeps today's scope and adds org:admin.
-  expect(screen.getByText('org:admin workspace:developer')).toBeDefined();
+  // Only org:admin is offered for pasting: the captured token scope may be
+  // stale, so the guide never presents it as the rule's full replacement.
+  expect(screen.getByRole('button', { name: 'Copy scope' })).toBeDefined();
+  expect(screen.queryByText('org:admin workspace:developer')).toBeNull();
   expect(mutateAsync).not.toHaveBeenCalled();
 
   fireEvent.click(screen.getByRole('button', { name: 'I updated the rule' }));
@@ -237,13 +239,22 @@ test('the scope landing waits for the first report, then reports success', async
   expect(onOpenChange).toHaveBeenCalledWith(false);
 });
 
-test('a slow first report still completes after the wait', async () => {
+test('a slow first report is never shown as linked', async () => {
   const { rerender } = render(guide({}));
   await toLastStep();
   rerender(guide({ upstream: granted }));
   await act(async () => {
     await vi.advanceTimersByTimeAsync(90_000);
   });
+  expect(
+    screen.getByText('Scope granted · first report pending'),
+  ).toBeDefined();
+  expect(screen.queryByText('Usage reports linked')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Done' })).toBeDefined();
+
+  rerender(guide({ upstream: granted, provenance: reported }));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
   expect(screen.getByText('Usage reports linked')).toBeDefined();
-  expect(screen.getByText(/within 5 min/)).toBeDefined();
 });
