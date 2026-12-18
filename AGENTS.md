@@ -99,6 +99,17 @@ Code, repository documentation, the documentation site, and registry listings MU
 
 Use `positioning.yml` as the source of truth for public identity, category, description, topics, homepage, license, and public claims. Use the API schema, generated references, and release metadata as the source of truth for technical contracts and versions. Before merging a public-surface change, update every affected surface and run the repository's documentation, site, CI, and parity checks. The pull request template records the commands and results.
 
+## Changelog
+
+The root `CHANGELOG.md` is how operators, API clients, and plugin authors decide whether and how to upgrade. The release pull request cannot add entries, so an entry that does not land with its change is lost.
+
+Rules:
+- When a change affects what people who deploy, operate, or call cc-lb can observe, write its entry under `## [Unreleased]` in the same pull request. This includes behavior, configuration, API and wire contracts, admin UI, metrics, defaults, and performance they would notice. Decide by effect, not by which files changed; refactors, tests, CI, and internal docs usually need nothing.
+- Write for the reader deciding whether to upgrade: what changed, who is affected, and what they must do. Leave out work logs, internal type and file names, and how the fix was found.
+- Put changes that break an existing contract under `### Breaking`, with the migration step. Put one-time upgrade actions under `### Upgrade notes`.
+- If a feature has not been released yet, fold later fixes and changes into its existing entry rather than adding a `Fixed` item for a bug no release ever had.
+- When unsure whether a change is user-visible, write the entry.
+
 ## Admin web product and design docs
 
 The admin web has two canonical governing documents under `web/`: `web/PRODUCT.md` (`## Product Principles` and route inventory) and `web/DESIGN.md` (visual tokens, components, and `## Route Contracts`). Never duplicate these rules into `CLAUDE.md` (`@AGENTS.md` only) or other harness files.
