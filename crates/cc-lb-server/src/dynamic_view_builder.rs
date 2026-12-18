@@ -69,11 +69,11 @@ fn vertex_token_transport() -> Arc<dyn TokenTransport> {
     SHARED_HARDENED_HTTPS_TRANSPORT.clone()
 }
 
-fn wif_stage2_transport() -> Arc<dyn cc_lb_wif::Stage2Transport> {
+pub(crate) fn wif_stage2_transport() -> Arc<dyn cc_lb_wif::Stage2Transport> {
     SHARED_HARDENED_HTTPS_TRANSPORT.clone()
 }
 
-fn wif_stage1_transport() -> Arc<cc_lb_wif_runtime::LocalPlatformTransport> {
+pub(crate) fn wif_stage1_transport() -> Arc<cc_lb_wif_runtime::LocalPlatformTransport> {
     SHARED_LOCAL_PLATFORM_TRANSPORT.clone()
 }
 

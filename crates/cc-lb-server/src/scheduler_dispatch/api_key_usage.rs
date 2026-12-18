@@ -12,14 +12,16 @@
 
 use cc_lb_clock::unix_secs;
 use cc_lb_control::anthropic_api_key::{
-    OrgApiError, UsageBucketWidth, UsageFilter, UsageReportPage, UsageReportQuery, key_hint,
-    resolve_api_key,
+    OrgApiError, UsageBucketWidth, UsageFilter, UsageReportPage, UsageReportQuery,
+    WIF_REPORT_SCOPE_HINT, key_hint, resolve_api_key,
 };
 use cc_lb_control::openai_org_api::{
     OpenAiBucketWidth, OpenAiCostsPage, OpenAiCostsQuery, OpenAiOrgApiError, OpenAiTextUsagePage,
     OpenAiUsageQuery,
 };
+use cc_lb_credential_runtime::{CredentialMinter as _, MintedCredential};
 use cc_lb_domain::Provider;
+use cc_lb_domain::{CredentialMode, WifExchangeConfig};
 use cc_lb_pricing::{PriceCatalog, normalize_model_id};
 use cc_lb_scheduler::error::Result as SchedulerResult;
 use cc_lb_scheduler::jobs::api_key_usage_poll::{API_KEY_USAGE_POLL_JOB, ApiKeyUsagePollCronJob};
@@ -30,10 +32,11 @@ use cc_lb_storage_api::{
     ApiKeyOrgCapability, ApiKeyUsagePollCandidate, ApiKeyUsagePollOutcome, ApiUsageAttribution,
     OpenAiOrganizationReportingCredentialStatus, ProviderProjectSource, ProviderReportState,
     StorageError, UpstreamApiKeyDetailsRecord, UpstreamApiUsageBucketWrite, UpstreamRecord,
-    UpstreamStore,
+    UpstreamStore, WifPrincipal,
 };
 use futures_util::StreamExt as _;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -69,6 +72,34 @@ const OPENAI_MAX_PAGES: u32 = 8;
 const HOURLY_BUCKETS: u32 = 168;
 /// Month-to-date `1d` buckets.
 const DAILY_BUCKETS: u32 = 31;
+
+/// Keep reporting credentials separate from serving credentials and their
+/// backoff. One live entry per upstream; revisions never reuse an old token.
+pub(super) struct WifUsageTokens {
+    entries: parking_lot::Mutex<HashMap<Uuid, WifUsageToken>>,
+    stage2: Arc<dyn cc_lb_wif::Stage2Transport>,
+}
+
+struct WifUsageToken {
+    spec_revision: u64,
+    access_revision: u64,
+    credential: Arc<MintedCredential>,
+}
+
+impl Default for WifUsageTokens {
+    fn default() -> Self {
+        Self {
+            entries: parking_lot::Mutex::new(HashMap::new()),
+            stage2: crate::dynamic_view_builder::wif_stage2_transport(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum UsageAuth<'a> {
+    ApiKey(&'a str),
+    Wif(&'a str),
+}
 
 /// Bounded per-upstream outcome; the label of `cclb_scheduler_api_key_usage_poll_total`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,6 +259,9 @@ impl SchedulerDispatch {
         job: ApiKeyUsagePollCronJob,
     ) -> SchedulerResult<JobOutcome> {
         let now = unix_secs(self.clock.now());
+        self.wif_usage_tokens.entries.lock().retain(|_, token| {
+            token.credential.expires_at_unix > now.saturating_add(CLAIM_EXCHANGE_BUDGET_SECS)
+        });
         let times = PollTimes {
             now,
             tick: if job.tick_unix_secs == 0 {
@@ -301,7 +335,9 @@ impl SchedulerDispatch {
         let failures = details.as_ref().map_or(0, |row| row.usage_poll_failures);
         // Organization reporting never uses the serving credential for
         // OpenAI/Gemini. Resolve it only on the legacy Anthropic path.
-        let key = (provider == Provider::Anthropic).then(|| resolve_api_key(&self.aead, &upstream));
+        let wif = upstream.credential_mode == CredentialMode::Wif;
+        let key = (provider == Provider::Anthropic && !wif)
+            .then(|| resolve_api_key(&self.aead, &upstream));
         // Claim before any outbound call and before any outcome write: only
         // the claim owner polls this upstream and completes it.
         let legacy_key_hint = match (&details, key.as_ref()) {
@@ -371,6 +407,7 @@ impl SchedulerDispatch {
             provider: Some(provider),
             provider_report_state: None,
             provider_report_status_metadata: None,
+            wif_principal: None,
             access_revision_seen: details.as_ref().map_or(0, |row| row.access_revision),
             consecutive_failures: failures,
             next_poll_after_unix_secs: Some(times.next_regular_poll()),
@@ -392,6 +429,14 @@ impl SchedulerDispatch {
         if provider == Provider::Openai {
             return self
                 .poll_openai_usage(&upstream, details.as_ref(), times, window, outcome)
+                .await;
+        }
+        if wif {
+            let label = self
+                .poll_anthropic_wif(&upstream, details.as_ref(), times, window, &mut outcome)
+                .await;
+            return self
+                .write_api_key_poll_outcome(&upstream, outcome, times, label)
                 .await;
         }
         let key = match key.expect("Anthropic provider resolves a serving credential") {
@@ -419,8 +464,15 @@ impl SchedulerDispatch {
         }
         let label = match details {
             Some(details) if details.usage_report_state.is_some() => {
-                self.collect_api_key_usage(&upstream, &details, &key, times, window, &mut outcome)
-                    .await
+                self.collect_api_key_usage(
+                    &upstream,
+                    usage_subject(&upstream, &details),
+                    UsageAuth::ApiKey(&key),
+                    times,
+                    window,
+                    &mut outcome,
+                )
+                .await
             }
             _ => {
                 self.probe_api_key_usage_report(&upstream, &key, times, window, &mut outcome)
@@ -429,6 +481,156 @@ impl SchedulerDispatch {
         };
         self.write_api_key_poll_outcome(&upstream, outcome, times, label)
             .await
+    }
+
+    async fn poll_anthropic_wif(
+        &self,
+        upstream: &UpstreamRecord,
+        details: Option<&UpstreamApiKeyDetailsRecord>,
+        times: PollTimes,
+        window: ClaimWindow,
+        outcome: &mut ApiKeyUsagePollOutcome,
+    ) -> PollLabel {
+        if upstream
+            .base_url
+            .as_ref()
+            .is_some_and(|url| !self.anthropic_org_api.applies_to(url))
+        {
+            outcome.usage_report_state = Some(ApiKeyOrgCapability::NotApplicable);
+            outcome.provider_report_state = Some(ProviderReportState::NotApplicable);
+            outcome.next_poll_after_unix_secs = None;
+            outcome.consecutive_failures = 0;
+            return PollLabel::NotApplicable;
+        }
+        let Some(config) = upstream.wif_config.as_ref() else {
+            return wif_mint_failed(outcome);
+        };
+        let WifExchangeConfig::AnthropicRfc7523 {
+            service_account_id,
+            workspace_id,
+            ..
+        } = &config.exchange
+        else {
+            return wif_mint_failed(outcome);
+        };
+        let cached = self
+            .wif_usage_tokens
+            .entries
+            .lock()
+            .get(&upstream.id)
+            .filter(|token| {
+                token.spec_revision == upstream.revision
+                    && token.access_revision == outcome.access_revision_seen
+                    && token.credential.expires_at_unix
+                        > unix_secs(self.clock.now()).saturating_add(CLAIM_EXCHANGE_BUDGET_SECS)
+            })
+            .map(|token| Arc::clone(&token.credential));
+        let minted = if let Some(cached) = cached {
+            cached
+        } else {
+            let Ok(minter) = cc_lb_wif_runtime::build_two_stage_minter(
+                upstream.kind,
+                config,
+                &self.config.upstream_wif,
+                crate::dynamic_view_builder::wif_stage1_transport(),
+                self.wif_usage_tokens.stage2.clone(),
+            ) else {
+                return wif_mint_failed(outcome);
+            };
+            let Ok(Ok(minted)) =
+                tokio::time::timeout_at(window.exchange_deadline, minter.mint()).await
+            else {
+                return wif_mint_failed(outcome);
+            };
+            let minted = Arc::new(minted);
+            self.wif_usage_tokens.entries.lock().insert(
+                upstream.id,
+                WifUsageToken {
+                    spec_revision: upstream.revision,
+                    access_revision: outcome.access_revision_seen,
+                    credential: minted.clone(),
+                },
+            );
+            minted
+        };
+        let Some(grant) = minted.anthropic_grant.as_ref() else {
+            return wif_mint_failed(outcome);
+        };
+        let mut principal = WifPrincipal {
+            scopes: grant.scopes.clone(),
+            service_account: None,
+            organization: None,
+            workspace: None,
+            checked_at_unix_secs: unix_secs(self.clock.now()),
+        };
+        if !principal.has_org_admin() {
+            outcome.wif_principal = Some(principal);
+            outcome.usage_report_state = Some(ApiKeyOrgCapability::Denied);
+            outcome.provider_report_state = Some(ProviderReportState::Denied);
+            outcome.provider_report_status_metadata = Some(WIF_REPORT_SCOPE_HINT.to_owned());
+            outcome.next_poll_after_unix_secs = None;
+            return PollLabel::Denied;
+        }
+        let label = self
+            .collect_api_key_usage(
+                upstream,
+                Some((
+                    ApiUsageAttribution::ServiceAccount,
+                    service_account_id.clone(),
+                    UsageFilter::ServiceAccount(service_account_id.clone()),
+                )),
+                UsageAuth::Wif(&minted.secret),
+                times,
+                window,
+                outcome,
+            )
+            .await;
+        let workspace = grant.workspace_id.as_deref().or(workspace_id.as_deref());
+        let previous = details.and_then(|row| row.wif_principal.as_ref());
+        let same_scopes = previous.filter(|old| old.scopes == principal.scopes);
+        if same_scopes.is_none_or(|old| {
+            old.service_account.is_none()
+                || old.organization.is_none()
+                || workspace.is_some_and(|id| old.workspace.as_ref().is_none_or(|w| w.id != id))
+        }) {
+            if label == PollLabel::Success && self.claim_admits_call(upstream, window) {
+                if let Some(old) = same_scopes {
+                    principal.service_account.clone_from(&old.service_account);
+                    principal.organization.clone_from(&old.organization);
+                    principal.workspace = old
+                        .workspace
+                        .as_ref()
+                        .filter(|identity| workspace.is_none_or(|id| identity.id == id))
+                        .cloned();
+                }
+                self.anthropic_org_api
+                    .refresh_wif_principal(
+                        minted.secret.as_str(),
+                        service_account_id,
+                        workspace,
+                        &mut principal,
+                    )
+                    .await;
+                outcome.wif_principal = Some(principal);
+            } else if same_scopes.is_none() {
+                outcome.wif_principal = Some(principal);
+            }
+        }
+        match label {
+            PollLabel::Success => {
+                outcome.usage_report_state = Some(ApiKeyOrgCapability::Ok);
+                outcome.provider_report_state = Some(ProviderReportState::Reported);
+                outcome.provider_report_status_metadata =
+                    Some("provider=anthropic;attribution=service_account".to_owned());
+            }
+            PollLabel::Denied => {
+                self.wif_usage_tokens.entries.lock().remove(&upstream.id);
+                outcome.provider_report_state = Some(ProviderReportState::Denied);
+                outcome.provider_report_status_metadata = Some("Anthropic denied access to the service-account usage report. Check the federation rule, then Re-check.".to_owned());
+            }
+            _ => {}
+        }
+        label
     }
 
     /// Lazy P3 for a row whose usage state was never recorded: one
@@ -470,13 +672,13 @@ impl SchedulerDispatch {
     async fn collect_api_key_usage(
         &self,
         upstream: &UpstreamRecord,
-        details: &UpstreamApiKeyDetailsRecord,
-        key: &str,
+        subject: Option<(ApiUsageAttribution, String, UsageFilter)>,
+        auth: UsageAuth<'_>,
         times: PollTimes,
         window: ClaimWindow,
         outcome: &mut ApiKeyUsagePollOutcome,
     ) -> PollLabel {
-        let Some((attribution, subject_id, filter)) = usage_subject(upstream, details) else {
+        let Some((attribution, subject_id, filter)) = subject else {
             tracing::info!(
                 upstream_id = %upstream.id,
                 upstream_name = %upstream.name,
@@ -508,7 +710,18 @@ impl SchedulerDispatch {
             if !self.claim_admits_call(upstream, window) {
                 return PollLabel::LeaseSpent;
             }
-            let page = self.anthropic_org_api.usage_report(key, &query);
+            let page = async {
+                match auth {
+                    UsageAuth::ApiKey(key) => {
+                        self.anthropic_org_api.usage_report(key, &query).await
+                    }
+                    UsageAuth::Wif(token) => {
+                        self.anthropic_org_api
+                            .usage_report_bearer(token, &query)
+                            .await
+                    }
+                }
+            };
             match tokio::time::timeout_at(window.exchange_deadline, page)
                 .await
                 .unwrap_or(Err(OrgApiError::Timeout))
@@ -1014,11 +1227,21 @@ impl SchedulerDispatch {
             && current.deleted_at_unix_secs.is_none()
             && current.enabled
             && current.kind == polled.kind
+            && current.credential_mode == polled.credential_mode
+            && current.wif_config_hash == polled.wif_config_hash
             && current.api_key_ciphertext == polled.api_key_ciphertext
             && current.base_url == polled.base_url
             && current.workspace_id == polled.workspace_id)
             .then_some(current)
     }
+}
+
+fn wif_mint_failed(outcome: &mut ApiKeyUsagePollOutcome) -> PollLabel {
+    outcome.consecutive_failures = outcome.consecutive_failures.saturating_add(1);
+    outcome.provider_report_state = Some(ProviderReportState::Failed);
+    outcome.provider_report_status_metadata =
+        Some("Could not exchange the Anthropic workload identity token.".to_owned());
+    PollLabel::Failed
 }
 
 fn append_openai_usage_buckets(

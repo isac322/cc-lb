@@ -23,7 +23,7 @@ use crate::{
 /// the poll-candidate join. `details_upstream_id IS NULL` means no row.
 macro_rules! details_columns {
     () => {
-        "d.upstream_id AS details_upstream_id, d.verified AS details_verified, d.key_class AS details_key_class, d.key_hint AS details_key_hint, d.api_key_id AS details_api_key_id, d.needs_workspace AS details_needs_workspace, d.capabilities_json AS details_capabilities_json, d.remediation_json AS details_remediation_json, d.usage_report_state AS details_usage_report_state, d.provider AS details_provider, d.project_id AS details_project_id, d.project_source AS details_project_source, d.provider_report_state AS details_provider_report_state, d.provider_report_status_metadata_json AS details_provider_report_status_metadata_json, d.last_error AS details_last_error, d.checked_at_unix_secs AS details_checked_at_unix_secs, d.last_attempt_at_unix_secs AS details_last_attempt_at_unix_secs, d.access_revision AS details_access_revision, d.usage_poll_failures AS details_usage_poll_failures, d.usage_next_poll_after_unix_secs AS details_usage_next_poll_after_unix_secs, d.usage_last_success_at_unix_secs AS details_usage_last_success_at_unix_secs, d.usage_last_attempt_at_unix_secs AS details_usage_last_attempt_at_unix_secs, d.usage_poll_claim_token AS details_usage_poll_claim_token, d.usage_poll_claim_lease_until_unix_secs AS details_usage_poll_claim_lease_until_unix_secs, d.created_at_unix_secs AS details_created_at_unix_secs, d.updated_at_unix_secs AS details_updated_at_unix_secs"
+        "d.upstream_id AS details_upstream_id, d.verified AS details_verified, d.key_class AS details_key_class, d.key_hint AS details_key_hint, d.api_key_id AS details_api_key_id, d.needs_workspace AS details_needs_workspace, d.capabilities_json AS details_capabilities_json, d.remediation_json AS details_remediation_json, d.usage_report_state AS details_usage_report_state, d.provider AS details_provider, d.project_id AS details_project_id, d.project_source AS details_project_source, d.provider_report_state AS details_provider_report_state, d.provider_report_status_metadata_json AS details_provider_report_status_metadata_json, d.wif_principal_json AS details_wif_principal_json, d.last_error AS details_last_error, d.checked_at_unix_secs AS details_checked_at_unix_secs, d.last_attempt_at_unix_secs AS details_last_attempt_at_unix_secs, d.access_revision AS details_access_revision, d.usage_poll_failures AS details_usage_poll_failures, d.usage_next_poll_after_unix_secs AS details_usage_next_poll_after_unix_secs, d.usage_last_success_at_unix_secs AS details_usage_last_success_at_unix_secs, d.usage_last_attempt_at_unix_secs AS details_usage_last_attempt_at_unix_secs, d.usage_poll_claim_token AS details_usage_poll_claim_token, d.usage_poll_claim_lease_until_unix_secs AS details_usage_poll_claim_lease_until_unix_secs, d.created_at_unix_secs AS details_created_at_unix_secs, d.updated_at_unix_secs AS details_updated_at_unix_secs"
     };
 }
 
@@ -59,7 +59,8 @@ macro_rules! provider_report_update {
             SET provider = COALESCE($2, provider),
                 provider_report_state = COALESCE($3, provider_report_state),
                 provider_report_status_metadata_json =
-                    COALESCE($4, provider_report_status_metadata_json)
+                    COALESCE($4, provider_report_status_metadata_json),
+                wif_principal_json = COALESCE($6, wif_principal_json)
           WHERE upstream_id = $1 AND access_revision = $5"
     };
 }
@@ -366,14 +367,14 @@ impl UpstreamApiKeyStore for PostgresStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled \
-               AND spec.credential_mode = 'stored_secret' \
+               AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND spec.kind = 'anthropic_api_key')) \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND ($1::uuid IS NULL OR spec.id = $1) \
                AND ( \
                     (spec.kind = 'anthropic_api_key' \
                      AND (d.upstream_id IS NULL \
                           OR d.usage_report_state IS NULL \
-                          OR (d.usage_report_state = 'ok' AND d.key_class = 'org_scoped'))) \
+                          OR (d.usage_report_state = 'ok' AND (d.key_class = 'org_scoped' OR spec.credential_mode = 'wif')))) \
                     OR (spec.kind IN ('openai_api_key', 'gemini_api_key') \
                         AND (d.provider_report_state IS NULL \
                              OR d.provider_report_state IN ('unavailable', 'failed', 'stale'))) \
@@ -433,11 +434,11 @@ impl UpstreamApiKeyStore for PostgresStorage {
                 AND ( \
                      (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                               WHERE spec.id = upstream_api_key_details_v1.upstream_id \
-                                AND spec.credential_mode = 'stored_secret' \
-                                AND spec.kind = 'anthropic_api_key') \
-                      AND (upstream_api_key_details_v1.usage_report_state IS NULL \
-                           OR (upstream_api_key_details_v1.usage_report_state = 'ok' \
-                               AND upstream_api_key_details_v1.key_class = 'org_scoped'))) \
+                                AND spec.kind = 'anthropic_api_key' \
+                                AND (upstream_api_key_details_v1.usage_report_state IS NULL \
+                                     OR (upstream_api_key_details_v1.usage_report_state = 'ok' \
+                                         AND (upstream_api_key_details_v1.key_class = 'org_scoped' \
+                                              OR spec.credential_mode = 'wif'))))) \
                      OR (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                                  WHERE spec.id = upstream_api_key_details_v1.upstream_id \
                                    AND spec.credential_mode = 'stored_secret' \
@@ -552,6 +553,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
         if outcome.provider.is_some()
             || outcome.provider_report_state.is_some()
             || outcome.provider_report_status_metadata.is_some()
+            || outcome.wif_principal.is_some()
         {
             sqlx::query(provider_report_update!())
                 .bind(upstream_id)
@@ -563,6 +565,13 @@ impl UpstreamApiKeyStore for PostgresStorage {
                 )
                 .bind(outcome.provider_report_status_metadata.as_deref())
                 .bind(u64_to_i64(outcome.access_revision_seen, "access_revision")?)
+                .bind(
+                    outcome
+                        .wif_principal
+                        .as_ref()
+                        .map(serde_json::to_string)
+                        .transpose()?,
+                )
                 .execute(&mut *tx)
                 .await
                 .map_err(map_sqlx_error)?;
@@ -721,7 +730,8 @@ async fn ensure_pollable_spec_revision_in_tx(
 ) -> StorageResult<()> {
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1 \
-         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled AND credential_mode = 'stored_secret' \
+         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled \
+           AND (credential_mode = 'stored_secret' OR (credential_mode = 'wif' AND kind = 'anthropic_api_key')) \
          FOR SHARE",
     )
     .bind(upstream_id)
@@ -819,6 +829,7 @@ pub(crate) async fn write_api_key_access_in_tx(
                 project_source = $12,
                 provider_report_state = $13,
                 provider_report_status_metadata_json = $14,
+                wif_principal_json = $19,
                 last_error = $15,
                 checked_at_unix_secs = $16,
                 last_attempt_at_unix_secs = $17,
@@ -852,6 +863,13 @@ pub(crate) async fn write_api_key_access_in_tx(
         "last_attempt_at_unix_secs",
     )?)
     .bind(u64_to_i64(now_unix_secs, "updated_at_unix_secs")?)
+    .bind(
+        access
+            .wif_principal
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
+    )
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -1008,6 +1026,12 @@ fn details_from_row(row: &PgRow) -> StorageResult<Option<UpstreamApiKeyDetailsRe
         provider_report_status_metadata: row
             .try_get("details_provider_report_status_metadata_json")
             .map_err(map_sqlx_error)?,
+        wif_principal: row
+            .try_get::<Option<String>, _>("details_wif_principal_json")
+            .map_err(map_sqlx_error)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
         last_error: row.try_get("details_last_error").map_err(map_sqlx_error)?,
         checked_at_unix_secs: optional_i64_to_u64(
             row.try_get("details_checked_at_unix_secs")

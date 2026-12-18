@@ -83,7 +83,13 @@ const ORDINARY_ROUTES: [Route; 109] = [
     ),
     route!(GET "/upstreams/catalog" => "upstreams:read"),
     route!(POST "/upstreams" => "upstreams:create"),
-    route!(GET "/upstreams/{id}" => "upstreams:read"),
+    route!(
+        GET "/upstreams/{id}",
+        RouteRule::WithProjection {
+            permission: "upstreams:read",
+            projection: UPSTREAM_ACCOUNT_READ,
+        }
+    ),
     route!(PUT "/upstreams/{id}" => "upstreams:update"),
     route!(PATCH "/upstreams/{id}" => "upstreams:update"),
     route!(DELETE "/upstreams/{id}" => "upstreams:delete"),

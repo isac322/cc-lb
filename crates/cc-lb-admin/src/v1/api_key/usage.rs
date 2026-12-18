@@ -66,6 +66,8 @@ struct UpstreamKeyUsageResponse {
     provider_report_state: Option<ProviderReportState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_hint: Option<String>,
 }
 
 pub(crate) async fn get_upstream_usage(
@@ -85,9 +87,12 @@ pub(crate) async fn get_upstream_usage(
     };
     let storage = storage(&state)?;
     let record = load_api_key_or_provider_upstream(storage, &id).await?;
+    let anthropic_wif = record.kind == UpstreamKind::AnthropicApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::Wif;
     let (details, provenance, provider, provider_report_state, project_id) = if record
         .credential_mode
         == cc_lb_domain::CredentialMode::Wif
+        && !anthropic_wif
     {
         let provider = match record.kind {
             UpstreamKind::OpenaiApiKey => Some(Provider::Openai),
@@ -143,6 +148,31 @@ pub(crate) async fn get_upstream_usage(
                     .as_ref()
                     .and_then(|details| details.project_id.clone()),
             ),
+            UpstreamKind::AnthropicApiKey if anthropic_wif => {
+                let on_org_origin = record
+                    .base_url
+                    .as_ref()
+                    .is_none_or(|url| state.anthropic_org_api.applies_to(url));
+                let provenance = derive_wif_provenance(on_org_origin, &record, details.as_ref());
+                let report_state = if !on_org_origin {
+                    ProviderReportState::NotApplicable
+                } else if provenance.stale {
+                    ProviderReportState::Stale
+                } else if provenance.subject.is_some() {
+                    ProviderReportState::Reported
+                } else {
+                    details
+                        .as_ref()
+                        .and_then(|row| row.provider_report_state)
+                        .unwrap_or(ProviderReportState::Estimated)
+                };
+                (
+                    provenance,
+                    Some(Provider::Anthropic),
+                    Some(report_state),
+                    None,
+                )
+            }
             UpstreamKind::AnthropicApiKey => (
                 derive_provenance(
                     record
@@ -305,12 +335,16 @@ pub(crate) async fn get_upstream_usage(
                 .then_some(month_totals.pricing.unmetered_event_count),
         },
     };
+    let report_hint = details
+        .filter(|row| anthropic_wif && row.usage_report_state == Some(ApiKeyOrgCapability::Denied))
+        .and_then(|row| row.provider_report_status_metadata);
     Ok(Json(UpstreamKeyUsageResponse {
         usage,
         envelope,
         provider,
         provider_report_state,
         project_id,
+        report_hint,
     })
     .into_response())
 }
@@ -383,6 +417,43 @@ fn derive_provenance(
         )
         | None => Provenance::estimated(None),
     }
+}
+
+fn derive_wif_provenance(
+    on_org_origin: bool,
+    record: &UpstreamRecord,
+    details: Option<&UpstreamApiKeyDetailsRecord>,
+) -> Provenance {
+    if !on_org_origin {
+        return Provenance::estimated(Some(RemediationCode::NonAnthropicBaseUrl));
+    }
+    let Some(details) = details else {
+        return Provenance::estimated(None);
+    };
+    let denied = details.usage_report_state == Some(ApiKeyOrgCapability::Denied);
+    if details
+        .wif_principal
+        .as_ref()
+        .is_some_and(|principal| !principal.has_org_admin())
+    {
+        return Provenance::estimated(Some(RemediationCode::RoleInsufficient));
+    }
+    if details.usage_last_success_at_unix_secs.is_some()
+        && (denied || details.usage_report_state == Some(ApiKeyOrgCapability::Ok))
+        && let Some(cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            service_account_id, ..
+        }) = record.wif_config.as_ref().map(|wif| &wif.exchange)
+    {
+        return Provenance {
+            subject: Some(ReportSubject {
+                attribution: ApiUsageAttribution::ServiceAccount,
+                subject_id: service_account_id.clone(),
+            }),
+            stale: denied || details.usage_poll_failures >= 2,
+            fix: denied.then_some(RemediationCode::UsagePollFailed),
+        };
+    }
+    Provenance::estimated(denied.then_some(RemediationCode::RoleInsufficient))
 }
 
 /// Provider-neutral OpenAI reporting is usable only when the scheduler has
@@ -764,6 +835,7 @@ mod tests {
             project_source: None,
             provider_report_state: None,
             provider_report_status_metadata: None,
+            wif_principal: None,
             last_error: None,
             checked_at_unix_secs: Some(1),
             last_attempt_at_unix_secs: Some(1),

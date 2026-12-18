@@ -108,7 +108,7 @@ export function ApiKeyAccessSection({
   /** Anthropic usage reports worked before and now fail. */
   usageReportsStopped?: boolean;
   /** Whose figures Anthropic reports: this key's, or the whole workspace's. */
-  usageAttribution?: 'api_key' | 'workspace';
+  usageAttribution?: 'api_key' | 'workspace' | 'service_account';
 }) {
   const can = useOrdinaryPermission();
   const canReplace = can('upstream_credentials:update');

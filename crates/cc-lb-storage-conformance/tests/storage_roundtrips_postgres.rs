@@ -938,6 +938,10 @@ upstream_api_key_store_postgres_test!(
     reset_poll_state_keeps_usage_rows
 );
 upstream_api_key_store_postgres_test!(
+    postgres_anthropic_wif_poll_claim_and_attribution,
+    anthropic_wif_poll_claim_and_attribution
+);
+upstream_api_key_store_postgres_test!(
     upstream_api_key_conc_poll_claim_two_claimers_postgres,
     conc_poll_claim_two_claimers_one_wins
 );

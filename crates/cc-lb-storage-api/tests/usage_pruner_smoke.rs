@@ -407,6 +407,7 @@ async fn seed_usage_buckets(
                 provider: None,
                 provider_report_state: None,
                 provider_report_status_metadata: None,
+                wif_principal: None,
                 access_revision_seen: 0,
                 consecutive_failures: 0,
                 next_poll_after_unix_secs: None,

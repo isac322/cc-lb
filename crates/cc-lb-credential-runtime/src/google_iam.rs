@@ -115,6 +115,7 @@ pub fn parse_google_token_response(
         secret: Zeroizing::new(token.to_owned()),
         expires_at_unix,
         quota_project: None,
+        anthropic_grant: None,
     })
 }
 
@@ -254,6 +255,7 @@ mod tests {
                         secret: Zeroizing::new(secret),
                         expires_at_unix: 1_700_003_600,
                         quota_project: None,
+                        anthropic_grant: None,
                     })
                 }
             },

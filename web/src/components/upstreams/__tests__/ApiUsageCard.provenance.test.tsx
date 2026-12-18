@@ -231,6 +231,22 @@ describe('ApiUsageCard first report pending (UI-U-15)', () => {
 });
 
 describe('ApiUsageCard captions', () => {
+  test('attributes Anthropic WIF figures to the service account', () => {
+    const card = renderCard(
+      { ...REPORTED, provider: 'anthropic', attribution: 'service_account' },
+      { usageModeShown: false },
+    );
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(
+      screen.getByText(
+        'Reported usage for this service account, including traffic outside cc-lb.',
+      ),
+    ).toBeDefined();
+    expect(screen.queryByText(/all of this key/i)).toBeNull();
+  });
+
   // UI-U-12
   test('custom endpoint: estimates only, list-price note on cost', () => {
     const card = renderCard(

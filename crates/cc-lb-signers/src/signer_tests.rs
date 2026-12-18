@@ -160,11 +160,13 @@ async fn anthropic_dynamic_bearer_signer_injects_sensitive_bearer_refreshes_on_4
                 secret: Zeroizing::new("sk-ant-oat01-first-secret-value".to_owned()),
                 expires_at_unix: 1_700_003_600,
                 quota_project: None,
+                anthropic_grant: None,
             },
             MintedCredential {
                 secret: Zeroizing::new("sk-ant-oat01-refreshed-secret-val".to_owned()),
                 expires_at_unix: 1_700_007_200,
                 quota_project: None,
+                anthropic_grant: None,
             },
         ])),
     });
@@ -227,6 +229,7 @@ async fn provider_dynamic_bearer_signers_handle_openai_and_gemini_paths_and_quot
             secret: Zeroizing::new("ya29.gemini-dynamic-bearer".to_owned()),
             expires_at_unix: 1_700_003_600,
             quota_project: Some("gcp-quota-proj".to_owned()),
+            anthropic_grant: None,
         }])),
     });
     let gemini_signer = ProviderKeySigner::new_dynamic(

@@ -1,5 +1,7 @@
 #[path = "adapter_commit_last.rs"]
 mod adapter_commit_last;
+#[path = "anthropic_wif_usage_migration.rs"]
+mod anthropic_wif_usage_migration;
 #[path = "api_key_stop.rs"]
 mod api_key_stop;
 #[path = "api_key_usage.rs"]

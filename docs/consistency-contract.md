@@ -128,6 +128,13 @@ account identity and scopes. Open the account detail to see those fields.
 Reconnect warnings follow the credential deadlines even when consecutive
 list responses are identical.
 
+Anthropic WIF's granted scopes and workspace are visible with `upstreams:read`.
+On both list and detail reads, service account and organization information
+also require `upstreams:read_account`. A monolithic Re-check writes the
+snapshot before responding if the upstream revision still matches. Split admin
+deployments do not run the exchange; the scheduler fills the snapshot after
+an eligible poll.
+
 ## Dynamic routing view
 
 Code: `crates/cc-lb-admin/src/v1/mod.rs`, `crates/cc-lb-control/src/dynamic_view.rs`, `crates/cc-lb-server/src/notify_listener.rs`, `crates/cc-lb-server/src/reconcile.rs`.
