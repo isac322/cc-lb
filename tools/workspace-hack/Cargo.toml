@@ -86,7 +86,7 @@ tracing-subscriber = { version = "0.3.23", features = ["alloc", "ansi", "env-fil
 trybuild = "1.0.122"
 ulid = { version = "3.0.0", features = ["serde", "std", "uuid"] }
 uuid = { version = "1.29.0", features = ["rng", "serde", "sha1", "std", "v4", "v5", "v7"] }
-wasmtime = { version = "50.0.2", default-features = false, features = ["anyhow", "cranelift", "pooling-allocator", "gc", "gc-null", "reexport-wasmparser"] }
+wasmtime = { version = "51.0.2", default-features = false, features = ["anyhow", "cranelift", "pooling-allocator", "gc", "gc-null", "reexport-wasmparser"] }
 
 [build-dependencies]
 cc = { version = "1.10.0", features = ["parallel"] }
