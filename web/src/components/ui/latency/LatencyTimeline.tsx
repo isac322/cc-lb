@@ -37,12 +37,7 @@ type LatencyProvider = ApiKeyProvider;
 // -----------------------------------------------------------------------------
 
 type StageGroup =
-  | 'renewal'
-  | 'internal_pre'
-  | 'wait'
-  | 'upstream'
-  | 'body'
-  | 'internal_post';
+  'renewal' | 'internal_pre' | 'wait' | 'upstream' | 'body' | 'internal_post';
 
 const GROUP_META: Record<
   StageGroup,

@@ -15,12 +15,7 @@ import {
 
 export type ConnectAuthKind = 'federation' | 'static';
 export type ConnectClientId =
-  | 'claude'
-  | 'codex'
-  | 'gemini'
-  | 'omp'
-  | 'opencode'
-  | 'sdk';
+  'claude' | 'codex' | 'gemini' | 'omp' | 'opencode' | 'sdk';
 
 export interface ConnectGeneratorInput {
   authKind: ConnectAuthKind;

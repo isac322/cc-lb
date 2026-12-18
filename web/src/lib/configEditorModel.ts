@@ -13,13 +13,7 @@ export const OPAQUE_STORAGE_URL_SENTINEL =
 export const ANTIGRAVITY_CLIENT_SECRET_PATH = 'oauth.antigravity.client_secret';
 
 export type ConfigEditorLeafKind =
-  | 'string'
-  | 'integer'
-  | 'number'
-  | 'boolean'
-  | 'enum'
-  | 'array'
-  | 'unknown';
+  'string' | 'integer' | 'number' | 'boolean' | 'enum' | 'array' | 'unknown';
 
 export interface ConfigEditorCategoryMetadata {
   id: string;

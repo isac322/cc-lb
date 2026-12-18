@@ -2404,10 +2404,7 @@ export function useCreateFromOauthDraft() {
 // Warmup attempts history + summary
 
 export type WarmupAttemptStatus =
-  | 'success'
-  | 'skipped'
-  | 'transient_failure'
-  | 'permanent_failure';
+  'success' | 'skipped' | 'transient_failure' | 'permanent_failure';
 
 export type WarmupSuccessReason = 'cycle_advanced' | 'window_already_active';
 export type WarmupSkipReason =
@@ -2444,8 +2441,7 @@ export type WarmupTrigger = 'scheduled' | 'manual';
 export type WarmupLane = 'primary' | 'third_party';
 
 export type WarmupLaneIneligibleReason =
-  | 'profile_unsupported'
-  | 'quota_group_absent';
+  'profile_unsupported' | 'quota_group_absent';
 
 export interface WarmupAttempt {
   id: string;

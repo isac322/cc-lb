@@ -324,10 +324,7 @@ export function isMissingCredentialError(
 }
 
 export type UpstreamAttentionReason =
-  | 'credential_missing'
-  | 'apply_error'
-  | 'key_unverified'
-  | 'credential_check';
+  'credential_missing' | 'apply_error' | 'key_unverified' | 'credential_check';
 /** Shared base attention rule used by installation summaries and upstream rows.
  * Disabled upstreams do not count unless the upstream list has a live nudge,
  * which is unavailable in the inventory-only installation summary.
