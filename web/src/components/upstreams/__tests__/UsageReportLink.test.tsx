@@ -112,11 +112,7 @@ function guide(props: {
   );
 }
 
-async function toLastStep() {
-  for (const label of ['Next', 'Next', 'I updated the rule']) {
-    fireEvent.click(screen.getByRole('button', { name: label }));
-  }
-  // Let the first re-check settle.
+async function settle() {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(0);
   });
@@ -137,22 +133,18 @@ test('nudges only Anthropic WIF upstreams whose estimate lacks the scope', () =>
   expect(needsUsageReportScope(upstream, undefined)).toBe(false);
 });
 
-test('the guide re-checks only on its last step, then on a cadence', async () => {
+test('opening the dialog checks right away, then on a cadence', async () => {
   render(guide({}));
-  fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-  fireEvent.click(screen.getByRole('button', { name: 'Next' }));
-  // Only org:admin is offered for pasting: the captured token scope may be
-  // stale, so the guide never presents it as the rule's full replacement.
-  expect(screen.getByRole('button', { name: 'Copy scope' })).toBeDefined();
-  expect(screen.queryByText('org:admin workspace:developer')).toBeNull();
-  expect(mutateAsync).not.toHaveBeenCalled();
-
-  fireEvent.click(screen.getByRole('button', { name: 'I updated the rule' }));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
+  await settle();
   expect(mutateAsync).toHaveBeenCalledTimes(1);
   expect(mutateAsync).toHaveBeenCalledWith('synthetic-wif');
+  // The values to paste: the rule and only org:admin, never a full scope.
+  expect(
+    screen.getByRole('button', { name: 'Copy federation rule ID' }),
+  ).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Copy scope' })).toBeDefined();
+  // Endowed progress: an admin service account is already ticked.
+  expect(screen.getByText(/cc-lb is Admin/)).toBeDefined();
 
   await act(async () => {
     await vi.advanceTimersByTimeAsync(10_000);
@@ -160,11 +152,9 @@ test('the guide re-checks only on its last step, then on a cadence', async () =>
   expect(mutateAsync).toHaveBeenCalledTimes(2);
 });
 
-test('closing the guide stops re-checking', async () => {
+test('closing the dialog stops checking', async () => {
   const { rerender } = render(guide({}));
-  await toLastStep();
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
-
+  await settle();
   rerender(guide({ open: false }));
   await act(async () => {
     await vi.advanceTimersByTimeAsync(60_000);
@@ -172,9 +162,9 @@ test('closing the guide stops re-checking', async () => {
   expect(mutateAsync).toHaveBeenCalledTimes(1);
 });
 
-test('a hidden tab pauses re-checks until it is visible again', async () => {
+test('a hidden tab pauses checks until it is visible again', async () => {
   render(guide({}));
-  await toLastStep();
+  await settle();
   const visibility = vi
     .spyOn(document, 'visibilityState', 'get')
     .mockReturnValue('hidden');
@@ -182,7 +172,6 @@ test('a hidden tab pauses re-checks until it is visible again', async () => {
     await vi.advanceTimersByTimeAsync(60_000);
   });
   expect(mutateAsync).toHaveBeenCalledTimes(1);
-
   visibility.mockReturnValue('visible');
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1_000);
@@ -191,10 +180,10 @@ test('a hidden tab pauses re-checks until it is visible again', async () => {
   visibility.mockRestore();
 });
 
-test('a failed re-check is shown and retried', async () => {
+test('a failed check is shown and retried', async () => {
   mutateAsync.mockRejectedValueOnce(new Error('exchange refused'));
   render(guide({}));
-  await toLastStep();
+  await settle();
   expect(screen.getByRole('alert').textContent).toContain('exchange refused');
   await act(async () => {
     await vi.advanceTimersByTimeAsync(10_000);
@@ -202,59 +191,33 @@ test('a failed re-check is shown and retried', async () => {
   expect(mutateAsync).toHaveBeenCalledTimes(2);
 });
 
-test('without Re-check access the guide waits without calling it', async () => {
+test('without Re-check access the dialog never calls it', async () => {
   render(guide({ canRecheck: false }));
-  await toLastStep();
   await act(async () => {
     await vi.advanceTimersByTimeAsync(60_000);
   });
   expect(mutateAsync).not.toHaveBeenCalled();
-  expect(
-    screen.getByText(/Ask an operator with Re-check access/),
-  ).toBeDefined();
+  expect(screen.getByText(/Ask someone with Re-check access/)).toBeDefined();
 });
 
-test('the scope landing waits for the first report, then reports success', async () => {
+test('success waits for an observed report, however slow', async () => {
   const onOpenChange = vi.fn();
   const { rerender } = render(guide({ onOpenChange }));
-  await toLastStep();
-
+  await settle();
   rerender(guide({ onOpenChange, upstream: granted }));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(screen.getByText('Scope found')).toBeDefined();
-  // The scope is in: no more re-checks while the report is fetched.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(30_000);
-  });
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
-
-  rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
-  expect(screen.getByText('Usage reports linked')).toBeDefined();
-  fireEvent.click(screen.getByRole('button', { name: 'Done' }));
-  expect(onOpenChange).toHaveBeenCalledWith(false);
-});
-
-test('a slow first report is never shown as linked', async () => {
-  const { rerender } = render(guide({}));
-  await toLastStep();
-  rerender(guide({ upstream: granted }));
+  await settle();
+  expect(screen.getByText('Waiting for the first report…')).toBeDefined();
   await act(async () => {
     await vi.advanceTimersByTimeAsync(90_000);
   });
-  expect(
-    screen.getByText('Scope granted · first report pending'),
-  ).toBeDefined();
+  // The scope is in: no more re-checks, and no premature success.
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Usage reports linked')).toBeNull();
-  expect(screen.getByRole('button', { name: 'Done' })).toBeDefined();
+  expect(screen.getByText(/You can close this/)).toBeDefined();
 
-  rerender(guide({ upstream: granted, provenance: reported }));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(0);
-  });
+  rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));
+  await settle();
   expect(screen.getByText('Usage reports linked')).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Done' }));
+  expect(onOpenChange).toHaveBeenCalledWith(false);
 });
