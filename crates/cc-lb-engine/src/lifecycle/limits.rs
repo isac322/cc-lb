@@ -384,6 +384,15 @@ pub(super) fn request_can_cross_cache_cliff(value: &Value) -> bool {
     if has_non_null_field(value, &OPAQUE_CACHE_REFERENCE_FIELDS) {
         return true;
     }
+    // A hint bounds the prompt by the body only when no typed position pulls in
+    // provider-held input (stored prompts, `item_reference`, `file_id`,
+    // `comparison_response_id`, container or vector-store references); the
+    // body cannot size those, so the hint keeps the opaque bound.
+    if request_has_body_bounded_cache_hint(value)
+        && crate::upstream_affinity::openai_responses_has_account_owned_reference(value)
+    {
+        return true;
+    }
     if value
         .get("generateContentRequest")
         .and_then(|req| req.get("cachedContent"))

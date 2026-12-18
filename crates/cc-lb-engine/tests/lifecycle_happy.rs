@@ -2830,6 +2830,18 @@ async fn opaque_cache_reference_reserves_the_worst_case_cliff_bound() {
 }
 
 #[tokio::test]
+async fn cache_hint_with_provider_held_input_keeps_the_opaque_bound() {
+    // A stored prompt or a comparison response is provider-held input the body
+    // cannot size, so a hint next to it keeps the 10,485,760-micro opaque bound.
+    for body in [
+        r#"{"model":"gpt-limit-test","prompt_cache_key":"k","prompt":{"id":"pmpt_1"},"input":"hi"}"#,
+        r#"{"model":"gpt-limit-test","prompt_cache_options":{"comparison_response_id":"resp_1"},"input":"hi"}"#,
+    ] {
+        assert_responses_cost_boundary(body.to_owned(), 10_485_760).await;
+    }
+}
+
+#[tokio::test]
 async fn request_level_cache_hints_reserve_the_body_estimate_not_the_opaque_worst_case() {
     // A request-level hint caches a prefix of this request's own input, so the
     // cached prompt never exceeds the body. API-key writes may settle at the

@@ -561,7 +561,10 @@ Request-level hints (`prompt_cache_key`, `prompt_cache_options`, and
 resolved local breakpoint, the body input estimate is priced at the highest
 rate a body token can settle at: the image-aware input rate, the 5-minute write
 and cache-read rates, and, outside ChatGPT subscription upstreams, the 12-hour
-write rate (2.5 times input), instead of the opaque bound.
+write rate (2.5 times input), instead of the opaque bound. A hint next to
+provider-held input that the body cannot size, such as a stored `prompt`,
+`item_reference`, `file_id`, `comparison_response_id`, or a container or
+vector-store reference, keeps the opaque bound.
 
 Native OpenAI Responses `input_image`, Chat Completions `image_url`, and Gemini
 image `inlineData`/`fileData` parts use provider-specific image quantities
