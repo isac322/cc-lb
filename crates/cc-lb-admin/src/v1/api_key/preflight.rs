@@ -323,7 +323,7 @@ pub(super) fn preflight_wire_response(
 ) -> Response {
     preflight_wire_response_with_detail(
         wire,
-        (access.provider == Some(Provider::Xai))
+        matches!(access.provider, Some(Provider::Xai | Provider::Openai))
             .then_some(access.last_error.as_deref())
             .flatten(),
     )
@@ -1007,13 +1007,14 @@ async fn provider_native_preflight_inner(
     let models = match provider_model_candidates(kind, &body) {
         ProviderModelDiscovery::Candidates(models) => models,
         ProviderModelDiscovery::EmptyCatalog => {
-            let empty_probe_result = if kind == UpstreamKind::XaiApiKey {
-                // Discovery returned 200 OK with no Responses-compatible models (e.g., image/video-only);
-                // keep verification unverified rather than probing incompatible endpoints or claiming unreachable.
-                ProviderProbeResult::Unverified
-            } else {
-                ProviderProbeResult::Unreachable { timed_out: false }
-            };
+            let empty_probe_result =
+                if matches!(kind, UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey) {
+                    // Discovery returned 200 OK (proving credentials succeeded) with no compatible
+                    // text-generation models; keep verification unverified rather than claiming unreachable.
+                    ProviderProbeResult::Unverified
+                } else {
+                    ProviderProbeResult::Unreachable { timed_out: false }
+                };
             return provider_outcome_with_hint(
                 hint,
                 now_unix_secs,
@@ -1048,12 +1049,18 @@ async fn provider_native_preflight_inner(
                 )
                 .await
                 {
-                    Ok((status, zero_rpm, body)) => (
-                        provider_probe_status(kind, status, zero_rpm, &body)
-                            .unwrap_or(ProviderProbeResult::Ok),
-                        kind == UpstreamKind::XaiApiKey
-                            && is_explicit_xai_invalid_key(status, &body),
-                    ),
+                    Ok((status, zero_rpm, body)) => {
+                        let probed = if kind == UpstreamKind::OpenaiApiKey {
+                            openai_inference_probe_status(status)
+                        } else {
+                            provider_probe_status(kind, status, zero_rpm, &body)
+                        };
+                        (
+                            probed.unwrap_or(ProviderProbeResult::Ok),
+                            kind == UpstreamKind::XaiApiKey
+                                && is_explicit_xai_invalid_key(status, &body),
+                        )
+                    }
                     Err(result) => (result, false),
                 }
             }
@@ -1112,6 +1119,8 @@ async fn provider_native_preflight_inner(
                         code: RemediationCode::KeyInvalid
                     }
                 ))
+        } else if kind == UpstreamKind::OpenaiApiKey {
+            matches!(candidate, ProviderProbeResult::Unverified)
         } else {
             matches!(
                 candidate,
@@ -1321,6 +1330,16 @@ fn provider_probe_status(
     provider_status_result(status)
 }
 
+fn openai_inference_probe_status(status: StatusCode) -> Option<ProviderProbeResult> {
+    match status {
+        // GET /v1/models already returned 200 OK with the same Bearer credential;
+        // 400/404 on /v1/chat/completions indicates model or parameter incompatibility,
+        // whereas invalid credentials return 401/403.
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => Some(ProviderProbeResult::Unverified),
+        _ => provider_status_result(status),
+    }
+}
+
 fn provider_status_result(status: StatusCode) -> Option<ProviderProbeResult> {
     match status {
         status if status.is_success() => None,
@@ -1381,11 +1400,16 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDi
             continue;
         };
         saw_model_entry = true;
-        if !is_non_generating_model(name) && !candidates.iter().any(|candidate| candidate == name) {
+        let compatible = !is_non_generating_model(name)
+            && (kind != UpstreamKind::OpenaiApiKey || !is_openai_chat_incompatible_model(name));
+        if compatible && !candidates.iter().any(|candidate| candidate == name) {
             candidates.push(name.to_owned());
         }
     }
-    if kind == UpstreamKind::XaiApiKey {
+    if kind == UpstreamKind::OpenaiApiKey {
+        candidates.sort_by_key(|candidate| openai_chat_candidate_rank(candidate));
+    }
+    if matches!(kind, UpstreamKind::XaiApiKey | UpstreamKind::OpenaiApiKey) {
         candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
         return if !candidates.is_empty() {
             ProviderModelDiscovery::Candidates(candidates)
@@ -1430,13 +1454,66 @@ fn is_non_generating_model(model: &str) -> bool {
         "transcri",
         "whisper",
         "text-to-speech",
-        "tts-",
+        "tts",
         "dall-e",
         "image",
         "video",
     ]
     .iter()
     .any(|marker| model.contains(marker))
+}
+
+fn is_openai_chat_incompatible_model(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    [
+        "babbage",
+        "davinci",
+        "instruct",
+        "realtime",
+        "audio",
+        "sora",
+        "codex",
+        "computer-use",
+        "deep-research",
+        "search-preview",
+        "search-api",
+    ]
+    .iter()
+    .any(|marker| model.contains(marker))
+        || model.ends_with("-pro")
+        || model.contains("-pro-")
+}
+
+fn openai_chat_candidate_rank(model: &str) -> u8 {
+    let model = model.to_ascii_lowercase();
+    if matches!(
+        model.as_str(),
+        "gpt-4o-mini" | "gpt-4.1-mini" | "gpt-4.1-nano" | "gpt-5-mini" | "gpt-5-nano"
+    ) {
+        return 0;
+    }
+    if matches!(
+        model.as_str(),
+        "gpt-4o" | "gpt-4.1" | "gpt-5" | "gpt-3.5-turbo"
+    ) {
+        return 1;
+    }
+    if [
+        "gpt-4o-mini-",
+        "gpt-4.1-mini-",
+        "gpt-4.1-nano-",
+        "gpt-5-mini-",
+        "gpt-5-nano-",
+    ]
+    .iter()
+    .any(|prefix| model.starts_with(prefix))
+    {
+        return 2;
+    }
+    if model.starts_with("gpt-") || model.starts_with("chatgpt-") {
+        return 3;
+    }
+    4
 }
 
 fn provider_inference_url(
@@ -1467,7 +1544,7 @@ fn provider_inference_payload(kind: UpstreamKind, model: &str, operation: Option
         (UpstreamKind::OpenaiApiKey, _) => json!({
             "model": model,
             "messages": [{"role": "user", "content": "ping"}],
-            "max_tokens": 1,
+            "max_completion_tokens": 16,
             "stream": false
         }),
         (UpstreamKind::XaiApiKey, _) => json!({
@@ -1758,10 +1835,15 @@ fn provider_outcome_with_hint(
             PreflightVerdict::Ok,
             WireInference::Unverified,
             Vec::new(),
-            Some(if kind == UpstreamKind::XaiApiKey {
-                "no compatible text model available to verify inference".to_owned()
-            } else {
-                operator_message_for_kind(kind, None, false)
+            Some(match kind {
+                UpstreamKind::XaiApiKey => {
+                    "no compatible text model available to verify inference".to_owned()
+                }
+                UpstreamKind::OpenaiApiKey => {
+                    "authenticated via /v1/models; no compatible chat model verified inference"
+                        .to_owned()
+                }
+                _ => operator_message_for_kind(kind, None, false),
             }),
             true,
             None,
@@ -2472,13 +2554,18 @@ mod tests {
     }
     #[test]
     fn provider_model_candidates_prioritize_generation_models() {
-        let body = br#"{"data":[{"id":"text-embedding-3-small"},{"id":"gpt-4o"},{"id":"omni-moderation-latest"}]}"#;
+        let openai_body = br#"{"data":[{"id":"text-embedding-3-small"},{"id":"gpt-4o"},{"id":"omni-moderation-latest"}]}"#;
         assert_eq!(
-            provider_model_candidates(UpstreamKind::OpenaiApiKey, body),
+            provider_model_candidates(UpstreamKind::OpenaiApiKey, openai_body),
+            ProviderModelDiscovery::Candidates(vec!["gpt-4o".to_owned()])
+        );
+        let gemini_body = br#"{"models":[{"name":"models/text-embedding-004"},{"name":"models/gemini-2.5-flash"},{"name":"models/gemini-embedding-001"}]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::GeminiApiKey, gemini_body),
             ProviderModelDiscovery::Candidates(vec![
-                "gpt-4o".to_owned(),
-                "text-embedding-3-small".to_owned(),
-                "omni-moderation-latest".to_owned()
+                "models/gemini-2.5-flash".to_owned(),
+                "models/text-embedding-004".to_owned(),
+                "models/gemini-embedding-001".to_owned(),
             ])
         );
     }
@@ -2491,8 +2578,75 @@ mod tests {
         assert_eq!(payload["model"], "gpt-test");
         assert_eq!(payload["messages"][0]["role"], "user");
         assert_eq!(payload["messages"][0]["content"], "ping");
-        assert_eq!(payload["max_tokens"], 1);
+        assert_eq!(payload["max_completion_tokens"], 16);
+        assert!(payload.get("max_tokens").is_none());
         assert_eq!(payload["stream"], false);
+    }
+
+    #[test]
+    fn openai_model_candidates_exclude_non_chat_and_prioritize_lightweight_chat() {
+        let body = br#"{"data":[
+            {"id":"babbage-002"},
+            {"id":"davinci-002"},
+            {"id":"gpt-3.5-turbo-instruct"},
+            {"id":"gpt-4o-realtime-preview"},
+            {"id":"gpt-4o-audio-preview"},
+            {"id":"gpt-4o-mini-tts"},
+            {"id":"gpt-5-codex"},
+            {"id":"o3-pro"},
+            {"id":"sora-2"},
+            {"id":"gpt-4o"},
+            {"id":"gpt-4.1-mini"},
+            {"id":"gpt-4o-mini"}
+        ]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::OpenaiApiKey, body),
+            ProviderModelDiscovery::Candidates(vec![
+                "gpt-4.1-mini".to_owned(),
+                "gpt-4o-mini".to_owned(),
+                "gpt-4o".to_owned(),
+            ])
+        );
+
+        let incompatible_only = br#"{"data":[
+            {"id":"babbage-002"},
+            {"id":"gpt-4o-mini-tts"},
+            {"id":"gpt-5-codex"},
+            {"id":"text-embedding-3-small"}
+        ]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::OpenaiApiKey, incompatible_only),
+            ProviderModelDiscovery::EmptyCatalog
+        );
+    }
+
+    #[test]
+    fn openai_inference_probe_status_classifies_model_mismatch_vs_auth_failure() {
+        assert!(matches!(
+            openai_inference_probe_status(StatusCode::BAD_REQUEST),
+            Some(ProviderProbeResult::Unverified)
+        ));
+        assert!(matches!(
+            openai_inference_probe_status(StatusCode::NOT_FOUND),
+            Some(ProviderProbeResult::Unverified)
+        ));
+        assert!(matches!(
+            openai_inference_probe_status(StatusCode::UNAUTHORIZED),
+            Some(ProviderProbeResult::Rejected {
+                code: RemediationCode::KeyInvalid
+            })
+        ));
+        assert!(matches!(
+            openai_inference_probe_status(StatusCode::FORBIDDEN),
+            Some(ProviderProbeResult::Rejected {
+                code: RemediationCode::KeyForbidden
+            })
+        ));
+        assert!(matches!(
+            openai_inference_probe_status(StatusCode::TOO_MANY_REQUESTS),
+            Some(ProviderProbeResult::RateLimited)
+        ));
+        assert!(openai_inference_probe_status(StatusCode::OK).is_none());
     }
 
     #[test]

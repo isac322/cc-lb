@@ -2064,3 +2064,192 @@ async fn gemini_oauth_preflight_remains_unsupported_without_provider_requests() 
         assert!(harness.requests("/").is_empty());
     }
 }
+
+#[derive(Clone)]
+struct RecordedOpenaiChatCall {
+    model: String,
+    max_completion_tokens: Option<u64>,
+    has_max_tokens: bool,
+}
+
+async fn spawn_openai_probe_mock(
+    models_body: &'static str,
+    chat_statuses: Vec<StatusCode>,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<RecordedOpenaiChatCall>>>,
+) {
+    use axum::{body::Body, extract::Request};
+    use http_body_util::BodyExt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let chat_statuses = Arc::new(chat_statuses);
+    let calls_ref = Arc::clone(&calls);
+
+    let app = axum::Router::new().fallback(move |request: Request<Body>| {
+        let calls = Arc::clone(&calls_ref);
+        let attempt = Arc::clone(&attempt);
+        let chat_statuses = Arc::clone(&chat_statuses);
+        async move {
+            let path = request.uri().path().to_owned();
+            if path == "/v1/models" {
+                return (StatusCode::OK, models_body.to_owned());
+            }
+            if path == "/v1/chat/completions" {
+                let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                calls.lock().unwrap().push(RecordedOpenaiChatCall {
+                    model: payload["model"].as_str().unwrap_or_default().to_owned(),
+                    max_completion_tokens: payload["max_completion_tokens"].as_u64(),
+                    has_max_tokens: payload.get("max_tokens").is_some(),
+                });
+                let idx = attempt.fetch_add(1, Ordering::Relaxed);
+                let status = chat_statuses
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(StatusCode::NOT_FOUND);
+                if status == StatusCode::OK {
+                    return (
+                        StatusCode::OK,
+                        r#"{"id":"chatcmpl-test","choices":[{"message":{"role":"assistant","content":"pong"}}]}"#
+                            .to_owned(),
+                    );
+                }
+                return (status, r#"{"error":{"message":"probe error"}}"#.to_owned());
+            }
+            (StatusCode::NOT_FOUND, String::new())
+        }
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), calls)
+}
+
+#[tokio::test]
+async fn openai_preflight_filters_non_chat_falls_back_on_404_and_sends_max_completion_tokens() {
+    let harness = harness().await;
+    let (mock_url, calls) = spawn_openai_probe_mock(
+        r#"{"data":[
+            {"id":"babbage-002"},
+            {"id":"davinci-002"},
+            {"id":"gpt-4o-mini-tts"},
+            {"id":"gpt-5-codex"},
+            {"id":"o3-pro"},
+            {"id":"gpt-4o-mini"},
+            {"id":"gpt-4o"}
+        ]}"#,
+        vec![StatusCode::NOT_FOUND, StatusCode::OK],
+    )
+    .await;
+
+    let response = harness
+        .preflight(
+            OPENAI,
+            json!({"kind": "openai_api_key", "base_url": mock_url}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["verdict"], "ok");
+    assert_eq!(response.body["capabilities"]["inference"], "ok");
+
+    let recorded = calls.lock().unwrap();
+    let probed_models: Vec<&str> = recorded.iter().map(|c| c.model.as_str()).collect();
+    assert_eq!(probed_models, vec!["gpt-4o-mini", "gpt-4o"]);
+    for call in recorded.iter() {
+        assert_eq!(call.max_completion_tokens, Some(16));
+        assert!(!call.has_max_tokens);
+    }
+}
+
+#[tokio::test]
+async fn openai_preflight_returns_unverified_without_chat_probe_when_catalog_has_no_chat_models() {
+    let harness = harness().await;
+    let (mock_url, calls) = spawn_openai_probe_mock(
+        r#"{"data":[
+            {"id":"babbage-002"},
+            {"id":"gpt-4o-mini-tts"},
+            {"id":"gpt-5-codex"},
+            {"id":"text-embedding-3-small"}
+        ]}"#,
+        vec![StatusCode::OK],
+    )
+    .await;
+
+    let response = harness
+        .preflight(
+            OPENAI,
+            json!({"kind": "openai_api_key", "base_url": mock_url}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["verdict"], "ok");
+    assert_eq!(response.body["capabilities"]["inference"], "unverified");
+    assert_eq!(
+        response.body["detail"],
+        "authenticated via /v1/models; no compatible chat model verified inference"
+    );
+    assert!(codes(&response).is_empty());
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn openai_preflight_returns_unverified_when_models_ok_but_chat_candidates_400_or_404() {
+    let harness = harness().await;
+    let (mock_url, calls) = spawn_openai_probe_mock(
+        r#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#,
+        vec![StatusCode::BAD_REQUEST, StatusCode::NOT_FOUND],
+    )
+    .await;
+
+    let response = harness
+        .preflight(
+            OPENAI,
+            json!({"kind": "openai_api_key", "base_url": mock_url}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["verdict"], "ok");
+    assert_eq!(response.body["capabilities"]["inference"], "unverified");
+    assert_eq!(
+        response.body["detail"],
+        "authenticated via /v1/models; no compatible chat model verified inference"
+    );
+    assert!(codes(&response).is_empty());
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+}
+
+#[tokio::test]
+async fn openai_preflight_stops_immediately_on_401_after_models_200() {
+    let harness = harness().await;
+    let (mock_url, calls) = spawn_openai_probe_mock(
+        r#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#,
+        vec![StatusCode::UNAUTHORIZED, StatusCode::OK],
+    )
+    .await;
+
+    let response = harness
+        .preflight(
+            OPENAI,
+            json!({"kind": "openai_api_key", "base_url": mock_url}),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(response.body["verdict"], "rejected");
+    assert_eq!(response.body["capabilities"]["inference"], "denied");
+    assert_eq!(codes(&response), vec!["key_invalid".to_owned()]);
+
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].model, "gpt-4o-mini");
+}

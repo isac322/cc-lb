@@ -981,7 +981,7 @@ fn openai_steps(
                 copy_field("Value", sub_val),
                 plain_field(
                     "Bring back to cc-lb",
-                    "Provider ID (`idp_...`) from Workload Identity Provider table & Service Account ID from Project settings → Service accounts",
+                    "Provider ID (`idp_...`) from Workload Identity Provider table & Service Account ID (`user-...` or `sa_...`) from Project settings → Members / Service accounts",
                     None,
                 ),
             ],

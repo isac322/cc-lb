@@ -185,7 +185,11 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     ) as HTMLInputElement;
     expect(providerInput).toBeTruthy();
     expect(providerInput.placeholder).toBe('idp_...');
-    expect(screen.getByLabelText('Service account ID')).toBeTruthy();
+    const saInput = screen.getByLabelText(
+      'Service account ID',
+    ) as HTMLInputElement;
+    expect(saInput).toBeTruthy();
+    expect(saInput.placeholder).toBe('user-... or sa_...');
     expect(screen.getByLabelText('Subject token type')).toBeTruthy();
   });
 

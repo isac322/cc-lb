@@ -878,7 +878,7 @@ export function WifConfigForm({
               aria-label="Service account ID"
               className={INPUT_CLASS}
               value={draft.openaiServiceAccountId}
-              placeholder="sa_..."
+              placeholder="user-... or sa_..."
               spellCheck={false}
               disabled={busy}
               onChange={(e) => set('openaiServiceAccountId', e.target.value)}
