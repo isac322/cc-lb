@@ -267,6 +267,16 @@ test('without Re-check access the guide never calls it', async () => {
   expect(screen.queryByRole('button', { name: 'Check now' })).toBeNull();
 });
 
+test('a slow report never points a viewer without Re-check at it', async () => {
+  render(guide({ canRecheck: false, upstream: granted }));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(90_000);
+  });
+  const status = screen.getByTestId('usage-link-status').textContent;
+  expect(status).toContain('ask someone with Re-check access');
+  expect(status).not.toContain('Re-check in the Workload identity section');
+});
+
 test('success waits for an observed report, however slow', async () => {
   const onOpenChange = vi.fn();
   const { rerender } = render(guide({ onOpenChange }));

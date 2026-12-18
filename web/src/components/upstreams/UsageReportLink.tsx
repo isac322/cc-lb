@@ -488,7 +488,9 @@ function ListeningFooter({
       ? 'Ask someone with Re-check access to verify the change.'
       : check.hasScope
         ? check.reportSlow
-          ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
+          ? check.canRecheck
+            ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
+            : 'org:admin found · no report yet. It can take a few minutes; if it stays missing, ask someone with Re-check access to look.'
           : 'org:admin found · waiting for Anthropic’s first report'
         : failed
           ? 'Could not verify the latest token. Retrying.'
