@@ -1,7 +1,7 @@
 // Reference every direct `[dependencies]` entry so Cargo 1.100+ does not emit
 // `cargo::unused_dependencies` warnings for this feature-unification crate.
-// We keep `tools/workspace-hack/Cargo.toml` untouched (and avoid `[lints.cargo]`)
-// for compatibility with the pinned Cargo 1.99.1 CI toolchain and cache keys.
+// We keep `tools/workspace-hack/Cargo.toml` a plain dependency list (no
+// `[lints.cargo]` table) so the manifest only changes when dependencies do.
 #![allow(unused_extern_crates)]
 
 extern crate aho_corasick as _;
