@@ -48,6 +48,60 @@ export function deniedQueryResult<TData, TError>(
   return denied;
 }
 
+function maskedDisabledQueryResult<TData, TError>(
+  query: UseQueryResult<TData, TError>,
+): UseQueryResult<TData, TError> {
+  const masked = {
+    ...query,
+    data: undefined,
+    error: null,
+    status: 'pending',
+    fetchStatus: 'idle',
+    isPending: true,
+    isLoading: false,
+    isFetching: false,
+    isRefetching: false,
+    isError: false,
+    isLoadingError: false,
+    isRefetchError: false,
+    isSuccess: false,
+    isPlaceholderData: false,
+    refetch: async () => masked,
+  } as UseQueryResult<TData, TError>;
+  return masked;
+}
+
+function maskedDisabledInfiniteQueryResult<TData, TError>(
+  query: UseInfiniteQueryResult<TData, TError>,
+): UseInfiniteQueryResult<TData, TError> {
+  const masked = {
+    ...query,
+    data: undefined,
+    error: null,
+    status: 'pending',
+    fetchStatus: 'idle',
+    isPending: true,
+    isLoading: false,
+    isFetching: false,
+    isRefetching: false,
+    isError: false,
+    isLoadingError: false,
+    isRefetchError: false,
+    isSuccess: false,
+    isPlaceholderData: false,
+    hasNextPage: false,
+    hasPreviousPage: false,
+    isFetchingNextPage: false,
+    isFetchingPreviousPage: false,
+    isFetchNextPageError: false,
+    isFetchPreviousPageError: false,
+    refetch: async () => masked,
+    fetchNextPage: async () => masked,
+    fetchPreviousPage: async () => masked,
+  } as UseInfiniteQueryResult<TData, TError>;
+  return masked;
+}
+
 export function deniedInfiniteQueryResult<TData, TError>(
   query: UseInfiniteQueryResult<TData, TError>,
 ): UseInfiniteQueryResult<TData, TError> {
@@ -100,7 +154,12 @@ export function usePermittedQuery<
     ...options,
     enabled: allowed ? (options.enabled ?? true) : false,
   });
-  return requested && !allowed ? deniedQueryResult(query) : query;
+  if (!allowed) {
+    return requested
+      ? deniedQueryResult(query)
+      : maskedDisabledQueryResult(query);
+  }
+  return query;
 }
 
 export function usePermittedPolledData<
@@ -122,7 +181,12 @@ export function usePermittedPolledData<
     },
     allowed ? refetchInterval : false,
   );
-  return requested && !allowed ? deniedQueryResult(query) : query;
+  if (!allowed) {
+    return requested
+      ? deniedQueryResult(query)
+      : maskedDisabledQueryResult(query);
+  }
+  return query;
 }
 
 export function usePermittedInfiniteQuery<
@@ -147,5 +211,10 @@ export function usePermittedInfiniteQuery<
     ...options,
     enabled: allowed && requested,
   });
-  return requested && !allowed ? deniedInfiniteQueryResult(query) : query;
+  if (!allowed) {
+    return requested
+      ? deniedInfiniteQueryResult(query)
+      : maskedDisabledInfiniteQueryResult(query);
+  }
+  return query;
 }

@@ -89,6 +89,49 @@ describe('permittedQuery pre-flight gating', () => {
     expect(queryFn).not.toHaveBeenCalled();
   });
 
+  it('masks cached data when permission is revoked while caller polling is paused', async () => {
+    const queryFn = vi.fn().mockResolvedValue({ active: 5 });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let currentSession = makeSession({ permissions: ['cache_keepalive:read'] });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <AuthSessionProvider
+          session={currentSession}
+          refreshSession={async () => {}}
+        >
+          {children}
+        </AuthSessionProvider>
+      </QueryClientProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        usePermittedPolledData(
+          'cache_keepalive:read',
+          {
+            queryKey: ['test', 'keepalive-paused'],
+            enabled,
+            queryFn,
+          },
+          5_000,
+        ),
+      { initialProps: { enabled: true }, wrapper },
+    );
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data).toEqual({ active: 5 });
+
+    currentSession = makeSession({ permissions: [] });
+    rerender({ enabled: false });
+
+    expect(result.current.data).toBeUndefined();
+    expect(result.current.isError).toBe(false);
+    expect(result.current.error).toBeNull();
+    expect(queryFn).toHaveBeenCalledTimes(1);
+  });
+
   it('fetches normally when permission is granted or mode is off without view_as', async () => {
     const queryFn = vi.fn().mockResolvedValue({ ok: true });
     const { result } = renderHook(
