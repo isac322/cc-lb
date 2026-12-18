@@ -83,6 +83,7 @@ pub(super) async fn responses_websocket_handler(
         state.body_caps.messages,
         slots,
     )
+    .with_session_byte_cap(state.body_caps.messages.saturating_mul(2))
     .with_provider(provider_scope.as_ref().map(|scope| scope.0.0))
     .with_codex_backend(codex_backend.is_some())
     .with_downstream_query(uri.query().and_then(|query| {
@@ -2675,7 +2676,7 @@ async fn handle_ws_provider_event(
                         return false;
                     }
                     connections.remove(&connection_id);
-                    let result = gateway.connection_closed(connection_id, &error.message);
+                    let result = gateway.connection_closed_with_error(connection_id, &error);
                     let closes_with_upstream = gateway.closes_with_upstream(connection_id);
                     // A native error covers all affected turns. Without a turn it
                     // is only terminal for a session that closes with its upstream.

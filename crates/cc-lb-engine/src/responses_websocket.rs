@@ -68,6 +68,7 @@ pub enum WebSocketErrorOrigin {
     LocalPolicyOrValidation,
     LocalQuotaLimit,
     LocalLimitUnavailable,
+    LocalProxyBudget,
 }
 
 #[derive(Clone, Debug)]
@@ -112,10 +113,23 @@ impl WebSocketError {
         )
     }
 
+    pub const fn is_local_proxy_budget(&self) -> bool {
+        matches!(self.origin, WebSocketErrorOrigin::LocalProxyBudget)
+    }
+
+    fn is_overload_status_or_code(&self) -> bool {
+        matches!(self.status, 503 | 529)
+            || self
+                .native_code
+                .as_deref()
+                .is_some_and(crate::error_envelope::is_overload_error_identifier)
+    }
+
     pub const fn is_fatal_connect(&self) -> bool {
         const LIMIT_REJECTED_CODE: &[u8] = error_codes::LIMIT_REJECTED.as_bytes();
 
         self.is_local_admission_rejection()
+            || self.is_local_proxy_budget()
             || matches!(
                 self.code.as_bytes(),
                 b"authentication_error"
@@ -983,10 +997,6 @@ impl Turn {
         self.release_bytes(used, released);
     }
 
-    fn awaiting_steer_response(&self) -> bool {
-        self.steer_parent.is_some() && self.response_id.is_none()
-    }
-
     fn can_replay(&self) -> bool {
         self.response_id.is_none() && !self.response_created && !self.provider_frame_forwarded
     }
@@ -995,6 +1005,12 @@ impl Turn {
         self.finish_write(used);
         self.release_bytes(used, self.frame.len());
         self.frame = Bytes::new();
+        if let Some(deferred) = self.deferred_unestablished.take()
+            && deferred.currently_stripped
+        {
+            self.release_bytes(used, deferred.original_bytes);
+        }
+        self.body = compact_owner_body(&self.body);
         self.unknown_reasoning_retry = None;
         self.owner_failover_fallback = None;
         self.live_failover_candidates = Vec::new();
@@ -1347,6 +1363,7 @@ pub struct ResponsesWebSocketGateway {
     headers: HeaderMap,
     strip_proxy_headers: Arc<[http::HeaderName]>,
     query: Option<String>,
+    max_frame_bytes: usize,
     byte_cap: usize,
     slot_cap: usize,
     used_bytes: usize,
@@ -1388,6 +1405,7 @@ impl ResponsesWebSocketGateway {
             headers: original_headers,
             strip_proxy_headers: Arc::from(authenticated.strip_proxy_headers()),
             query: None,
+            max_frame_bytes: budget_bytes,
             byte_cap: budget_bytes,
             slot_cap: slots,
             used_bytes: 0,
@@ -1525,6 +1543,11 @@ impl ResponsesWebSocketGateway {
         self
     }
 
+    pub fn with_session_byte_cap(mut self, session_byte_cap: usize) -> Self {
+        self.byte_cap = session_byte_cap;
+        self
+    }
+
     fn successor_for_parent(&self, parent: &str) -> Option<u64> {
         self.successors.get(parent).copied().or_else(|| {
             self.turns.iter().find_map(|(id, turn)| {
@@ -1571,7 +1594,7 @@ impl ResponsesWebSocketGateway {
     ) -> Result<Option<WebSocketDispatch>, WebSocketError> {
         let turn_started = std::time::Instant::now();
         let parse_started = std::time::Instant::now();
-        let body = parse_client_frame(&auth, &frame, self.byte_cap);
+        let body = parse_client_frame(&auth, &frame, self.max_frame_bytes);
         let json_parse_ms = Some(parse_started.elapsed().as_secs_f64() * 1_000.0);
         let kind_str = body
             .as_ref()
@@ -1777,7 +1800,6 @@ impl ResponsesWebSocketGateway {
         }
         let charge = frame
             .len()
-            .saturating_add(json_owned_bytes(&body))
             .saturating_add(std::mem::size_of::<Turn>())
             .saturating_add(lane.as_ref().map_or(0, String::len))
             .saturating_add(previous.as_ref().map_or(0, String::len))
@@ -1901,7 +1923,7 @@ impl ResponsesWebSocketGateway {
                 false,
             ),
             WsUnknownReasoningPlan::DeferredUnestablished { unknown_keys } => {
-                let original_bytes = frame.len().saturating_add(json_owned_bytes(&body));
+                let original_bytes = frame.len();
                 (
                     body.clone(),
                     frame.clone(),
@@ -1954,7 +1976,6 @@ impl ResponsesWebSocketGateway {
             .map(str::to_owned);
         let actual_charge = frame
             .len()
-            .saturating_add(json_owned_bytes(&body))
             .saturating_add(std::mem::size_of::<Turn>())
             .saturating_add(lane.as_ref().map_or(0, String::len))
             .saturating_add(previous.as_ref().map_or(0, String::len))
@@ -1985,6 +2006,7 @@ impl ResponsesWebSocketGateway {
                 "overloaded_error",
                 "WebSocket turn identifier space is exhausted",
             )
+            .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
         })?;
         let turn_id = self.next_turn_id;
         let initial_selected_upstream_id = Some(prepared.route_info.upstream_id);
@@ -2096,6 +2118,7 @@ impl ResponsesWebSocketGateway {
                 "overloaded_error",
                 "WebSocket session admission budget is full",
             )
+            .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
             .with_stream(lane.clone()));
         }
         Ok(())
@@ -2160,6 +2183,7 @@ impl ResponsesWebSocketGateway {
                     "overloaded_error",
                     "WebSocket steering budget is full",
                 )
+                .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                 .with_stream(lane));
             }
             turn.steer_submissions = turn.steer_submissions.saturating_add(1);
@@ -2240,6 +2264,7 @@ impl ResponsesWebSocketGateway {
                 "overloaded_error",
                 "WebSocket turn identifier space is exhausted",
             )
+            .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
         })?;
         let turn_id = self.next_turn_id;
         let initial_selected_upstream_id = Some(prepared.route_info.upstream_id);
@@ -2435,9 +2460,7 @@ impl ResponsesWebSocketGateway {
                     let next_tier_bytes = sent_service_tier_bytes(next_tier.as_deref());
                     let stripped_body = Arc::new(stripped);
                     let stripped_frame = Bytes::from(bytes);
-                    let stripped_bytes = stripped_frame
-                        .len()
-                        .saturating_add(json_owned_bytes(&stripped_body));
+                    let stripped_bytes = stripped_frame.len();
                     let old_plugin_and_tier = turn
                         .shaped_frame_bytes()
                         .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
@@ -2461,6 +2484,7 @@ impl ResponsesWebSocketGateway {
                         "overloaded_error",
                         "Stripped WebSocket frame exceeds the session budget",
                     )
+                    .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                     .with_stream(turn_lane));
                 }
                 let Some(turn) = self.turns.get_mut(&turn_id) else {
@@ -2541,6 +2565,7 @@ impl ResponsesWebSocketGateway {
                     "overloaded_error",
                     "Restored WebSocket frame exceeds the session budget",
                 )
+                .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                 .with_stream(turn_lane));
             }
             let Some(turn) = self.turns.get_mut(&turn_id) else {
@@ -3090,7 +3115,8 @@ impl ResponsesWebSocketGateway {
                 503,
                 "overloaded_error",
                 "Shaped WebSocket frame exceeds the session budget",
-            ));
+            )
+            .with_origin(WebSocketErrorOrigin::LocalProxyBudget));
         }
         let turn = self.turns.get_mut(&turn_id).expect("turn remains admitted");
         let released = old_charge.min(turn.charged_bytes);
@@ -4280,7 +4306,7 @@ impl ResponsesWebSocketGateway {
             &turn.prepared.request_id,
             &turn.prepared.model,
             frame,
-            self.byte_cap,
+            self.max_frame_bytes,
         )
         .map(|frames| (target_turn_id, frames))
         .map_err(|error| Box::new((target_turn_id, error.with_stream(lane))))
@@ -4323,7 +4349,7 @@ impl ResponsesWebSocketGateway {
                 Some("response.steer.pending") => "response.steer.pending",
                 Some("response.steer.failed") => "response.steer.failed",
                 Some("codex.rate_limits") => {
-                    if frame.len() <= self.byte_cap
+                    if frame.len() <= self.max_frame_bytes
                         && let Some(upstream_id) = self.connections.get(&connection_id).copied()
                     {
                         let multi_active_on_connection = self
@@ -4430,7 +4456,7 @@ impl ResponsesWebSocketGateway {
                 }
             }
         };
-        if frame.len() > self.byte_cap {
+        if frame.len() > self.max_frame_bytes {
             return Err(WebSocketError::new(
                 502,
                 "invalid_upstream_response",
@@ -4599,6 +4625,7 @@ impl ResponsesWebSocketGateway {
                         "overloaded_error",
                         "WebSocket session buffer capacity exceeded",
                     )
+                    .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                     .with_stream(lane)
                     .with_response_id(id);
                     if let Some(owner) = self.owners.get_mut(id) {
@@ -4766,12 +4793,10 @@ impl ResponsesWebSocketGateway {
                 let old_dynamic = turn
                     .frame
                     .len()
-                    .saturating_add(json_owned_bytes(&turn.body))
                     .saturating_add(turn.shaped_frame_bytes())
                     .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
                 let new_dynamic = stripped_frame
                     .len()
-                    .saturating_add(json_owned_bytes(&stripped_body))
                     .saturating_add(sent_service_tier_bytes(next_tier.as_deref()));
                 if new_dynamic
                     <= self
@@ -4873,12 +4898,17 @@ impl ResponsesWebSocketGateway {
                 if !turn.can_replay() {
                     return None;
                 }
+                let classified = crate::error_envelope::classify_provider_error(&value, 502, None);
                 let failure = if api_key_stopped {
                     PreOutputFailure::ApiKeyStopped
+                } else if classified.is_overload {
+                    PreOutputFailure::Overloaded(if matches!(terminal_err.status, 503 | 529) {
+                        terminal_err.status
+                    } else {
+                        503
+                    })
                 } else if terminal_err.status == 429 {
                     PreOutputFailure::RateLimited
-                } else if matches!(terminal_err.status, 503 | 529) {
-                    PreOutputFailure::Overloaded(terminal_err.status)
                 } else {
                     return None;
                 };
@@ -5076,6 +5106,7 @@ impl ResponsesWebSocketGateway {
                             "overloaded_error",
                             "WebSocket session buffer capacity exceeded",
                         )
+                        .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                         .with_turn_id(turn_id));
                     }
                     self.used_bytes += id.len();
@@ -5137,6 +5168,7 @@ impl ResponsesWebSocketGateway {
                     "overloaded_error",
                     "WebSocket session buffer capacity exceeded",
                 )
+                .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                 .with_stream(usage_lane)
                 .with_turn_id(turn_id);
                 if let Some(id) = usage_response_id {
@@ -5263,10 +5295,17 @@ impl ResponsesWebSocketGateway {
                 let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
                 let (failure, _) = classify_terminal_frame(kind, &value, &lane, signer);
                 if let Some(err) = failure.as_ref()
-                    && matches!(err.status, 503 | 529)
+                    && err.is_overload_status_or_code()
                 {
                     self.record_turn_overload_and_session_exclusion(
-                        turn_id, &value, err.status, is_xai,
+                        turn_id,
+                        &value,
+                        if matches!(err.status, 503 | 529) {
+                            err.status
+                        } else {
+                            503
+                        },
+                        is_xai,
                     );
                 }
                 result.errors.extend(self.park_pending_error_terminal(
@@ -5324,10 +5363,17 @@ impl ResponsesWebSocketGateway {
                         }
                     }
                 } else if let Some(err) = failure.as_ref()
-                    && matches!(err.status, 503 | 529)
+                    && err.is_overload_status_or_code()
                 {
                     self.record_turn_overload_and_session_exclusion(
-                        turn_id, &value, err.status, is_xai,
+                        turn_id,
+                        &value,
+                        if matches!(err.status, 503 | 529) {
+                            err.status
+                        } else {
+                            503
+                        },
+                        is_xai,
                     );
                 }
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
@@ -5372,27 +5418,10 @@ impl ResponsesWebSocketGateway {
         if reclaimable.is_empty() {
             return (0, bytes);
         }
-        // An unbound steer inherits the last owner's charge during eviction.
-        // Count the body only if no surviving owner or successor will hold it.
-        let mut retained: HashSet<_> = self
-            .owners
-            .iter()
-            .filter(|(id, _)| !reclaimable.contains(id.as_str()))
-            .map(|(_, owner)| Arc::as_ptr(&owner.body))
-            .chain(
-                self.turns
-                    .values()
-                    .filter(|turn| turn.awaiting_steer_response())
-                    .map(|turn| Arc::as_ptr(&turn.body)),
-            )
-            .collect();
         for id in reclaimable {
             if let Some(owner) = self.owners.get(id) {
                 slots += 1;
                 bytes = bytes.saturating_add(owner_metadata_bytes(id, owner));
-                if retained.insert(Arc::as_ptr(&owner.body)) {
-                    bytes = bytes.saturating_add(json_owned_bytes(&owner.body));
-                }
             }
         }
         (slots, bytes)
@@ -5418,8 +5447,6 @@ impl ResponsesWebSocketGateway {
         let recent_key = (owner.connection_id, lane.clone());
         let old = self.recent.remove(&recent_key);
         self.collect_owner(old.as_deref());
-        // The admitted turn already paid for the body. A steered response
-        // may instead share the charge with a still-live parent owner.
         let cost = owner_metadata_bytes(id, &owner);
         let needed_slots = (self.owners.len() + 1).saturating_sub(self.slot_cap);
         let available_bytes = self.byte_cap.saturating_sub(self.used_bytes);
@@ -5432,6 +5459,7 @@ impl ResponsesWebSocketGateway {
                     "overloaded_error",
                     "WebSocket response ownership budget is full",
                 )
+                .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                 .with_stream(lane.clone())
                 .with_turn_id(owner.turn_id));
             }
@@ -5454,23 +5482,9 @@ impl ResponsesWebSocketGateway {
                 "overloaded_error",
                 "WebSocket response ownership budget is full",
             )
+            .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
             .with_stream(lane.clone())
             .with_turn_id(owner.turn_id));
-        }
-        let turn = self
-            .turns
-            .get_mut(&owner.turn_id)
-            .expect("binding admitted turn");
-        if turn.steer_parent.is_none()
-            || !self
-                .owners
-                .values()
-                .any(|other| Arc::ptr_eq(&owner.body, &other.body))
-        {
-            // Transfer the charge without changing the session total.
-            turn.charged_bytes = turn
-                .charged_bytes
-                .saturating_sub(json_owned_bytes(&owner.body));
         }
         self.used_bytes = self.used_bytes.saturating_add(cost);
         self.recent.insert(recent_key, id.to_owned());
@@ -5489,25 +5503,6 @@ impl ResponsesWebSocketGateway {
             self.used_bytes = self
                 .used_bytes
                 .saturating_sub(owner_metadata_bytes(id, &owner));
-            if self
-                .owners
-                .values()
-                .any(|other| Arc::ptr_eq(&owner.body, &other.body))
-            {
-                return;
-            }
-            let body_bytes = json_owned_bytes(&owner.body);
-            // Replacing the last parent drops its id before the successor
-            // binds. Keep the body charged even if that bind fails.
-            if let Some(successor) = self
-                .turns
-                .values_mut()
-                .find(|turn| turn.awaiting_steer_response() && Arc::ptr_eq(&turn.body, &owner.body))
-            {
-                successor.charged_bytes = successor.charged_bytes.saturating_add(body_bytes);
-            } else {
-                self.used_bytes = self.used_bytes.saturating_sub(body_bytes);
-            }
         }
     }
 
@@ -5570,6 +5565,7 @@ impl ResponsesWebSocketGateway {
                             "overloaded_error",
                             "WebSocket steering ownership budget is full",
                         )
+                        .with_origin(WebSocketErrorOrigin::LocalProxyBudget)
                         .with_stream(lane.clone())
                         .with_turn_id(turn_id));
                     }
@@ -5646,7 +5642,8 @@ impl ResponsesWebSocketGateway {
     fn settle_turn(&mut self, mut turn: Turn, error: Option<&WebSocketError>) {
         self.used_bytes = self.used_bytes.saturating_sub(turn.charged_bytes);
         let complete = error.is_none();
-        let local_rejection = error.filter(|error| error.is_local_admission_rejection());
+        let local_rejection = error
+            .filter(|error| error.is_local_admission_rejection() || error.is_local_proxy_budget());
         let status = local_rejection.map_or(StatusCode::SWITCHING_PROTOCOLS, |error| {
             StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY)
         });
@@ -5840,6 +5837,8 @@ impl ResponsesWebSocketGateway {
                     error: cc_lb_domain::InternalError {
                         stage: if error.origin == WebSocketErrorOrigin::LocalAuth {
                             cc_lb_domain::InternalErrorStage::Authn
+                        } else if error.origin == WebSocketErrorOrigin::LocalProxyBudget {
+                            cc_lb_domain::InternalErrorStage::Relay
                         } else {
                             cc_lb_domain::InternalErrorStage::Router
                         },
@@ -6316,12 +6315,8 @@ impl ResponsesWebSocketGateway {
                 .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
             let mut charge = sent_service_tier_bytes(tier);
             if !preserve {
-                released = released
-                    .saturating_add(turn.frame.len())
-                    .saturating_add(json_owned_bytes(&turn.body));
-                charge = charge
-                    .saturating_add(frame.len())
-                    .saturating_add(json_owned_bytes(body));
+                released = released.saturating_add(turn.frame.len());
+                charge = charge.saturating_add(frame.len());
             }
             if let Some(deferred) = turn.deferred_unestablished.as_ref()
                 && deferred.currently_stripped
@@ -6890,6 +6885,23 @@ impl ResponsesWebSocketGateway {
     }
 
     pub fn connection_closed(&mut self, connection_id: u64, reason: &str) -> WebSocketEventResult {
+        self.connection_closed_inner(connection_id, reason, None)
+    }
+
+    pub fn connection_closed_with_error(
+        &mut self,
+        connection_id: u64,
+        cause: &WebSocketError,
+    ) -> WebSocketEventResult {
+        self.connection_closed_inner(connection_id, &cause.message, Some(cause))
+    }
+
+    fn connection_closed_inner(
+        &mut self,
+        connection_id: u64,
+        reason: &str,
+        cause: Option<&WebSocketError>,
+    ) -> WebSocketEventResult {
         self.connections.remove(&connection_id);
         self.connection_lanes.remove(&connection_id);
         self.connection_oauth.remove(&connection_id);
@@ -6906,9 +6918,15 @@ impl ResponsesWebSocketGateway {
         let mut result = WebSocketEventResult::default();
         for id in turn_ids {
             let lane = self.turns.get(&id).map(|turn| turn.lane.clone());
-            let error = WebSocketError::new(502, "upstream_connection_closed", reason)
-                .with_stream(lane.clone().flatten())
-                .with_turn_id(id);
+            let error = if let Some(cause) =
+                cause.filter(|c| c.is_local_proxy_budget() && c.turn_id() == Some(id))
+            {
+                cause.clone()
+            } else {
+                WebSocketError::new(502, "upstream_connection_closed", reason)
+                    .with_stream(lane.clone().flatten())
+                    .with_turn_id(id)
+            };
             self.finish_turn(id, Some(&error));
             result.errors.push(error);
         }
@@ -7359,9 +7377,62 @@ fn distinct_frame_bytes(original: &Bytes, shaped: &Bytes) -> usize {
     }
 }
 
+const MAX_COMPACT_METADATA_BYTES: usize = 4096;
+
+/// Extract only the small, bounded scalar/routing metadata from a request body
+/// so committed turns and `ResponseOwner` entries never retain multi-megabyte
+/// `input`, `instructions`, or `tools` payloads.
+fn compact_owner_body(body: &Value) -> Arc<Value> {
+    let mut map = serde_json::Map::new();
+    if let Some(obj) = body.as_object() {
+        for key in [
+            "model",
+            "service_tier",
+            "prompt_cache_key",
+            "safety_identifier",
+            "user",
+        ] {
+            if let Some(Value::String(s)) = obj.get(key)
+                && s.len() <= 512
+            {
+                map.insert(key.to_owned(), Value::String(s.clone()));
+            }
+        }
+        for key in ["store", "generate"] {
+            if let Some(Value::Bool(b)) = obj.get(key) {
+                map.insert(key.to_owned(), Value::Bool(*b));
+            }
+        }
+        for key in ["max_output_tokens", "max_completion_tokens"] {
+            if let Some(Value::Number(n)) = obj.get(key) {
+                map.insert(key.to_owned(), Value::Number(n.clone()));
+            }
+        }
+        if let Some(effort) = obj
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            && effort.len() <= 128
+        {
+            let mut reasoning = serde_json::Map::new();
+            reasoning.insert("effort".to_owned(), Value::String(effort.to_owned()));
+            map.insert("reasoning".to_owned(), Value::Object(reasoning));
+        }
+        for key in ["metadata", "client_metadata"] {
+            if let Some(val) = obj.get(key)
+                && val.is_object()
+                && json_owned_bytes(val) <= MAX_COMPACT_METADATA_BYTES
+            {
+                map.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Arc::new(Value::Object(map))
+}
+
 #[cfg(test)]
 fn owner_bytes(id: &str, owner: &ResponseOwner) -> usize {
-    owner_metadata_bytes(id, owner).saturating_add(json_owned_bytes(&owner.body))
+    owner_metadata_bytes(id, owner)
 }
 
 fn owner_metadata_bytes(id: &str, owner: &ResponseOwner) -> usize {
@@ -7370,6 +7441,7 @@ fn owner_metadata_bytes(id: &str, owner: &ResponseOwner) -> usize {
         .saturating_add(std::mem::size_of::<(u64, Option<String>)>())
         .saturating_add(id.len().saturating_mul(3))
         .saturating_add(owner.lane.as_ref().map_or(0, String::len).saturating_mul(2))
+        .saturating_add(json_owned_bytes(&owner.body))
         .saturating_add(owner.echo_metadata.as_ref().map_or(0, json_owned_bytes))
 }
 
@@ -9829,13 +9901,17 @@ pub(crate) mod tests {
         gw.connection_lanes.insert(1, None);
         let parent = gw.turns.get_mut(&1).unwrap();
         parent.response_id = None;
-        parent.body = Arc::new(serde_json::json!({"input": "x".repeat(4096)}));
-        parent.charged_bytes = json_owned_bytes(&parent.body);
-        gw.used_bytes = parent.charged_bytes + lane_bytes(&None);
+        parent.body = Arc::new(serde_json::json!({"model": "gpt-5.4", "input": "x".repeat(4096)}));
+        parent.charged_bytes = 0;
+        gw.used_bytes = lane_bytes(&None);
         let created = Bytes::from_static(
             br#"{"type":"response.created","response":{"id":"parent","status":"in_progress"}}"#,
         );
         gw.provider_message(1, &created).await.unwrap();
+        assert!(
+            gw.owners["parent"].body.get("input").is_none(),
+            "committed ResponseOwner must drop request input payload"
+        );
         gw.park_pending_error_terminal(1, "parent".to_owned(), None, true);
         let mut child = make_synthetic_turn(&fixture, None, None, true, false, Some(false), None);
         child.body = Arc::clone(&gw.owners["parent"].body);
@@ -9852,6 +9928,7 @@ pub(crate) mod tests {
             panic!("parent metadata alone cannot cover the larger child id");
         };
         assert_eq!(err.code, "overloaded_error");
+        assert!(err.is_local_proxy_budget());
         assert!(gw.pending_error_terminals.contains_key("parent"));
         assert_eq!(gw.used_bytes, before);
         gw.byte_cap = 16_384;
@@ -16441,7 +16518,6 @@ pub(crate) mod tests {
         let turn = &gw.turns[&d.turn_id];
         assert!(turn.owner_failover_fallback.is_some());
         let expected_turn_charge = turn.frame.len()
-            + json_owned_bytes(&turn.body)
             + std::mem::size_of::<Turn>()
             + turn.auth.principal_id().len()
             + turn.auth.key_id().len()
@@ -20276,8 +20352,7 @@ pub(crate) mod tests {
         );
         let pool = WsRelayPoolSnapshot::default();
         let initial = &gw.turns[&dispatch.turn_id];
-        let pre_usage_charged =
-            initial.charged_bytes - initial.frame.len() - json_owned_bytes(&initial.body);
+        let pre_usage_charged = initial.charged_bytes - initial.frame.len();
         gw.provider_message_with_pool_and_opcode(1, &in_progress, false, &pool)
             .await
             .unwrap();
@@ -24540,6 +24615,246 @@ pub(crate) mod tests {
         assert_eq!(
             terminated_msg.as_deref(),
             Some("The previous response is not available on this connection")
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_large_full_history_replays_do_not_exhaust_ownership_budget() {
+        let (lifecycle, auth, headers, upstream_a, _upstream_b, quota_cache, _store) =
+            setup_codex_ws_quota_fixture(
+                cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover,
+            )
+            .await;
+        quota_cache.set_state(upstream_a, 0.05, "allowed");
+        let max_frame = 256 * 1024;
+        let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, max_frame, 8)
+            .with_session_byte_cap(max_frame * 2)
+            .with_codex_backend(true);
+
+        // Build a ~200 KiB JSON request with many nested items so `json_owned_bytes`
+        // alone exceeds `max_frame` (> 300 KiB), mirroring the real 7.9 MiB Codex replay.
+        let items: Vec<Value> = (0..1800)
+            .map(|idx| {
+                serde_json::json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": format!("turn-history-item-{idx:04}-{}", "a".repeat(40)) }]
+                })
+            })
+            .collect();
+        let req_body = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "instructions": "x".repeat(8192),
+            "store": false,
+            "input": items,
+        });
+        assert!(
+            json_owned_bytes(&req_body) > max_frame,
+            "fixture AST must exceed max_frame to prove AST inflation is not charged"
+        );
+        let frame = Bytes::from(serde_json::to_vec(&req_body).unwrap());
+        assert!(frame.len() < max_frame);
+
+        // Turn 1: full history -> response.created -> response.completed
+        let d1 = gw
+            .client_message(auth.clone(), frame.clone())
+            .await
+            .expect("first large turn must be admitted")
+            .expect("dispatch");
+        gw.connections.insert(1, upstream_a);
+        gw.connection_lanes.insert(1, None);
+        gw.assign_connection(d1.turn_id, 1, upstream_a, "codex-a");
+        gw.commit_send_attempt(d1.turn_id);
+        gw.sent(d1.turn_id);
+
+        let created1 = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_large_1","status":"in_progress","store":false}}"#,
+        );
+        gw.provider_message(1, &created1)
+            .await
+            .expect("bind_owner must succeed for large turn");
+        assert!(
+            gw.owners["resp_large_1"].body.get("input").is_none(),
+            "ResponseOwner must not retain input payload"
+        );
+        assert!(
+            gw.owners["resp_large_1"].body.get("instructions").is_none(),
+            "ResponseOwner must not retain instructions payload"
+        );
+        assert!(
+            gw.turns[&d1.turn_id].body.get("input").is_none(),
+            "committed Turn must drop full input payload"
+        );
+        assert!(
+            gw.used_bytes < 8192,
+            "post-commit in-flight retained bytes should be bounded metadata only (no frame/AST), got {}",
+            gw.used_bytes
+        );
+
+        let completed1 = Bytes::from_static(
+            br#"{"type":"response.completed","response":{"id":"resp_large_1","status":"completed","usage":{"input_tokens":100,"output_tokens":10}}}"#,
+        );
+        gw.provider_message(1, &completed1).await.unwrap();
+        assert!(
+            gw.used_bytes < 1024,
+            "post-completion owner+lane metadata must be < 1 KiB, got {}",
+            gw.used_bytes
+        );
+
+        // Turn 2: consecutive full-history replay while resp_large_1 is still in `recent`.
+        let d2 = gw
+            .client_message(auth.clone(), frame)
+            .await
+            .expect("second consecutive large replay must be admitted")
+            .expect("dispatch");
+        gw.assign_connection(d2.turn_id, 1, upstream_a, "codex-a");
+        gw.commit_send_attempt(d2.turn_id);
+        gw.sent(d2.turn_id);
+        let created2 = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_large_2","status":"in_progress","store":false}}"#,
+        );
+        gw.provider_message(1, &created2)
+            .await
+            .expect("second bind_owner must succeed");
+        assert!(gw.used_bytes < 8192);
+        gw.connection_closed(1, "done");
+        gw.close();
+        assert_eq!(gw.used_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn ws_local_proxy_budget_rejection_settles_as_proxy_error_not_upstream_stream_error() {
+        let fixture = DirectAccountingFixture::new().await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut events = bus.attach_lifecycle_assembler(32);
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = LifecycleContext::new("turn-budget".to_owned(), bus, &clock);
+        observer.mark_authn_reached();
+        let event_id = observer.event_id().to_owned();
+
+        let mut gw = terminal_fixture_gateway(&fixture, Some(observer));
+        gw.connections.insert(1, Uuid::nil());
+        gw.connection_lanes.insert(1, None);
+        gw.slot_cap = 0; // force bind_owner 503 overloaded_error
+        gw.turns.get_mut(&1).unwrap().response_id = None;
+
+        let created = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_overflow","status":"in_progress","store":false}}"#,
+        );
+        let Err(err) = gw.provider_message(1, &created).await else {
+            panic!("slot_cap=0 must reject bind_owner with LocalProxyBudget");
+        };
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "overloaded_error");
+        assert!(err.is_local_proxy_budget());
+
+        let _ = gw.connection_closed_with_error(1, &err);
+
+        let mut terminal_reason = None;
+        let mut terminal_stage = None;
+        let mut saw_stream_completed = false;
+        while let Ok(event) = events.try_recv() {
+            match event {
+                LifecycleEvent::StreamCompleted {
+                    event_id: ev_id, ..
+                } if ev_id == event_id => {
+                    saw_stream_completed = true;
+                }
+                LifecycleEvent::RequestTerminated {
+                    event_id: ev_id,
+                    reason,
+                    internal_errors,
+                    ..
+                } if ev_id == event_id => {
+                    terminal_reason = Some(reason);
+                    terminal_stage = internal_errors.first().map(|e| e.stage.clone());
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_stream_completed,
+            "local proxy budget rejection must not emit upstream StreamCompleted"
+        );
+        assert_eq!(
+            terminal_reason,
+            Some(cc_lb_lifecycle::TerminationReason::ErrorCode(
+                "overloaded_error".to_owned()
+            )),
+            "local proxy budget rejection must not be disguised as upstream_stream_error"
+        );
+        assert_eq!(
+            terminal_stage,
+            Some(cc_lb_domain::InternalErrorStage::Relay)
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_turn_rate_limit_exceeded_fails_over_as_overload_without_rate_limit_cooldown() {
+        let (lifecycle, auth, headers, upstream_a, upstream_b, quota_cache, _store) =
+            setup_codex_ws_quota_fixture(
+                cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover,
+            )
+            .await;
+        quota_cache.set_state(upstream_a, 0.05, "allowed");
+        quota_cache.set_state(upstream_b, 0.1, "allowed");
+
+        let mut gw =
+            ResponsesWebSocketGateway::new(lifecycle.clone(), &auth, headers, 1024 * 1024, 16)
+                .with_codex_backend(true);
+
+        let req = Bytes::from(
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-sol",
+                "store": false,
+                "input": [{"role": "user", "content": "hello"}]
+            })
+            .to_string(),
+        );
+        let d = gw
+            .client_message(auth.clone(), req)
+            .await
+            .unwrap()
+            .expect("dispatch");
+        assert_eq!(d.candidates[0].upstream_id, upstream_a);
+        gw.connections.insert(1, upstream_a);
+        gw.connection_lanes.insert(1, None);
+        gw.assign_connection(d.turn_id, 1, upstream_a, "oauth-a");
+        gw.commit_send_attempt(d.turn_id);
+        gw.sent(d.turn_id);
+
+        // Pre-output Codex capacity error (`turn_rate_limit_exceeded`), even with explicit status 429.
+        let capacity_err = Bytes::from_static(
+            br#"{"type":"error","status":429,"error":{"type":"turn_rate_limit_exceeded","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}"#,
+        );
+        let result = gw
+            .provider_message_with_pool_and_opcode(
+                1,
+                &capacity_err,
+                false,
+                &WsRelayPoolSnapshot::default(),
+            )
+            .await
+            .expect("pre-output capacity overload should live-failover");
+        assert!(
+            !result.forward,
+            "suppressed pre-output capacity error must not be forwarded"
+        );
+        assert_eq!(
+            result.dispatches.len(),
+            1,
+            "must dispatch live failover to peer upstream"
+        );
+        assert_eq!(result.dispatches[0].candidates[0].upstream_id, upstream_b);
+        assert!(
+            gw.session_overloaded_upstreams.contains(&upstream_a),
+            "must isolate upstream_a in session_overloaded_upstreams"
+        );
+        assert!(
+            !gw.session_rate_limited_upstreams.contains(&upstream_a),
+            "capacity overload must NOT poison session_rate_limited_upstreams"
         );
     }
 }
