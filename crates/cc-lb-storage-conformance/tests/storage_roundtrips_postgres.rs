@@ -634,6 +634,14 @@ fn upstream_subscription_quota_store_postgres() {
 }
 
 #[test]
+fn oauth_import_clears_previous_account_quota_postgres() {
+    run_postgres_scenario(
+        "oauth_import_clears_previous_account_quota",
+        upstream_subscription_quota_store::oauth_import_clears_previous_account_quota,
+    );
+}
+
+#[test]
 fn upstream_subscription_quota_credit_only_changes_create_checkpoints_postgres() {
     run_postgres_scenario(
         "upstream_subscription_quota_credit_only_changes_create_checkpoints",

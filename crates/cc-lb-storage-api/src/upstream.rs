@@ -285,6 +285,23 @@ pub trait UpstreamStore: Send + Sync {
         tokens: EncryptedOAuthTokens,
         never_refresh: bool,
     ) -> StorageResult<UpstreamRecord>;
+    /// Same as [`UpstreamStore::store_oauth_tokens`], and in the same
+    /// transaction deletes the upstream's current subscription quota readings
+    /// when it is an OpenAI or Gemini OAuth upstream. Checkpoint history is
+    /// kept. Use it only when the stored credential now belongs to a
+    /// different quota subject than the one the current readings describe.
+    async fn store_oauth_tokens_and_reset_quota(
+        &self,
+        _id: Uuid,
+        _expected_revision: u64,
+        _tokens: EncryptedOAuthTokens,
+        _never_refresh: bool,
+    ) -> StorageResult<UpstreamRecord> {
+        Err(crate::StorageError::Fatal {
+            message: "store_oauth_tokens_and_reset_quota requires an atomic storage implementation"
+                .to_owned(),
+        })
+    }
     async fn complete_refresh(
         &self,
         id: Uuid,
