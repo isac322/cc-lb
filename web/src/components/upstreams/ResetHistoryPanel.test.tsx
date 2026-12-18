@@ -165,9 +165,9 @@ describe('recorded reset activity', () => {
     expect(
       screen.queryByText('No reset attempts recorded in cc-lb.'),
     ).toBeNull();
-    setHistory(undefined, new ApiError(403, null, null, 'Forbidden'));
+    setHistory(undefined, new ApiError(403, 'forbidden', null, 'Forbidden'));
     view.rerender(<ResetHistoryPanel upstreamId="upstream-a" open />);
-    expect(screen.getByText(/does not have permission/)).toBeDefined();
+    expect(screen.getByText('Permission required')).toBeDefined();
     expect(
       screen.queryByText('No reset attempts recorded in cc-lb.'),
     ).toBeNull();

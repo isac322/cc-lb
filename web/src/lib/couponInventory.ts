@@ -12,9 +12,9 @@ import type {
   LimitResetsResponse,
   OpenAILimitResetCredit,
 } from './limitResets';
+import { usePermittedPolledData } from './permittedQuery';
 import { capabilitiesOf } from './providers';
 import type { Upstream } from './queries';
-import { usePolledData } from './usePolledData';
 
 export interface CouponInventoryUpstream extends LimitResetsResponse {
   upstream_id: string;
@@ -45,7 +45,8 @@ export interface CouponInventory {
 
 /** One cached fleet read; each upstream keeps its own provider observation. */
 export function useCouponInventory(enabled = true) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read_account',
     {
       queryKey: ['limit-resets', 'inventory'] as const,
       enabled,

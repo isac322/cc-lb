@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -583,7 +584,9 @@ function WorkloadIdentitiesSection() {
         </span>
       }
     >
-      {catalogQ?.isLoading ? (
+      {isPermissionDenied(catalogQ?.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : catalogQ?.isLoading ? (
         <Skeleton className="h-24 w-full max-w-3xl" />
       ) : !runtime?.enabled ? (
         <p className="text-body text-text-muted">

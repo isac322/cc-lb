@@ -10,8 +10,8 @@
 
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ApiError, getJson, postJson } from './api';
+import { usePermittedPolledData } from './permittedQuery';
 import { qk } from './queries';
-import { usePolledData } from './usePolledData';
 
 export interface LimitResetGrant {
   id: string;
@@ -167,7 +167,8 @@ const LIMIT_RESET_POLL_MS = 60_000;
 export const LIMIT_RESET_CLAIM_MUTATION_KEY = ['limitResetClaim'] as const;
 
 export function useLimitResets(upstreamId: string | null) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read_account',
     {
       queryKey: limitResetKeys.detail(upstreamId ?? ''),
       queryFn: ({ signal }) =>
@@ -196,7 +197,8 @@ export function useLimitResetHistory(
   enabled: boolean,
   limit = 100,
 ) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read_account',
     {
       queryKey: limitResetKeys.history(upstreamId ?? '', limit),
       queryFn: ({ signal }) =>

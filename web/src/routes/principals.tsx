@@ -1225,10 +1225,10 @@ function PolicyAndOverridesCard({
       )?.name ?? shapeEntry.wasm_registry_id)
     : null;
   const strategyLabel = terminalStrategy.data?.strategy ?? 'first-pick';
-  const routingSummary = routingLoading
-    ? 'Loading routing policy…'
-    : routingDenied
-      ? 'Permission required to view the routing policy'
+  const routingSummary = routingDenied
+    ? 'Permission required to view the routing policy'
+    : routingLoading
+      ? 'Loading routing policy…'
       : routingUnavailable
         ? 'Routing policy unavailable'
         : [
@@ -4007,10 +4007,20 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
     [rulesQuery.data?.rules, principal.id],
   );
   const identities = identitiesQuery.data?.identities ?? [];
-  const hasError =
-    rulesQuery.isError || identitiesQuery.isError || issuersQuery.isError;
+  const federationQueries = [rulesQuery, identitiesQuery, issuersQuery];
+  const allDenied = federationQueries.every((query) =>
+    isPermissionDenied(query.error),
+  );
+  const partiallyDenied =
+    !allDenied &&
+    federationQueries.some((query) => isPermissionDenied(query.error));
+  const hasError = federationQueries.some(
+    (query) => query.isError && !isPermissionDenied(query.error),
+  );
   const isInitialLoading =
     !hasError &&
+    !allDenied &&
+    !partiallyDenied &&
     ((identitiesQuery.isLoading && identitiesQuery.data === undefined) ||
       (rulesQuery.isLoading && rulesQuery.data === undefined));
 
@@ -4059,7 +4069,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
             label="Federation info"
             text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
           />
-          {!isInitialLoading && !hasError ? (
+          {!isInitialLoading && !hasError && !allDenied && !partiallyDenied ? (
             <Badge tone="neutral">
               {targetRules.length} {targetRules.length === 1 ? 'rule' : 'rules'}{' '}
               · {identities.length}{' '}
@@ -4081,9 +4091,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
         </Link>
       }
     >
-      {[rulesQuery, identitiesQuery, issuersQuery].every((query) =>
-        isPermissionDenied(query.error),
-      ) ? (
+      {allDenied ? (
         <PermissionState headingLevel={3} />
       ) : isInitialLoading ? (
         <div className="space-y-2">
@@ -4091,6 +4099,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
           <Skeleton className="h-9" />
         </div>
       ) : !hasError &&
+        !partiallyDenied &&
         targetRules.length === 0 &&
         identities.length === 0 ? null : (
         <div className="space-y-4">
@@ -4103,11 +4112,11 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
                   size="sm"
                   variant="secondary"
                   onClick={() =>
-                    void Promise.all([
-                      rulesQuery.refetch(),
-                      identitiesQuery.refetch(),
-                      issuersQuery.refetch(),
-                    ])
+                    void Promise.all(
+                      federationQueries
+                        .filter((query) => !isPermissionDenied(query.error))
+                        .map((query) => query.refetch()),
+                    )
                   }
                 >
                   Retry
@@ -4117,6 +4126,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
               Could not load federation rules or linked external identities.
             </Notice>
           ) : null}
+          {partiallyDenied ? <PermissionState headingLevel={3} /> : null}
 
           {targetRules.length > 0 ? (
             <details

@@ -2415,7 +2415,9 @@ export function DetailView({
         ) : undefined
       }
     >
-      {quotaLatestPending ? (
+      {isPermissionDenied(quotaLatest.error) ? (
+        <PermissionState headingLevel={4} />
+      ) : quotaLatestPending ? (
         <QuotaWindowRows>
           {Array.from({ length: quotaSkeletonRows }).map((_, index) => (
             <QuotaWindowRowSkeleton key={index} />
@@ -2484,410 +2486,424 @@ export function DetailView({
         </div>
       }
     >
-      <div>
-        {quotaHistoryPending ||
-        (chartData.rows.length > 0 && visibleGraphWindows.length > 0) ? (
+      {isPermissionDenied(quotaSeries.error) ? (
+        <PermissionState headingLevel={4} />
+      ) : (
+        <div>
+          {quotaHistoryPending ||
+          (chartData.rows.length > 0 && visibleGraphWindows.length > 0) ? (
+            <div
+              data-testid="quota-history-legend-slot"
+              className="mb-3 flex min-h-5 flex-wrap items-center gap-x-5 gap-y-1 max-md:gap-y-0"
+            >
+              {quotaHistoryPending ? (
+                <>
+                  <Skeleton className="h-3 w-20" />
+                  <Skeleton className="h-3 w-20" />
+                </>
+              ) : chartData.rows.length > 0 &&
+                visibleGraphWindows.length > 0 ? (
+                visibleGraphWindows.map((windowName) => {
+                  const dimmed =
+                    effectiveIsolatedWindow !== null &&
+                    effectiveIsolatedWindow !== windowName;
+                  const currentSnap = selectedLatest?.windows.find(
+                    (w) => w.window === windowName,
+                  );
+                  const current = currentSnap?.utilization;
+                  const currentSeverity = currentSnap
+                    ? snapshotQuotaSeverity(currentSnap, nowUnixSecs)
+                    : 'none';
+                  return (
+                    <button
+                      key={windowName}
+                      type="button"
+                      onClick={() =>
+                        setIsolatedWindow((prev) =>
+                          prev === windowName ? null : windowName,
+                        )
+                      }
+                      aria-pressed={effectiveIsolatedWindow === windowName}
+                      className="-mx-1.5 flex min-h-6 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm px-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={cx(
+                          'size-2.5 shrink-0 rounded-xs',
+                          dimmed && 'opacity-40',
+                        )}
+                        style={{
+                          backgroundColor: getWindowColor(windowName).stroke,
+                        }}
+                      />
+                      <span
+                        className={
+                          dimmed ? 'text-text-faint' : 'text-text-muted'
+                        }
+                        title={windowLabel(windowName, { long: true })}
+                      >
+                        {windowLabel(windowName)}
+                      </span>
+                      {current != null ? (
+                        <span
+                          className={cx(
+                            'tabular-nums',
+                            dimmed
+                              ? 'text-text-faint'
+                              : QUOTA_SEVERITY_TEXT_CLASS[currentSeverity],
+                          )}
+                        >
+                          {formatQuotaPercent(current * 100)} used
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })
+              ) : null}
+            </div>
+          ) : null}
           <div
-            data-testid="quota-history-legend-slot"
-            className="mb-3 flex min-h-5 flex-wrap items-center gap-x-5 gap-y-1 max-md:gap-y-0"
+            className="w-full"
+            style={{ minWidth: 0, height: QUOTA_CHART_HEIGHT }}
           >
             {quotaHistoryPending ? (
-              <>
-                <Skeleton className="h-3 w-20" />
-                <Skeleton className="h-3 w-20" />
-              </>
-            ) : chartData.rows.length > 0 && visibleGraphWindows.length > 0 ? (
-              visibleGraphWindows.map((windowName) => {
-                const dimmed =
-                  effectiveIsolatedWindow !== null &&
-                  effectiveIsolatedWindow !== windowName;
-                const currentSnap = selectedLatest?.windows.find(
-                  (w) => w.window === windowName,
-                );
-                const current = currentSnap?.utilization;
-                const currentSeverity = currentSnap
-                  ? snapshotQuotaSeverity(currentSnap, nowUnixSecs)
-                  : 'none';
-                return (
-                  <button
-                    key={windowName}
-                    type="button"
-                    onClick={() =>
-                      setIsolatedWindow((prev) =>
-                        prev === windowName ? null : windowName,
-                      )
-                    }
-                    aria-pressed={effectiveIsolatedWindow === windowName}
-                    className="-mx-1.5 flex min-h-6 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm px-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={cx(
-                        'size-2.5 shrink-0 rounded-xs',
-                        dimmed && 'opacity-40',
-                      )}
-                      style={{
-                        backgroundColor: getWindowColor(windowName).stroke,
-                      }}
-                    />
-                    <span
-                      className={dimmed ? 'text-text-faint' : 'text-text-muted'}
-                      title={windowLabel(windowName, { long: true })}
-                    >
-                      {windowLabel(windowName)}
-                    </span>
-                    {current != null ? (
-                      <span
-                        className={cx(
-                          'tabular-nums',
-                          dimmed
-                            ? 'text-text-faint'
-                            : QUOTA_SEVERITY_TEXT_CLASS[currentSeverity],
-                        )}
-                      >
-                        {formatQuotaPercent(current * 100)} used
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })
-            ) : null}
-          </div>
-        ) : null}
-        <div
-          className="w-full"
-          style={{ minWidth: 0, height: QUOTA_CHART_HEIGHT }}
-        >
-          {quotaHistoryPending ? (
-            <Skeleton className="h-full w-full" />
-          ) : !chartRows.length || !visibleGraphWindows.length ? (
-            <EmptyState title="No data in range" />
-          ) : (
-            <ResponsiveContainer width="100%" height={QUOTA_CHART_HEIGHT}>
-              <AreaChart
-                data={chartRows}
-                margin={{ top: 20, right: 12, bottom: 0, left: 0 }}
-              >
-                <CartesianGrid {...CHART_GRID} />
-                <XAxis
-                  {...CHART_AXIS}
-                  dataKey="unix"
-                  type="number"
-                  domain={xDomain}
-                  ticks={historyTicks}
-                  interval={0}
-                  tickFormatter={historyTickFormatter}
-                />
-                <YAxis
-                  {...CHART_AXIS}
-                  tickFormatter={(val) => `${val}%`}
-                  ticks={[0, 25, 50, 75, 100]}
-                  width={44}
-                  domain={[0, 100]}
-                  allowDataOverflow={false}
-                />
-                <Tooltip
-                  cursor={CHART_CURSOR}
-                  content={({ active, payload, label }) => {
-                    if (!active || !payload?.length) return null;
-                    const first = selectedLatest?.windows[0];
-                    return (
-                      <div className="glass-strong min-w-40 rounded-md px-3 py-2 text-body-sm text-text">
-                        <div className="mb-1 text-caption text-text-muted">
-                          {fmtChartTooltipTs(Number(label))}
-                        </div>
-                        {payload.map((p, i) => {
-                          const key = String(p.dataKey);
-                          // A sample's pace comes from its own moment inside
-                          // the latest snapshot's window; samples from earlier
-                          // windows have no known reset and stay neutral
-                          // rather than judged by today's pace.
-                          const sampleSnap = selectedLatest?.windows.find(
-                            (w) => w.window === key,
-                          );
-                          const samplePace = sampleSnap
-                            ? snapshotQuotaPacePct(sampleSnap, Number(label))
-                            : null;
-                          return (
-                            <div
-                              key={i}
-                              className="flex items-center justify-between gap-4 py-px"
-                            >
-                              <span
-                                className="flex items-center gap-1.5 text-text-muted"
-                                title={windowLabel(key, { long: true })}
+              <Skeleton className="h-full w-full" />
+            ) : !chartRows.length || !visibleGraphWindows.length ? (
+              <EmptyState title="No data in range" />
+            ) : (
+              <ResponsiveContainer width="100%" height={QUOTA_CHART_HEIGHT}>
+                <AreaChart
+                  data={chartRows}
+                  margin={{ top: 20, right: 12, bottom: 0, left: 0 }}
+                >
+                  <CartesianGrid {...CHART_GRID} />
+                  <XAxis
+                    {...CHART_AXIS}
+                    dataKey="unix"
+                    type="number"
+                    domain={xDomain}
+                    ticks={historyTicks}
+                    interval={0}
+                    tickFormatter={historyTickFormatter}
+                  />
+                  <YAxis
+                    {...CHART_AXIS}
+                    tickFormatter={(val) => `${val}%`}
+                    ticks={[0, 25, 50, 75, 100]}
+                    width={44}
+                    domain={[0, 100]}
+                    allowDataOverflow={false}
+                  />
+                  <Tooltip
+                    cursor={CHART_CURSOR}
+                    content={({ active, payload, label }) => {
+                      if (!active || !payload?.length) return null;
+                      const first = selectedLatest?.windows[0];
+                      return (
+                        <div className="glass-strong min-w-40 rounded-md px-3 py-2 text-body-sm text-text">
+                          <div className="mb-1 text-caption text-text-muted">
+                            {fmtChartTooltipTs(Number(label))}
+                          </div>
+                          {payload.map((p, i) => {
+                            const key = String(p.dataKey);
+                            // A sample's pace comes from its own moment inside
+                            // the latest snapshot's window; samples from earlier
+                            // windows have no known reset and stay neutral
+                            // rather than judged by today's pace.
+                            const sampleSnap = selectedLatest?.windows.find(
+                              (w) => w.window === key,
+                            );
+                            const samplePace = sampleSnap
+                              ? snapshotQuotaPacePct(sampleSnap, Number(label))
+                              : null;
+                            return (
+                              <div
+                                key={i}
+                                className="flex items-center justify-between gap-4 py-px"
                               >
                                 <span
-                                  aria-hidden="true"
-                                  className="size-2.5 shrink-0 rounded-xs"
-                                  style={{
-                                    backgroundColor: getWindowColor(key).stroke,
-                                  }}
-                                />
-                                {windowLabel(key)}
-                              </span>
-                              <span
-                                className={cx(
-                                  'tabular-nums',
-                                  typeof p.value === 'number' &&
-                                    QUOTA_SEVERITY_TEXT_CLASS[
-                                      quotaSeverity(p.value, samplePace)
-                                    ],
-                                )}
-                              >
-                                {typeof p.value === 'number'
-                                  ? `${formatQuotaPercent(p.value)} used`
-                                  : '—'}
-                              </span>
+                                  className="flex items-center gap-1.5 text-text-muted"
+                                  title={windowLabel(key, { long: true })}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className="size-2.5 shrink-0 rounded-xs"
+                                    style={{
+                                      backgroundColor:
+                                        getWindowColor(key).stroke,
+                                    }}
+                                  />
+                                  {windowLabel(key)}
+                                </span>
+                                <span
+                                  className={cx(
+                                    'tabular-nums',
+                                    typeof p.value === 'number' &&
+                                      QUOTA_SEVERITY_TEXT_CLASS[
+                                        quotaSeverity(p.value, samplePace)
+                                      ],
+                                  )}
+                                >
+                                  {typeof p.value === 'number'
+                                    ? `${formatQuotaPercent(p.value)} used`
+                                    : '—'}
+                                </span>
+                              </div>
+                            );
+                          })}
+                          {first?.source && (
+                            <div className="mt-1.5 border-t border-subtle pt-1.5 text-caption text-text-muted">
+                              Source: {first.source} · observed{' '}
+                              <QuotaObservedAt snapshot={first} />
                             </div>
-                          );
-                        })}
-                        {first?.source && (
-                          <div className="mt-1.5 border-t border-subtle pt-1.5 text-caption text-text-muted">
-                            Source: {first.source} · observed{' '}
-                            <QuotaObservedAt snapshot={first} />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  }}
-                />
-                {(() => {
-                  const visible =
-                    2 * (seriesUntilUnixSecs - seriesSinceUnixSecs);
-                  const markers: ChartMarker[] = [];
-                  const paired = new Map<
-                    string,
-                    { start?: ChartMarker; reset?: ChartMarker }
-                  >();
-                  for (const marker of chartData.markers) {
-                    let bucket = paired.get(marker.window);
-                    if (bucket === undefined) {
-                      bucket = {};
-                      paired.set(marker.window, bucket);
+                          )}
+                        </div>
+                      );
+                    }}
+                  />
+                  {(() => {
+                    const visible =
+                      2 * (seriesUntilUnixSecs - seriesSinceUnixSecs);
+                    const markers: ChartMarker[] = [];
+                    const paired = new Map<
+                      string,
+                      { start?: ChartMarker; reset?: ChartMarker }
+                    >();
+                    for (const marker of chartData.markers) {
+                      let bucket = paired.get(marker.window);
+                      if (bucket === undefined) {
+                        bucket = {};
+                        paired.set(marker.window, bucket);
+                      }
+                      if (marker.kind === 'start') bucket.start = marker;
+                      else if (marker.kind === 'reset') bucket.reset = marker;
+                      else markers.push(marker);
                     }
-                    if (marker.kind === 'start') bucket.start = marker;
-                    else if (marker.kind === 'reset') bucket.reset = marker;
-                    else markers.push(marker);
-                  }
-                  for (const pair of paired.values()) {
-                    if (
-                      pair.start &&
-                      pair.reset &&
-                      Math.abs(pair.reset.ts - pair.start.ts) / visible < 0.25
-                    )
-                      markers.push(pair.reset);
-                    else {
-                      if (pair.start) markers.push(pair.start);
-                      if (pair.reset) markers.push(pair.reset);
+                    for (const pair of paired.values()) {
+                      if (
+                        pair.start &&
+                        pair.reset &&
+                        Math.abs(pair.reset.ts - pair.start.ts) / visible < 0.25
+                      )
+                        markers.push(pair.reset);
+                      else {
+                        if (pair.start) markers.push(pair.start);
+                        if (pair.reset) markers.push(pair.reset);
+                      }
                     }
-                  }
-                  const span = seriesUntilUnixSecs - seriesSinceUnixSecs;
-                  // Markers that land on (nearly) the same instant
-                  // share one line and one label, so "7d start" and
-                  // "7d (Fable) start" never print over each other.
-                  const groups: {
-                    ts: number;
-                    kind: ChartMarker['kind'];
-                    windows: string[];
-                  }[] = [];
-                  for (const marker of [...markers].sort(
-                    (a, b) => a.ts - b.ts,
-                  )) {
-                    if (
-                      marker.ts < seriesSinceUnixSecs ||
-                      marker.ts > seriesUntilUnixSecs + span ||
-                      !visibleGraphWindows.includes(marker.window) ||
-                      (effectiveIsolatedWindow !== null &&
-                        effectiveIsolatedWindow !== marker.window)
-                    )
-                      continue;
-                    const group = groups.find(
-                      (g) =>
-                        g.kind === marker.kind &&
-                        Math.abs(g.ts - marker.ts) <= span * 0.01,
-                    );
-                    if (group) group.windows.push(marker.window);
-                    else
-                      groups.push({
-                        ts: marker.ts,
-                        kind: marker.kind,
-                        windows: [marker.window],
-                      });
-                  }
-                  // Labels of neighbouring lines alternate between
-                  // above the plot and just inside its top edge.
-                  let previousTs = Number.NEGATIVE_INFINITY;
-                  let previousRaised = false;
-                  return groups.map((group) => {
-                    const crowded = group.ts - previousTs < span * 0.15;
-                    const raised = !(crowded && previousRaised);
-                    previousTs = group.ts;
-                    previousRaised = raised;
-                    const firstWindow = group.windows[0] ?? '';
-                    const names = group.windows
-                      .map((window) => windowLabel(window))
-                      .join(', ');
-                    const markerLabel =
-                      group.kind === 'start'
-                        ? `${names} start`
-                        : `${names} reset`;
-                    const markerAnchor: 'start' | 'middle' | 'end' =
-                      group.ts >= seriesUntilUnixSecs - span * 0.2
-                        ? 'end'
-                        : group.ts <= seriesSinceUnixSecs + span * 0.2
-                          ? 'start'
-                          : 'middle';
-                    return (
-                      <ReferenceLine
-                        key={`marker-${group.kind}-${group.ts}`}
-                        x={group.ts}
-                        stroke={getWindowColor(firstWindow).stroke}
-                        strokeOpacity={0.5}
-                        strokeDasharray={group.kind === 'start' ? '4 6' : '2 4'}
-                      >
-                        <Label
-                          value={markerLabel}
-                          position={raised ? 'top' : 'insideTop'}
-                          textAnchor={markerAnchor}
-                          fontSize={12}
-                          fill="var(--color-text-muted)"
+                    const span = seriesUntilUnixSecs - seriesSinceUnixSecs;
+                    // Markers that land on (nearly) the same instant
+                    // share one line and one label, so "7d start" and
+                    // "7d (Fable) start" never print over each other.
+                    const groups: {
+                      ts: number;
+                      kind: ChartMarker['kind'];
+                      windows: string[];
+                    }[] = [];
+                    for (const marker of [...markers].sort(
+                      (a, b) => a.ts - b.ts,
+                    )) {
+                      if (
+                        marker.ts < seriesSinceUnixSecs ||
+                        marker.ts > seriesUntilUnixSecs + span ||
+                        !visibleGraphWindows.includes(marker.window) ||
+                        (effectiveIsolatedWindow !== null &&
+                          effectiveIsolatedWindow !== marker.window)
+                      )
+                        continue;
+                      const group = groups.find(
+                        (g) =>
+                          g.kind === marker.kind &&
+                          Math.abs(g.ts - marker.ts) <= span * 0.01,
+                      );
+                      if (group) group.windows.push(marker.window);
+                      else
+                        groups.push({
+                          ts: marker.ts,
+                          kind: marker.kind,
+                          windows: [marker.window],
+                        });
+                    }
+                    // Labels of neighbouring lines alternate between
+                    // above the plot and just inside its top edge.
+                    let previousTs = Number.NEGATIVE_INFINITY;
+                    let previousRaised = false;
+                    return groups.map((group) => {
+                      const crowded = group.ts - previousTs < span * 0.15;
+                      const raised = !(crowded && previousRaised);
+                      previousTs = group.ts;
+                      previousRaised = raised;
+                      const firstWindow = group.windows[0] ?? '';
+                      const names = group.windows
+                        .map((window) => windowLabel(window))
+                        .join(', ');
+                      const markerLabel =
+                        group.kind === 'start'
+                          ? `${names} start`
+                          : `${names} reset`;
+                      const markerAnchor: 'start' | 'middle' | 'end' =
+                        group.ts >= seriesUntilUnixSecs - span * 0.2
+                          ? 'end'
+                          : group.ts <= seriesSinceUnixSecs + span * 0.2
+                            ? 'start'
+                            : 'middle';
+                      return (
+                        <ReferenceLine
+                          key={`marker-${group.kind}-${group.ts}`}
+                          x={group.ts}
+                          stroke={getWindowColor(firstWindow).stroke}
+                          strokeOpacity={0.5}
+                          strokeDasharray={
+                            group.kind === 'start' ? '4 6' : '2 4'
+                          }
+                        >
+                          <Label
+                            value={markerLabel}
+                            position={raised ? 'top' : 'insideTop'}
+                            textAnchor={markerAnchor}
+                            fontSize={12}
+                            fill="var(--color-text-muted)"
+                          />
+                        </ReferenceLine>
+                      );
+                    });
+                  })()}
+                  <defs>
+                    {visibleGraphWindows.map((windowName) =>
+                      QUOTA_FILL_WINDOWS[windowName] ? (
+                        <SeriesFillGradient
+                          key={windowName}
+                          id={`${chartId}-${windowName}`}
+                          color={getWindowColor(windowName).fill}
+                          // Many overlapping windows stack their tints; keep
+                          // each lighter so the lower lines still read.
+                          strength={
+                            effectiveIsolatedWindow === null &&
+                            visibleGraphWindows.length > 3
+                              ? 1
+                              : 2
+                          }
                         />
-                      </ReferenceLine>
-                    );
-                  });
-                })()}
-                <defs>
-                  {visibleGraphWindows.map((windowName) =>
-                    QUOTA_FILL_WINDOWS[windowName] ? (
-                      <SeriesFillGradient
-                        key={windowName}
-                        id={`${chartId}-${windowName}`}
-                        color={getWindowColor(windowName).fill}
-                        // Many overlapping windows stack their tints; keep
-                        // each lighter so the lower lines still read.
-                        strength={
-                          effectiveIsolatedWindow === null &&
-                          visibleGraphWindows.length > 3
-                            ? 1
-                            : 2
-                        }
-                      />
-                    ) : null,
-                  )}
-                </defs>
-                {visibleGraphWindows.map((windowName) => (
-                  <Area
-                    key={windowName}
-                    type="monotone"
-                    dataKey={windowName}
-                    stroke={getWindowColor(windowName).stroke}
-                    strokeWidth={1.5}
-                    // Only live windows get a gradient fill; legacy windows
-                    // and Anthropic overage remain individually traceable
-                    // strokes. Credit observations are excluded upstream.
-                    fill={
-                      QUOTA_FILL_WINDOWS[windowName]
-                        ? `url(#${chartId}-${windowName})`
-                        : 'none'
-                    }
-                    fillOpacity={1}
-                    isAnimationActive={false}
-                    connectNulls={false}
-                    hide={
-                      effectiveIsolatedWindow !== null &&
-                      effectiveIsolatedWindow !== windowName
+                      ) : null,
+                    )}
+                  </defs>
+                  {visibleGraphWindows.map((windowName) => (
+                    <Area
+                      key={windowName}
+                      type="monotone"
+                      dataKey={windowName}
+                      stroke={getWindowColor(windowName).stroke}
+                      strokeWidth={1.5}
+                      // Only live windows get a gradient fill; legacy windows
+                      // and Anthropic overage remain individually traceable
+                      // strokes. Credit observations are excluded upstream.
+                      fill={
+                        QUOTA_FILL_WINDOWS[windowName]
+                          ? `url(#${chartId}-${windowName})`
+                          : 'none'
+                      }
+                      fillOpacity={1}
+                      isAnimationActive={false}
+                      connectNulls={false}
+                      hide={
+                        effectiveIsolatedWindow !== null &&
+                        effectiveIsolatedWindow !== windowName
+                      }
+                    />
+                  ))}
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+          {creditPlottable && !creditsReportNone ? (
+            <div className="mt-4" data-testid="quota-history-credits">
+              <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
+                <Coins aria-hidden="true" className="size-3 shrink-0" />
+                Credits
+              </div>
+              <ResponsiveContainer width="100%" height={96}>
+                <LineChart
+                  data={creditPoints}
+                  margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
+                >
+                  <CartesianGrid {...CHART_GRID} />
+                  <XAxis
+                    {...CHART_AXIS}
+                    dataKey="unix"
+                    type="number"
+                    domain={creditDomain}
+                    allowDataOverflow
+                    ticks={creditTicks}
+                    interval={0}
+                    tickFormatter={historyTickFormatter}
+                  />
+                  <YAxis
+                    {...CHART_AXIS}
+                    width={44}
+                    domain={['auto', 'auto']}
+                    allowDecimals={false}
+                    tickCount={3}
+                    tickFormatter={(val) =>
+                      formatCreditInteger(String(Math.trunc(Number(val))))
                     }
                   />
-                ))}
-              </AreaChart>
-            </ResponsiveContainer>
-          )}
-        </div>
-        {creditPlottable && !creditsReportNone ? (
-          <div className="mt-4" data-testid="quota-history-credits">
-            <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
-              <Coins aria-hidden="true" className="size-3 shrink-0" />
-              Credits
+                  <Tooltip
+                    cursor={CHART_CURSOR}
+                    content={({ active, payload, label }) =>
+                      active && payload?.length ? (
+                        <div className="glass-strong min-w-32 rounded-md px-3 py-2 text-body-sm text-text">
+                          <div className="mb-1 text-caption text-text-muted">
+                            {fmtChartTooltipTs(Number(label))}
+                          </div>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="inline-flex items-center gap-1.5 text-text-muted">
+                              <Coins aria-hidden="true" className="size-3" />
+                              Credits
+                            </span>
+                            <span className="font-medium tabular-nums">
+                              {formatCreditInteger(payload[0].payload.raw)}
+                            </span>
+                          </div>
+                        </div>
+                      ) : null
+                    }
+                  />
+                  <Line
+                    type="stepAfter"
+                    dataKey="credits"
+                    stroke="var(--color-text-muted)"
+                    strokeWidth={1.5}
+                    dot={(props: {
+                      cx?: number;
+                      cy?: number;
+                      index?: number;
+                    }) =>
+                      props.index != null &&
+                      creditPoints[props.index]?.isolated &&
+                      props.cx != null &&
+                      props.cy != null ? (
+                        <circle
+                          key={`credit-dot-${props.index}`}
+                          cx={props.cx}
+                          cy={props.cy}
+                          r={2}
+                          fill="var(--color-text-muted)"
+                          data-slot="credit-isolated-dot"
+                        />
+                      ) : (
+                        <g key={`credit-dot-${props.index}`} />
+                      )
+                    }
+                    activeDot={false}
+                    connectNulls={false}
+                    isAnimationActive={false}
+                  />
+                </LineChart>
+              </ResponsiveContainer>
             </div>
-            <ResponsiveContainer width="100%" height={96}>
-              <LineChart
-                data={creditPoints}
-                margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
-              >
-                <CartesianGrid {...CHART_GRID} />
-                <XAxis
-                  {...CHART_AXIS}
-                  dataKey="unix"
-                  type="number"
-                  domain={creditDomain}
-                  allowDataOverflow
-                  ticks={creditTicks}
-                  interval={0}
-                  tickFormatter={historyTickFormatter}
-                />
-                <YAxis
-                  {...CHART_AXIS}
-                  width={44}
-                  domain={['auto', 'auto']}
-                  allowDecimals={false}
-                  tickCount={3}
-                  tickFormatter={(val) =>
-                    formatCreditInteger(String(Math.trunc(Number(val))))
-                  }
-                />
-                <Tooltip
-                  cursor={CHART_CURSOR}
-                  content={({ active, payload, label }) =>
-                    active && payload?.length ? (
-                      <div className="glass-strong min-w-32 rounded-md px-3 py-2 text-body-sm text-text">
-                        <div className="mb-1 text-caption text-text-muted">
-                          {fmtChartTooltipTs(Number(label))}
-                        </div>
-                        <div className="flex items-center justify-between gap-3">
-                          <span className="inline-flex items-center gap-1.5 text-text-muted">
-                            <Coins aria-hidden="true" className="size-3" />
-                            Credits
-                          </span>
-                          <span className="font-medium tabular-nums">
-                            {formatCreditInteger(payload[0].payload.raw)}
-                          </span>
-                        </div>
-                      </div>
-                    ) : null
-                  }
-                />
-                <Line
-                  type="stepAfter"
-                  dataKey="credits"
-                  stroke="var(--color-text-muted)"
-                  strokeWidth={1.5}
-                  dot={(props: { cx?: number; cy?: number; index?: number }) =>
-                    props.index != null &&
-                    creditPoints[props.index]?.isolated &&
-                    props.cx != null &&
-                    props.cy != null ? (
-                      <circle
-                        key={`credit-dot-${props.index}`}
-                        cx={props.cx}
-                        cy={props.cy}
-                        r={2}
-                        fill="var(--color-text-muted)"
-                        data-slot="credit-isolated-dot"
-                      />
-                    ) : (
-                      <g key={`credit-dot-${props.index}`} />
-                    )
-                  }
-                  activeDot={false}
-                  connectNulls={false}
-                  isAnimationActive={false}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        ) : null}
-      </div>
+          ) : null}
+        </div>
+      )}
     </DetailSection>
   );
 
@@ -3097,32 +3113,40 @@ export function DetailView({
               {capabilities.quotaHistory ? quotaHistory : null}
             </>
           ) : isApiKey || isWif ? (
-            <ApiUsageCard
-              provider={providerOf(upstream.kind)}
-              data={apiUsageQ.data}
-              isLoading={apiUsageQ.data === undefined && apiUsageQ.isPending}
-              range={range}
-              onRangeChange={setRange}
-              metric={apiUsageMetric}
-              onMetricChange={setApiUsageMetric}
-              provenance={keyUsage}
-              month={apiUsageQ.data?.month}
-              monthLoading={apiUsageQ.data === undefined && apiUsageQ.isPending}
-              monthError={
-                apiUsageQ.error ? errorMessage(apiUsageQ.error) : null
-              }
-              usageModeShown={
-                !isWif &&
-                providerOf(upstream.kind) !== 'xai' &&
-                apiKeyUsable(keyAccess)
-              }
-              vertexBillingHref={
-                upstream.kind === 'vertex_api_key' ||
-                upstream.kind === 'vertex_credential'
-                  ? vertexBillingUrl(upstream.vertex?.project_id)
-                  : undefined
-              }
-            />
+            isPermissionDenied(apiUsageQ.error) ? (
+              <DetailSection span="full" title="Usage">
+                <PermissionState headingLevel={4} />
+              </DetailSection>
+            ) : (
+              <ApiUsageCard
+                provider={providerOf(upstream.kind)}
+                data={apiUsageQ.data}
+                isLoading={apiUsageQ.data === undefined && apiUsageQ.isPending}
+                range={range}
+                onRangeChange={setRange}
+                metric={apiUsageMetric}
+                onMetricChange={setApiUsageMetric}
+                provenance={keyUsage}
+                month={apiUsageQ.data?.month}
+                monthLoading={
+                  apiUsageQ.data === undefined && apiUsageQ.isPending
+                }
+                monthError={
+                  apiUsageQ.error ? errorMessage(apiUsageQ.error) : null
+                }
+                usageModeShown={
+                  !isWif &&
+                  providerOf(upstream.kind) !== 'xai' &&
+                  apiKeyUsable(keyAccess)
+                }
+                vertexBillingHref={
+                  upstream.kind === 'vertex_api_key' ||
+                  upstream.kind === 'vertex_credential'
+                    ? vertexBillingUrl(upstream.vertex?.project_id)
+                    : undefined
+                }
+              />
+            )
           ) : (
             <DetailSection span="full" title="Usage">
               <p role="status" className="text-body-sm font-medium text-text">

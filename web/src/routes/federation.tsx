@@ -2295,7 +2295,9 @@ export function FederationPage() {
                       </>
                     }
                   >
-                    {identitiesQuery.isLoading ? (
+                    {isPermissionDenied(identitiesQuery.error) ? (
+                      <PermissionState headingLevel={3} />
+                    ) : identitiesQuery.isLoading ? (
                       <div className="glass rounded-md overflow-hidden">
                         <table className="w-full">
                           <tbody>
