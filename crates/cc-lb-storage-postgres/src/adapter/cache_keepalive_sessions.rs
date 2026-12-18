@@ -7,7 +7,7 @@ use cc_lb_storage_api::{
     cache_keepalive_legacy_order_meta_key, cache_keepalive_legacy_request_anchor_fence,
     cache_keepalive_order_meta_key, format_keepalive_order_meta, parse_keepalive_order_meta,
 };
-use sqlx::{Connection, PgConnection, Row, postgres::PgRow};
+use sqlx::{Connection, PgConnection, Postgres, Row, Transaction, postgres::PgRow};
 
 use crate::{
     adapter::{PostgresStorage, i64_to_u64, u64_to_i64},
@@ -17,7 +17,7 @@ const TERMINAL_SESSION_RETENTION_SECS: u64 = 7 * 24 * 60 * 60;
 
 // SQLx retains the largest protocol buffers on each pooled connection.
 // Leave small buffers available for reuse. Measure ciphertext, not prompt size.
-const PAYLOAD_BUFFER_LIMIT: usize = 1024 * 1024;
+const PAYLOAD_BUFFER_LIMIT: usize = 64 * 1024;
 
 fn trim_payload_buffers(conn: &mut PgConnection, bytes: usize) {
     if bytes > PAYLOAD_BUFFER_LIMIT {
@@ -35,11 +35,12 @@ pub(super) fn finish_payload_query(
     let record = result
         .map_err(map_sqlx_error)
         .and_then(|row| row.map(row_to_record).transpose());
-    let received = match &record {
-        Ok(Some(record)) => record.encrypted_payload.len(),
-        _ => 0,
-    };
-    trim_payload_buffers(conn, sent.max(received));
+    match &record {
+        Ok(Some(record)) => trim_payload_buffers(conn, sent.max(record.encrypted_payload.len())),
+        Ok(None) => trim_payload_buffers(conn, sent),
+        // A malformed row can still have filled a large receive buffer.
+        Err(_) => conn.shrink_buffers(),
+    }
     record
 }
 
@@ -112,56 +113,45 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
         now_unix_secs: u64,
         protected_until_unix_secs: u64,
     ) -> StorageResult<CacheKeepaliveCompletionTicket> {
-        let key = cache_keepalive_order_meta_key(session_key_hash);
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        // Lock or create v2 and read the legacy floor in the existing statement.
-        // ON CONFLICT retains the row lock and never consults legacy again.
-        let (existing, legacy) = sqlx::query_as::<_, (String, Option<String>)>(
-            "INSERT INTO meta (key, value) VALUES ($1, '0:0')
-             ON CONFLICT (key) DO UPDATE SET value = meta.value
-             RETURNING value, CASE WHEN xmax = 0
-                 THEN (SELECT legacy.value FROM meta AS legacy WHERE legacy.key = $2)
-                 ELSE NULL END",
-        )
-        .bind(&key)
-        .bind(cache_keepalive_legacy_order_meta_key(session_key_hash))
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-        let mut meta = parse_keepalive_order_meta(Some(&existing))?;
-        if let Some(legacy) = legacy {
-            // Even a leased value at the old key contributes only its issued floor.
-            meta.issued = parse_keepalive_order_meta(Some(&legacy))?.issued;
-        }
-        meta.issued = meta
-            .issued
-            .checked_add(1)
-            .ok_or_else(|| StorageError::Fatal {
-                message: "cache keepalive completion ticket overflow".to_owned(),
-            })?;
-        let lease = meta.lease.get_or_insert_with(|| CacheKeepaliveOrderLease {
-            epoch: uuid::Uuid::new_v4(),
-            last_issued_at_unix_secs: now_unix_secs,
+        let ticket = issue_completion_ticket(
+            &mut tx,
+            session_key_hash,
+            now_unix_secs,
             protected_until_unix_secs,
-        });
-        lease.last_issued_at_unix_secs = lease.last_issued_at_unix_secs.max(now_unix_secs);
-        lease.protected_until_unix_secs = lease
-            .protected_until_unix_secs
-            .max(protected_until_unix_secs);
-        let ticket = CacheKeepaliveCompletionTicket {
-            epoch: lease.epoch,
-            sequence: meta.issued,
-            valid_until_unix_secs: protected_until_unix_secs,
-        };
-        let updated = format_keepalive_order_meta(&meta);
-        sqlx::query("UPDATE meta SET value = $2 WHERE key = $1")
-            .bind(&key)
-            .bind(&updated)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(ticket)
+    }
+
+    async fn allocate_cache_keepalive_completion_pair(
+        &self,
+        first: &str,
+        second: &str,
+        now_unix_secs: u64,
+        protected_until_unix_secs: u64,
+    ) -> StorageResult<
+        Option<(
+            CacheKeepaliveCompletionTicket,
+            CacheKeepaliveCompletionTicket,
+        )>,
+    > {
+        // All paired issuers acquire v2 row locks in the same order, independent
+        // of argument order. Single issuers and expiry cleanup lock one v2 row.
+        let reverse = first > second;
+        let (low, high) = if reverse {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let low =
+            issue_completion_ticket(&mut tx, low, now_unix_secs, protected_until_unix_secs).await?;
+        let high = issue_completion_ticket(&mut tx, high, now_unix_secs, protected_until_unix_secs)
+            .await?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(Some(if reverse { (high, low) } else { (low, high) }))
     }
 
     async fn replace_from_real_request_fenced(
@@ -594,7 +584,9 @@ impl CacheKeepaliveSessionStore for PostgresStorage {
             .map_err(map_sqlx_error)?;
         // Both prefixes retain session-associated metadata. Numeric legacy
         // orphans have no leased owners; leased values keep bounded protection.
-        // Rechecking value and absence in DELETE protects concurrent issuance.
+        // Recheck value and absence in each DELETE to protect concurrent issuance.
+        // Keep deletes in separate statements outside a transaction so cleanup
+        // never holds a session lock or a second order-row lock while waiting.
         let orphan_orders = sqlx::query_as::<_, (String, String)>(
             "SELECT key, value FROM meta AS m
              WHERE (substr(key, 1, 19) = 'keepalive_order_v2:'
@@ -823,6 +815,60 @@ impl PostgresStorage {
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(true)
     }
+}
+
+async fn issue_completion_ticket(
+    tx: &mut Transaction<'_, Postgres>,
+    session_key_hash: &str,
+    now_unix_secs: u64,
+    protected_until_unix_secs: u64,
+) -> StorageResult<CacheKeepaliveCompletionTicket> {
+    let key = cache_keepalive_order_meta_key(session_key_hash);
+    // Lock or create v2. Legacy is a nonlocking read only when creating v2.
+    let (existing, legacy) = sqlx::query_as::<_, (String, Option<String>)>(
+        "INSERT INTO meta (key, value) VALUES ($1, '0:0')
+         ON CONFLICT (key) DO UPDATE SET value = meta.value
+         RETURNING value, CASE WHEN xmax = 0
+             THEN (SELECT legacy.value FROM meta AS legacy WHERE legacy.key = $2)
+             ELSE NULL END",
+    )
+    .bind(&key)
+    .bind(cache_keepalive_legacy_order_meta_key(session_key_hash))
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let mut meta = parse_keepalive_order_meta(Some(&existing))?;
+    if let Some(legacy) = legacy {
+        // Even a leased value at the old key contributes only its issued floor.
+        meta.issued = parse_keepalive_order_meta(Some(&legacy))?.issued;
+    }
+    meta.issued = meta
+        .issued
+        .checked_add(1)
+        .ok_or_else(|| StorageError::Fatal {
+            message: "cache keepalive completion ticket overflow".to_owned(),
+        })?;
+    let lease = meta.lease.get_or_insert_with(|| CacheKeepaliveOrderLease {
+        epoch: uuid::Uuid::new_v4(),
+        last_issued_at_unix_secs: now_unix_secs,
+        protected_until_unix_secs,
+    });
+    lease.last_issued_at_unix_secs = lease.last_issued_at_unix_secs.max(now_unix_secs);
+    lease.protected_until_unix_secs = lease
+        .protected_until_unix_secs
+        .max(protected_until_unix_secs);
+    let ticket = CacheKeepaliveCompletionTicket {
+        epoch: lease.epoch,
+        sequence: meta.issued,
+        valid_until_unix_secs: protected_until_unix_secs,
+    };
+    sqlx::query("UPDATE meta SET value = $2 WHERE key = $1")
+        .bind(&key)
+        .bind(format_keepalive_order_meta(&meta))
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    Ok(ticket)
 }
 
 pub(crate) fn row_to_record(row: PgRow) -> StorageResult<CacheKeepaliveSessionRecord> {

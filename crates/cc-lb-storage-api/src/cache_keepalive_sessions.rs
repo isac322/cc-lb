@@ -290,6 +290,24 @@ pub trait CacheKeepaliveSessionStore: Send + Sync {
         protected_until_unix_secs: u64,
     ) -> StorageResult<CacheKeepaliveCompletionTicket>;
 
+    /// Atomically issues both tickets and returns them in argument order.
+    /// Returns `Ok(None)` without issuing tickets if the store does not support pairing.
+    /// Passing the same key twice issues two consecutive tickets for that key.
+    async fn allocate_cache_keepalive_completion_pair(
+        &self,
+        _first: &str,
+        _second: &str,
+        _now_unix_secs: u64,
+        _protected_until_unix_secs: u64,
+    ) -> StorageResult<
+        Option<(
+            CacheKeepaliveCompletionTicket,
+            CacheKeepaliveCompletionTicket,
+        )>,
+    > {
+        Ok(None)
+    }
+
     /// Returns the accepted mutation's row image, not a later writer's session record.
     /// A provisional in-request marker accepts only its original epoch and
     /// applied sequence, with an unexpired ticket. A freshly allocated ticket
