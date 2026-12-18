@@ -858,7 +858,7 @@ impl LifecycleKeepalive {
         };
         let url = Url::parse(snapshot_url).expect("cache keep-alive snapshot URL is valid");
         let snapshot_result = RequestSnapshot::capture_parsed(
-            &request,
+            request,
             url,
             http::Method::POST,
             keepalive_forward_headers(downstream_headers, upstream_kind.filter(|_| is_responses)),
@@ -868,7 +868,6 @@ impl LifecycleKeepalive {
             config.snapshot_max_bytes as usize,
             is_responses,
         );
-        drop(request);
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(super::SnapshotError::TooLarge { actual, max }) => {

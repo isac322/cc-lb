@@ -125,7 +125,7 @@ impl RequestSnapshot {
             Err(_) => return Err(SnapshotError::InvalidJson),
         };
         Self::capture_parsed(
-            &value,
+            value,
             url,
             method,
             headers,
@@ -139,7 +139,7 @@ impl RequestSnapshot {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn capture_parsed(
-        value: &Value,
+        value: Value,
         url: Url,
         method: Method,
         headers: HeaderMap,
@@ -149,16 +149,23 @@ impl RequestSnapshot {
         max_bytes: usize,
         is_responses: bool,
     ) -> Result<Self, SnapshotError> {
-        let map = value.as_object().ok_or(SnapshotError::NotAnObject)?;
-        let messages = if is_responses {
+        let Value::Object(mut map) = value else {
+            return Err(SnapshotError::NotAnObject);
+        };
+        let plan = if is_responses {
             None
         } else {
-            trim_uncached_messages_for_keepalive(map, &body)?
+            plan_message_trim(&map)
         };
-        let body = if let Some(messages) = messages {
-            Bytes::from(rewrite_object(&body, &[("messages", Some(&messages))])?)
-        } else {
-            body
+        let keepalive_model = match map.remove("model") {
+            Some(Value::String(model)) => model,
+            _ => "unknown".to_owned(),
+        };
+        // The plan owns only indices, so the decoded prompt need not coexist with the output.
+        drop(map);
+        let body = match plan {
+            Some(plan) => Bytes::from(plan.emit(&body)?),
+            None => body,
         };
         if body.len() > max_bytes {
             return Err(SnapshotError::TooLarge {
@@ -166,11 +173,6 @@ impl RequestSnapshot {
                 max: max_bytes,
             });
         }
-        let keepalive_model = value
-            .get("model")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
         Ok(Self {
             url,
             method,
@@ -206,7 +208,7 @@ impl RequestSnapshot {
         }
         let value: Value = sonic_rs::from_slice(&body).map_err(|_| SnapshotError::InvalidJson)?;
         Self::capture_parsed(
-            &value,
+            value,
             url,
             method,
             headers,
@@ -275,7 +277,10 @@ impl RequestSnapshot {
             };
             return rewrite_object(
                 &self.body,
-                &[("max_output_tokens", Some(b"16")), ("stream", Some(stream))],
+                &[
+                    ("max_output_tokens", Replacement::Raw(b"16")),
+                    ("stream", Replacement::Raw(stream)),
+                ],
             )
             .map(Bytes::from);
         }
@@ -371,62 +376,106 @@ impl RequestSnapshot {
 /// Shapes a captured request without reserializing prompt-cache prefix values.
 /// Only `max_tokens` and `stream` change; all other values retain their raw JSON.
 fn transform_for_keepalive(body: &[u8]) -> Result<Vec<u8>, SnapshotError> {
-    rewrite_object(body, &[("max_tokens", Some(b"0")), ("stream", None)])
+    rewrite_object(
+        body,
+        &[
+            ("max_tokens", Replacement::Raw(b"0")),
+            ("stream", Replacement::Omit),
+        ],
+    )
 }
 
-/// Rewrites selected fields in source order, copying every other value verbatim.
-/// A mutable sonic object uses a hash map, so it cannot preserve wire key order.
 fn rewrite_object<const N: usize>(
     raw: &[u8],
-    replacements: &[(&str, Option<&[u8]>); N],
+    replacements: &[(&str, Replacement<'_>); N],
 ) -> Result<Vec<u8>, SnapshotError> {
     let mut output = Vec::with_capacity(raw.len());
-    output.push(b'{');
-    let mut written = false;
-    let mut seen = [false; N];
-    for field in sonic_rs::to_object_iter(raw) {
-        let (key, value) = field.map_err(|_| SnapshotError::InvalidJson)?;
-        let replacement = replacements.iter().position(|(name, _)| *name == key);
-        let value = if let Some(index) = replacement {
-            seen[index] = true;
-            let Some(value) = replacements[index].1 else {
-                continue;
-            };
-            value
-        } else {
-            value.as_raw_str().as_bytes()
-        };
-        if written {
-            output.push(b',');
-        }
-        written = true;
-        serde_json::to_writer(&mut output, key.as_ref()).map_err(|_| SnapshotError::InvalidJson)?;
-        output.push(b':');
-        output.extend_from_slice(value);
-    }
-    for ((key, value), seen) in replacements.iter().zip(seen) {
-        if !seen && let Some(value) = value {
-            if written {
-                output.push(b',');
-            }
-            written = true;
-            serde_json::to_writer(&mut output, key).map_err(|_| SnapshotError::InvalidJson)?;
-            output.push(b':');
-            output.extend_from_slice(value);
-        }
-    }
-    output.push(b'}');
+    rewrite_object_into(raw, replacements, &mut output)?;
     Ok(output)
 }
 
-const MINIMAL_USER_MESSAGE: &str = r#"{"role":"user","content":"."}"#;
-const MINIMAL_MESSAGES: &[u8] = br#"[{"role":"user","content":"."}]"#;
+type EmitValue<'a> = dyn Fn(&mut Vec<u8>) -> Result<(), SnapshotError> + 'a;
 
-fn raw_array(raw: &[u8]) -> Result<Vec<sonic_rs::LazyValue<'_>>, SnapshotError> {
-    sonic_rs::to_array_iter(raw)
-        .collect::<Result<_, _>>()
-        .map_err(|_| SnapshotError::InvalidJson)
+enum Replacement<'a> {
+    Omit,
+    Raw(&'a [u8]),
+    Emit(&'a EmitValue<'a>),
 }
+
+fn write_field(
+    output: &mut Vec<u8>,
+    first_field_offset: usize,
+    key: &str,
+    replacement: &Replacement<'_>,
+    emitted: &mut Option<(usize, usize)>,
+) -> Result<(), SnapshotError> {
+    if matches!(replacement, Replacement::Omit) {
+        return Ok(());
+    }
+    if output.len() != first_field_offset {
+        output.push(b',');
+    }
+    serde_json::to_writer(&mut *output, key).map_err(|_| SnapshotError::InvalidJson)?;
+    output.push(b':');
+    match replacement {
+        Replacement::Raw(value) => output.extend_from_slice(value),
+        Replacement::Emit(emit) => {
+            if let Some((start, end)) = *emitted {
+                // Duplicate fields get the same replacement without rescanning the source.
+                output.extend_from_within(start..end);
+            } else {
+                let start = output.len();
+                emit(output)?;
+                *emitted = Some((start, output.len()));
+            }
+        }
+        Replacement::Omit => unreachable!("omitted fields are skipped before writing"),
+    }
+    Ok(())
+}
+
+/// Rewrites selected fields in source order, copying every other value verbatim.
+fn rewrite_object_into<const N: usize>(
+    raw: &[u8],
+    replacements: &[(&str, Replacement<'_>); N],
+    output: &mut Vec<u8>,
+) -> Result<(), SnapshotError> {
+    output.push(b'{');
+    let first_field_offset = output.len();
+    let mut seen = [false; N];
+    let mut emitted = [None; N];
+    for field in sonic_rs::to_object_iter(raw) {
+        let (key, value) = field.map_err(|_| SnapshotError::InvalidJson)?;
+        if let Some(index) = replacements.iter().position(|(name, _)| *name == key) {
+            seen[index] = true;
+            write_field(
+                output,
+                first_field_offset,
+                &key,
+                &replacements[index].1,
+                &mut emitted[index],
+            )?;
+        } else {
+            write_field(
+                output,
+                first_field_offset,
+                &key,
+                &Replacement::Raw(value.as_raw_str().as_bytes()),
+                &mut None,
+            )?;
+        }
+    }
+    for ((key, replacement), seen) in replacements.iter().zip(seen) {
+        if !seen {
+            write_field(output, first_field_offset, key, replacement, &mut None)?;
+        }
+    }
+    output.push(b'}');
+    Ok(())
+}
+
+const MINIMAL_USER_MESSAGE: &[u8] = br#"{"role":"user","content":"."}"#;
+const MINIMAL_MESSAGES: &[u8] = br#"[{"role":"user","content":"."}]"#;
 
 fn raw_field<'a>(raw: &'a [u8], name: &str) -> Result<sonic_rs::LazyValue<'a>, SnapshotError> {
     let mut found = None;
@@ -440,44 +489,141 @@ fn raw_field<'a>(raw: &'a [u8], name: &str) -> Result<sonic_rs::LazyValue<'a>, S
     found.ok_or(SnapshotError::InvalidJson)
 }
 
-fn serialize_raw_array(values: &[&str]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(
-        2 + values.iter().map(|value| value.len()).sum::<usize>() + values.len().saturating_sub(1),
-    );
-    output.push(b'[');
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            output.push(b',');
-        }
-        output.extend_from_slice(value.as_bytes());
-    }
-    output.push(b']');
-    output
+struct ContentTrim {
+    message_index: usize,
+    prefix_len: usize,
+    tool_results: Vec<usize>,
 }
 
-fn trim_uncached_messages_for_keepalive(
-    map: &Map<String, Value>,
-    body: &[u8],
-) -> Result<Option<Vec<u8>>, SnapshotError> {
-    if map.get("cache_control").is_some() {
-        return Ok(None);
+enum MessageTrim {
+    Minimal,
+    Prefix {
+        len: usize,
+        append_minimal: bool,
+        content: Option<ContentTrim>,
+    },
+}
+
+impl MessageTrim {
+    fn emit(&self, body: &[u8]) -> Result<Vec<u8>, SnapshotError> {
+        // The discarded suffix can dwarf the retained prefix.
+        let mut output = Vec::new();
+        match self {
+            Self::Minimal => rewrite_object_into(
+                body,
+                &[("messages", Replacement::Raw(MINIMAL_MESSAGES))],
+                &mut output,
+            )?,
+            Self::Prefix {
+                len,
+                append_minimal,
+                content,
+            } => {
+                if content
+                    .as_ref()
+                    .is_some_and(|trim| trim.message_index >= *len)
+                {
+                    return Err(SnapshotError::InvalidJson);
+                }
+                let messages = raw_field(body, "messages")?;
+                let emit = |output: &mut Vec<u8>| {
+                    output.push(b'[');
+                    emit_array_items(
+                        messages.as_raw_str().as_bytes(),
+                        0..*len,
+                        output,
+                        |index, raw, output| match content {
+                            Some(trim) if trim.message_index == index => trim.emit(raw, output),
+                            _ => {
+                                output.extend_from_slice(raw);
+                                Ok(())
+                            }
+                        },
+                    )?;
+                    if *append_minimal {
+                        if *len != 0 {
+                            output.push(b',');
+                        }
+                        output.extend_from_slice(MINIMAL_USER_MESSAGE);
+                    }
+                    output.push(b']');
+                    Ok(())
+                };
+                rewrite_object_into(body, &[("messages", Replacement::Emit(&emit))], &mut output)?;
+            }
+        }
+        Ok(output)
+    }
+}
+
+impl ContentTrim {
+    fn emit(&self, message: &[u8], output: &mut Vec<u8>) -> Result<(), SnapshotError> {
+        let content = raw_field(message, "content")?;
+        let emit = |output: &mut Vec<u8>| {
+            output.push(b'[');
+            emit_array_items(
+                content.as_raw_str().as_bytes(),
+                (0..self.prefix_len).chain(self.tool_results.iter().copied()),
+                output,
+                |_, raw, output| {
+                    output.extend_from_slice(raw);
+                    Ok(())
+                },
+            )?;
+            output.push(b']');
+            Ok(())
+        };
+        rewrite_object_into(message, &[("content", Replacement::Emit(&emit))], output)
+    }
+}
+
+fn emit_array_items(
+    raw: &[u8],
+    indices: impl Iterator<Item = usize>,
+    output: &mut Vec<u8>,
+    mut emit: impl FnMut(usize, &[u8], &mut Vec<u8>) -> Result<(), SnapshotError>,
+) -> Result<(), SnapshotError> {
+    let mut items = sonic_rs::to_array_iter(raw).enumerate();
+    for (position, wanted) in indices.enumerate() {
+        loop {
+            let (index, value) = items.next().ok_or(SnapshotError::InvalidJson)?;
+            let value = value.map_err(|_| SnapshotError::InvalidJson)?;
+            if index > wanted {
+                return Err(SnapshotError::InvalidJson);
+            }
+            if index == wanted {
+                if position != 0 {
+                    output.push(b',');
+                }
+                emit(index, value.as_raw_str().as_bytes(), output)?;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_message_trim(map: &Map<String, Value>) -> Option<MessageTrim> {
+    if map.contains_key("cache_control") {
+        return None;
     }
 
-    let explicit_system_or_tools = ["system", "tools"]
-        .iter()
-        .filter_map(|key| map.get(*key))
-        .any(value_has_cache_control);
+    let has_system_or_tools_cache = || {
+        ["system", "tools"]
+            .iter()
+            .filter_map(|key| map.get(*key))
+            .any(value_has_cache_control)
+    };
     let Some(messages) = map.get("messages").and_then(Value::as_array) else {
-        return Ok(explicit_system_or_tools.then(|| MINIMAL_MESSAGES.to_vec()));
+        return has_system_or_tools_cache().then_some(MessageTrim::Minimal);
     };
     let last_msg_idx = messages.iter().rposition(message_has_cache_control);
     let Some(last_msg_idx) = last_msg_idx else {
-        if !explicit_system_or_tools {
-            return Ok(None);
-        }
-        let already_minimal = messages.len() == 1
-            && messages[0] == serde_json::json!({"role": "user", "content": "."});
-        return Ok((!already_minimal).then(|| MINIMAL_MESSAGES.to_vec()));
+        let already_minimal = matches!(messages.as_slice(), [Value::Object(message)]
+            if message.len() == 2
+                && message.get("role").and_then(Value::as_str) == Some("user")
+                && message.get("content").and_then(Value::as_str) == Some("."));
+        return (!already_minimal && has_system_or_tools_cache()).then_some(MessageTrim::Minimal);
     };
 
     let keep_len;
@@ -486,11 +632,6 @@ fn trim_uncached_messages_for_keepalive(
     match messages[last_msg_idx].get("role").and_then(Value::as_str) {
         Some("user") => {
             keep_len = last_msg_idx + 1;
-            let mut required_ids = assistant_tool_use_ids(
-                last_msg_idx
-                    .checked_sub(1)
-                    .and_then(|index| messages.get(index)),
-            );
             let message = &messages[last_msg_idx];
             if message.get("cache_control").is_none()
                 && let Some(content) = message.get("content").and_then(Value::as_array)
@@ -499,20 +640,28 @@ fn trim_uncached_messages_for_keepalive(
                     .rposition(|block| block.get("cache_control").is_some())
                 && content.len() > last_blk_idx + 1
             {
-                for block in &content[..=last_blk_idx] {
+                let mut required_ids = assistant_tool_use_ids(
+                    last_msg_idx
+                        .checked_sub(1)
+                        .and_then(|index| messages.get(index)),
+                );
+                let prefix_len = last_blk_idx + 1;
+                for block in &content[..prefix_len] {
                     if block.get("type").and_then(Value::as_str) == Some("tool_result")
                         && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
                     {
-                        required_ids.retain(|required| required != id);
+                        required_ids.retain(|required| *required != id);
                     }
                 }
-                let mut kept: Vec<usize> = (0..=last_blk_idx).collect();
-                kept.extend(
-                    (last_blk_idx + 1..content.len())
-                        .filter(|&index| matching_tool_result(&content[index], &mut required_ids)),
-                );
-                if kept.len() != content.len() {
-                    content_replacement = Some((last_msg_idx, kept));
+                let tool_results = (prefix_len..content.len())
+                    .filter(|&index| matching_tool_result(&content[index], &mut required_ids))
+                    .collect::<Vec<_>>();
+                if prefix_len + tool_results.len() != content.len() {
+                    content_replacement = Some(ContentTrim {
+                        message_index: last_msg_idx,
+                        prefix_len,
+                        tool_results,
+                    });
                 }
             }
         }
@@ -525,24 +674,27 @@ fn trim_uncached_messages_for_keepalive(
                     == Some("user")
             {
                 let next = last_msg_idx + 1;
-                let content = messages[next].get("content").and_then(Value::as_array);
+                let content = messages[next]
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map_or(&[][..], Vec::as_slice);
                 let kept: Vec<usize> = content
-                    .map(|content| {
-                        content
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, block)| matching_tool_result(block, &mut required_ids))
-                            .map(|(index, _)| index)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, block)| matching_tool_result(block, &mut required_ids))
+                    .map(|(index, _)| index)
+                    .collect();
                 if kept.is_empty() {
                     keep_len = last_msg_idx + 1;
                     append_minimal = true;
                 } else {
                     keep_len = last_msg_idx + 2;
-                    if kept.len() != content.expect("nonempty results have content").len() {
-                        content_replacement = Some((next, kept));
+                    if kept.len() != content.len() {
+                        content_replacement = Some(ContentTrim {
+                            message_index: next,
+                            prefix_len: 0,
+                            tool_results: kept,
+                        });
                     }
                 }
             } else {
@@ -554,43 +706,16 @@ fn trim_uncached_messages_for_keepalive(
             keep_len = last_msg_idx + 1;
         }
     }
-    if keep_len == messages.len() && !append_minimal && content_replacement.is_none() {
-        return Ok(None);
-    }
-
-    let raw_messages = raw_field(body, "messages")?;
-    let raw_messages = raw_array(raw_messages.as_raw_str().as_bytes())?;
-    let replaced_message = if let Some((index, kept)) = &content_replacement {
-        let raw_content = raw_field(raw_messages[*index].as_raw_str().as_bytes(), "content")?;
-        let raw_content = raw_array(raw_content.as_raw_str().as_bytes())?;
-        let content = serialize_raw_array(
-            &kept
-                .iter()
-                .map(|&index| raw_content[index].as_raw_str())
-                .collect::<Vec<_>>(),
-        );
-        Some(rewrite_object(
-            raw_messages[*index].as_raw_str().as_bytes(),
-            &[("content", Some(&content))],
-        )?)
-    } else {
-        None
-    };
-    let mut kept: Vec<&str> = raw_messages[..keep_len]
-        .iter()
-        .map(sonic_rs::LazyValue::as_raw_str)
-        .collect();
-    if let Some((index, _)) = content_replacement {
-        kept[index] = std::str::from_utf8(replaced_message.as_ref().expect("content was replaced"))
-            .map_err(|_| SnapshotError::InvalidJson)?;
-    }
-    if append_minimal {
-        kept.push(MINIMAL_USER_MESSAGE);
-    }
-    Ok(Some(serialize_raw_array(&kept)))
+    (keep_len != messages.len() || append_minimal || content_replacement.is_some()).then_some(
+        MessageTrim::Prefix {
+            len: keep_len,
+            append_minimal,
+            content: content_replacement,
+        },
+    )
 }
 
-fn assistant_tool_use_ids(message: Option<&Value>) -> Vec<String> {
+fn assistant_tool_use_ids(message: Option<&Value>) -> Vec<&str> {
     let Some(message) = message else {
         return Vec::new();
     };
@@ -605,16 +730,16 @@ fn assistant_tool_use_ids(message: Option<&Value>) -> Vec<String> {
         if block.get("type").and_then(Value::as_str) == Some("tool_use")
             && let Some(id) = block.get("id").and_then(Value::as_str)
         {
-            ids.push(id.to_owned());
+            ids.push(id);
         }
     }
     ids
 }
 
-fn matching_tool_result(block: &Value, required_ids: &mut Vec<String>) -> bool {
+fn matching_tool_result(block: &Value, required_ids: &mut Vec<&str>) -> bool {
     if block.get("type").and_then(Value::as_str) == Some("tool_result")
         && let Some(id) = block.get("tool_use_id").and_then(Value::as_str)
-        && let Some(index) = required_ids.iter().position(|required| required == id)
+        && let Some(index) = required_ids.iter().position(|required| *required == id)
     {
         required_ids.swap_remove(index);
         return true;
@@ -711,6 +836,111 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SnapshotError::InvalidJson));
+    }
+
+    #[test]
+    fn malformed_trimmed_suffix_keeps_capture_error_precedence() {
+        let raw = Bytes::from_static(
+            br#"{"messages":[{"role":"user","cache_control":{}},{"content":}]}"#,
+        );
+        let capture = |max_bytes| {
+            RequestSnapshot::capture(
+                "https://x/".parse().unwrap(),
+                Method::POST,
+                HeaderMap::new(),
+                raw.clone(),
+                Uuid::nil(),
+                CacheTtl::Ttl5m,
+                max_bytes,
+            )
+        };
+        assert!(matches!(
+            capture(raw.len()),
+            Err(SnapshotError::InvalidJson)
+        ));
+        assert!(matches!(
+            capture(raw.len() - 1),
+            Err(SnapshotError::TooLarge { actual, max }) if actual == raw.len() && max == raw.len() - 1
+        ));
+    }
+
+    #[test]
+    fn trim_rejects_missing_planned_message_or_content_indices() {
+        let parsed = json!({
+            "messages": [
+                {"role": "user", "content": "prefix"},
+                {"role": "user", "content": [{"type": "text"}, {"cache_control": {}}, {}]},
+                {"role": "assistant", "content": "tail"}
+            ]
+        });
+        for raw in [
+            br#"{"messages":[{"role":"user","content":"prefix"}]}"#.as_slice(),
+            br#"{"messages":[{"role":"user","content":"prefix"},{"role":"user","content":[{}]}]}"#,
+        ] {
+            let result = RequestSnapshot::capture_parsed(
+                parsed.clone(),
+                "https://x/".parse().unwrap(),
+                Method::POST,
+                HeaderMap::new(),
+                Bytes::from_static(raw),
+                Uuid::nil(),
+                CacheTtl::Ttl5m,
+                usize::MAX,
+                false,
+            );
+            assert!(matches!(result, Err(SnapshotError::InvalidJson)));
+        }
+    }
+
+    #[test]
+    fn duplicate_trim_fields_use_the_last_values_at_every_occurrence() {
+        let raw = r#"{"messages":null,"m": { "z": 1.20 },"mess\u0061ges":[{"role":"user","content":false,"cont\u0065nt":[{ "text":"\u0061","cache_control":{} },{"text":"discard"}]}]}"#;
+        let message = r#"[{"role":"user","content":[{ "text":"\u0061","cache_control":{} }],"content":[{ "text":"\u0061","cache_control":{} }]}]"#;
+        let expected =
+            format!(r#"{{"messages":{message},"m":{{ "z": 1.20 }},"messages":{message}}}"#);
+        assert_bytes_eq(&capture_raw(raw).body, &expected, "duplicate trim fields");
+    }
+
+    #[test]
+    fn openai_capture_keeps_wire_allocation_headers_and_anthropic_fields() {
+        let raw = Bytes::from_static(
+            br#"{"model":"m","service_tier":"priority","system":[{"cache_control":{}}],"messages":[{"role":"user","content":"keep"}],"input":[{ "content":"\u0061","role":"user" }],"max_output_tokens":100,"stream":true}"#,
+        );
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "openai-beta",
+            HeaderValue::from_static("responses=experimental"),
+        );
+        headers.append("openai-beta", HeaderValue::from_static("another-option"));
+        let capture = |max_bytes| {
+            RequestSnapshot::capture_openai(
+                "https://api.openai.com/v1/responses".parse().unwrap(),
+                Method::POST,
+                headers.clone(),
+                raw.clone(),
+                Uuid::nil(),
+                CacheTtl::Ttl5m,
+                max_bytes,
+            )
+        };
+        let snapshot = capture(raw.len()).unwrap();
+        assert_eq!(snapshot.body.as_ptr(), raw.as_ptr());
+        assert_eq!(snapshot.headers, headers);
+        assert_eq!(snapshot.surface(), Some("responses"));
+        assert_eq!(snapshot.keepalive_model(), "m");
+        assert_eq!(
+            snapshot.keepalive_service_tier().as_deref(),
+            Some("priority")
+        );
+        assert_bytes_eq(
+            &snapshot.build_keepalive_body().unwrap(),
+            r#"{"model":"m","service_tier":"priority","system":[{"cache_control":{}}],"messages":[{"role":"user","content":"keep"}],"input":[{ "content":"\u0061","role":"user" }],"max_output_tokens":16,"stream":false}"#,
+            "OpenAI renewal",
+        );
+        assert!(matches!(
+            capture(raw.len() - 1),
+            Err(SnapshotError::TooLarge { actual, max }) if actual == raw.len() && max == raw.len() - 1
+        ));
     }
 
     #[test]
