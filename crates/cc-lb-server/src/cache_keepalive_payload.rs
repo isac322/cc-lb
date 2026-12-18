@@ -18,7 +18,29 @@ const SNAPSHOT_FRAME_MAGIC: &[u8; 8] = b"CCLBPS01";
 const SNAPSHOT_FRAME_HEADER_LEN: usize =
     SNAPSHOT_FRAME_MAGIC.len() + size_of::<u64>() + size_of::<u64>();
 const HEADER_LEN: usize = MAGIC.len() + 1 + size_of::<u64>() + size_of::<u64>();
+const FRAME_START: usize = HEADER_LEN + AeadService::NONCE_LEN;
 const ZSTD_LEVEL: i32 = 1;
+
+// Reserve tag space with every zstd write so sealing never reallocates the frame.
+struct CompressedPayload(Vec<u8>);
+
+impl Write for CompressedPayload {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let additional = bytes
+            .len()
+            .checked_add(AeadService::TAG_LEN)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        self.0
+            .try_reserve(additional)
+            .map_err(std::io::Error::other)?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 pub(crate) struct DecodedCacheKeepalivePayload {
     pub snapshot: PersistedRequestSnapshot,
@@ -174,22 +196,30 @@ pub(crate) fn encrypt_cache_keepalive_payload(
         &metadata,
         &snapshot.body,
     ];
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
+    let mut payload = Vec::with_capacity(FRAME_START + AeadService::TAG_LEN);
+    payload.resize(FRAME_START, 0);
+    let mut encoder = zstd::stream::write::Encoder::new(CompressedPayload(payload), ZSTD_LEVEL)?;
     encoder.set_pledged_src_size(Some(encoded_len))?;
     for chunk in chunks {
         encoder.write_all(chunk)?;
     }
-    let compressed = encoder.finish()?;
-    let (codec, plaintext) = if compressed.len() < frame_len {
+    let CompressedPayload(compressed) = encoder.finish()?;
+    let (codec, mut payload) = if compressed.len() - FRAME_START < frame_len {
         (CODEC_ZSTD_FRAMED, compressed)
     } else {
-        // Only materialize the raw frame after releasing the rejected compressed buffer.
+        // Drop the larger candidate before allocating the exact-sized raw payload.
         drop(compressed);
-        let mut frame = Vec::with_capacity(frame_len);
+        let payload_len = frame_len
+            .checked_add(FRAME_START + AeadService::TAG_LEN)
+            .ok_or(CacheKeepalivePayloadError::InvalidLength)?;
+        let mut raw = Vec::new();
+        raw.try_reserve_exact(payload_len)
+            .map_err(|_| AeadError::EncryptionFailed)?;
+        raw.resize(FRAME_START, 0);
         for chunk in chunks {
-            frame.extend_from_slice(chunk);
+            raw.extend_from_slice(chunk);
         }
-        (CODEC_RAW_FRAMED, frame)
+        (CODEC_RAW_FRAMED, raw)
     };
     let aad = v2_aad(
         principal_id,
@@ -199,14 +229,12 @@ pub(crate) fn encrypt_cache_keepalive_payload(
         codec,
         encoded_len,
     );
-    let ciphertext = aead.encrypt(&plaintext, &aad)?;
-    drop(plaintext);
-    let mut payload = Vec::with_capacity(HEADER_LEN + ciphertext.len());
-    payload.extend_from_slice(MAGIC);
-    payload.push(codec);
-    payload.extend_from_slice(&payload_generation.to_be_bytes());
-    payload.extend_from_slice(&encoded_len.to_be_bytes());
-    payload.extend_from_slice(&ciphertext);
+    let mut header = &mut payload[..HEADER_LEN];
+    header.write_all(MAGIC)?;
+    header.write_all(&[codec])?;
+    header.write_all(&payload_generation.to_be_bytes())?;
+    header.write_all(&encoded_len.to_be_bytes())?;
+    aead.encrypt_in_place(&mut payload, HEADER_LEN, &aad)?;
     Ok(payload)
 }
 
@@ -443,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_framed_payload_preserves_body_headers_and_refresh_generations()
+    fn existing_framed_payloads_preserve_body_headers_and_refresh_generations()
     -> Result<(), Box<dyn std::error::Error>> {
         let aead = AeadService::from_master_key([19; 32]);
         let mut snapshot = snapshot(b" \n{\"model\":\"claude-test\"}\t\0\xff".to_vec());
@@ -453,21 +481,21 @@ mod tests {
             {"name": "x-binary", "value": [128, 255]}
         ]))?;
         let frame = encode_snapshot_frame(&snapshot)?;
-        let payload = encrypt_framed_test_payload(&aead, &snapshot, 5, CODEC_RAW_FRAMED, &frame)?;
-        assert_eq!(payload.get(MAGIC.len()), Some(&CODEC_RAW_FRAMED));
-
-        for (generation, refresh_count) in [(5, 0), (8, 3)] {
-            let decoded = decrypt_cache_keepalive_payload(
-                &aead,
-                "principal",
-                "session",
-                snapshot.upstream_id,
-                generation,
-                refresh_count,
-                &payload,
-            )?;
-            assert_eq!(decoded.snapshot, snapshot);
-            assert!(!decoded.needs_rewrite);
+        for codec in [CODEC_RAW_FRAMED, CODEC_ZSTD_FRAMED] {
+            let payload = encrypt_framed_test_payload(&aead, &snapshot, 5, codec, &frame)?;
+            for (generation, refresh_count) in [(5, 0), (8, 3)] {
+                let decoded = decrypt_cache_keepalive_payload(
+                    &aead,
+                    "principal",
+                    "session",
+                    snapshot.upstream_id,
+                    generation,
+                    refresh_count,
+                    &payload,
+                )?;
+                assert_eq!(decoded.snapshot, snapshot);
+                assert!(!decoded.needs_rewrite);
+            }
         }
         Ok(())
     }
@@ -608,7 +636,7 @@ mod tests {
         assert_ne!(captured.build_keepalive_body()?, body);
         let legacy_json = serde_json::to_vec(&snapshot)?;
         let expected_frame = encode_snapshot_frame(&snapshot)?;
-        let payload = encrypt_cache_keepalive_payload(
+        let mut payload = encrypt_cache_keepalive_payload(
             &aead,
             "principal",
             "session",
@@ -617,7 +645,12 @@ mod tests {
             &captured,
         )?;
 
-        assert_eq!(payload.get(MAGIC.len()), Some(&CODEC_ZSTD_FRAMED));
+        assert_eq!(&payload[..9], b"CCLBCKA2\x03");
+        assert_eq!(&payload[9..17], &4_u64.to_be_bytes());
+        assert_eq!(
+            &payload[17..25],
+            &u64::try_from(expected_frame.len())?.to_be_bytes()
+        );
         let plaintext = aead.decrypt(
             payload.get(HEADER_LEN..).ok_or("missing ciphertext")?,
             &v2_aad(
@@ -658,6 +691,36 @@ mod tests {
         assert_eq!(decoded.snapshot, snapshot);
         assert_eq!(decoded.snapshot.body.as_slice(), body.as_ref());
         assert!(!decoded.needs_rewrite);
+
+        for (label, offset) in [
+            ("magic", 0),
+            ("codec", 8),
+            ("encoded length", 24),
+            ("nonce", 25),
+            ("ciphertext", 37),
+            ("tag", payload.len() - 1),
+        ] {
+            payload[offset] ^= 1;
+            assert!(
+                matches!(
+                    decrypt_cache_keepalive_payload(
+                        &aead,
+                        "principal",
+                        "session",
+                        snapshot.upstream_id,
+                        7,
+                        3,
+                        &payload,
+                    ),
+                    Err(CacheKeepalivePayloadError::Aead(
+                        AeadError::DecryptionFailed
+                    ))
+                ),
+                "{label} mutation must fail authentication"
+            );
+            payload[offset] ^= 1;
+        }
+
         Ok(())
     }
 
@@ -688,7 +751,10 @@ mod tests {
             5,
             &captured,
         )?;
-        assert_eq!(payload.get(MAGIC.len()), Some(&CODEC_RAW_FRAMED));
+        assert_eq!(&payload[..9], b"CCLBCKA2\x02");
+        assert_eq!(&payload[9..17], &5_u64.to_be_bytes());
+        let encoded_len = usize::try_from(u64::from_be_bytes(payload[17..25].try_into()?))?;
+        assert_eq!(payload.len(), 25 + 12 + encoded_len + 16);
         let decoded = decrypt_cache_keepalive_payload(
             &aead,
             "principal",
@@ -765,7 +831,7 @@ mod tests {
         snapshot.headers = serde_json::from_value(serde_json::json!([
             {"name": "x-binary", "value": [128, 255]}
         ]))?;
-        let legacy = aead.encrypt(
+        let mut legacy = aead.encrypt(
             &serde_json::to_vec(&snapshot)?,
             &cache_keepalive_payload_aad("principal", "session", snapshot.upstream_id, 6),
         )?;
@@ -793,6 +859,23 @@ mod tests {
         )?;
         assert_eq!(decoded.snapshot, snapshot);
         assert!(decoded.needs_rewrite);
+
+        let legacy_tag = legacy.last_mut().ok_or("missing legacy tag")?;
+        *legacy_tag ^= 1;
+        assert!(matches!(
+            decrypt_cache_keepalive_payload(
+                &aead,
+                "principal",
+                "session",
+                snapshot.upstream_id,
+                6,
+                2,
+                &legacy,
+            ),
+            Err(CacheKeepalivePayloadError::Aead(
+                AeadError::DecryptionFailed
+            ))
+        ));
 
         let captured = RequestSnapshot::from_persisted(decoded.snapshot)?;
         let base_generation = base_payload_generation(6, 2)?;

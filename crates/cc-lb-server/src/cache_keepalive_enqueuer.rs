@@ -53,6 +53,12 @@ pub(crate) struct ServerCacheKeepaliveEnqueuer {
 }
 
 impl ServerCacheKeepaliveEnqueuer {
+    fn ticket_window(&self) -> (u64, u64) {
+        let now = unix_secs(self.clock.now());
+        let lease = self.request_timeout.as_secs().max(1).saturating_mul(2);
+        (now, now.saturating_add(lease))
+    }
+
     pub(crate) fn new(deps: ServerCacheKeepaliveEnqueuerDeps) -> Self {
         Self {
             storage: deps.storage,
@@ -70,9 +76,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
         &self,
         session_key_hash: &str,
     ) -> Result<Option<CacheKeepaliveCompletionTicket>, CacheKeepaliveEnqueueError> {
-        let now_unix_secs = unix_secs(self.clock.now());
-        let protected_until_unix_secs =
-            now_unix_secs.saturating_add(self.request_timeout.as_secs().max(1).saturating_mul(2));
+        let (now_unix_secs, protected_until_unix_secs) = self.ticket_window();
         let ticket = CacheKeepaliveSessionStore::allocate_cache_keepalive_completion_ticket(
             self.storage.as_ref(),
             session_key_hash,
@@ -82,6 +86,29 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
         .await
         .map_err(cache_keepalive_enqueue_error)?;
         Ok(Some(ticket))
+    }
+
+    async fn observe_session_pair(
+        &self,
+        primary: &str,
+        sibling: &str,
+    ) -> Result<
+        Option<(
+            CacheKeepaliveCompletionTicket,
+            CacheKeepaliveCompletionTicket,
+        )>,
+        CacheKeepaliveEnqueueError,
+    > {
+        let (now, until) = self.ticket_window();
+        CacheKeepaliveSessionStore::allocate_cache_keepalive_completion_pair(
+            self.storage.as_ref(),
+            primary,
+            sibling,
+            now,
+            until,
+        )
+        .await
+        .map_err(cache_keepalive_enqueue_error)
     }
 
     async fn enqueue_cache_keepalive(
@@ -127,6 +154,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
             &request.snapshot,
         )
         .map_err(cache_keepalive_enqueue_error)?;
+        drop(request.snapshot);
         if !CacheKeepaliveSessionStore::update_cache_keepalive_payload(
             self.storage.as_ref(),
             &record.session_key_hash,
@@ -141,6 +169,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
                 "cache keepalive generation changed before payload update",
             ));
         }
+        drop(encrypted_payload);
         let job = cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob {
             session_key_hash: record.session_key_hash.clone(),
             generation: record.generation,

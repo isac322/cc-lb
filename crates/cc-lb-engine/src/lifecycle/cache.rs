@@ -1571,13 +1571,6 @@ pub(super) fn is_official_anthropic_base_url(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-pub(super) fn prompt_cache_bundle_from_analysis(
-    analysis: &V3PromptCacheAnalysis,
-    cacheable_prefix_keys: HashSet<String>,
-) -> PromptCacheBundle {
-    prompt_cache_bundle_from_breakpoints(&analysis.breakpoints, cacheable_prefix_keys)
-}
-
 pub(super) fn prompt_cache_bundle_from_breakpoints(
     breakpoints: &[crate::prompt_cache_simulator::V3PromptCacheBreakpoint],
     cacheable_prefix_keys: HashSet<String>,
@@ -2040,6 +2033,22 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     capability: Option<ProviderCapability>,
     path_model: Option<&str>,
 ) -> RequestCacheMetadata {
+    request_cache_metadata_from_value_with_routing_analysis(
+        headers,
+        value,
+        analysis.map(Into::into),
+        capability,
+        path_model,
+    )
+}
+
+pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
+    headers: &HeaderMap,
+    value: Option<&Value>,
+    analysis: Option<RoutingPromptCacheAnalysisOutput>,
+    capability: Option<ProviderCapability>,
+    path_model: Option<&str>,
+) -> RequestCacheMetadata {
     let identity = request_identity_metadata(headers, value, capability);
     let super::identity::RequestIdentityMetadata {
         harness_identity,
@@ -2127,38 +2136,29 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let output = analysis.unwrap_or_else(|| PromptCacheAnalysisOutput {
-        analysis: analyze_v3_prompt_cache(value, &canonical_model_id),
-        cacheable_breakpoint_prefix_keys: Vec::new(),
-        literal_cacheable_breakpoint_prefix_keys: Vec::new(),
-        timings: PromptCacheAnalysisTimings::default(),
+    let output = analysis.unwrap_or_else(|| {
+        PromptCacheAnalysisOutput {
+            analysis: analyze_v3_prompt_cache(value, &canonical_model_id),
+            cacheable_breakpoint_prefix_keys: Vec::new(),
+            literal_cacheable_breakpoint_prefix_keys: Vec::new(),
+            timings: PromptCacheAnalysisTimings::default(),
+        }
+        .into()
     });
-    let literal_cacheable_prefix_keys = output
-        .literal_cacheable_breakpoint_prefix_keys
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let official_cacheable_prefix_keys = output
-        .cacheable_breakpoint_prefix_keys
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-    let analysis = output.analysis;
-    let official_bundle =
-        prompt_cache_bundle_from_analysis(&analysis, official_cacheable_prefix_keys.clone());
-    let has_billing_header = analysis.blocks.iter().any(|block| {
-        block.source == V3PromptCacheBlockSource::System
-            && block.path == "system[0]"
-            && block.value.get("type").and_then(Value::as_str) == Some("text")
-            && block
-                .value
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.starts_with("x-anthropic-billing-header:"))
-    });
-    let literal_bundle = if has_billing_header {
+    let official_bundle = prompt_cache_bundle_from_breakpoints(
+        &output.breakpoints,
+        output
+            .cacheable_breakpoint_prefix_keys
+            .into_iter()
+            .collect(),
+    );
+    let literal_bundle = if output.has_billing_header {
         prompt_cache_bundle_from_breakpoints(
-            &analysis.literal_breakpoints,
-            literal_cacheable_prefix_keys,
+            &output.literal_breakpoints,
+            output
+                .literal_cacheable_breakpoint_prefix_keys
+                .into_iter()
+                .collect(),
         )
     } else {
         official_bundle.clone()
@@ -4138,15 +4138,15 @@ mod prompt_cache_policy_tests {
         });
         let canonical_model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
         let output = PromptCacheAnalysisExecutor::default()
-            .analyze(
+            .analyze_for_routing(
                 Arc::new(request.clone()),
                 canonical_model.to_owned(),
                 [0; 32],
                 Some(cache_threshold_tokens(canonical_model)),
             )
             .await;
-        assert!(output.analysis.breakpoints.is_empty());
-        let metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+        assert!(output.breakpoints.is_empty());
+        let metadata = request_cache_metadata_from_value_with_routing_analysis(
             &HeaderMap::new(),
             Some(&request),
             Some(output),

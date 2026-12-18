@@ -101,6 +101,22 @@ pub trait CacheKeepaliveEnqueuer: Send + Sync {
         let _ = session_key_hash;
         Ok(None)
     }
+
+    /// Issue both fences together when supported. Only `Ok(None)` permits
+    /// falling back to the single-session issuance path.
+    async fn observe_session_pair(
+        &self,
+        _primary: &str,
+        _sibling: &str,
+    ) -> Result<
+        Option<(
+            CacheKeepaliveCompletionTicket,
+            CacheKeepaliveCompletionTicket,
+        )>,
+        CacheKeepaliveEnqueueError,
+    > {
+        Ok(None)
+    }
 }
 
 /// Ownership acquired before dispatch, valid only for its original cache identity.
@@ -256,6 +272,21 @@ pub(crate) struct LifecycleKeepalive {
     session_shards: Arc<[tokio::sync::Mutex<HashMap<SessionKey, u64>>; SESSION_SHARD_COUNT]>,
 }
 
+fn subagent_sibling(session_key: &SessionKey) -> Option<SessionKey> {
+    match session_key {
+        SessionKey {
+            principal_id,
+            session_id: SessionId::ThreadId(thread_id),
+            agent_scope: None,
+        } => Some(SessionKey::from_thread_and_agent(
+            *principal_id,
+            thread_id.clone(),
+            "subagent",
+        )),
+        _ => None,
+    }
+}
+
 fn allows_sibling_backstop(cache_metadata: &RequestCacheMetadata) -> bool {
     // A Hermes root and its child legitimately own separate schedules on
     // the same wire session. Neither is an abandoned key of the other.
@@ -395,11 +426,25 @@ impl LifecycleKeepalive {
         let _shard = self.session_shard(&session_key).lock().await;
         // Issuance fences older completions, but only completion claims this
         // ordinal: the request must retain it until its response completes.
-        let expected_generation = match enqueuer
-            .observe_session_generation(&session_key.to_string())
-            .await
-        {
-            Ok(expected) => expected,
+        let backstop = allows_sibling_backstop(cache_metadata);
+        let primary = session_key.to_string();
+        let issued = async {
+            if backstop
+                && let Some(sibling) = subagent_sibling(&session_key)
+                && let Some((first, second)) = enqueuer
+                    .observe_session_pair(&primary, &sibling.to_string())
+                    .await?
+            {
+                return Ok((Some(first), Some(second)));
+            }
+            enqueuer
+                .observe_session_generation(&primary)
+                .await
+                .map(|first| (first, None))
+        }
+        .await;
+        let (expected_generation, sibling_generation) = match issued {
+            Ok(tickets) => tickets,
             Err(error) => {
                 tracing::warn!(
                     target: "cache_keepalive",
@@ -410,24 +455,26 @@ impl LifecycleKeepalive {
                 return None;
             }
         };
-        let sibling_generation = self
-            .cancel_session(
-                &session_key,
-                principal,
-                CancelReason::NewRequest,
-                expected_generation,
-                Duration::ZERO,
-                allows_sibling_backstop(cache_metadata),
-                None,
-            )
-            .await;
-        drop(_shard);
-        Some(RequestStartOrder {
+        let mut order = RequestStartOrder {
             session_key,
             sequence,
             expected_generation,
             sibling_generation,
-        })
+        };
+        // An atomic pair already owns the sibling. Never mint another ticket
+        // during cancellation, even if the sibling has since advanced.
+        order.sibling_generation = self
+            .cancel_session(
+                &order.session_key,
+                principal,
+                CancelReason::NewRequest,
+                expected_generation,
+                Duration::ZERO,
+                backstop,
+                sibling_generation.as_ref().map(|_| &order),
+            )
+            .await;
+        Some(order)
     }
 
     /// Detaches classification and the serial keep-alive storage writes onto a
@@ -858,7 +905,7 @@ impl LifecycleKeepalive {
         };
         let url = Url::parse(snapshot_url).expect("cache keep-alive snapshot URL is valid");
         let snapshot_result = RequestSnapshot::capture_parsed(
-            &request,
+            request,
             url,
             http::Method::POST,
             keepalive_forward_headers(downstream_headers, upstream_kind.filter(|_| is_responses)),
@@ -868,7 +915,6 @@ impl LifecycleKeepalive {
             config.snapshot_max_bytes as usize,
             is_responses,
         );
-        drop(request);
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(super::SnapshotError::TooLarge { actual, max }) => {
@@ -1167,16 +1213,7 @@ impl LifecycleKeepalive {
         if !allow_sibling_backstop {
             return None;
         }
-        let SessionKey {
-            principal_id,
-            session_id: SessionId::ThreadId(thread_id),
-            agent_scope: None,
-        } = session_key
-        else {
-            return None;
-        };
-        let sibling_key =
-            SessionKey::from_thread_and_agent(*principal_id, thread_id.clone(), "subagent");
+        let sibling_key = subagent_sibling(session_key)?;
         let sibling_generation = if let Some(order) = request_start_order {
             // A captured absence is not permission to acquire a new owner.
             order.sibling_generation
@@ -3001,27 +3038,51 @@ mod tests {
     }
     #[tokio::test]
     async fn superseded_request_still_fences_before_dispatch_boundary() {
-        assert_superseded_request_fences(false, false).await;
+        assert_superseded_request_fences(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn paired_start_cancels_each_session_with_its_own_ticket() {
+        assert_superseded_request_fences(false, false, true).await;
     }
 
     #[tokio::test]
     async fn dropped_newer_request_cannot_remove_older_request_fence() {
-        assert_superseded_request_fences(true, false).await;
+        assert_superseded_request_fences(true, false, false).await;
     }
 
     #[tokio::test]
     async fn openai_headerless_turns_cancel_previous_generation() {
-        assert_superseded_request_fences(false, true).await;
+        assert_superseded_request_fences(false, true, false).await;
     }
 
-    async fn assert_superseded_request_fences(drop_newer: bool, openai: bool) {
+    async fn assert_superseded_request_fences(drop_newer: bool, openai: bool, paired: bool) {
         struct RequestFenceEnqueuer {
+            paired: bool,
             ordered: OrderedCompletionEnqueuer,
             active_generation: std::sync::atomic::AtomicBool,
         }
 
         #[async_trait]
         impl CacheKeepaliveEnqueuer for RequestFenceEnqueuer {
+            async fn observe_session_pair(
+                &self,
+                primary: &str,
+                sibling: &str,
+            ) -> Result<
+                Option<(
+                    CacheKeepaliveCompletionTicket,
+                    CacheKeepaliveCompletionTicket,
+                )>,
+                CacheKeepaliveEnqueueError,
+            > {
+                if !self.paired {
+                    return Ok(None);
+                }
+                assert_eq!(sibling, format!("{primary}/agent:subagent"));
+                Ok(Some((completion_ticket(51), completion_ticket(52))))
+            }
+
             async fn observe_session_generation(
                 &self,
                 key: &str,
@@ -3042,7 +3103,18 @@ mod tests {
                 request: CacheKeepaliveCancelRequest,
             ) -> Result<(), CacheKeepaliveEnqueueError> {
                 assert_eq!(request.reason, CancelReason::NewRequest);
-                assert_eq!(request.expected_generation, Some(completion_ticket(41)));
+                let expected = match (
+                    self.paired,
+                    request.session_key_hash.ends_with("/agent:subagent"),
+                ) {
+                    (false, _) => 41,
+                    (true, false) => 51,
+                    (true, true) => 52,
+                };
+                assert_eq!(
+                    request.expected_generation,
+                    Some(completion_ticket(expected))
+                );
                 self.active_generation.store(false, Ordering::SeqCst);
                 self.ordered
                     .events
@@ -3167,6 +3239,7 @@ mod tests {
         }
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let enqueuer = Arc::new(RequestFenceEnqueuer {
+            paired,
             ordered: OrderedCompletionEnqueuer { events },
             active_generation: std::sync::atomic::AtomicBool::new(true),
         });
@@ -3219,14 +3292,28 @@ mod tests {
             !enqueuer.active_generation.load(Ordering::SeqCst),
             "returning to actual dispatch must fence the queued generation even when a newer request issued a sequence"
         );
-        assert_eq!(
-            received.try_recv().expect("durable observe"),
-            OrderedCompletion::Observe(key.to_string())
-        );
-        assert_eq!(
-            received.try_recv().expect("durable cancellation"),
-            OrderedCompletion::Cancel(key.to_string(), Some(completion_ticket(41)))
-        );
+        if paired {
+            let order = first_order.as_ref().unwrap();
+            assert_eq!(order.expected_generation, Some(completion_ticket(51)));
+            assert_eq!(order.sibling_generation, Some(completion_ticket(52)));
+            for (session, ticket) in [(key.to_string(), 51), (format!("{key}/agent:subagent"), 52)]
+            {
+                assert_eq!(
+                    received.try_recv().unwrap(),
+                    OrderedCompletion::Cancel(session, Some(completion_ticket(ticket)))
+                );
+            }
+            assert!(received.try_recv().is_err());
+        } else {
+            assert_eq!(
+                received.try_recv().expect("durable observe"),
+                OrderedCompletion::Observe(key.to_string())
+            );
+            assert_eq!(
+                received.try_recv().expect("durable cancellation"),
+                OrderedCompletion::Cancel(key.to_string(), Some(completion_ticket(41)))
+            );
+        }
         if let Some(newer) = newer {
             let _ = newer.await;
         }
