@@ -247,20 +247,12 @@ export function WifDetailSection({
         </DetailFact>
         {principal ? (
           <>
-            <DetailFact label="Granted scope">
-              <span className="flex flex-wrap items-center gap-1">
-                {principal.scopes.slice(0, -1).map((scope) => (
-                  <Badge key={scope} tone="mono">
-                    {scope}
-                  </Badge>
-                ))}
-                {/* The hint stays on the last scope's line so it never wraps alone. */}
-                <span className="inline-flex items-center gap-1 whitespace-nowrap">
-                  {principal.scopes.length ? (
-                    <Badge tone="mono">{principal.scopes.at(-1)}</Badge>
-                  ) : (
-                    'None'
-                  )}
+            <DetailFact
+              label={
+                // The hint lives in the label so it never wraps alone beside
+                // a long scope badge in a narrow column.
+                <span className="inline-flex items-center gap-1">
+                  Granted scope
                   {!principal.scopes.includes('org:admin') &&
                   isAnthropicBaseUrl(upstream.base_url ?? '') ? (
                     <HelpIcon
@@ -270,6 +262,16 @@ export function WifDetailSection({
                     />
                   ) : null}
                 </span>
+              }
+            >
+              <span className="flex flex-wrap items-center gap-1">
+                {principal.scopes.length
+                  ? principal.scopes.map((scope) => (
+                      <Badge key={scope} tone="mono">
+                        {scope}
+                      </Badge>
+                    ))
+                  : 'None'}
               </span>
             </DetailFact>
             {principal.service_account ? (
