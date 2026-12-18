@@ -127,6 +127,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
             &request.snapshot,
         )
         .map_err(cache_keepalive_enqueue_error)?;
+        drop(request.snapshot);
         if !CacheKeepaliveSessionStore::update_cache_keepalive_payload(
             self.storage.as_ref(),
             &record.session_key_hash,
@@ -141,6 +142,7 @@ impl CacheKeepaliveEnqueuer for ServerCacheKeepaliveEnqueuer {
                 "cache keepalive generation changed before payload update",
             ));
         }
+        drop(encrypted_payload);
         let job = cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob {
             session_key_hash: record.session_key_hash.clone(),
             generation: record.generation,
