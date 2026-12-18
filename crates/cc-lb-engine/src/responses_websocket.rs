@@ -7452,11 +7452,10 @@ fn compact_owner_body(body: &Value) -> Arc<Value> {
                 .any(|t| t.as_str() == Some("product=hermes-agent"))
         {
             let mut compact_tags = vec![Value::String("product=hermes-agent".to_owned())];
-            if let Some(conv_tag) = tags
-                .iter()
-                .filter_map(Value::as_str)
-                .find(|t| t.starts_with("conversation=") && t.len() <= "conversation=".len() + 512)
-            {
+            if let Some(conv_tag) = tags.iter().filter_map(Value::as_str).find(|t| {
+                t.strip_prefix("conversation=")
+                    .is_some_and(|id| !id.is_empty() && id.len() <= 512)
+            }) {
                 compact_tags.push(Value::String(conv_tag.to_owned()));
             }
             map.insert("tags".to_owned(), Value::Array(compact_tags));
@@ -25009,7 +25008,7 @@ body_charged_bytes: 0,
         let hermes = serde_json::json!({
             "model": "gpt-6.2-sol",
             "session_id": "hermes_sess_789",
-            "tags": ["product=hermes-agent", "conversation=hermes_conv_1", "noise=ignored"],
+            "tags": ["product=hermes-agent", "conversation=", "conversation=hermes_conv_1", "noise=ignored"],
             "metadata": {
                 "user_id": "user_session_abc",
                 "blob": "z".repeat(10_000),
