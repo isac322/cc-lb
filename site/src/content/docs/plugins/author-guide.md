@@ -11,11 +11,11 @@ Create a Rust library crate for `wasm32-unknown-unknown` and depend on the publi
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.10"
-cc-lb-pdk-wasmtime = "0.3"
+cc-lb-plugin-wire = "0.11"
+cc-lb-pdk-wasmtime = "0.4"
 ```
 
-> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata and use Filter V3/V4 (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape V3 support and matching `WireSchema` fingerprints require a `cc-lb` server built from `master` commit `708dfdf2` or later (or an upcoming server release including it); Filter V4 (`wire = 4`) requires an upcoming server build or release including Filter V4 support (after `708dfdf2`). On other development builds, verify supported hook versions and fingerprints before deploying. If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.11` and `cc-lb-pdk-wasmtime` `0.4` emit `cc_lb.plugin.v2` metadata and use Filter V3/V4 (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks, and require a `cc-lb-v3.0.0` or later server. If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
 
 ## Declare plugin metadata
 
@@ -95,7 +95,7 @@ Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provide
 
 ## Build and upload
 
-> Upload requires a `cc-lb` server supporting `cc_lb.plugin.v2` metadata, Filter V3/V4, Shape V2/V3, and matching `WireSchema` fingerprints (Filter V3 and Shape V2/V3 require `master` commit `708dfdf2` or later; Filter V4 requires a server build or release including Filter V4 support after `708dfdf2`; on earlier builds verify supported hook versions and fingerprints first). Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
+> Upload requires a `cc-lb-v3.0.0` or later server, which supports `cc_lb.plugin.v2` metadata, Filter V3/V4, and Shape V2/V3. Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown

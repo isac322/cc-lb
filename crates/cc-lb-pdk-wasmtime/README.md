@@ -28,8 +28,8 @@ not need allocator boilerplate.
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-pdk-wasmtime = "0.3"
-cc-lb-plugin-wire = "0.10"
+cc-lb-pdk-wasmtime = "0.4"
+cc-lb-plugin-wire = "0.11"
 ```
 
 Do not declare another global allocator in the same plugin unless you intend to

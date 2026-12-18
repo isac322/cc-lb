@@ -55,19 +55,14 @@ can reach it:
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.10"
-cc-lb-pdk-wasmtime = "0.3"
+cc-lb-plugin-wire = "0.11"
+cc-lb-pdk-wasmtime = "0.4"
 ```
 
-> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and
-> `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3/V4
-> (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks.
-> Shape V3 support and matching `WireSchema` fingerprints require a `cc-lb`
-> server built from `master` commit `708dfdf2` or later (or an upcoming server
-> release including it); Filter V4 (`wire = 4`) requires an upcoming server
-> build or release including Filter V4 support (after `708dfdf2`). On other
-> development builds, verify supported hook versions and fingerprints before
-> deploying. If you target `cc-lb-v2.2.1`, follow the
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.11` and
+> `cc-lb-pdk-wasmtime` `0.4` emit `cc_lb.plugin.v2` metadata with Filter V3/V4
+> (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks,
+> and require a `cc-lb-v3.0.0` or later server. If you target `cc-lb-v2.2.1`, follow the
 > [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
 > (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
 
