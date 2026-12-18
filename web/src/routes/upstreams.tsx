@@ -143,6 +143,12 @@ import {
   useUpstreamUsageData,
 } from '../components/upstreams/UpstreamUsageTable';
 import {
+  FinishUsageReportSetup,
+  needsUsageReportScope,
+  UsageReportLinkGuide,
+  UsageReportSetupProgress,
+} from '../components/upstreams/UsageReportLink';
+import {
   QuotaFreshnessCaption,
   upstreamHealth,
 } from '../components/upstreams/upstreamHealth';
@@ -2189,6 +2195,8 @@ export function DetailView({
       ? keyUsageProvenance(apiUsageQ.data, keyAccess)
       : undefined;
   const usageReportsStopped = keyUsage?.stopped === true;
+  const [usageLinkOpen, setUsageLinkOpen] = useState(false);
+  const usageScopeMissing = needsUsageReportScope(upstream, keyUsage);
 
   // The toggle PATCH is not optimistic, so `upstream.enabled` still holds the
   // pre-request value while it is in flight; the requested value lives in the
@@ -3145,6 +3153,20 @@ export function DetailView({
                     ? vertexBillingUrl(upstream.vertex?.project_id)
                     : undefined
                 }
+                setupProgress={
+                  usageScopeMissing ? (
+                    <UsageReportSetupProgress upstream={upstream} />
+                  ) : undefined
+                }
+                setupAction={
+                  usageScopeMissing ? (
+                    <FinishUsageReportSetup
+                      upstream={upstream}
+                      open={usageLinkOpen}
+                      onOpen={() => setUsageLinkOpen(true)}
+                    />
+                  ) : undefined
+                }
               />
             )
           ) : (
@@ -3530,6 +3552,9 @@ export function DetailView({
               onEndpointEditingChange={editorToggle('endpoint')}
               onEditWif={() => setReplaceOpen(true)}
               onSwitchToStoredSecret={() => setWifRevertOpen(true)}
+              onLinkUsageReports={
+                usageScopeMissing ? () => setUsageLinkOpen(true) : undefined
+              }
             />
           ) : isVertexCredential ? (
             <DetailSection
@@ -3671,6 +3696,17 @@ export function DetailView({
           }}
         />
       )}
+
+      {isWif && upstream.kind === 'anthropic_api_key' ? (
+        // Stays mounted after the link lands so the last step can finish.
+        <UsageReportLinkGuide
+          open={usageLinkOpen}
+          onOpenChange={setUsageLinkOpen}
+          upstream={upstream}
+          provenance={keyUsage}
+          canRecheck={canRecheck}
+        />
+      ) : null}
 
       <ConfirmDialog
         open={canDelete && confirmDeleteOpen}

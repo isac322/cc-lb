@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../../lib/api';
 import { WifDetailSection } from '../WifDetailSection';
@@ -38,7 +38,10 @@ const upstream: Upstream = {
   },
 };
 
-function detail(principal: NonNullable<Upstream['wif_principal']>) {
+function detail(
+  principal: NonNullable<Upstream['wif_principal']>,
+  onLinkUsageReports?: () => void,
+) {
   return (
     <WifDetailSection
       upstream={{ ...upstream, wif_principal: principal }}
@@ -46,6 +49,7 @@ function detail(principal: NonNullable<Upstream['wif_principal']>) {
       endpointEditing={false}
       onEndpointEditingChange={vi.fn()}
       onEditWif={vi.fn()}
+      onLinkUsageReports={onLinkUsageReports}
     />
   );
 }
@@ -71,17 +75,19 @@ test('renders the granted scope and named Anthropic principal beside the target'
   expect(screen.getByText('Default')).toBeDefined();
   expect(screen.getByText('wrkspc_TestUsage')).toBeDefined();
   expect(
-    screen.queryByRole('button', {
-      name: 'Usage reporting requires org:admin',
-    }),
+    screen.queryByRole('button', { name: 'Add org:admin for usage reports' }),
   ).toBeNull();
 });
 
-test('explains estimated usage when the granted scope lacks org:admin', () => {
-  render(detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }));
+test('offers the report-link guide when the granted scope lacks org:admin', () => {
+  const open = vi.fn();
+  render(
+    detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }, open),
+  );
   expect(screen.getByText('workspace:developer')).toBeDefined();
-  expect(
-    screen.getByRole('button', { name: 'Usage reporting requires org:admin' }),
-  ).toBeDefined();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Add org:admin for usage reports' }),
+  );
+  expect(open).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Organization')).toBeNull();
 });

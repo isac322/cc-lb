@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { type ReactNode, useMemo } from 'react';
 import {
   Area,
   AreaChart,
@@ -115,6 +115,13 @@ type Props = {
    * the console link for the upstream's project.
    */
   vertexBillingHref?: string;
+  /**
+   * Anthropic WIF without `org:admin`: replaces the Estimated badge with the
+   * setup progress (`UsageReportSetupProgress`).
+   */
+  setupProgress?: ReactNode;
+  /** The matching header action (`FinishUsageReportSetup`). */
+  setupAction?: ReactNode;
 };
 
 export function ApiUsageCard({
@@ -131,6 +138,8 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
+  setupProgress,
+  setupAction,
 }: Props) {
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
@@ -342,7 +351,9 @@ export function ApiUsageCard({
       title={
         <span className="inline-flex flex-wrap items-center gap-2">
           <span>API usage</span>
-          {singleAfterBadgeLabel ? (
+          {estimated && setupProgress ? (
+            setupProgress
+          ) : singleAfterBadgeLabel ? (
             <Badge>{singleAfterBadgeLabel}</Badge>
           ) : null}
           {notRefreshed ? <Badge>Not refreshed</Badge> : null}
@@ -352,7 +363,7 @@ export function ApiUsageCard({
       description={
         pendingFirstReport ? 'Reported figures arrive within 5 min' : undefined
       }
-      action={action}
+      action={estimated && setupAction ? setupAction : action}
     >
       <div className="flex flex-col gap-4">
         {nativeProvider && !nativeBillingStop ? (
