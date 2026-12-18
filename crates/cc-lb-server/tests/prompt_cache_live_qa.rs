@@ -12,9 +12,9 @@ const MODEL: &str = "claude-sonnet-4-5-20250929";
 const READ_DELAY_SECS: u64 = 3;
 const TOKEN_ESTIMATE_SOURCE: &str = "serialized_prefix_bytes_v1";
 const HASH_SCHEMA_VERSION: i64 = cc_lb_engine::lifecycle::HASH_SCHEMA_VERSION as i64;
-// Independent schema-6 oracle for the deepest resolved breakpoint in the explicit fixture below.
+// Independent schema-7 oracle for the deepest resolved breakpoint in the explicit fixture below.
 const UNPREDICTED_EXPLICIT_KEY: &str =
-    "a9dbee437076709a34484806d86886bf7c0d944be8ef721bad98659895c52036";
+    "ad0895504dc4a8fbdd0bc438ac5addb8796dc10cf9af62b1d843b536a2510f1d";
 const UNPREDICTED_EXPLICIT_INDEX: i64 = 2;
 const UNPREDICTED_EXPLICIT_BYTES: i64 = 19_821;
 const UNPREDICTED_AUTOMATIC_BYTES: i64 = 19_677;
@@ -144,6 +144,87 @@ async fn full_proxy_write_then_non_breakpoint_lookback_hit_preserves_subscriptio
     assert_eq!(observation.token_estimate_source, TOKEN_ESTIMATE_SOURCE);
     assert!(observation.expires_at >= second_request_started + 300);
     assert!(observation.expires_at <= observation.last_observed_at + 300 - READ_DELAY_SECS as i64);
+}
+
+/// Clients send a turn as a wrapped text block while it carries `cache_control`, then replay it as
+/// plain string content once the marker moves forward. The replayed string must keep the cached
+/// prefix identity so the follow-up routes back to the upstream that holds the cache.
+#[tokio::test]
+async fn full_proxy_wrapped_turn_then_string_replay_lookback_routes_to_cache_owner() {
+    let script = MessageScript::new();
+    let mut creation = ScriptedMessageResponse::ok();
+    creation.body["usage"]["cache_creation_input_tokens"] = json!(4096);
+    creation.body["usage"]["cache_read_input_tokens"] = json!(0);
+    let mut read = ScriptedMessageResponse::ok();
+    read.body["usage"]["cache_creation_input_tokens"] = json!(0);
+    read.body["usage"]["cache_read_input_tokens"] = json!(3072);
+    script.push_response(creation);
+    script.push_response(read);
+    let fake_config = AppConfig {
+        message_script: Some(script.clone()),
+        ..AppConfig::default()
+    };
+    let server =
+        common::spawn_test_server_with_two_upstreams(DIAGNOSTICS_CONFIG, fake_config).await;
+    let pool = support::open_sqlite_pool(&server).await;
+    assert_eq!(support::fetch_upstreams(&pool).await.len(), 2);
+
+    let first_turn = "stable first user turn ".repeat(900);
+    let first_request = json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": first_turn, "cache_control": {"type": "ephemeral"}}
+        ]}]
+    });
+    let first_body = serde_json::to_string(&first_request).expect("serialize first request");
+    let first_response = common::http_post(
+        server.proxy_addr,
+        "/v1/messages",
+        &server.managed_key.plaintext,
+        &first_body,
+        &[],
+    )
+    .await
+    .expect("send first request through cc-lb proxy");
+    assert_message_response(&first_response, "cache_creation_input_tokens");
+    let first_upstream_id = support::wait_for_settled_event(&server, MODEL, 0)
+        .await
+        .upstream_id;
+    support::wait_for_committed_observation(&pool, &first_upstream_id, MODEL).await;
+
+    let second_request = json!({
+        "model": MODEL,
+        "max_tokens": 16,
+        "messages": [
+            {"role": "user", "content": first_turn},
+            {"role": "assistant", "content": "reply"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "follow-up", "cache_control": {"type": "ephemeral"}}
+            ]}
+        ]
+    });
+    let second_body = serde_json::to_string(&second_request).expect("serialize second request");
+    let second_response = common::http_post(
+        server.proxy_addr,
+        "/v1/messages",
+        &server.managed_key.plaintext,
+        &second_body,
+        &[],
+    )
+    .await
+    .expect("send second request through cc-lb proxy");
+    assert_message_response(&second_response, "cache_read_input_tokens");
+
+    let event = support::wait_for_lookback_event(&server, MODEL).await;
+    assert_eq!(event.upstream_id, first_upstream_id);
+    assert_eq!(event.breakpoint_index, 2);
+    assert_eq!(event.matched_index, 0);
+    assert!(event.lookback_distance > 0);
+    assert!(event.predicted_read_tokens > 0);
+    let observation = support::fetch_matched_observation(&pool, MODEL, &event, "0", 0).await;
+    assert_eq!(observation.hash_schema_version, HASH_SCHEMA_VERSION);
+    assert_eq!(observation.prefix_content_block_index, 0);
 }
 
 /// Top-level `cache_control` (automatic caching) must produce a breakpoint and hold affinity.
