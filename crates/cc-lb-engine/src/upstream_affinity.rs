@@ -143,23 +143,33 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
     Ok(collector.keys)
 }
 
-/// xAI continuations must already own their previous response. Other
-/// references may establish affinity, but cannot authorize a continuation.
-pub(crate) fn required_xai_previous_response_key<'a>(
+/// A Responses continuation must already own its durable previous response.
+/// Other references (a conversation, encrypted reasoning) may establish
+/// affinity, but cannot authorize a continuation or bind an unowned response
+/// id to the caller. A connection-local reference emits no durable key, so it
+/// has no requirement here; the live connection owns it.
+pub(crate) fn required_previous_response_key<'a>(
     capability: ProviderCapability,
     body: Option<&Value>,
     keys: &'a [UpstreamAffinityKey],
 ) -> Option<&'a UpstreamAffinityKey> {
-    if !matches!(
-        capability,
-        ProviderCapability::XaiResponses | ProviderCapability::XaiResponsesCompact
-    ) {
+    if !is_openai_responses_affinity_capability(capability)
+        && !matches!(
+            capability,
+            ProviderCapability::XaiResponses | ProviderCapability::XaiResponsesCompact
+        )
+    {
         return None;
     }
-    // The durable Responses collector emits this reference before any others.
-    reference_id(body?.get("previous_response_id"))?;
-    keys.first()
+    let id = reference_id(body?.get("previous_response_id"))?;
+    let digest: [u8; 32] = Sha256::digest(id.as_bytes()).into();
+    // The durable collector emits this reference before any others; reasoning
+    // items share its kind, so match the digest rather than the position.
+    keys.iter().find(|key| {
+        key.kind == UpstreamAffinityKind::OpenaiResponseId && key.value_sha256 == digest
+    })
 }
+
 /// Build the affinity key for a realtime call `Location` header.
 pub(crate) fn realtime_call_affinity_key(
     principal_id: &str,

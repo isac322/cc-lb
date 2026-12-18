@@ -15580,7 +15580,12 @@ pub(crate) mod tests {
         let store = Arc::new(PrewarmAffinityStore::default());
         let cipher_a = "gAAAAAB_multi_ws_a";
         let cipher_b = "gAAAAAB_multi_ws_b";
-        for (cipher, owner) in [(cipher_a, upstream_a), (cipher_b, upstream_b)] {
+        // `resp_prev` is owned, so its turn tests only the reasoning-owner conflict.
+        for (cipher, owner) in [
+            (cipher_a, upstream_a),
+            (cipher_b, upstream_b),
+            ("resp_prev", upstream_a),
+        ] {
             store.bindings.lock().unwrap().insert(
                 UpstreamAffinityKey {
                     principal_id: auth.principal_id().to_owned(),
