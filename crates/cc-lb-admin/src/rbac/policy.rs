@@ -21,7 +21,7 @@ pub(crate) struct WriteContext<'a> {
     pub route: &'a str,
 }
 
-pub(super) fn reject(code: &str, message: impl Into<String>) -> RbacRejection {
+pub(crate) fn reject(code: &str, message: impl Into<String>) -> RbacRejection {
     RbacRejection {
         code: code.to_owned(),
         message: message.into(),

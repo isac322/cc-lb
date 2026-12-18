@@ -757,6 +757,7 @@ impl cc_lb_admin::auth::AdminAuthProvider for TestAdminAuth {
             display_name: None,
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         })
     }
 }

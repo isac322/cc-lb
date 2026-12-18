@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { toast } from 'sonner';
 import {
   ApiError,
   AUTH_REQUIRED_EVENT,
@@ -25,6 +26,12 @@ import {
 import { AuthSessionProvider } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
+import {
+  clearViewAsRoleId,
+  getViewAsRoleId,
+  notifyViewAsRoleChanged,
+  setViewAsRoleId,
+} from '../lib/viewAsRole';
 import { BrandMark } from './layout/Sidebar';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
@@ -53,13 +60,16 @@ function oauthCacheScope({
   kind,
   mode,
   permissions,
+  view_as,
 }: AuthSession) {
+  const enforced = mode === 'enforce' || view_as != null;
   return JSON.stringify([
     authority,
     subject,
     kind,
-    mode !== 'enforce' || permissions.includes('upstreams:read'),
-    mode !== 'enforce' || permissions.includes('upstreams:read_account'),
+    view_as?.role_id ?? null,
+    !enforced || permissions.includes('upstreams:read'),
+    !enforced || permissions.includes('upstreams:read_account'),
   ]);
 }
 
@@ -67,6 +77,17 @@ function evictOAuthQueries() {
   queryClient.removeQueries({ queryKey: qk.upstreams, exact: true });
   queryClient.removeQueries({ queryKey: qk.upstreamOauthStatuses });
   queryClient.removeQueries({ queryKey: qk.upstreamSubscriptionMetadataAll });
+}
+
+function evictProtectedQueries() {
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== 'health',
+  });
+}
+
+function effectiveEventDetailAllowed(session: AuthSession): boolean {
+  const enforced = session.mode === 'enforce' || session.view_as != null;
+  return !enforced || session.permissions.includes('request_events:get');
 }
 
 export function AuthRequiredGate({ children }: { children: ReactNode }) {
@@ -78,10 +99,15 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const requestSequence = useRef(0);
   const previousOAuthScope = useRef<string | null>(null);
+  const previousViewAsRole = useRef<string | null | undefined>(undefined);
+  const previousEventDetailAllowed = useRef<boolean | null>(null);
   const endOAuthSession = useCallback(() => {
     if (previousOAuthScope.current == null) return;
     evictOAuthQueries();
+    queryClient.removeQueries({ queryKey: ['request-event-detail'] });
     previousOAuthScope.current = null;
+    previousViewAsRole.current = undefined;
+    previousEventDetailAllowed.current = null;
   }, []);
 
   const showRequired = useCallback((storedTokenRejected: boolean) => {
@@ -100,6 +126,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       const requestId = ++requestSequence.current;
       let sentStoredToken = Boolean(getAdminToken());
       let retriedWithoutToken = false;
+      let retriedWithoutViewAs = false;
       if (showLoading) {
         endOAuthSession();
         setSessionState({ status: 'loading' });
@@ -110,12 +137,46 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           const session = await getAuthSession();
           if (requestId !== requestSequence.current) return 'loading';
           const scope = oauthCacheScope(session);
-          if (previousOAuthScope.current !== scope) evictOAuthQueries();
+          const nextViewAs = session.view_as?.role_id ?? null;
+          const nextEventDetail = effectiveEventDetailAllowed(session);
+          if (
+            previousViewAsRole.current !== undefined &&
+            previousViewAsRole.current !== nextViewAs
+          ) {
+            evictProtectedQueries();
+          } else {
+            if (previousOAuthScope.current !== scope) evictOAuthQueries();
+            if (
+              previousEventDetailAllowed.current === true &&
+              !nextEventDetail
+            ) {
+              queryClient.removeQueries({ queryKey: ['request-event-detail'] });
+              notifyViewAsRoleChanged();
+            }
+          }
           previousOAuthScope.current = scope;
+          previousViewAsRole.current = nextViewAs;
+          previousEventDetailAllowed.current = nextEventDetail;
           setSessionState({ status: 'authenticated', session });
           return 'authenticated';
         } catch (error) {
           if (requestId !== requestSequence.current) return 'loading';
+          if (
+            error instanceof ApiError &&
+            !retriedWithoutViewAs &&
+            getViewAsRoleId() !== null &&
+            ((error.status === 404 && error.code === 'rbac_not_found') ||
+              (error.status === 403 && error.code === 'forbidden') ||
+              (error.status === 400 && error.code === 'invalid_view_as_role'))
+          ) {
+            clearViewAsRoleId();
+            evictProtectedQueries();
+            retriedWithoutViewAs = true;
+            toast.warning(
+              'Exited role view because the selected role is no longer available.',
+            );
+            continue;
+          }
           endOAuthSession();
           if (error instanceof ApiError && error.status === 401) {
             const authMode = getUnauthorizedAuthMode(error);
@@ -145,6 +206,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
             error.status === 403 &&
             error.code === 'actor_disabled'
           ) {
+            clearViewAsRoleId();
             setSessionState({ status: 'disabled' });
             return 'disabled';
           }
@@ -205,11 +267,25 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     await loadSession(false);
   }, [loadSession]);
 
+  const setViewAsRole = useCallback(
+    async (roleId: string | null) => {
+      setViewAsRoleId(roleId);
+      const status = await loadSession(false);
+      if (status === 'authenticated') {
+        await queryClient.resetQueries({
+          predicate: (query) => query.queryKey[0] !== 'health',
+        });
+      }
+    },
+    [loadSession],
+  );
+
   if (sessionState.status === 'authenticated') {
     return (
       <AuthSessionProvider
         session={sessionState.session}
         refreshSession={refreshSession}
+        setViewAsRole={setViewAsRole}
       >
         {children}
       </AuthSessionProvider>

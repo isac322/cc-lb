@@ -2,6 +2,7 @@
 import * as z from 'zod';
 import { clearAdminToken, getAdminToken } from './auth';
 import type { ProviderFamily } from './providers';
+import { clearViewAsRoleId, getViewAsRoleId } from './viewAsRole';
 
 export const AdminAuthModeSchema = z.enum(['static_token', 'external']);
 export type AdminAuthMode = z.infer<typeof AdminAuthModeSchema>;
@@ -16,6 +17,7 @@ export type AuthRequiredEventDetail = {
 };
 
 export const AUTH_REQUIRED_EVENT = 'cclb:auth-required';
+export const VIEW_AS_ROLE_HEADER = 'X-CC-LB-View-As-Role';
 
 export function normalizeAdminApiBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -55,6 +57,7 @@ function notifyAuthRequired(
   hadToken: boolean,
 ): void {
   clearAdminToken();
+  clearViewAsRoleId();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent<AuthRequiredEventDetail>(AUTH_REQUIRED_EVENT, {
@@ -117,6 +120,14 @@ export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   return parsed.success ? parsed.data.auth_mode : null;
 }
 
+export const ViewAsRoleSchema = z.object({
+  role_id: z.string(),
+  role_name: z.string(),
+  role_kind: z.enum(['builtin', 'custom']),
+});
+
+export type ViewAsRole = z.infer<typeof ViewAsRoleSchema>;
+
 export const AuthSessionSchema = z.object({
   authority: z.string(),
   subject: z.string(),
@@ -132,6 +143,7 @@ export const AuthSessionSchema = z.object({
   actor_id: z.string().nullable(),
   actor_etag: z.number().int().nonnegative().nullable(),
   settings_etag: z.number().int().nonnegative(),
+  view_as: ViewAsRoleSchema.nullable().optional(),
 });
 
 export type AuthSession = z.infer<typeof AuthSessionSchema>;
@@ -168,6 +180,10 @@ export async function fetchWithAuth(
   const headers = new Headers(requestOptions.headers);
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
+  }
+  const viewAsRoleId = getViewAsRoleId();
+  if (viewAsRoleId && !headers.has(VIEW_AS_ROLE_HEADER)) {
+    headers.set(VIEW_AS_ROLE_HEADER, viewAsRoleId);
   }
 
   const controller = new AbortController();

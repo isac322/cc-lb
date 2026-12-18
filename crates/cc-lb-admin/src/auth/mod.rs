@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
-pub(crate) use authorize::{AuthLayerState, WriteAdmission, record_policy_decision};
+pub(crate) use authorize::{AuthLayerState, ViewAsRole, WriteAdmission, record_policy_decision};
 pub use identity::{AdminActorKind, AdminIdentity};
 
 use self::cloudflare_access::CloudflareAccessProvider;
@@ -324,7 +324,7 @@ pub(crate) async fn require_admin_auth(
     next: Next,
 ) -> Response {
     let state = &layer.admin;
-    let identity = match state.admin_auth.authenticate(request.headers()).await {
+    let mut identity = match state.admin_auth.authenticate(request.headers()).await {
         Ok(identity) => identity,
         Err(error) => {
             let guard = &state.admin_auth.rejection_guard;
@@ -387,7 +387,7 @@ pub(crate) async fn require_admin_auth(
         }
     };
 
-    if let Err(error) = authorize::authorize(&layer, &identity, &mut request).await {
+    if let Err(error) = authorize::authorize(&layer, &mut identity, &mut request).await {
         return error.into_response();
     }
 

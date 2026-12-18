@@ -26,6 +26,7 @@ export function AccessMode({
   mode,
   etag,
   sessionKind,
+  isViewingAs = false,
   can,
   pending,
   onChange,
@@ -34,6 +35,7 @@ export function AccessMode({
   mode: RbacMode;
   etag: number;
   sessionKind: AuthSession['kind'];
+  isViewingAs?: boolean;
   can: (permission: string) => boolean;
   pending: boolean;
   onChange: (change: ModeChange) => void;
@@ -45,10 +47,12 @@ export function AccessMode({
     open: boolean;
   } | null>(null);
   const index = MODES.indexOf(mode);
+  const effectiveBreakGlass = sessionKind === 'break_glass' && !isViewingAs;
   const mayAdvance =
-    sessionKind !== 'service' && MANAGER_PERMISSIONS.every(can);
+    (sessionKind === 'human' || effectiveBreakGlass) &&
+    MANAGER_PERMISSIONS.every(can);
   const forward = mayAdvance ? MODES[index + 1] : undefined;
-  const downgrades = sessionKind === 'break_glass' ? MODES.slice(0, index) : [];
+  const downgrades = effectiveBreakGlass ? MODES.slice(0, index) : [];
   const start = (to: RbacMode, opener: HTMLButtonElement) => {
     setReview({
       change: { kind: 'mode', from: mode, to, etag },

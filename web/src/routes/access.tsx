@@ -134,6 +134,7 @@ function AccessPolicy({ session }: { session: AdminSession }) {
         mode={settings?.mode ?? session.mode}
         etag={settings?.etag ?? session.settings_etag}
         sessionKind={session.kind}
+        isViewingAs={session.view_as != null}
         can={can}
         pending={update.isPending}
         onChange={submit}
@@ -287,6 +288,8 @@ function AccessPolicy({ session }: { session: AdminSession }) {
               }
               defaultRoleId={settings?.default_role_id}
               starred={starred}
+              activeViewAsRoleId={session.view_as?.role_id ?? null}
+              onViewAs={(roleId) => void session.setViewAsRole(roleId)}
             />
           )}
         </div>
