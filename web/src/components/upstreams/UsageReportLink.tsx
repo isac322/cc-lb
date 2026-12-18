@@ -419,8 +419,8 @@ function Instructions({ check }: { check: LinkCheck }) {
           ) : null}
           <li className="space-y-2">
             <p>
-              Edit the rule’s OAuth scope, keep its existing scopes, and save
-              with <code>{USAGE_REPORT_SCOPE}</code> added.
+              Edit the rule’s OAuth scope: add <code>{USAGE_REPORT_SCOPE}</code>{' '}
+              to the scopes it already has, then save.
             </p>
             <dl className="space-y-2 rounded-sm bg-overlay-3 p-3">
               <div className="space-y-1">
@@ -438,17 +438,12 @@ function Instructions({ check }: { check: LinkCheck }) {
                     className="size-3"
                     strokeWidth={1.75}
                   />
-                  {current ? 'Set OAuth scope to' : 'Scope to add'}
+                  Add
                 </dt>
                 <dd>
-                  <CopyValue
-                    value={
-                      current
-                        ? `${current} ${USAGE_REPORT_SCOPE}`
-                        : USAGE_REPORT_SCOPE
-                    }
-                    label="OAuth scope"
-                  />
+                  {/* Only the addition: the rule may hold scopes this token
+                      lacks, so a full replacement line could drop them. */}
+                  <CopyValue value={USAGE_REPORT_SCOPE} label="scope to add" />
                 </dd>
               </div>
             </dl>
@@ -493,7 +488,7 @@ function ListeningFooter({
       ? 'Ask someone with Re-check access to verify the change.'
       : check.hasScope
         ? check.reportSlow
-          ? 'org:admin found · the first report can take a few minutes. You can close this.'
+          ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
           : 'org:admin found · waiting for Anthropic’s first report'
         : failed
           ? 'Could not verify the latest token. Retrying.'

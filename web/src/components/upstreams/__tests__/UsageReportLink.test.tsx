@@ -181,13 +181,14 @@ test('opening the guide checks right away, then on a cadence', async () => {
   await settle();
   expect(mutateAsync).toHaveBeenCalledTimes(1);
   expect(mutateAsync).toHaveBeenCalledWith('synthetic-wif');
-  // The values to paste: the rule, and the full scope line to set.
+  // The values to paste: the rule, and only the scope to add (the rule may
+  // hold scopes the token lacks, so never a full replacement line).
   expect(
     screen.getByRole('button', { name: 'Copy federation rule ID' }),
   ).toBeDefined();
   expect(
-    screen.getByRole('button', { name: 'Copy OAuth scope' }).textContent,
-  ).toBe('workspace:developer org:admin');
+    screen.getByRole('button', { name: 'Copy scope to add' }).textContent,
+  ).toBe('org:admin');
   // An Admin service account needs no instruction.
   expect(screen.queryByText(/an Admin\./)).toBeNull();
 
@@ -279,7 +280,7 @@ test('success waits for an observed report, however slow', async () => {
   });
   // The scope is in: no more re-checks, and no premature success.
   expect(mutateAsync).toHaveBeenCalledTimes(1);
-  expect(status()).toContain('You can close this');
+  expect(status()).toContain('Re-check in the Workload identity section');
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
 
   rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));
