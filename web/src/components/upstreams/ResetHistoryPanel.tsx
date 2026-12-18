@@ -1,11 +1,12 @@
 import { ChevronRight, Ticket } from 'lucide-react';
 import { useState } from 'react';
-import { ApiError } from '../../lib/api';
+import { ApiError, isPermissionDenied } from '../../lib/api';
 import {
   type LimitResetHistoryItem,
   useLimitResetHistory,
 } from '../../lib/limitResets';
 import { HelpIcon } from '../ui/HelpIcon';
+import { PermissionState } from '../ui/PermissionState';
 import { Button, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 
@@ -58,7 +59,9 @@ export function ResetHistoryPanel({
           openOnFocus={false}
         />
       </div>
-      {historyQ.isPending && !data ? (
+      {isPermissionDenied(historyQ.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : historyQ.isPending && !data ? (
         <div
           role="status"
           aria-label="Loading reset activity"
@@ -85,14 +88,11 @@ export function ResetHistoryPanel({
             </Button>
           }
         >
-          {historyQ.error instanceof ApiError && historyQ.error.status === 403
-            ? 'Your admin account does not have permission to read reset activity.'
-            : historyQ.error instanceof ApiError &&
-                historyQ.error.status === 404
-              ? 'This server does not support recorded reset activity.'
-              : historyQ.error instanceof Error
-                ? historyQ.error.message
-                : 'Recorded attempts could not be retrieved.'}
+          {historyQ.error instanceof ApiError && historyQ.error.status === 404
+            ? 'This server does not support recorded reset activity.'
+            : historyQ.error instanceof Error
+              ? historyQ.error.message
+              : 'Recorded attempts could not be retrieved.'}
         </Notice>
       ) : data?.items.length === 0 ? (
         <p className="py-8 text-center text-body-sm text-text-muted">

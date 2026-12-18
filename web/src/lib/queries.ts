@@ -10,7 +10,6 @@ import {
   type InfiniteData,
   type QueryClient,
   queryOptions,
-  useInfiniteQuery,
   useIsMutating,
   useMutation,
   useQuery,
@@ -90,7 +89,7 @@ import {
   type VertexCredentialType,
   type WifConfig,
 } from './api';
-
+import { useOrdinaryPermission } from './authSession';
 import {
   type CacheKeepaliveDetail,
   type CacheKeepaliveHorizon,
@@ -101,13 +100,17 @@ import {
   getCacheKeepaliveSessions,
 } from './cacheKeepaliveApi';
 import {
+  usePermittedInfiniteQuery,
+  usePermittedPolledData,
+  usePermittedQuery,
+} from './permittedQuery';
+import {
   type ProviderQueryOptions,
   useEffectiveProviders,
   usePreviewControls,
   useProviderFilters,
 } from './previewControls';
 import { type ProviderFamily, providerOf } from './providers';
-import { usePolledData } from './usePolledData';
 import { useVisibility } from './visibilityManager';
 
 const PRINCIPAL_WRITE_MUTATION_KEY = ['principal-write'] as const;
@@ -476,7 +479,8 @@ export function useHealth() {
   });
 }
 export function useStatus() {
-  return usePolledData(
+  return usePermittedPolledData(
+    'status:read',
     {
       queryKey: qk.status,
       queryFn: () => getJson<StatusResponse>('/admin/v1/status'),
@@ -487,7 +491,8 @@ export function useStatus() {
 export function useSummary(range: string, options: ProviderQueryOptions = {}) {
   const providers = useEffectiveProviders(options.providers);
   const providerKey = providers?.join(',');
-  return usePolledData(
+  return usePermittedPolledData(
+    'usage:read',
     {
       queryKey: qk.summary(range, providerKey),
       enabled: providerKey !== '',
@@ -525,7 +530,8 @@ export function useUsage(
   const principalId = usageOptions.principalId;
 
   const providerKey = providers?.join(',');
-  return usePolledData(
+  return usePermittedPolledData(
+    'usage:read',
     {
       queryKey: qk.usage(
         range,
@@ -574,7 +580,8 @@ export function usePrincipalTotalsByProvider(
   providers: readonly ProviderFamily[],
 ) {
   const providerKey = providers.join(',');
-  return usePolledData(
+  return usePermittedPolledData(
+    'usage:read',
     {
       queryKey: qk.principalTotalsByProvider(range, step, providerKey),
       enabled: providerKey !== '',
@@ -602,7 +609,8 @@ export function usePrincipalTotalsByProvider(
 /** Full inventory stays in one cache entry; preview filtering is observer-local. */
 export function useUpstreams() {
   const { previewProviders } = usePreviewControls();
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read',
     {
       queryKey: qk.upstreams,
       queryFn: () => getJson<UpstreamListResp>('/admin/v1/upstreams'),
@@ -624,7 +632,7 @@ function useScopedUpstreamIds(
   providers: readonly ProviderFamily[] | undefined,
 ): ReadonlySet<string> | undefined {
   // Shares the inventory cache entry; unscoped callers never trigger a fetch.
-  const inventory = useQuery({
+  const inventory = usePermittedQuery('upstreams:read', {
     queryKey: qk.upstreams,
     queryFn: () => getJson<UpstreamListResp>('/admin/v1/upstreams'),
     enabled: providers !== undefined,
@@ -639,27 +647,27 @@ function useScopedUpstreamIds(
   }, [inventory.data, providers]);
 }
 export function usePrincipals(enabled = true) {
-  return useQuery({
+  return usePermittedQuery('principals:read', {
     queryKey: qk.principals,
     enabled,
     queryFn: () => getJson<PrincipalListResp>('/admin/v1/principals'),
   });
 }
 export function usePrincipalKeys(id: string | null) {
-  return useQuery({
+  return usePermittedQuery('principal_keys:list', {
     queryKey: qk.principalKeys(id ?? ''),
     queryFn: () => getJson<KeyListResponse>(`/admin/v1/principals/${id}/keys`),
     enabled: !!id,
   });
 }
 export function usePluginRegistry() {
-  return useQuery({
+  return usePermittedQuery('plugins:read', {
     queryKey: qk.pluginRegistry,
     queryFn: () => getJson<PluginListResp>('/admin/v1/plugins/registry'),
   });
 }
 export function usePluginChain(principalId: string | null, slot?: ChainSlot) {
-  return useQuery({
+  return usePermittedQuery('plugin_chains:read', {
     queryKey: qk.pluginChain(principalId ?? '', slot),
     queryFn: () => {
       const q = slot ? `?slot=${slot}` : '';
@@ -671,7 +679,7 @@ export function usePluginChain(principalId: string | null, slot?: ChainSlot) {
   });
 }
 export function useDefaultPluginChain(slot: ChainSlot) {
-  return useQuery({
+  return usePermittedQuery('plugin_chains:read', {
     queryKey: qk.defaultPluginChain(slot),
     queryFn: () =>
       getJson<DefaultPluginChainResp>(
@@ -680,7 +688,7 @@ export function useDefaultPluginChain(slot: ChainSlot) {
   });
 }
 export function useRouterTerminalStrategy(principalId: string | null) {
-  return useQuery({
+  return usePermittedQuery('principals:read', {
     queryKey: qk.routerTerminal(principalId ?? ''),
     queryFn: () =>
       getJson<{ strategy: string; revision: number }>(
@@ -699,7 +707,7 @@ export function useEventsHistogram(
   },
 ) {
   const filters = useProviderFilters(inputFilters, options?.providers);
-  return useQuery<EventsHistogramPayload>({
+  return usePermittedQuery<EventsHistogramPayload>('request_events:list', {
     queryKey: ['events', 'histogram', filters, range],
     queryFn: () => {
       if (range === null) {
@@ -726,7 +734,7 @@ export function useEventsHistogram(
 }
 
 export function useRequestEventDetail(eventId: string | null) {
-  return useQuery({
+  return usePermittedQuery('request_events:get', {
     queryKey: ['request-event-detail', eventId ?? ''],
     queryFn: () => {
       const searchParams = new URLSearchParams({ id: eventId ?? '' });
@@ -820,7 +828,10 @@ export function useRecentEventsPage(
   options: ProviderQueryOptions = {},
 ) {
   const filters = useProviderFilters(inputFilters, options.providers);
-  return useQuery(recentEventsPageQueryOptions(filters, pageParam));
+  return usePermittedQuery(
+    'request_events:list',
+    recentEventsPageQueryOptions(filters, pageParam),
+  );
 }
 
 export function usePrincipalNameMap(): Map<string, string> {
@@ -860,7 +871,7 @@ export function useAudit(filters: {
   if (trail.filterHash !== filterHash) {
     setTrail({ filterHash, revision: trail.revision + 1, refresh: false });
   }
-  const query = useInfiniteQuery({
+  const query = usePermittedInfiniteQuery('audit_logs:read', {
     queryKey: [...key, scope, trail.revision],
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => {
@@ -901,7 +912,7 @@ export function useAudit(filters: {
   };
 }
 export function useUpstreamOAuthStatus(id: string | null | undefined) {
-  return useQuery({
+  return usePermittedQuery('upstreams:read_account', {
     queryKey: qk.upstreamOauthStatus(id ?? ''),
     queryFn: ({ signal }) =>
       getJson<UpstreamOAuthStatusResponse>(
@@ -919,7 +930,8 @@ export function useUpstreamOAuthStatus(id: string | null | undefined) {
 export function useUpstreamSubscriptionMetadata(
   upstreamId: string | null | undefined,
 ) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read_account',
     {
       queryKey: qk.upstreamSubscriptionMetadata(upstreamId ?? ''),
       staleTime: POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
@@ -954,13 +966,13 @@ export function useTriggerSubscriptionMetadataRefresh() {
   });
 }
 export function useConfigEditor() {
-  return useQuery({
+  return usePermittedQuery('config:read', {
     queryKey: qk.configEditor,
     queryFn: () => getJson<ConfigEditorResponse>('/admin/v1/config/editor'),
   });
 }
 export function useConfigHistory() {
-  return useQuery({
+  return usePermittedQuery('config:read', {
     queryKey: qk.configHistory,
     queryFn: () =>
       getJson<ConfigHistoryResponse>('/admin/v1/config/history?limit=20'),
@@ -991,7 +1003,8 @@ export function useSubscriptionQuotaLatest(params: {
   if (params.maxStalenessSecs !== undefined)
     searchParams.set('max_staleness_secs', String(params.maxStalenessSecs));
 
-  return usePolledData(
+  return usePermittedPolledData(
+    'quotas:read',
     {
       queryKey: qk.subscriptionQuotaLatest(scopedParams),
       enabled,
@@ -1036,7 +1049,8 @@ export function useSubscriptionQuotaSeries(params: {
   };
   // Series are provider-scoped server-side; the lens narrows them client-side.
   const enabled = params.enabled !== false;
-  return usePolledData(
+  return usePermittedPolledData(
+    'quotas:read',
     {
       queryKey: qk.subscriptionQuotaSeries(scopedParams),
       enabled,
@@ -1119,7 +1133,8 @@ export function useSubscriptionQuotaPoolHistory(
     (params.provider === undefined
       ? providers === undefined || providers.includes('anthropic')
       : provider !== undefined);
-  return usePolledData(
+  return usePermittedPolledData(
+    'quotas:read',
     {
       queryKey: qk.subscriptionQuotaPoolHistory(scopedParams),
       enabled,
@@ -1191,7 +1206,8 @@ export function useCreditHistory(
     providers: providers?.join(','),
     rangeSecs,
   };
-  return usePolledData(
+  return usePermittedPolledData(
+    'quotas:read',
     {
       queryKey: qk.subscriptionCreditHistory(params),
       enabled:
@@ -1220,7 +1236,7 @@ export function useCreditHistory(
 // Mutations
 
 export function useUpstreamCatalog(enabled = true) {
-  return useQuery({
+  return usePermittedQuery('upstreams:read', {
     queryKey: qk.upstreamCatalog,
     enabled,
     retry: false,
@@ -1502,9 +1518,10 @@ export type UpstreamWorkspacesResult =
  * inline by the workspace editor (`meta.inlineError`: no toast).
  */
 export function useUpstreamWorkspaces(upstreamId: string | null) {
-  return useQuery({
+  const allowed = useOrdinaryPermission()('upstreams:probe_stored');
+  const query = useQuery({
     queryKey: qk.upstreamWorkspaces(upstreamId ?? ''),
-    enabled: upstreamId !== null,
+    enabled: allowed && upstreamId !== null,
     retry: false,
     meta: { inlineError: true },
     queryFn: async ({ signal }): Promise<UpstreamWorkspacesResult> => {
@@ -1527,6 +1544,25 @@ export function useUpstreamWorkspaces(upstreamId: string | null) {
       }
     },
   });
+  if (upstreamId !== null && !allowed) {
+    return {
+      ...query,
+      data: { status: 'denied' as const },
+      error: null,
+      status: 'success' as const,
+      fetchStatus: 'idle' as const,
+      isPending: false,
+      isLoading: false,
+      isFetching: false,
+      isRefetching: false,
+      isError: false,
+      isLoadingError: false,
+      isRefetchError: false,
+      isSuccess: true,
+      isPlaceholderData: false,
+    };
+  }
+  return query;
 }
 
 /**
@@ -1538,7 +1574,8 @@ export function useUpstreamKeyUsage(
   range: string,
   step: string,
 ) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'usage:read',
     {
       queryKey: qk.upstreamKeyUsage(upstreamId ?? '', range, step),
       enabled: upstreamId !== null,
@@ -1972,7 +2009,7 @@ export interface PluginReferencesResponse {
 }
 
 export function usePluginReferences(id: string | null) {
-  return useQuery({
+  return usePermittedQuery('plugins:read', {
     queryKey: qk.pluginReferences(id ?? ''),
     queryFn: () =>
       getJson<PluginReferencesResponse>(
@@ -2478,7 +2515,8 @@ export const warmupKeys = {
 };
 
 export function useWarmupSummary(upstreamId: string) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'upstreams:read',
     {
       queryKey: warmupKeys.summary(upstreamId),
       queryFn: () =>
@@ -2495,7 +2533,7 @@ export function useWarmupAttempts(
   filters: WarmupAttemptFilters = {},
   enabled = true,
 ) {
-  return useInfiniteQuery({
+  return usePermittedInfiniteQuery('upstreams:read', {
     queryKey: warmupKeys.attempts(upstreamId, filters),
     enabled: enabled && Boolean(upstreamId),
     initialPageParam: undefined as string | undefined,
@@ -2572,7 +2610,7 @@ export function useCacheKeepaliveSessions(
   const reopenQueryHash = useRef<string | null>(null);
   if (enabled && !wasEnabled.current) reopenQueryHash.current = queryHash;
   wasEnabled.current = enabled;
-  const overview = useQuery({
+  const overview = usePermittedQuery('cache_keepalive:read', {
     queryKey: overviewKey,
     enabled: enabled && Boolean(principalId),
     meta: { inlineError: true },
@@ -2649,7 +2687,7 @@ export function useCacheKeepaliveSessions(
       }),
   });
 
-  const sessions = useInfiniteQuery({
+  const sessions = usePermittedInfiniteQuery('cache_keepalive:read', {
     queryKey,
     enabled: enabled && Boolean(principalId),
     meta: { inlineError: true },
@@ -2687,7 +2725,8 @@ export function useCacheKeepaliveSessions(
 }
 
 export function useCacheKeepaliveSummary(principalId: string, enabled = true) {
-  return usePolledData(
+  return usePermittedPolledData(
+    'cache_keepalive:read',
     {
       queryKey: qk.cacheKeepaliveSummary(principalId),
       enabled: enabled && Boolean(principalId),
@@ -2716,55 +2755,59 @@ export function useCacheKeepaliveSessionDetail(
   const isMissing = (error: unknown) =>
     error instanceof ApiError && error.status === 404;
 
-  return useQuery({
-    queryKey: qk.cacheKeepaliveSessionDetail(
-      principalId,
-      sessionId ?? '',
-      horizon,
-      rowFingerprint,
-    ),
-    enabled: (query) =>
-      Boolean(principalId) &&
-      Boolean(sessionId) &&
-      !isMissing(query.state.error),
-    meta: { inlineError: true },
-    // Preserve harmless economics refreshes, never a previous lifecycle's
-    // live-only UI while the replacement detail is loading.
-    placeholderData: (previousData, previousQuery) => {
-      const previousKey = previousQuery?.queryKey;
-      if (
-        rowLifecycle &&
-        previousData &&
-        (previousData.generation !== rowLifecycle.generation ||
-          previousData.state !== rowLifecycle.state ||
-          previousData.is_active !== rowLifecycle.is_active)
-      )
-        return undefined;
-      return previousKey?.[2] === principalId && previousKey[3] === sessionId
-        ? previousData
-        : undefined;
+  return usePermittedQuery(
+    'cache_keepalive:read',
+    {
+      queryKey: qk.cacheKeepaliveSessionDetail(
+        principalId,
+        sessionId ?? '',
+        horizon,
+        rowFingerprint,
+      ),
+      enabled: (query) =>
+        Boolean(principalId) &&
+        Boolean(sessionId) &&
+        !isMissing(query.state.error),
+      meta: { inlineError: true },
+      // Preserve harmless economics refreshes, never a previous lifecycle's
+      // live-only UI while the replacement detail is loading.
+      placeholderData: (previousData, previousQuery) => {
+        const previousKey = previousQuery?.queryKey;
+        if (
+          rowLifecycle &&
+          previousData &&
+          (previousData.generation !== rowLifecycle.generation ||
+            previousData.state !== rowLifecycle.state ||
+            previousData.is_active !== rowLifecycle.is_active)
+        )
+          return undefined;
+        return previousKey?.[2] === principalId && previousKey[3] === sessionId
+          ? previousData
+          : undefined;
+      },
+      retry: (failureCount, error) => !isMissing(error) && failureCount < 1,
+      refetchOnMount: (query) => !isMissing(query.state.error),
+      refetchOnWindowFocus: (query) => !isMissing(query.state.error),
+      refetchOnReconnect: (query) => !isMissing(query.state.error),
+      refetchInterval: (query) => {
+        if (
+          isHidden ||
+          isMissing(query.state.error) ||
+          isPermissionDenied(query.state.error)
+        )
+          return false;
+        const detail = query.state.data as CacheKeepaliveDetail | undefined;
+        return detail?.is_active === true ||
+          detail?.state === 'in_request' ||
+          detail?.evidence_status === 'pending'
+          ? POLLING_INTERVALS.CACHE_KEEPALIVE_DETAIL_MS
+          : false;
+      },
+      queryFn: () =>
+        getCacheKeepaliveSessionDetail(principalId, sessionId ?? '', horizon),
     },
-    retry: (failureCount, error) => !isMissing(error) && failureCount < 1,
-    refetchOnMount: (query) => !isMissing(query.state.error),
-    refetchOnWindowFocus: (query) => !isMissing(query.state.error),
-    refetchOnReconnect: (query) => !isMissing(query.state.error),
-    refetchInterval: (query) => {
-      if (
-        isHidden ||
-        isMissing(query.state.error) ||
-        isPermissionDenied(query.state.error)
-      )
-        return false;
-      const detail = query.state.data as CacheKeepaliveDetail | undefined;
-      return detail?.is_active === true ||
-        detail?.state === 'in_request' ||
-        detail?.evidence_status === 'pending'
-        ? POLLING_INTERVALS.CACHE_KEEPALIVE_DETAIL_MS
-        : false;
-    },
-    queryFn: () =>
-      getCacheKeepaliveSessionDetail(principalId, sessionId ?? '', horizon),
-  });
+    Boolean(principalId) && Boolean(sessionId),
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2782,21 +2825,21 @@ export type {
 } from './api';
 
 export function useFederationIssuers() {
-  return useQuery({
+  return usePermittedQuery('federation_issuers:read', {
     queryKey: qk.federationIssuers,
     queryFn: ({ signal }) => listFederationIssuers({ signal }),
   });
 }
 
 export function useFederationRules(issuerId?: string) {
-  return useQuery({
+  return usePermittedQuery('federation_rules:read', {
     queryKey: qk.federationRules(issuerId),
     queryFn: ({ signal }) => listFederationRules(issuerId, { signal }),
   });
 }
 
 export function useFederationIdentities(principalId?: string, enabled = true) {
-  return useQuery({
+  return usePermittedQuery('federation_identities:read', {
     queryKey: qk.federationIdentities(principalId),
     enabled,
     queryFn: ({ signal }) =>
@@ -2807,7 +2850,7 @@ export function useFederationIdentities(principalId?: string, enabled = true) {
 }
 
 export function useFederationSigningKeys() {
-  return useQuery({
+  return usePermittedQuery('federation_signing_keys:read', {
     queryKey: qk.federationSigningKeys,
     queryFn: ({ signal }) => listFederationSigningKeys({ signal }),
   });
