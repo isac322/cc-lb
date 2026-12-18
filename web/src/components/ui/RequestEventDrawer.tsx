@@ -1,6 +1,7 @@
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
 import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
 import { effectiveRequestEventKind } from '../../lib/logRows';
 import type { ProviderFamily } from '../../lib/providers';
@@ -78,6 +79,7 @@ function RequestDetail({
   providerScope?: ProviderFamily;
 }) {
   const { copy } = useCopyButton();
+  const canReadDetail = useOrdinaryPermission()('request_events:get');
   const isPartial = event._phase === 'partial';
   const snapshotKey =
     event.event_id ??
@@ -87,35 +89,41 @@ function RequestDetail({
     event: RequestEventWithPhase;
   } | null>(null);
 
+  // The list view only carries the fields it displays (see RequestEventListItem
+  // in cc-lb-storage-api); fetch the full payload here, on the single-item
+  // detail path, so latency/body/error diagnostics render for finalized rows
+  // regardless of whether this row came from a slim list page or an
+  // already-complete live-tail update.
+  const detailId =
+    isPartial || !canReadDetail
+      ? null
+      : (event.event_id ?? (event.request_id || null));
+  const detail = useRequestEventDetail(detailId);
+  const detailDenied = !canReadDetail || isPermissionDenied(detail.error);
+
   // Partial and slim final list payloads describe the same request
   // incrementally. Preserve fields already shown for that identity until the
   // detail payload arrives, but reset immediately when the drawer switches to
-  // another request.
+  // another request or loses detail-read permission.
   const previousEvent =
-    lastKnownEventRef.current?.key === snapshotKey
+    !detailDenied && lastKnownEventRef.current?.key === snapshotKey
       ? lastKnownEventRef.current.event
       : null;
   const listEvent = previousEvent
     ? ({ ...previousEvent, ...event } as RequestEventWithPhase)
     : event;
 
-  // The list view only carries the fields it displays (see RequestEventListItem
-  // in cc-lb-storage-api); fetch the full payload here, on the single-item
-  // detail path, so latency/body/error diagnostics render for finalized rows
-  // regardless of whether this row came from a slim list page or an
-  // already-complete live-tail update.
-  const detailId = isPartial
+  const merged: RequestEventWithPhase =
+    !detailDenied && detail.data
+      ? ({
+          ...listEvent,
+          ...detail.data,
+          _phase: 'final',
+        } as RequestEventWithPhase)
+      : listEvent;
+  lastKnownEventRef.current = detailDenied
     ? null
-    : (event.event_id ?? (event.request_id || null));
-  const detail = useRequestEventDetail(detailId);
-  const merged: RequestEventWithPhase = detail.data
-    ? ({
-        ...listEvent,
-        ...detail.data,
-        _phase: 'final',
-      } as RequestEventWithPhase)
-    : listEvent;
-  lastKnownEventRef.current = { key: snapshotKey, event: merged };
+    : { key: snapshotKey, event: merged };
 
   const isDetailPending = Boolean(detailId) && detail.isPending;
   const hasLatencyTimelineData = isPartial
@@ -308,7 +316,7 @@ function RequestDetail({
 
         {/* The list row is all a reader without `request_events:get` gets;
             say the full detail is withheld instead of showing it as complete. */}
-        {isPermissionDenied(detail.error) ? (
+        {detailDenied ? (
           <DetailSection title="Full request detail">
             <PermissionState headingLevel={3} />
           </DetailSection>

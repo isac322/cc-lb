@@ -159,6 +159,22 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           return 'authenticated';
         } catch (error) {
           if (requestId !== requestSequence.current) return 'loading';
+          if (
+            error instanceof ApiError &&
+            !retriedWithoutViewAs &&
+            getViewAsRoleId() !== null &&
+            ((error.status === 404 && error.code === 'rbac_not_found') ||
+              (error.status === 403 && error.code === 'forbidden') ||
+              (error.status === 400 && error.code === 'invalid_view_as_role'))
+          ) {
+            clearViewAsRoleId();
+            evictProtectedQueries();
+            retriedWithoutViewAs = true;
+            toast.warning(
+              'Exited role view because the selected role is no longer available.',
+            );
+            continue;
+          }
           endOAuthSession();
           if (error instanceof ApiError && error.status === 401) {
             const authMode = getUnauthorizedAuthMode(error);
@@ -182,21 +198,6 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
               setSessionState({ status: 'external_required' });
               return 'external_required';
             }
-          }
-          if (
-            error instanceof ApiError &&
-            !retriedWithoutViewAs &&
-            getViewAsRoleId() !== null &&
-            ((error.status === 404 && error.code === 'rbac_not_found') ||
-              (error.status === 403 && error.code === 'forbidden') ||
-              (error.status === 400 && error.code === 'invalid_view_as_role'))
-          ) {
-            clearViewAsRoleId();
-            retriedWithoutViewAs = true;
-            toast.warning(
-              'Exited role view because the selected role is no longer available.',
-            );
-            continue;
           }
           if (
             error instanceof ApiError &&

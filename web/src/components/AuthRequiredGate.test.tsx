@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
@@ -8,6 +9,7 @@ import { queryClient } from '../lib/queryClient';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
+import { RequestEventDrawer } from './ui/RequestEventDrawer';
 
 function SessionConsumer() {
   const session = useAuthSessionContext();
@@ -150,23 +152,42 @@ describe('AuthRequiredGate', () => {
         }),
       ),
     );
-    render(
-      <AuthRequiredGate>
-        <SessionConsumer />
-      </AuthRequiredGate>,
-    );
-    await screen.findByText('alice:external');
-
-    queryClient.setQueryData(['request-event-detail', 'evt-1'], {
+    const slimRow = {
       event_id: 'evt-1',
+      request_id: 'req-1',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      status: 200,
+      duration_ms: 100,
+      _phase: 'final' as const,
+    };
+    queryClient.setQueryData(['request-event-detail', 'evt-1'], {
+      ...slimRow,
+      upstream_error_message: 'secret-detail-payload',
     });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthRequiredGate>
+          <SessionConsumer />
+          <RequestEventDrawer
+            event={slimRow}
+            principalName={null}
+            onClose={() => {}}
+          />
+        </AuthRequiredGate>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('secret-detail-payload');
+
     mayReadDetail = false;
     fireEvent.focus(window);
     await vi.waitFor(() =>
-      expect(
-        queryClient.getQueryData(['request-event-detail', 'evt-1']),
-      ).toBeUndefined(),
+      expect(screen.queryByText('secret-detail-payload')).toBeNull(),
     );
+    expect(screen.getByText('Full request detail')).toBeDefined();
+    expect(
+      queryClient.getQueryData(['request-event-detail', 'evt-1']),
+    ).toBeUndefined();
   });
 
   it('evicts OAuth inventory and detail when account permission is revoked or the session ends', async () => {

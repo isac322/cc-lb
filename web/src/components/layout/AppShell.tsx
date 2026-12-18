@@ -96,7 +96,10 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
 
   const shellStyle =
     bannerHeight > 0
-      ? ({ '--shell-top': `calc(3rem + ${bannerHeight}px)` } as CSSProperties)
+      ? ({
+          '--shell-top': `calc(3rem + ${bannerHeight}px)`,
+          '--shell-chrome': `calc(3rem + ${bannerHeight}px + var(--shell-bottom))`,
+        } as CSSProperties)
       : undefined;
 
   return (
