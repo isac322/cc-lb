@@ -213,6 +213,121 @@ fn has(value: &Value, permission: &str) -> bool {
 }
 
 #[tokio::test]
+async fn anthropic_wif_principal_names_require_account_access() {
+    use cc_lb_storage_api::{
+        ApiKeyOrgCapability, ApiKeyUsagePollOutcome, UpstreamApiKeyStore, UpstreamKind,
+        UpstreamStore, UpstreamWifCreate, WifPrincipal, WifPrincipalIdentity,
+    };
+    use uuid::Uuid;
+
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let reader = fixture.human("wif-inventory-reader");
+    let actor = fixture.session(Some(&reader)).await;
+    let read_only = fixture
+        .create(None, "wif-inventory-only", &["upstreams:read"])
+        .await;
+    fixture.assign(&actor, &read_only, false).await;
+    let upstream = fixture
+        .server
+        .storage
+        .create_wif(UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            kind: UpstreamKind::AnthropicApiKey,
+            name: "wif-rbac-fixture".to_owned(),
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::inline(
+                cc_lb_domain::WifSubjectSource::File {
+                    path: "/var/run/secrets/synthetic".to_owned(),
+                },
+                cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                    federation_rule_id: "fdrl_Test".to_owned(),
+                    organization_id: "org_test".to_owned(),
+                    service_account_id: "svac_Test".to_owned(),
+                    workspace_id: Some("wrkspc_Test".to_owned()),
+                    expected_audience: "https://api.anthropic.com".to_owned(),
+                },
+            ),
+        })
+        .await
+        .unwrap();
+    let now = unix_secs();
+    let identity = |id: &str, name: &str| {
+        Some(WifPrincipalIdentity {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            organization_role: None,
+        })
+    };
+    fixture
+        .server
+        .storage
+        .write_api_key_usage_poll_outcome(
+            upstream.id,
+            upstream.revision,
+            &ApiKeyUsagePollOutcome {
+                attempted_at_unix_secs: now,
+                usage_report_state: Some(ApiKeyOrgCapability::Ok),
+                provider: None,
+                provider_report_state: None,
+                provider_report_status_metadata: None,
+                wif_principal: Some(WifPrincipal {
+                    scopes: vec!["org:admin".to_owned()],
+                    service_account: identity("svac_Test", "Protected service account"),
+                    organization: identity("org_test", "Protected organization"),
+                    workspace: identity("wrkspc_Test", "Default"),
+                    checked_at_unix_secs: now,
+                }),
+                access_revision_seen: 0,
+                consecutive_failures: 0,
+                next_poll_after_unix_secs: None,
+                last_success_at_unix_secs: Some(now),
+                legacy_key_hint: None,
+                claim_token: None,
+                buckets: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    fixture.enter_enforce(&manager).await;
+    let detail = format!("/admin/v1/upstreams/{}", upstream.id);
+    for endpoint in [detail.as_str(), "/admin/v1/upstreams"] {
+        for (auth, can_read_account) in [(Some(reader.as_str()), false), (None, true)] {
+            let (status, _, body) = fixture.request(auth, "GET", endpoint, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let row = if endpoint == detail {
+                &body
+            } else {
+                body["upstreams"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["id"] == upstream.id.to_string())
+                    .unwrap()
+            };
+            let principal = &row["wif_principal"];
+            assert_eq!(principal["scopes"], json!(["org:admin"]));
+            assert_eq!(principal["workspace"]["name"], "Default");
+            if can_read_account {
+                assert_eq!(
+                    principal["service_account"]["name"],
+                    "Protected service account"
+                );
+                assert_eq!(principal["organization"]["name"], "Protected organization");
+            } else {
+                assert!(principal.get("service_account").is_none());
+                assert!(principal.get("organization").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn oauth_inventory_projection_matches_detail_and_tracks_account_permission() {
     use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
     use cc_lb_storage_api::{

@@ -392,6 +392,7 @@ fn access(verified: bool, inference: ApiKeyInference) -> ApiKeyAccessWrite {
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         usage_report_state: None,
         last_error: Some("Anthropic refused the key".to_owned()),
         checked_at_unix_secs: verified.then_some(1_700_000_000),

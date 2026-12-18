@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use super::client::AnthropicOrgApi;
 use super::org_probe::{OrgApiError, USAGE_REPORT_PATH, parse, rfc3339};
+use super::probe::{ProbeAuth, echoes_key};
 
 /// Bucket width of a usage report request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +40,8 @@ pub enum UsageFilter {
     ApiKey(String),
     /// A `wrkspc_...` id.
     Workspace(String),
+    /// A `svac_...` id.
+    ServiceAccount(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +122,51 @@ impl AnthropicOrgApi {
         key: &str,
         query: &UsageReportQuery,
     ) -> Result<UsageReportPage, OrgApiError> {
+        self.usage_report_authenticated(ProbeAuth::ApiKey(key), query)
+            .await
+    }
+
+    /// One page from Anthropic's Admin API using a WIF access token.
+    pub async fn usage_report_bearer(
+        &self,
+        token: &str,
+        query: &UsageReportQuery,
+    ) -> Result<UsageReportPage, OrgApiError> {
+        let mut page = self
+            .usage_report_authenticated(ProbeAuth::Bearer(token), query)
+            .await?;
+        for result in page
+            .buckets
+            .iter_mut()
+            .flat_map(|bucket| &mut bucket.results)
+        {
+            if result
+                .model
+                .as_ref()
+                .is_some_and(|model| echoes_key(token, model))
+            {
+                result.model = None;
+            }
+        }
+        Ok(page)
+    }
+
+    async fn usage_report_authenticated(
+        &self,
+        auth: ProbeAuth<'_>,
+        query: &UsageReportQuery,
+    ) -> Result<UsageReportPage, OrgApiError> {
         let starting_at = rfc3339(query.starting_at_unix_secs)?;
         let ending_at = rfc3339(query.ending_at_unix_secs)?;
         let limit = query.limit.to_string();
         let (filter_name, filter_value) = match &query.filter {
             UsageFilter::ApiKey(id) => ("api_key_ids[]", id.as_str()),
             UsageFilter::Workspace(id) => ("workspace_ids[]", id.as_str()),
+            UsageFilter::ServiceAccount(id) => ("service_account_ids[]", id.as_str()),
         };
         let body = self
-            .org_get(
-                key,
+            .org_get_authenticated(
+                auth,
                 USAGE_REPORT_PATH,
                 &[
                     ("starting_at", starting_at.as_str()),

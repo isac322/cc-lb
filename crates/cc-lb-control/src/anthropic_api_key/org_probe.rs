@@ -11,7 +11,7 @@ use url::Url;
 
 use super::api_key_id::validate_api_key_id;
 use super::client::AnthropicOrgApi;
-use super::probe::{ProbeFailure, ProbeRequest, ProbeResponse, echoes_key, send};
+use super::probe::{ProbeAuth, ProbeFailure, ProbeRequest, ProbeResponse, echoes_key, send};
 use super::wire::AnthropicWorkspace;
 use super::workspace_id::validate_workspace_id;
 
@@ -230,6 +230,16 @@ impl AnthropicOrgApi {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<bytes::Bytes, OrgApiError> {
+        self.org_get_authenticated(ProbeAuth::ApiKey(key), path, query)
+            .await
+    }
+
+    pub(crate) async fn org_get_authenticated(
+        &self,
+        auth: ProbeAuth<'_>,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<bytes::Bytes, OrgApiError> {
         let mut url: Url = self
             .origin()
             .join(path)
@@ -243,7 +253,7 @@ impl AnthropicOrgApi {
             ProbeRequest {
                 method: Method::GET,
                 url,
-                key,
+                auth,
                 workspace_id: None,
                 json_body: None,
             },

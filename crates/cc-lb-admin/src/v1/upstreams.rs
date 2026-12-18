@@ -466,6 +466,8 @@ pub(super) struct UpstreamResponse {
     workspace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wif_config: Option<cc_lb_domain::WifConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_principal: Option<cc_lb_storage_api::WifPrincipal>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1214,7 +1216,8 @@ async fn list_upstreams(
     let api_key_ids = page
         .iter()
         .filter(|record| {
-            record.credential_mode != cc_lb_domain::CredentialMode::Wif
+            (record.credential_mode != cc_lb_domain::CredentialMode::Wif
+                || record.kind == UpstreamKind::AnthropicApiKey)
                 && matches!(
                     record.kind,
                     UpstreamKind::AnthropicApiKey
@@ -1246,6 +1249,8 @@ async fn list_upstreams(
                 .iter()
                 .find(|details| details.upstream_id == record.id);
             let mut response = upstream_response(record, details);
+            response.wif_principal =
+                wif_principal_projection(record, details, projection_now.is_some());
             if let Some((reconnect, bundle)) =
                 projection_now.and_then(|now| oauth_inventory_credential(&state, record, now))
             {
@@ -1336,13 +1341,27 @@ fn subscription_plan_projection(
 
 async fn get_upstream(
     State(state): State<AdminState>,
+    projection: Option<Extension<GrantedProjection>>,
     Path(id): Path<String>,
 ) -> Result<Response, UpstreamError> {
     let record = find_upstream(&state, &id)
         .await?
         .ok_or(UpstreamError::NotFound)?;
-    let details = api_key_details(storage(&state)?, &record).await?;
-    let mut response = Json(upstream_response(&record, details.as_ref())).into_response();
+    let storage = storage(&state)?;
+    let details = api_key_details(storage, &record).await?;
+    let mut payload = upstream_response(&record, details.as_ref());
+    if record.kind == UpstreamKind::AnthropicApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::Wif
+    {
+        let details = storage.get_api_key_details(record.id).await?;
+        let can_read_account =
+            projection.is_some_and(|Extension(GrantedProjection(permission))| {
+                permission == UPSTREAM_ACCOUNT_READ
+            });
+        payload.wif_principal =
+            wif_principal_projection(&record, details.as_ref(), can_read_account);
+    }
+    let mut response = Json(payload).into_response();
     response
         .headers_mut()
         .insert(axum::http::header::ETAG, etag_value(record.revision)?);
@@ -4008,6 +4027,24 @@ pub(super) async fn metadata_user_agent(storage: &dyn Storage) -> Result<String,
     Ok(claude_code_user_agent(&version))
 }
 
+fn wif_principal_projection(
+    record: &UpstreamRecord,
+    details: Option<&UpstreamApiKeyDetailsRecord>,
+    can_read_account: bool,
+) -> Option<cc_lb_storage_api::WifPrincipal> {
+    if record.kind != UpstreamKind::AnthropicApiKey
+        || record.credential_mode != cc_lb_domain::CredentialMode::Wif
+    {
+        return None;
+    }
+    let mut principal = details?.wif_principal.clone()?;
+    if !can_read_account {
+        principal.service_account = None;
+        principal.organization = None;
+    }
+    Some(principal)
+}
+
 pub(super) fn upstream_response(
     record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
@@ -4068,6 +4105,7 @@ pub(super) fn upstream_response(
         vertex,
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
+        wif_principal: None,
     }
 }
 

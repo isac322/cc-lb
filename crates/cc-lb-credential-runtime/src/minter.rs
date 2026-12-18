@@ -137,11 +137,19 @@ impl RefreshPolicy {
     }
 }
 
+/// Non-secret claims returned with an Anthropic WIF access token.
+#[derive(Debug)]
+pub struct AnthropicGrant {
+    pub scopes: Vec<String>,
+    pub workspace_id: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct MintedCredential {
     pub secret: Zeroizing<String>,
     pub expires_at_unix: u64,
     pub quota_project: Option<String>,
+    pub anthropic_grant: Option<std::sync::Arc<AnthropicGrant>>,
 }
 
 impl fmt::Debug for MintedCredential {

@@ -203,6 +203,7 @@ async fn preflight(
             base_url.as_ref(),
             workspace_id,
             vertex.as_ref(),
+            false,
         )
         .await?;
         return finish_preflight_audit_with_detail(state, identity, outcome, true).await;
@@ -633,6 +634,7 @@ pub(crate) async fn wif_provider_preflight(
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
+    collect_principal: bool,
 ) -> Result<PreflightOutcome, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
@@ -692,7 +694,7 @@ pub(crate) async fn wif_provider_preflight(
         }
         Err(other) => return Err(other),
     };
-    probe_wif_minted_outcome(
+    let mut outcome = probe_wif_minted_outcome(
         state,
         kind,
         minted.secret.as_str(),
@@ -701,7 +703,55 @@ pub(crate) async fn wif_provider_preflight(
         workspace_id,
         vertex,
     )
-    .await
+    .await?;
+    if collect_principal
+        && let Some(grant) = minted.anthropic_grant.as_ref()
+        && let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            service_account_id,
+            workspace_id: exchange_workspace,
+            ..
+        } = &wif_config.exchange
+    {
+        use cc_lb_storage_api::{ProviderReportState, WifPrincipal};
+
+        let mut principal = WifPrincipal {
+            scopes: grant.scopes.clone(),
+            service_account: None,
+            organization: None,
+            workspace: None,
+            checked_at_unix_secs: now,
+        };
+        let on_org_origin = base_url.is_none_or(|url| state.anthropic_org_api.applies_to(url));
+        let (capability, report_state) = if !on_org_origin {
+            (
+                ApiKeyOrgCapability::NotApplicable,
+                ProviderReportState::NotApplicable,
+            )
+        } else if !principal.has_org_admin() {
+            outcome.access.provider_report_status_metadata =
+                Some(cc_lb_control::anthropic_api_key::WIF_REPORT_SCOPE_HINT.to_owned());
+            (ApiKeyOrgCapability::Denied, ProviderReportState::Denied)
+        } else {
+            state
+                .anthropic_org_api
+                .refresh_wif_principal(
+                    minted.secret.as_str(),
+                    service_account_id,
+                    grant
+                        .workspace_id
+                        .as_deref()
+                        .or(exchange_workspace.as_deref()),
+                    &mut principal,
+                )
+                .await;
+            (ApiKeyOrgCapability::Ok, ProviderReportState::Estimated)
+        };
+        outcome.access.provider = Some(cc_lb_storage_api::Provider::Anthropic);
+        outcome.access.usage_report_state = Some(capability);
+        outcome.access.provider_report_state = Some(report_state);
+        outcome.access.wif_principal = Some(principal);
+    }
+    Ok(outcome)
 }
 
 pub(crate) async fn probe_wif_minted_outcome(
@@ -1565,6 +1615,7 @@ mod preserve_provider_metadata_tests {
             project_source: Some(ProviderProjectSource::Configured),
             provider_report_state: Some(ProviderReportState::Reported),
             provider_report_status_metadata: Some("old-report".to_owned()),
+            wif_principal: None,
             last_error: None,
             checked_at_unix_secs: Some(1),
             last_attempt_at_unix_secs: Some(1),
@@ -1786,6 +1837,7 @@ fn provider_outcome_with_hint(
             }),
             provider_report_state: None,
             provider_report_status_metadata: None,
+            wif_principal: None,
             last_error,
             checked_at_unix_secs: checked.then_some(now_unix_secs),
             last_attempt_at_unix_secs: now_unix_secs,
@@ -1869,6 +1921,7 @@ impl KeyCheck {
                 }),
                 provider_report_state: None,
                 provider_report_status_metadata: None,
+                wif_principal: None,
                 last_error: None,
                 checked_at_unix_secs: None,
                 last_attempt_at_unix_secs: now_unix_secs,

@@ -95,6 +95,7 @@ pub(super) struct SchedulerDispatch {
     pub(super) openai_org_api: OpenAiOrgApi,
     pub(super) oauth_usage_poll_rotation: Arc<parking_lot::Mutex<(Option<u64>, usize)>>,
     pub(super) xai_overlay_loader: Arc<cc_lb_pricing::XaiOverlayLoader>,
+    wif_usage_tokens: Arc<api_key_usage::WifUsageTokens>,
 }
 
 pub(crate) fn build_scheduler_ctx(
@@ -148,6 +149,7 @@ impl SchedulerDispatch {
             openai_org_api: deps.openai_org_api,
             oauth_usage_poll_rotation: Arc::new(parking_lot::Mutex::new((None, 0))),
             xai_overlay_loader,
+            wif_usage_tokens: Arc::new(api_key_usage::WifUsageTokens::default()),
         }
     }
 

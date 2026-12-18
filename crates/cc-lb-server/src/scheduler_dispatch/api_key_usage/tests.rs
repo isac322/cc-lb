@@ -79,6 +79,418 @@ const MODEL: &str = "claude-poller-test";
 const KEY_A: &str = "sk-ant-api03-POLLERkeyAAAAAAAAAAAAAAAAAAAAAAAA0001";
 const KEY_B: &str = "sk-ant-api03-POLLERkeyBBBBBBBBBBBBBBBBBBBBBBBB0002";
 
+const WIF_TOKEN: &str = "synthetic-anthropic-wif-bearer";
+const WIF_ACCOUNT: &str = "svac_TestUsage";
+const WIF_WORKSPACE: &str = "wrkspc_TestUsage";
+
+#[derive(Debug)]
+struct WifExchange {
+    calls: std::sync::atomic::AtomicUsize,
+    status: u16,
+    scope: &'static str,
+    gate: Option<Arc<BlockingUsage>>,
+}
+
+#[async_trait]
+impl cc_lb_wif::Stage2Transport for WifExchange {
+    async fn post(
+        &self,
+        _request: cc_lb_wif::Stage2Request,
+    ) -> Result<cc_lb_wif::Stage2Response, cc_lb_credential_runtime::TransportError> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(gate) = &self.gate {
+            let release = gate.release.lock().unwrap().take();
+            if let Some(release) = release {
+                gate.arrived.send(()).await.unwrap();
+                release.await.unwrap();
+            }
+        }
+        Ok(cc_lb_wif::Stage2Response {
+            status: self.status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&json!({
+                "access_token": WIF_TOKEN,
+                "expires_in": 3_153_600_000_i64,
+                "scope": self.scope,
+                "token_type": "Bearer",
+                "workspace_id": WIF_WORKSPACE,
+            }))
+            .unwrap(),
+        })
+    }
+}
+
+async fn wif_case(
+    scope: &'static str,
+    exchange_status: u16,
+    base_url: Option<Url>,
+    report_status: StatusCode,
+) -> (
+    Fixture,
+    SchedulerDispatch,
+    UpstreamRecord,
+    Arc<WifExchange>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().fallback({
+        let requests = requests.clone();
+        move |OriginalUri(uri): OriginalUri, headers: HeaderMap| {
+            let requests = requests.clone();
+            async move {
+                assert!(
+                    headers
+                        .get("authorization")
+                        .is_some_and(|value| value == "Bearer synthetic-anthropic-wif-bearer")
+                );
+                assert!(!headers.contains_key("x-api-key"));
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                requests.lock().unwrap().push(uri.path().to_owned());
+                if uri.path() == USAGE_PATH {
+                    let query = query_map(uri.query().unwrap());
+                    assert_eq!(query["service_account_ids[]"], [WIF_ACCOUNT]);
+                    assert_eq!(query["group_by[]"], ["model"]);
+                    assert!(!query.contains_key("workspace_ids[]"));
+                    let (start, width) = match query["bucket_width"][0].as_str() {
+                        "1h" => (HOUR_START, 3_600),
+                        "1d" => (OCT_1, 86_400),
+                        other => panic!("unexpected bucket width {other}"),
+                    };
+                    return (
+                        report_status,
+                        [("retry-after", "600")],
+                        axum::Json(usage_page(start, width, json!([tokens(Some(MODEL), 7, 9)]))),
+                    );
+                }
+                let identity = match uri.path() {
+                    "/v1/organizations/me" => json!({"id":"org_test","name":"Example Org"}),
+                    "/v1/organizations/service_accounts/svac_TestUsage" => json!({
+                        "id": WIF_ACCOUNT, "name": "Usage tests", "organization_role": "admin"
+                    }),
+                    "/v1/organizations/workspaces/wrkspc_TestUsage" => json!({
+                        "id": WIF_WORKSPACE, "name": "Default"
+                    }),
+                    other => panic!("unexpected org path {other}"),
+                };
+                (
+                    StatusCode::OK,
+                    [("retry-after", "600")],
+                    axum::Json(identity),
+                )
+            }
+        }
+    });
+    let mut h = Fixture::new(serve(app).await).await;
+    h.config.upstream_wif.enabled = true;
+    h.config.upstream_wif.allowed_file_roots = vec![h.data_dir.clone()];
+    let subject_path = h.data_dir.join("wif-subject.jwt");
+    std::fs::write(&subject_path, "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJodHRwczovL2FwaS5hbnRocm9waWMuY29tIiwiZXhwIjo0MTAyNDQ0ODAwfQ.sig").unwrap();
+    let upstream = h
+        .storage
+        .create_wif(cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "anthropic-wif-usage".to_owned(),
+            kind: UpstreamKind::AnthropicApiKey,
+            base_url,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::inline(
+                cc_lb_domain::WifSubjectSource::File {
+                    path: subject_path.to_str().unwrap().to_owned(),
+                },
+                cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                    federation_rule_id: "fdrl_TestUsage".to_owned(),
+                    organization_id: "org_test".to_owned(),
+                    service_account_id: WIF_ACCOUNT.to_owned(),
+                    workspace_id: Some(WIF_WORKSPACE.to_owned()),
+                    expected_audience: "https://api.anthropic.com".to_owned(),
+                },
+            ),
+        })
+        .await
+        .expect("WIF upstream");
+    let transport = Arc::new(WifExchange {
+        status: exchange_status,
+        scope,
+        calls: Default::default(),
+        gate: None,
+    });
+    let mut dispatch = h.dispatch();
+    dispatch.wif_usage_tokens = Arc::new(super::WifUsageTokens {
+        stage2: transport.clone(),
+        ..Default::default()
+    });
+    (h, dispatch, upstream, transport, requests)
+}
+
+#[tokio::test]
+async fn anthropic_wif_reports_tokens_by_service_account_and_reuses_exchange() {
+    let (h, dispatch, upstream, exchange, requests) =
+        wif_case("org:admin workspace:developer", 200, None, StatusCode::OK).await;
+    h.tick_with(&dispatch).await;
+    let row = h.details(upstream.id).await;
+    assert_eq!(row.usage_report_state, Some(ApiKeyOrgCapability::Ok));
+    let principal = row.wif_principal.expect("WIF principal");
+    assert_eq!(principal.scopes, ["org:admin", "workspace:developer"]);
+    assert_eq!(principal.service_account.unwrap().name, "Usage tests");
+    assert_eq!(principal.organization.unwrap().name, "Example Org");
+    assert_eq!(principal.workspace.unwrap().name, "Default");
+    let buckets = h
+        .storage
+        .query_upstream_api_usage_buckets(&UpstreamApiUsageBucketQuery {
+            upstream_id: upstream.id,
+            attribution: ApiUsageAttribution::ServiceAccount,
+            subject_id: WIF_ACCOUNT.to_owned(),
+            bucket_width_secs: 3_600,
+            start_unix_secs: HOUR_START,
+            end_unix_secs: HOUR_START + 3_600,
+        })
+        .await
+        .unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].output_tokens, 9);
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(requests.lock().unwrap().len(), 7); // two reports per tick; metadata only once
+    let revised = h
+        .storage
+        .set_wif_credential(
+            upstream.id,
+            upstream.revision,
+            upstream.wif_config.clone().unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(revised.revision, upstream.revision);
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn anthropic_wif_missing_org_scope_never_calls_admin_api() {
+    let (h, dispatch, upstream, exchange, requests) =
+        wif_case("workspace:developer", 200, None, StatusCode::OK).await;
+    h.tick_with(&dispatch).await;
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    let row = h.details(upstream.id).await;
+    assert_eq!(row.usage_report_state, Some(ApiKeyOrgCapability::Denied));
+    assert!(
+        row.provider_report_status_metadata
+            .unwrap()
+            .contains("org:admin")
+    );
+    let principal = row.wif_principal.expect("scope is still recorded");
+    assert_eq!(principal.scopes, ["workspace:developer"]);
+    assert!(
+        principal.service_account.is_none()
+            && principal.organization.is_none()
+            && principal.workspace.is_none()
+    );
+    assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_origin() {
+    for (status, state, failures, next_poll) in [
+        (
+            StatusCode::FORBIDDEN,
+            Some(ApiKeyOrgCapability::Denied),
+            0,
+            None,
+        ),
+        (StatusCode::TOO_MANY_REQUESTS, None, 0, Some(NOW + 600)),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            1,
+            Some(NOW + INTERVAL),
+        ),
+    ] {
+        let (h, dispatch, upstream, _, requests) = wif_case("org:admin", 200, None, status).await;
+        h.tick_with(&dispatch).await;
+        let row = h.details(upstream.id).await;
+        assert_eq!(row.usage_report_state, state);
+        assert_eq!(row.usage_poll_failures, failures);
+        assert_eq!(row.usage_next_poll_after_unix_secs, next_poll);
+        if status != StatusCode::SERVICE_UNAVAILABLE {
+            h.advance(INTERVAL);
+            h.tick_with(&dispatch).await;
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    let (h, dispatch, upstream, exchange, requests) =
+        wif_case("org:admin", 401, None, StatusCode::OK).await;
+    h.tick_with(&dispatch).await;
+    let row = h.details(upstream.id).await;
+    assert_eq!(row.usage_poll_failures, 1);
+    assert!(row.wif_principal.is_none());
+    assert!(!format!("{row:?}").contains(WIF_TOKEN));
+    assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(requests.lock().unwrap().is_empty());
+
+    let (h, dispatch, upstream, exchange, requests) = wif_case(
+        "org:admin",
+        200,
+        Some(Url::parse("https://custom.example/").unwrap()),
+        StatusCode::OK,
+    )
+    .await;
+    h.tick_with(&dispatch).await;
+    assert_eq!(
+        h.details(upstream.id).await.usage_report_state,
+        Some(ApiKeyOrgCapability::NotApplicable)
+    );
+    assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_wif_second_poller_loses_claim_and_config_edit_fences_completion() {
+    let (h, mut dispatch, upstream, _, _) = wif_case("org:admin", 200, None, StatusCode::OK).await;
+    let (arrived_tx, mut arrived) = mpsc::channel(1);
+    let (release, held) = oneshot::channel();
+    dispatch.wif_usage_tokens = Arc::new(super::WifUsageTokens {
+        stage2: Arc::new(WifExchange {
+            calls: Default::default(),
+            scope: "org:admin",
+            status: 200,
+            gate: Some(Arc::new(BlockingUsage {
+                arrived: arrived_tx,
+                release: Mutex::new(Some(held)),
+            })),
+        }),
+        ..Default::default()
+    });
+    let mut candidates = h
+        .storage
+        .list_api_key_usage_poll_candidates(NOW, Some(upstream.id), 1)
+        .await
+        .unwrap();
+    let candidate = candidates.pop().expect("WIF candidate");
+    let times = PollTimes {
+        now: NOW,
+        tick: NOW,
+        interval: INTERVAL,
+    };
+    let winner = dispatch.poll_api_key_candidate_inner(candidate.clone(), times);
+    let competing_and_edit = async {
+        tokio::time::timeout(Duration::from_secs(2), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let rival = h
+            .dispatch()
+            .poll_api_key_candidate_inner(candidate, times)
+            .await;
+        let mut config = upstream.wif_config.clone().unwrap();
+        if let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            federation_rule_id, ..
+        } = &mut config.exchange
+        {
+            "fdrl_Updated".clone_into(federation_rule_id);
+        }
+        h.storage
+            .set_wif_credential(upstream.id, upstream.revision, config)
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        rival
+    };
+    let (winner, rival) = tokio::join!(winner, competing_and_edit);
+    assert_eq!(rival, PollLabel::ClaimLost);
+    assert_eq!(winner, PollLabel::Conflict);
+    assert!(
+        h.storage
+            .get_api_key_details(upstream.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn anthropic_wif_usage_timeout_counts_one_failure() {
+    let (h, mut dispatch, upstream, _, _) = wif_case("org:admin", 200, None, StatusCode::OK).await;
+    let (arrived_tx, mut arrived) = mpsc::channel(1);
+    let (_release, held) = oneshot::channel();
+    let origin = serve(
+        Router::new()
+            .route(USAGE_PATH, get(blocking_usage))
+            .with_state(Arc::new(BlockingUsage {
+                arrived: arrived_tx,
+                release: Mutex::new(Some(held)),
+            })),
+    )
+    .await;
+    dispatch.anthropic_org_api = AnthropicOrgApi::with_origin(origin);
+    let timeout_request = async {
+        tokio::time::timeout(Duration::from_secs(2), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(dispatch.anthropic_org_api.limits().per_probe).await;
+        tokio::time::resume();
+    };
+    tokio::join!(h.tick_with(&dispatch), timeout_request);
+    let row = h.details(upstream.id).await;
+    assert_eq!(row.usage_poll_failures, 1);
+    assert_eq!(row.usage_next_poll_after_unix_secs, Some(NOW + INTERVAL));
+    assert!(row.usage_last_success_at_unix_secs.is_none());
+}
+
+#[tokio::test]
+async fn anthropic_wif_poll_mint_failure_leaves_serving_token_intact() {
+    let (h, dispatch, upstream, reporting_exchange, _) =
+        wif_case("org:admin", 401, None, StatusCode::OK).await;
+    let serving_exchange = Arc::new(WifExchange {
+        calls: Default::default(),
+        status: 200,
+        scope: "workspace:developer",
+        gate: None,
+    });
+    let minter = cc_lb_wif_runtime::build_wif_minter(
+        upstream.kind,
+        upstream.wif_config.as_ref().unwrap(),
+        &h.config.upstream_wif,
+        crate::dynamic_view_builder::wif_stage1_transport(),
+        serving_exchange.clone(),
+    )
+    .unwrap();
+    let source = dispatch.stores.vertex_state.token_registry.source_for(
+        upstream.id.to_string(),
+        upstream.wif_config_hash.as_ref().unwrap().as_bytes(),
+        minter,
+        h.clock.clone(),
+    );
+    let before = source.bearer().await.unwrap();
+    h.tick_with(&dispatch).await;
+    let after = source.bearer().await.unwrap();
+    assert_eq!(before.id(), after.id());
+    assert_eq!(before.expires_at_unix(), after.expires_at_unix());
+    assert_eq!(
+        serving_exchange
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        reporting_exchange
+            .calls
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
 // ---------------------------------------------------------------- fixture
 
 struct Fake {
@@ -669,6 +1081,7 @@ fn org_access(
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         needs_workspace: true,
         capabilities: ApiKeyCapabilities {
             inference: ApiKeyInference::Ok,
@@ -2702,6 +3115,7 @@ fn lease_spent_is_a_failure() {
     assert_eq!(PollLabel::LeaseSpent.as_str(), "lease_spent");
 }
 
+#[derive(Debug)]
 struct BlockingUsage {
     arrived: mpsc::Sender<()>,
     release: Mutex<Option<oneshot::Receiver<()>>>,

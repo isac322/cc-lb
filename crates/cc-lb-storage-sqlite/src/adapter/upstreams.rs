@@ -848,6 +848,13 @@ async fn update_split_spec_in_tx(
         .await
         .map_err(map_sqlite_error)?;
     }
+    if base_url_changed {
+        sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ? AND upstream_id IN (SELECT id FROM upstream_spec_v1 WHERE credential_mode = 'wif' AND kind = 'anthropic_api_key')")
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlite_error)?;
+    }
     Ok(base_url_changed || vertex_identity_changed)
 }
 
@@ -869,6 +876,11 @@ async fn update_split_api_key_secret_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
+    sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ? AND upstream_id IN (SELECT upstream_id FROM upstream_wif_config_v1)")
+        .bind(id.to_string())
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlite_error)?;
     sqlx::query("DELETE FROM upstream_wif_config_v1 WHERE upstream_id = ?")
         .bind(id.to_string())
         .execute(&mut **tx)

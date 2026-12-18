@@ -26,7 +26,7 @@ use super::hint::key_hint;
 use super::normalize::NormalizedApiKey;
 use super::org_probe::{OrgApiError, hint_matches};
 use super::probe::{
-    ProbeFailure, ProbeRequest, ProbeResponse, first_claude_model, is_identity_linked,
+    ProbeAuth, ProbeFailure, ProbeRequest, ProbeResponse, first_claude_model, is_identity_linked,
     is_malformed_workspace, is_token_count, response_detail, scrubbed, send,
 };
 use super::wire::{
@@ -172,6 +172,7 @@ fn gated(
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         last_error: None,
         checked_at_unix_secs: Some(now_unix_secs),
         last_attempt_at_unix_secs: now_unix_secs,
@@ -362,7 +363,7 @@ impl InferenceProbe<'_> {
             ProbeRequest {
                 method: Method::GET,
                 url,
-                key: self.key,
+                auth: ProbeAuth::ApiKey(self.key),
                 workspace_id,
                 json_body: None,
             },
@@ -387,7 +388,7 @@ impl InferenceProbe<'_> {
             ProbeRequest {
                 method: Method::POST,
                 url,
-                key: self.key,
+                auth: ProbeAuth::ApiKey(self.key),
                 workspace_id,
                 json_body: Some(Bytes::from(body)),
             },
@@ -692,6 +693,7 @@ fn assemble(parts: Assembly) -> PreflightOutcome {
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         last_error: inference.last_error,
         checked_at_unix_secs,
         last_attempt_at_unix_secs: now_unix_secs,

@@ -647,7 +647,7 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         "converting stored_secret -> wif must purge stale api_key_details row"
     );
 
-    // /usage works for Anthropic WIF and forces estimated provenance.
+    // Without a successful report, /usage reads the local estimate.
     let anth_usage = send(
         &app,
         "GET",
@@ -658,6 +658,99 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     .await;
     assert_eq!(anth_usage.status, StatusCode::OK, "{}", anth_usage.body);
     assert_eq!(anth_usage.body["source"], "estimated");
+
+    // The poll finishes without an API-key verification snapshot (as in a
+    // split admin deployment). Usage switches to the service-account buckets.
+    use cc_lb_storage_api::{
+        ApiKeyOrgCapability, ApiKeyUsagePollOutcome, ApiUsageAttribution, Provider,
+        ProviderReportState, UpstreamApiUsageBucketWrite, WifPrincipal,
+    };
+    let now = HARNESS_NOW_UNIX_SECS;
+    let mut poll = ApiKeyUsagePollOutcome {
+        attempted_at_unix_secs: now,
+        usage_report_state: Some(ApiKeyOrgCapability::Ok),
+        provider: Some(Provider::Anthropic),
+        provider_report_state: Some(ProviderReportState::Reported),
+        provider_report_status_metadata: None,
+        wif_principal: Some(WifPrincipal {
+            scopes: vec!["org:admin".to_owned(), "workspace:developer".to_owned()],
+            service_account: None,
+            organization: None,
+            workspace: None,
+            checked_at_unix_secs: now,
+        }),
+        access_revision_seen: 0,
+        consecutive_failures: 0,
+        next_poll_after_unix_secs: None,
+        last_success_at_unix_secs: Some(now),
+        legacy_key_hint: None,
+        claim_token: None,
+        buckets: vec![UpstreamApiUsageBucketWrite {
+            attribution: ApiUsageAttribution::ServiceAccount,
+            subject_id: "svac_test".to_owned(),
+            bucket_width_secs: 3_600,
+            bucket_start_unix_secs: now - now % 3_600 - 3_600,
+            model: "claude-wif-test".to_owned(),
+            uncached_input_tokens: 13,
+            cache_creation_5m_input_tokens: 0,
+            cache_creation_1h_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 7,
+            list_cost_micros: 0,
+        }],
+    };
+    let revision = switched.body["spec_revision"].as_u64().unwrap();
+    storage
+        .write_api_key_usage_poll_outcome(anth_id, revision, &poll)
+        .await
+        .unwrap();
+    let reported = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{anth_id}/usage?range=24h"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(reported.status, StatusCode::OK, "{}", reported.body);
+    assert_eq!(reported.body["source"], "real");
+    assert_eq!(reported.body["attribution"], "service_account");
+    assert_eq!(reported.body["provider_report_state"], "reported");
+    assert!(reported.body["attribution_workspace_id"].is_null());
+    assert!(
+        reported.body["series"]
+            .to_string()
+            .contains("claude-wif-test")
+    );
+
+    // A later token without org:admin must switch back to local estimates.
+    poll.last_success_at_unix_secs = None;
+    poll.buckets.clear();
+    poll.usage_report_state = Some(ApiKeyOrgCapability::Denied);
+    poll.provider_report_state = Some(ProviderReportState::Denied);
+    poll.provider_report_status_metadata =
+        Some(cc_lb_control::anthropic_api_key::WIF_REPORT_SCOPE_HINT.to_owned());
+    poll.wif_principal.as_mut().unwrap().scopes = vec!["workspace:developer".to_owned()];
+    storage
+        .write_api_key_usage_poll_outcome(anth_id, revision, &poll)
+        .await
+        .unwrap();
+    let estimated = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{anth_id}/usage?range=24h"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(estimated.body["source"], "estimated");
+    assert_eq!(estimated.body["provider_report_state"], "denied");
+    assert!(
+        estimated.body["report_hint"]
+            .as_str()
+            .unwrap()
+            .contains("org:admin")
+    );
 
     // /workspaces rejects Anthropic WIF instead of trying stored_api_key decrypt.
     let anth_workspaces = send(
@@ -837,6 +930,22 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     .await;
     assert_eq!(vertex_usage.status, StatusCode::OK, "{}", vertex_usage.body);
     assert_eq!(vertex_usage.body["source"], "estimated");
+    for (upstream, usage) in [
+        (&openai_wif, &openai_usage),
+        (&gemini_wif, &gemini_usage),
+        (&vertex_wif, &vertex_usage),
+    ] {
+        assert_eq!(usage.body["provider_report_state"], "not_applicable");
+        let id = upstream.body["id"].as_str().unwrap().parse().unwrap();
+        let candidates = storage
+            .list_api_key_usage_poll_candidates(now, Some(id), 1)
+            .await
+            .unwrap();
+        assert!(
+            candidates.is_empty(),
+            "non-Anthropic WIF should not be polled"
+        );
+    }
 
     // 3. Export preserves credential_mode & wif_config.
     let exported = send(&app, "GET", "/admin/v1/export", None, None).await;

@@ -11,7 +11,8 @@ pub use google_iam::{
     parse_google_token_response,
 };
 pub use minter::{
-    CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES, MintError, MintedCredential,
-    RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport, TransportError,
+    AnthropicGrant, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES, MintError,
+    MintedCredential, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
+    TransportError,
 };
 pub use registry::CredentialRegistry;

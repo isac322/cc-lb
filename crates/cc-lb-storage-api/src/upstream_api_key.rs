@@ -137,6 +137,7 @@ snake_case_vocabulary! {
     pub enum ApiUsageAttribution {
         ApiKey => "api_key",
         Workspace => "workspace",
+        ServiceAccount => "service_account",
     }
 }
 
@@ -222,6 +223,33 @@ impl ApiKeyCapabilities {
     }
 }
 
+/// Redacted, provider-observed identity for an Anthropic WIF credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifPrincipal {
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account: Option<WifPrincipalIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<WifPrincipalIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WifPrincipalIdentity>,
+    pub checked_at_unix_secs: u64,
+}
+
+impl WifPrincipal {
+    pub fn has_org_admin(&self) -> bool {
+        self.scopes.iter().any(|scope| scope == "org:admin")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifPrincipalIdentity {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_role: Option<String>,
+}
+
 /// Capability/access column set written by create, PUT, and Re-check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyAccessWrite {
@@ -242,6 +270,7 @@ pub struct ApiKeyAccessWrite {
     /// Redacted, bounded metadata encoded by the provider/reporting adapter.
     /// This field MUST never contain credentials or authorization headers.
     pub provider_report_status_metadata: Option<String>,
+    pub wif_principal: Option<WifPrincipal>,
     /// Scrubbed of key material, at most 200 characters.
     pub last_error: Option<String>,
     /// `None` when no probe succeeded (create/PUT with skip).
@@ -270,6 +299,7 @@ pub struct ApiKeyUsagePollOutcome {
     /// `access_revision` still equals `access_revision_seen`; `None` leaves
     /// the stored value unchanged.
     pub provider_report_status_metadata: Option<String>,
+    pub wif_principal: Option<WifPrincipal>,
     /// `details.access_revision` as read with the poll candidate; `0` when
     /// the candidate had no details row (an inserted row starts at `0`).
     pub access_revision_seen: u64,
@@ -343,6 +373,7 @@ pub struct UpstreamApiKeyDetailsRecord {
     pub provider_report_state: Option<ProviderReportState>,
     /// Redacted, bounded metadata; never provider credentials or auth headers.
     pub provider_report_status_metadata: Option<String>,
+    pub wif_principal: Option<WifPrincipal>,
     pub last_error: Option<String>,
     pub checked_at_unix_secs: Option<u64>,
     pub last_attempt_at_unix_secs: Option<u64>,
@@ -522,9 +553,10 @@ pub trait UpstreamApiKeyStore: Send + Sync {
     ) -> StorageResult<()>;
 
     /// Live, enabled API-key specs (`anthropic_api_key`, `openai_api_key`, or
-    /// `gemini_api_key`) LEFT JOIN details. Anthropic candidates use the
-    /// legacy eligibility rule (no details row OR `usage_report_state IS
-    /// NULL` OR (`state = 'ok'` AND `key_class = 'org_scoped'`)); OpenAI and
+    /// `gemini_api_key`) LEFT JOIN details. Anthropic stored keys require
+    /// unclassified reporting or `ok` reporting with an `org_scoped` key.
+    /// Anthropic WIF requires unclassified or `ok` reporting, not a key
+    /// class. Other WIF kinds are excluded. Stored-key OpenAI and
     /// Gemini candidates remain eligible until `provider_report_state` is
     /// `denied`, `not_configured`, or `not_applicable` (transient unavailable,
     /// failed, and stale states retry). All candidates must be due and have no
