@@ -3495,7 +3495,7 @@ export function DetailView({
           ) : isWif ? (
             <WifDetailSection
               upstream={upstream}
-              canEdit={canReplace || canEditVertexTarget}
+              canEdit={canReplace}
               canRecheck={canRecheck}
               canSwitchToStoredSecret={canReplace}
               applyErrorOverride={
@@ -3627,11 +3627,13 @@ export function DetailView({
               ? { mode: 'replace', upstream }
               : wifSwitchOpen && canReplace
                 ? { mode: 'wif-replace', upstream }
-                : (canReplace || canEditVertexTarget) && replaceOpen
-                  ? isWif
+                : isWif
+                  ? canReplace && replaceOpen
                     ? { mode: 'wif-replace', upstream }
-                    : { mode: 'replace', upstream }
-                  : null
+                    : null
+                  : (canReplace || canEditVertexTarget) && replaceOpen
+                    ? { mode: 'replace', upstream }
+                    : null
           }
           onClose={() => {
             setReplaceOpen(false);

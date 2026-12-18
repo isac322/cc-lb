@@ -117,28 +117,31 @@ function StepCliBlock({
 export function WifSetupGuide({
   identityId,
   provider,
+  targetProvider,
   exchangeKind,
   onInspectChange,
 }: {
   identityId: string;
   provider: ProviderFamily;
+  targetProvider?: WifTargetProvider;
   exchangeKind?: string;
   onInspectChange?: (response: WifStage1InspectResponse | null) => void;
 }) {
   const [data, setData] = useState<WifStage1InspectResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const targetProvider: WifTargetProvider =
-    provider === 'gemini'
+  const resolvedTargetProvider: WifTargetProvider =
+    targetProvider ??
+    (provider === 'gemini'
       ? 'vertex'
       : provider === 'openai'
         ? 'openai'
-        : 'anthropic';
+        : 'anthropic');
 
   const activeData =
     data &&
     data.identity_id === identityId &&
-    data.provider === targetProvider &&
+    data.provider === resolvedTargetProvider &&
     (!exchangeKind || data.exchange_kind === exchangeKind)
       ? data
       : null;
@@ -161,7 +164,7 @@ export function WifSetupGuide({
     inspectWifStage1(
       {
         identity_id: identityId,
-        provider: targetProvider,
+        provider: resolvedTargetProvider,
         exchange_kind: exchangeKind,
       },
       { signal: controller.signal },
@@ -189,7 +192,7 @@ export function WifSetupGuide({
       cancelled = true;
       controller.abort();
     };
-  }, [identityId, targetProvider, exchangeKind, onInspectChange]);
+  }, [identityId, resolvedTargetProvider, exchangeKind, onInspectChange]);
 
   return (
     <div className="well flex flex-col gap-3.5 p-3.5">
@@ -340,7 +343,9 @@ export function WifPreflightStages({
         {verdict === 'ok'
           ? stages.stage3.status === 'skipped'
             ? 'Stage 1 & Stage 2 verified (Stage 3 skipped)'
-            : 'All 3 verification checks passed'
+            : stages.stage3.status === 'unverified'
+              ? 'Stage 1 & Stage 2 verified (Stage 3 unverified)'
+              : 'All 3 verification checks passed'
           : 'Verification blocked — resolve failing stage'}
       </div>
       <div className="flex flex-col gap-1.5">
@@ -351,13 +356,17 @@ export function WifPreflightStages({
               ? 'text-ok'
               : item.status === 'failed'
                 ? 'text-danger-text'
-                : 'text-text-faint';
+                : item.status === 'unverified'
+                  ? 'text-warn-text'
+                  : 'text-text-faint';
           const badgeLabel =
             item.status === 'passed'
               ? 'PASS'
               : item.status === 'failed'
                 ? 'FAIL'
-                : 'SKIP';
+                : item.status === 'unverified'
+                  ? 'UNVERIFIED'
+                  : 'SKIP';
           return (
             <div
               key={key}

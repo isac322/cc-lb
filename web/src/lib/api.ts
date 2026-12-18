@@ -207,7 +207,18 @@ export async function fetchWithAuth(
     if (!res.ok) {
       let body: unknown = null;
       let code: string | null = null;
-      let message = res.statusText;
+      const nonEmptyText = (v: unknown): string | null => {
+        if (
+          typeof v !== 'string' &&
+          typeof v !== 'number' &&
+          typeof v !== 'boolean'
+        ) {
+          return null;
+        }
+        const trimmed = String(v).trim();
+        return trimmed.length > 0 ? trimmed : null;
+      };
+      let message = '';
       try {
         body = await res.json();
         if (body && typeof body === 'object') {
@@ -220,23 +231,21 @@ export async function fetchWithAuth(
               ? (b.error as Record<string, unknown>)
               : null;
           const src = nested ?? b;
-          if ('code' in src) {
-            code = String(src.code);
-          } else if ('error' in src) {
-            code = String(src.error);
-          }
-
-          if ('message' in src) {
-            message = String(src.message);
-          } else if ('detail' in src) {
-            message = String(src.detail);
-          } else if ('reason' in src) {
-            // Flat `invalid_input` names the offending field and why.
-            message = String(src.reason);
-          }
+          code = nonEmptyText(src.code) ?? nonEmptyText(src.error);
+          message =
+            nonEmptyText(src.message) ??
+            nonEmptyText(src.detail) ??
+            nonEmptyText(src.reason) ??
+            '';
         }
       } catch {
         // ignore json parse error
+      }
+      if (!message) {
+        message =
+          code ??
+          nonEmptyText(res.statusText) ??
+          `Request failed (${res.status})`;
       }
       if (res.status === 401) {
         code = 'unauthorized';
@@ -1677,7 +1686,7 @@ export type WifStage1InspectResponse = z.infer<
 >;
 
 export const WifPreflightStageResultSchema = z.object({
-  status: z.enum(['passed', 'failed', 'skipped']),
+  status: z.enum(['passed', 'failed', 'skipped', 'unverified']),
   detail: z.string(),
   summary: z.string().nullable().optional(),
 });
@@ -1720,12 +1729,10 @@ export async function preflightWifCandidate(body: {
   wif_config: WifConfig;
   base_url?: string | null;
   workspace_id?: string | null;
-  vertex?: {
-    project_id?: string;
-    location?: string;
-    express?: boolean;
-    api_version?: string;
-  } | null;
+  project_id?: string;
+  location?: string;
+  express?: boolean;
+  api_version?: string;
 }): Promise<WifCandidatePreflightResponse> {
   const raw = await postJson<unknown, typeof body>(
     '/admin/v1/upstreams/wif/preflight',
