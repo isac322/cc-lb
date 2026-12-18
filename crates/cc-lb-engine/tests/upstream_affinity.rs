@@ -523,6 +523,96 @@ fn openai_upstream_record(
     record
 }
 
+/// #1448: other matched state (a conversation or encrypted reasoning) must not
+/// route, or bind to the caller, a `previous_response_id` the caller does not own.
+#[tokio::test]
+async fn openai_http_continuation_requires_the_principals_response_binding() {
+    let owner_id = Uuid::from_u128(0x144801);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let foreign_response = ws1296_openai_key("resp-foreign");
+    store.insert(
+        UpstreamAffinityKey {
+            principal_id: "another-principal".to_owned(),
+            ..foreign_response.clone()
+        },
+        owner_id,
+    );
+    store.insert(
+        UpstreamAffinityKey {
+            kind: UpstreamAffinityKind::OpenaiConversationId,
+            ..ws1296_openai_key("conv-owned")
+        },
+        owner_id,
+    );
+    store.insert(ws1296_openai_key("reasoning-owned"), owner_id);
+    store.insert(ws1296_openai_key("resp-owned"), owner_id);
+    let paths = [
+        "/v1/responses",
+        "/v1/responses/compact",
+        "/v1/responses/input_tokens",
+    ];
+    let dispatch = RecordingDispatch::with_responses(
+        paths
+            .iter()
+            .flat_map(|_| {
+                [
+                    ResponseSpec::Json(json!({"id": "resp-a", "status": "completed"})),
+                    ResponseSpec::Json(json!({"id": "resp-b", "status": "completed"})),
+                ]
+            })
+            .collect(),
+    );
+    let proxy = lifecycle(
+        vec![openai_upstream_record(owner_id, "openai-owner", true)],
+        dispatch.clone(),
+        Some(store.clone()),
+    );
+    let partial_matches = [
+        json!({
+            "model": "gpt-test",
+            "previous_response_id": "resp-foreign",
+            "conversation": "conv-owned",
+            "input": [],
+        }),
+        json!({
+            "model": "gpt-test",
+            "previous_response_id": "resp-foreign",
+            "input": [ws1296_reasoning_item("reasoning-owned")],
+        }),
+    ];
+    let mut expected = Vec::new();
+    for path in paths {
+        for mut body in partial_matches.clone() {
+            let rejected = handle_authenticated(
+                &proxy,
+                provider_request(cc_lb_domain::Provider::Openai, path, body.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                (
+                    rejected.status(),
+                    dispatch.call_count(),
+                    store.upstream_for(&foreign_response)
+                ),
+                (StatusCode::CONFLICT, expected.len(), None),
+                "an unowned response must neither reach {path} upstream nor acquire a binding: {body}"
+            );
+
+            body["previous_response_id"] = json!("resp-owned");
+            let accepted = handle_authenticated(
+                &proxy,
+                provider_request(cc_lb_domain::Provider::Openai, path, body.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(accepted.status(), StatusCode::OK, "{path}: {body}");
+            expected.push((format!("http://openai-owner.local{path}"), body));
+            assert_eq!(dispatch.captured_requests(), expected);
+        }
+    }
+}
+
 #[tokio::test]
 async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_pin() {
     let xai_owner = Uuid::from_u128(20);
@@ -3857,6 +3947,83 @@ async fn ws_previous_response_fallback_controls_preserve_409_boundaries() {
     assert_eq!(err_d.status, 409);
     assert_eq!(err_d.code, "upstream_affinity_unavailable");
     no_openai.close();
+}
+
+/// #1448: a fresh WebSocket turn resolves `previous_response_id` durably, so
+/// owned encrypted reasoning must not route or bind an unowned response id.
+#[tokio::test]
+async fn ws_fresh_turn_continuation_requires_the_principals_response_binding() {
+    let oauth_id = Uuid::from_u128(0x144811);
+    let api_key_id = Uuid::from_u128(0x144812);
+    let foreign_response = ws1296_openai_key("resp-foreign");
+    let owned_store = || {
+        let store = Arc::new(MemoryAffinityStore::default());
+        store.insert(
+            UpstreamAffinityKey {
+                principal_id: "another-principal".to_owned(),
+                ..foreign_response.clone()
+            },
+            oauth_id,
+        );
+        store.insert(ws1296_openai_key("reasoning-owned"), oauth_id);
+        store.insert(ws1296_openai_key("resp-owned"), oauth_id);
+        store
+    };
+
+    // Mixed public pool: the unowned id keeps the 409 boundary.
+    let store = owned_store();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let mut public = ws1296_gateway(lifecycle(
+        vec![
+            openai_oauth_upstream_record(oauth_id, "oauth-main", true),
+            openai_upstream_record(api_key_id, "openai-api-key", true),
+        ],
+        dispatch.clone(),
+        Some(store.clone()),
+    ))
+    .await;
+    let error = ws1296_admit(
+        &mut public,
+        ws1296_create(Some("resp-foreign"), Some("reasoning-owned")),
+    )
+    .await
+    .expect_err("owned reasoning must not authorize an unowned previous_response_id");
+    assert_eq!(
+        (error.status, error.code, dispatch.call_count()),
+        (409, "upstream_affinity_unavailable", 0)
+    );
+    assert_eq!(store.upstream_for(&foreign_response), None);
+    let owned = ws1296_admit(
+        &mut public,
+        ws1296_create(Some("resp-owned"), Some("reasoning-owned")),
+    )
+    .await
+    .expect("an owned previous_response_id is admitted");
+    assert!(owned.is_some(), "an owned continuation dispatches");
+    public.close();
+
+    // Codex backend: the unowned id gets the client's reconnect signal.
+    let store = owned_store();
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let mut codex = ws1296_gateway(lifecycle(
+        vec![openai_oauth_upstream_record(oauth_id, "oauth-main", true)],
+        dispatch.clone(),
+        Some(store.clone()),
+    ))
+    .await
+    .with_codex_backend(true);
+    let error = ws1296_admit(
+        &mut codex,
+        ws1296_create(Some("resp-foreign"), Some("reasoning-owned")),
+    )
+    .await
+    .expect_err("Codex must not continue from an unowned previous_response_id");
+    assert_eq!(
+        (error.status, error.code, dispatch.call_count()),
+        (400, "previous_response_not_found", 0)
+    );
+    assert_eq!(store.upstream_for(&foreign_response), None);
+    codex.close();
 }
 
 #[tokio::test]
@@ -9098,6 +9265,8 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     assert_eq!(neg_fc_resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(dispatch_neg_fc.captured_requests().len(), 0);
 
+    // The continuation is owned, so only the reasoning owners conflict.
+    store.insert(ws1296_openai_key("resp_prev"), owner_a);
     let neg_bad = handle_authenticated(
         &lc_2,
         responses_request(json!({
