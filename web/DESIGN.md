@@ -272,7 +272,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 - **`/access` (`src/routes/access.tsx`)**:
   - `DocumentFrame` with mode badge; humans see only the confirmed next step (Off → Shadow → Enforce); downgrade is break-glass only and warns routes reopen fleet-wide.
   - Default: None or any live role; confirm with categorized risk list when write, ★, or RBAC management permissions are present. Banners: release, exact adds/removals, stars, notes. Apply hits all holders.
-  - People: identity, kind, status, one built-in picker (Viewer, Admin, No role); disclose and keep custom bindings, no role editor. Confirm status changes; refetch stale writes with guidance, never replay.
+  - People: identity, kind, status, all assigned role chips (built-in and custom) with remove buttons, and an `Add role` picker for unassigned roles; no role editor. Confirm status changes; refetch stale writes with guidance, never replay.
 
 - **`/settings` (`src/routes/settings.tsx`, `src/components/settings-config/ConfigEditor.tsx`)**:
   - `sr-only` `PageHeader`, no Version card. Ordered sections: **Configuration** (single top status strip inside card + right-aligned `CategoryStatusSummary` preventing layout jump; zero routine/valid banners; pristine operational-risk fields use a single merged `<HelpIcon tone="warn">` and show inline banners only when edited; 390px dirty toolbar wraps `Save to config file` full-width on row 2) → **Workload identities** (deployment `[[upstream_wif.identities]]` table, restrictions, bound count, `Add upstream`) → collapsible **Config history** (`Button ghost` + `aria-expanded`, auto-expands on error) → **Localization** (`max-w-3xl`, defensive `try/catch` around locale enumeration) → **Data & backups** (`max-w-3xl`).

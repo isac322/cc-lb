@@ -129,7 +129,7 @@ export type ModeChange = {
 
 export type RbacUpdate =
   | ModeChange
-  | { kind: 'replace'; actorId: string; etag: number; role: RoleSelection }
+  | { kind: 'bind'; actorId: string; etag: number; role: RoleSelection }
   | { kind: 'unbind'; actorId: string; etag: number; bindingId: string }
   | { kind: 'actor-status'; actorId: string; etag: number; disabled: boolean }
   | { kind: 'default'; etag: number; role: RoleSelection | null }
@@ -150,9 +150,9 @@ export function updateRbac(update: RbacUpdate) {
         { from: update.from, to: update.to },
         options,
       );
-    case 'replace':
-      return putJson(
-        `${actorPath(update.actorId)}/bindings/builtin`,
+    case 'bind':
+      return postJson(
+        `${actorPath(update.actorId)}/bindings`,
         update.role,
         options,
       );

@@ -117,7 +117,8 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
   const emergency = await open(state.emergency);
   const policy = emergency.getByRole('heading', { name: 'Authorization mode' });
   const defaultRole = emergency.getByRole('combobox', { name: 'Default role' });
-  const actorRole = (page: Page, name: string) => page.getByRole('combobox', { name: `Built-in role for ${name}`, exact: true });
+  const addRole = (page: Page, name: string) => page.getByRole('combobox', { name: `Add role for ${name}`, exact: true });
+  const removeRole = (page: Page, roleName: string, actorName: string) => page.getByRole('button', { name: `Remove ${roleName} from ${actorName}`, exact: true });
   const applyAdmin = emergency.getByRole('button', { name: 'Apply Admin update' });
   const applyViewer = emergency.getByRole('button', { name: 'Apply Viewer update' });
   const noOverflow = (page: Page) => expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
@@ -155,15 +156,15 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await emergency.setViewportSize({ width: 1440, height: 900 });
   });
 
-  await test.step('assign and remove the built-in while preserving custom access', async () => {
-    const automation = actorRole(emergency, 'automation');
-    await expect(emergency.getByText('Custom roles also grant access. This picker changes only the built-in role.').first()).toBeVisible();
+  await test.step('add and remove built-in and custom role bindings', async () => {
+    const automation = addRole(emergency, 'automation');
+    await expect(removeRole(emergency, 'automation-observer', 'automation')).toBeVisible();
     await select(automation, emergency, 'Viewer');
-    await expect(automation).toHaveText('Viewer');
+    await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER].sort());
     await select(automation, emergency, 'Admin');
-    await expect(automation).toHaveText('Admin');
-    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, ADMIN].sort());
+    await expect(removeRole(emergency, 'Admin', 'automation')).toBeVisible();
+    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER, ADMIN].sort());
 
     const reviewed = await actorState(agent.actor_id!);
     const roles = await api<{ roles: { id: string; etag: number }[] }>('/rbac/roles');
@@ -172,12 +173,12 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       body: { role_id: VIEWER, role_etag: roles.roles.find(({ id }) => id === VIEWER)!.etag },
     });
     const current = await actorState(agent.actor_id!);
-    await select(automation, emergency, 'No role');
+    await removeRole(emergency, 'Viewer', 'automation').click();
     await expect(emergency.getByText('Access changed before this update.', { exact: false })).toBeVisible();
-    await expect(automation).toHaveText('Viewer');
+    await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
     expect((await actorState(agent.actor_id!)).actor.etag).toBe(current.actor.etag);
 
-    const noCas = `${state.web}/admin/v1/rbac/actors/${agent.actor_id}/bindings/builtin`;
+    const noCas = `${state.web}/admin/v1/rbac/actors/${agent.actor_id}/bindings`;
     const stripCas = (route: Route) => {
       const headers = { ...route.request().headers(), ...state.emergency };
       delete headers['if-match'];
@@ -186,9 +187,9 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await emergency.route(noCas, stripCas, { times: 1 });
     await select(automation, emergency, 'Admin');
     await expect(emergency.getByText('The server needs a fresh review', { exact: false })).toBeVisible();
-    await expect(automation).toHaveText('Viewer');
-    await select(automation, emergency, 'No role');
-    await expect(automation).toHaveText('No role');
+    await expect(removeRole(emergency, 'Admin', 'automation')).toHaveCount(0);
+    await removeRole(emergency, 'Viewer', 'automation').click();
+    await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
     expect((await actorState(agent.actor_id!)).bindings).toMatchObject([{ role_id: custom }]);
     if (people) expect((await session('agent')).permissions).toEqual(['status:read']);
 
@@ -202,10 +203,10 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(enabled).toBeChecked();
     if (people) expect((await session('agent')).permissions).toEqual([]);
 
-    await select(actorRole(emergency, 'manager@example.test'), emergency, 'Admin');
-    await expect(actorRole(emergency, 'manager@example.test')).toHaveText('Admin');
-    await select(actorRole(emergency, 'viewer@example.test'), emergency, 'Viewer');
-    await expect(actorRole(emergency, 'viewer@example.test')).toHaveText('Viewer');
+    await select(addRole(emergency, 'manager@example.test'), emergency, 'Admin');
+    await expect(removeRole(emergency, 'Admin', 'manager@example.test')).toBeVisible();
+    await select(addRole(emergency, 'viewer@example.test'), emergency, 'Viewer');
+    await expect(removeRole(emergency, 'Viewer', 'viewer@example.test')).toBeVisible();
   });
 
   const managerPage = people ? await open(people.manager) : emergency;

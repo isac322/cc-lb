@@ -69,14 +69,21 @@ const canManage = (name: string) =>
 
 afterEach(cleanup);
 
-test('replaces or clears only the built-in assignment', async () => {
+test('lists all assigned built-in and custom roles and adds or removes any binding', async () => {
   const user = userEvent.setup();
   const onChange = vi.fn();
+  const historyRole: RbacRole = {
+    ...developer,
+    id: 'custom:history',
+    key: 'history',
+    name: 'History',
+    etag: 4,
+  };
   render(
     <ul>
       <AccessActorRow
         record={actor}
-        roles={[viewer, admin]}
+        roles={[viewer, admin, developer, historyRole]}
         editable
         pending={false}
         can={canManage}
@@ -84,21 +91,61 @@ test('replaces or clears only the built-in assignment', async () => {
       />
     </ul>,
   );
-  expect(screen.getByText(/Custom roles also grant access/)).toBeDefined();
+  expect(screen.getByText('Viewer')).toBeDefined();
+  expect(screen.getByText('History')).toBeDefined();
+
   const picker = screen.getByRole('combobox', {
-    name: 'Built-in role for Ada',
+    name: 'Add role for Ada',
   });
   await user.click(picker);
-  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  expect(await screen.findByRole('option', { name: 'Admin' })).toBeDefined();
+  expect(screen.getByRole('option', { name: 'Developer' })).toBeDefined();
+  expect(screen.queryByRole('option', { name: 'Viewer' })).toBeNull();
+  expect(screen.queryByRole('option', { name: 'History' })).toBeNull();
+
+  await user.click(screen.getByRole('option', { name: 'Developer' }));
   expect(onChange).toHaveBeenLastCalledWith({
-    kind: 'replace',
+    kind: 'bind',
     actorId: 'actor-1',
     etag: 7,
-    role: { role_id: ADMIN, role_etag: 5 },
+    role: { role_id: developer.id, role_etag: 9 },
   });
-  await user.click(picker);
-  await user.click(await screen.findByRole('option', { name: 'No role' }));
+
+  await user.click(
+    screen.getByRole('button', { name: 'Remove History from Ada' }),
+  );
   expect(onChange).toHaveBeenLastCalledWith({
+    kind: 'unbind',
+    actorId: 'actor-1',
+    etag: 7,
+    bindingId: 'custom-binding',
+  });
+});
+
+test('keeps unbinding available without possession of unassigned roles', async () => {
+  const user = userEvent.setup();
+  const onChange = vi.fn();
+  render(
+    <ul>
+      <AccessActorRow
+        record={actor}
+        roles={[viewer, admin, developer]}
+        editable
+        pending={false}
+        can={(name) => name === 'usage:read'}
+        onChange={onChange}
+      />
+    </ul>,
+  );
+  const addPicker = screen.getByRole('combobox', {
+    name: 'Add role for Ada',
+  }) as HTMLButtonElement;
+  expect(addPicker.disabled).toBe(true);
+
+  await user.click(
+    screen.getByRole('button', { name: 'Remove Viewer from Ada' }),
+  );
+  expect(onChange).toHaveBeenCalledWith({
     kind: 'unbind',
     actorId: 'actor-1',
     etag: 7,
@@ -106,33 +153,45 @@ test('replaces or clears only the built-in assignment', async () => {
   });
 });
 
-test('keeps unbinding available without possession of the destination', async () => {
-  const user = userEvent.setup();
-  render(
+test('shows No roles when unassigned and hides Add role when all roles are held', () => {
+  const { rerender } = render(
     <ul>
       <AccessActorRow
-        record={actor}
-        roles={[viewer, admin]}
+        record={{ ...actor, bindings: [] }}
+        roles={[viewer, developer]}
         editable
         pending={false}
-        can={(name) => name === 'usage:read'}
+        can={canManage}
         onChange={vi.fn()}
       />
     </ul>,
   );
-  await user.click(
-    screen.getByRole('combobox', { name: 'Built-in role for Ada' }),
+  expect(screen.getByText('No roles')).toBeDefined();
+  expect(
+    screen.getByRole('combobox', { name: 'Add role for Ada' }),
+  ).toBeDefined();
+
+  rerender(
+    <ul>
+      <AccessActorRow
+        record={{
+          ...actor,
+          bindings: [
+            { id: 'b1', role_id: VIEWER },
+            { id: 'b2', role_id: developer.id },
+          ],
+        }}
+        roles={[viewer, developer]}
+        editable
+        pending={false}
+        can={canManage}
+        onChange={vi.fn()}
+      />
+    </ul>,
   );
   expect(
-    (await screen.findByRole('option', { name: 'Admin' })).getAttribute(
-      'aria-disabled',
-    ),
-  ).toBe('true');
-  expect(
-    screen
-      .getByRole('option', { name: 'No role' })
-      .getAttribute('aria-disabled'),
-  ).not.toBe('true');
+    screen.queryByRole('combobox', { name: 'Add role for Ada' }),
+  ).toBeNull();
 });
 
 test('applies read-only default roles immediately and clears to None', async () => {

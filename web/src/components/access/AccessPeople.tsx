@@ -1,4 +1,4 @@
-import { Star } from 'lucide-react';
+import { Star, X } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import {
   type ActorAssignment,
@@ -15,17 +15,26 @@ import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, ConfirmDialog, ToggleSwitch } from '../ui/primitives';
 import { Select } from '../ui/Select';
 
-const BUILT_INS = [
-  { value: VIEWER, label: 'Viewer' },
-  { value: ADMIN, label: 'Admin' },
-];
-
 type BindingEditor = {
   editable: boolean;
   pending: boolean;
   can: (permission: string) => boolean;
   onChange: (change: RbacUpdate) => void;
 };
+
+function roleRank(roleId: string): number {
+  return roleId === VIEWER ? 0 : roleId === ADMIN ? 1 : 2;
+}
+
+function fallbackRoleName(roleId: string): string {
+  return roleId === VIEWER ? 'Viewer' : roleId === ADMIN ? 'Admin' : roleId;
+}
+
+function sortRoles(roles: readonly RbacRole[]): RbacRole[] {
+  return [...roles].sort(
+    (a, b) => roleRank(a.id) - roleRank(b.id) || a.name.localeCompare(b.name),
+  );
+}
 
 export function AccessActorRow({
   record: { actor, bindings },
@@ -39,45 +48,59 @@ export function AccessActorRow({
   roles: readonly RbacRole[];
 }) {
   const name = actor.display_name || actor.email || actor.subject;
-  const binding = bindings.find(
-    ({ role_id }) => role_id === VIEWER || role_id === ADMIN,
-  );
-  const hasCustom = bindings.some(
-    ({ role_id }) => role_id !== VIEWER && role_id !== ADMIN,
-  );
   const disabled = actor.disabled_at_unix_secs !== null;
-  const customHintId = useId();
   const [statusReview, setStatusReview] = useState<{
     change: Extract<RbacUpdate, { kind: 'actor-status' }>;
     opener: HTMLInputElement;
     open: boolean;
   } | null>(null);
-  const options = BUILT_INS.map((option) => ({
-    ...option,
-    disabled: !mayAssign(
-      roles.find(({ id }) => id === option.value),
-      can,
-    ),
-  }));
 
-  const changeRole = (value: string) => {
-    if (value === binding?.role_id) return;
-    const role = roles.find(({ id }) => id === value);
-    if (role) {
-      onChange({
-        kind: 'replace',
-        actorId: actor.id,
-        etag: actor.etag,
-        role: { role_id: role.id, role_etag: role.etag },
-      });
-    } else if (!value && binding) {
-      onChange({
-        kind: 'unbind',
-        actorId: actor.id,
-        etag: actor.etag,
-        bindingId: binding.id,
-      });
-    }
+  const roleById = useMemo(
+    () => new Map(roles.map((role) => [role.id, role])),
+    [roles],
+  );
+  const assignedIds = useMemo(
+    () => new Set(bindings.map(({ role_id }) => role_id)),
+    [bindings],
+  );
+  const assignedRoles = useMemo(
+    () =>
+      bindings
+        .map((binding) => ({
+          binding,
+          label:
+            roleById.get(binding.role_id)?.name ??
+            fallbackRoleName(binding.role_id),
+        }))
+        .sort(
+          (a, b) =>
+            roleRank(a.binding.role_id) - roleRank(b.binding.role_id) ||
+            a.label.localeCompare(b.label),
+        ),
+    [bindings, roleById],
+  );
+  const addOptions = useMemo(
+    () =>
+      sortRoles(roles)
+        .filter((role) => !assignedIds.has(role.id))
+        .map((role) => ({
+          value: role.id,
+          label: role.name,
+          disabled: !mayAssign(role, can),
+        })),
+    [roles, assignedIds, can],
+  );
+
+  const addRole = (value: string) => {
+    if (!value) return;
+    const role = roleById.get(value);
+    if (!role) return;
+    onChange({
+      kind: 'bind',
+      actorId: actor.id,
+      etag: actor.etag,
+      role: { role_id: role.id, role_etag: role.etag },
+    });
   };
 
   return (
@@ -104,23 +127,21 @@ export function AccessActorRow({
         </p>
       </div>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <div className="w-28 shrink-0">
-          <Select
-            aria-label={`Built-in role for ${name}`}
-            aria-describedby={hasCustom ? customHintId : undefined}
-            size="sm"
-            value={binding?.role_id ?? ''}
-            allLabel="No role"
-            options={options}
-            onChange={changeRole}
-            disabled={
-              !editable ||
-              disabled ||
-              pending ||
-              (!binding && options.every((option) => option.disabled))
-            }
-          />
-        </div>
+        {editable && !disabled && addOptions.length > 0 ? (
+          <div className="w-36 shrink-0">
+            <Select
+              aria-label={`Add role for ${name}`}
+              size="sm"
+              value=""
+              allLabel="Add role"
+              options={addOptions}
+              onChange={addRole}
+              disabled={
+                pending || addOptions.every((option) => option.disabled)
+              }
+            />
+          </div>
+        ) : null}
         {editable ? (
           <ToggleSwitch
             label="Enabled"
@@ -143,15 +164,38 @@ export function AccessActorRow({
           />
         ) : null}
       </div>
-      {hasCustom ? (
-        <p
-          id={customHintId}
-          className="text-caption text-text-muted sm:col-span-full"
-        >
-          Custom roles also grant access. This picker changes only the built-in
-          role.
-        </p>
-      ) : null}
+      <div className="flex flex-wrap items-center gap-1.5 sm:col-span-full">
+        {assignedRoles.length > 0 ? (
+          assignedRoles.map(({ binding, label }) => (
+            <span
+              key={binding.id}
+              className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-bg-sub px-2 py-0.5 text-caption text-text"
+            >
+              <span>{label}</span>
+              {editable && !disabled ? (
+                <button
+                  type="button"
+                  aria-label={`Remove ${label} from ${name}`}
+                  disabled={pending}
+                  onClick={() =>
+                    onChange({
+                      kind: 'unbind',
+                      actorId: actor.id,
+                      etag: actor.etag,
+                      bindingId: binding.id,
+                    })
+                  }
+                  className="inline-flex items-center justify-center rounded-sm p-0.5 text-text-faint transition-colors hover:text-danger-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent control-disabled"
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </button>
+              ) : null}
+            </span>
+          ))
+        ) : (
+          <span className="text-caption text-text-faint">No roles</span>
+        )}
+      </div>
       {statusReview ? (
         <ConfirmDialog
           open={statusReview.open}
@@ -172,14 +216,6 @@ export function AccessActorRow({
         />
       ) : null}
     </li>
-  );
-}
-
-function sortDefaultRoles(roles: readonly RbacRole[]): RbacRole[] {
-  const order = (role: RbacRole) =>
-    role.id === VIEWER ? 0 : role.id === ADMIN ? 1 : 2;
-  return [...roles].sort(
-    (a, b) => order(a) - order(b) || a.name.localeCompare(b.name),
   );
 }
 
@@ -204,7 +240,7 @@ export function AccessDefaultRole({
     open: boolean;
   } | null>(null);
 
-  const orderedRoles = useMemo(() => sortDefaultRoles(roles), [roles]);
+  const orderedRoles = useMemo(() => sortRoles(roles), [roles]);
   const options = orderedRoles.map((role) => ({
     value: role.id,
     label: role.name,
