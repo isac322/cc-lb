@@ -102,6 +102,10 @@ pub(super) struct LimitRequest {
     pub(super) local_cache_input: Option<cc_lb_pricing::LocalCacheInputEstimate>,
     pub(super) estimated_cache_tokens: u64,
     pub(super) can_cross_cache_cliff: bool,
+    /// The request carries a request-level prompt-cache hint whose cached
+    /// prefix is part of this request's own input, so cache pricing is
+    /// bounded by the body estimate instead of the opaque worst case.
+    pub(super) body_bounded_cache_hint: bool,
     pub(super) use_image_rates: bool,
     pub(super) stream: bool,
     pub(super) service_tier: Option<String>,
@@ -209,6 +213,11 @@ impl LimitRequest {
         let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
             crate::xai::request::requests_unbounded_server_side_tools(cap, value)
         });
+        let can_cross_cache_cliff =
+            breakpoints.is_empty() && value.is_some_and(request_can_cross_cache_cliff);
+        let body_bounded_cache_hint = breakpoints.is_empty()
+            && !can_cross_cache_cliff
+            && value.is_some_and(request_has_body_bounded_cache_hint);
         Self {
             model: model.into_owned(),
             max_tokens,
@@ -219,8 +228,8 @@ impl LimitRequest {
                 .map(|bp| bp.prefix_bytes.as_token_estimate())
                 .max()
                 .unwrap_or(0),
-            can_cross_cache_cliff: breakpoints.is_empty()
-                && value.is_some_and(request_can_cross_cache_cliff),
+            can_cross_cache_cliff,
+            body_bounded_cache_hint,
             use_image_rates,
             stream: value
                 .and_then(|v| v.get("stream"))
@@ -344,19 +353,35 @@ fn gemini_snake_case_admission_limits_match_camel_case() {
     assert!(estimate(&snake) > DEFAULT_MAX_INPUT_ESTIMATE);
 }
 
+/// Request fields that reference provider-held content outside the request
+/// body, so the billed prompt cannot be bounded from the body alone.
+const OPAQUE_CACHE_REFERENCE_FIELDS: [&str; 4] = [
+    "previous_response_id",
+    "conversation",
+    "cachedContent",
+    "container",
+];
+
+/// Request-level prompt-cache hints. They select or retain a cached prefix of
+/// this request's own input and never add provider-held content to the prompt.
+const BODY_BOUNDED_CACHE_HINT_FIELDS: [&str; 3] = [
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+];
+
+fn has_non_null_field(value: &Value, fields: &[&str]) -> bool {
+    fields
+        .iter()
+        .any(|key| value.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+pub(super) fn request_has_body_bounded_cache_hint(value: &Value) -> bool {
+    has_non_null_field(value, &BODY_BOUNDED_CACHE_HINT_FIELDS)
+}
+
 pub(super) fn request_can_cross_cache_cliff(value: &Value) -> bool {
-    if [
-        "previous_response_id",
-        "conversation",
-        "cachedContent",
-        "container",
-        "prompt_cache_key",
-        "prompt_cache_options",
-        "prompt_cache_retention",
-    ]
-    .iter()
-    .any(|key| value.get(*key).is_some_and(|v| !v.is_null()))
-    {
+    if has_non_null_field(value, &OPAQUE_CACHE_REFERENCE_FIELDS) {
         return true;
     }
     if value

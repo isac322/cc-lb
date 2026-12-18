@@ -554,6 +554,12 @@ the price band uses the request's input counted once. No warm hit is assumed.
 The existing opaque-cache worst-case allowance applies only when no local
 breakpoint resolves, including the existing fallback for unresolved markers.
 Resolved local breakpoints keep precedence even when an opaque marker is present.
+Only references to provider-held content outside the body are opaque:
+`previous_response_id`, `conversation`, `container`, and Gemini `cachedContent`.
+Request-level hints (`prompt_cache_key`, `prompt_cache_options`, and
+`prompt_cache_retention`) cache part of the request's own input, so the body
+input estimate is priced at the highest of the input, 5-minute write, and
+cache-read rates instead of the opaque bound.
 
 Native OpenAI Responses `input_image`, Chat Completions `image_url`, and Gemini
 image `inlineData`/`fileData` parts use provider-specific image quantities

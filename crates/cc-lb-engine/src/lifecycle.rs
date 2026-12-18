@@ -8651,6 +8651,17 @@ impl Lifecycle {
             // and can exceed token reservations, so fail closed under CostUsd limits.
             None
         } else {
+            // A request-level cache hint caches part of this request's own
+            // input: price the whole body estimate at the highest cache rate.
+            let local_cache_input = local_cache_input.or_else(|| {
+                limit_request.body_bounded_cache_hint.then(|| {
+                    cc_lb_pricing::LocalCacheInputEstimate {
+                        uncached_input_tokens: 0,
+                        cache_prefix_5m_tokens: max_input_estimate.max(0) as u64,
+                        cache_prefix_1h_tokens: 0,
+                    }
+                })
+            });
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 if let Some(input) = local_cache_input {
                     estimator.estimate_max_with_local_cache_and_images_for_context(
