@@ -115,7 +115,11 @@ export const logsSearchSchema = z
     principal_id: z.string().optional(),
     upstream_id: z.string().optional(),
     session: z.string().optional(),
-    harness: z.string().min(1).optional(),
+    harness: z.string().min(1).optional().catch(undefined),
+    thread_id: z.string().min(1).optional().catch(undefined),
+    harness_session_id: z.undefined().catch(undefined).optional(),
+    request_kind: z.undefined().catch(undefined).optional(),
+    missing_identity: z.undefined().catch(undefined).optional(),
     model: z.string().optional(),
     status: z.enum(LOG_STATUS_FILTER_VALUES).optional(),
     // Absent/invalid kind means all generation endpoints, across providers.
@@ -133,6 +137,10 @@ export const logsSearchSchema = z
     until_unix_secs: unixSecondsSearchParam,
   })
   .transform((filters) => {
+    // Normalize links from the previous raw-thread picker. The router
+    // merges validated search with the URL, including unrecognized keys.
+    filters.session ??= filters.thread_id;
+    filters.thread_id = undefined;
     if (
       filters.since_unix_secs != null &&
       filters.until_unix_secs != null &&

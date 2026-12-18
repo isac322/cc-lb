@@ -28,8 +28,19 @@ describe('logsSearchSchema', () => {
         request_kind: 'review',
         missing_identity: 'session',
       }),
-    ).toEqual({ harness: 'codex' });
+    ).toEqual({ harness: 'codex', session: 'raw' });
   });
+
+  it.each(['', 123])(
+    'ignores invalid harness values (%j) without losing the session',
+    (harness) => {
+      const filters = logsSearchSchema.parse({ harness, session: 'thread-a' });
+      expect(buildLiveFilters(filters)).toMatchObject({
+        thread_id: 'thread-a',
+      });
+      expect(buildHistoricalFilters(filters)).not.toHaveProperty('harness');
+    },
+  );
 
   it('handles missing optional params', () => {
     const parsed = logsSearchSchema.parse({});
