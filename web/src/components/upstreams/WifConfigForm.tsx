@@ -51,7 +51,7 @@ const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
 const DEFAULT_CLOUD_PLATFORM_SCOPE =
   'https://www.googleapis.com/auth/cloud-platform';
 
-function providerKeyForKind(kind: UpstreamKind): WifTargetProvider {
+export function providerKeyForKind(kind: UpstreamKind): WifTargetProvider {
   switch (kind) {
     case 'anthropic_api_key':
       return 'anthropic';
@@ -122,6 +122,7 @@ export function initialWifDraft(
   existing?: WifConfig | null,
   existingBaseUrl?: string | null,
   identities: readonly WifDeploymentIdentity[] = [],
+  existingVertexQuotaProjectId: string | null = null,
 ): WifFormDraft {
   const ex = existing?.exchange;
   const exchangeKind = ex ? ex.kind : defaultExchangeKindFor(kind, identities);
@@ -168,13 +169,17 @@ export function initialWifDraft(
     googleServiceAccountEmail:
       ex?.kind === 'google_sts' ? (ex.service_account_email ?? '') : '',
     googleQuotaProjectId:
-      ex?.kind === 'google_sts' ? (ex.quota_project_id ?? '') : '',
+      ex?.kind === 'google_sts'
+        ? (ex.quota_project_id ?? existingVertexQuotaProjectId ?? '')
+        : (existingVertexQuotaProjectId ?? ''),
     googleScopes:
       ex?.kind === 'google_sts'
         ? ex.scopes.join(', ')
         : DEFAULT_CLOUD_PLATFORM_SCOPE,
     googleDirectQuotaProjectId:
-      ex?.kind === 'google_direct_metadata' ? (ex.quota_project_id ?? '') : '',
+      ex?.kind === 'google_direct_metadata'
+        ? (ex.quota_project_id ?? existingVertexQuotaProjectId ?? '')
+        : (existingVertexQuotaProjectId ?? ''),
     googleDirectScopes:
       ex?.kind === 'google_direct_metadata'
         ? ex.scopes.join(', ')
@@ -497,13 +502,20 @@ export function WifConfigForm({
     return opts;
   }, [anyGoogleDirectSupported, draft.exchangeKind]);
 
+  const configuredIdentityMissing =
+    Boolean(draft.identityId.trim()) &&
+    !compatibleIdentities.some((item) => item.id === draft.identityId) &&
+    !draft.legacySubjectSource;
+
   const selectedIdentity = useMemo(() => {
     if (draft.legacySubjectSource && !draft.identityId.trim()) return null;
-    return (
-      compatibleIdentities.find((item) => item.id === draft.identityId) ??
-      compatibleIdentities[0] ??
-      null
-    );
+    if (draft.identityId.trim()) {
+      return (
+        compatibleIdentities.find((item) => item.id === draft.identityId) ??
+        null
+      );
+    }
+    return null;
   }, [compatibleIdentities, draft.identityId, draft.legacySubjectSource]);
 
   const identityOptions = useMemo<SelectOption[]>(
@@ -631,8 +643,19 @@ export function WifConfigForm({
         </Notice>
       ) : null}
 
+      {configuredIdentityMissing && compatibleIdentities.length > 0 ? (
+        <Notice tone="warning">
+          Configured workload identity{' '}
+          <span className="font-mono">{draft.identityId}</span> is unavailable
+          or incompatible with{' '}
+          <span className="font-mono">{draft.exchangeKind}</span>. Choose an
+          available identity before saving.
+        </Notice>
+      ) : null}
+
       {!hideIdentitySelector &&
       !draft.legacySubjectSource &&
+      !configuredIdentityMissing &&
       compatibleIdentities.length === 1 &&
       selectedIdentity ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-subtle bg-bg-sub px-3 py-2">
@@ -677,17 +700,29 @@ export function WifConfigForm({
         >
           <Select
             aria-label="Workload identity"
-            value={selectedIdentity?.id ?? ''}
+            value={
+              configuredIdentityMissing
+                ? draft.identityId
+                : (selectedIdentity?.id ?? '')
+            }
             options={
-              draft.legacySubjectSource
+              configuredIdentityMissing
                 ? [
                     {
-                      value: '',
-                      label: `Keep legacy inline (${draft.legacySubjectSource.kind})`,
+                      value: draft.identityId,
+                      label: `${draft.identityId} (unavailable)`,
                     },
                     ...identityOptions,
                   ]
-                : identityOptions
+                : draft.legacySubjectSource
+                  ? [
+                      {
+                        value: '',
+                        label: `Keep legacy inline (${draft.legacySubjectSource.kind})`,
+                      },
+                      ...identityOptions,
+                    ]
+                  : identityOptions
             }
             disabled={busy}
             className="w-full"
@@ -995,8 +1030,10 @@ export function WifConfigForm({
                     ? 'Split admin server cannot execute live Stage 1/2 preflight.'
                     : 'Save configuration without running a live token exchange probe first.'
                 }
-                checked={draft.skipPreflight}
-                disabled={busy}
+                checked={
+                  runtime?.preflight_supported === false || draft.skipPreflight
+                }
+                disabled={busy || runtime?.preflight_supported === false}
                 onChange={(e) => set('skipPreflight', e.target.checked)}
               />
             ) : null}

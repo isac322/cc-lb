@@ -226,4 +226,23 @@ describe('ApiUsageCard month strip and toolbar', () => {
       "Couldn't refresh usage: Request failed (500)",
     );
   });
+
+  test('uses provider prop for Gemini WIF / Vertex when provenance is omitted (nativeProvider, no CreditStrip)', () => {
+    render(
+      <ApiUsageCard
+        data={data}
+        isLoading={false}
+        provenance={undefined}
+        month={MONTH}
+        {...baseProps}
+        provider="gemini"
+        vertexBillingHref="https://console.cloud.google.com/billing?project=proj-1"
+      />,
+    );
+    expect(screen.queryByTestId('api-key-credits')).toBeNull();
+    expect(screen.getByText('48,200,000')).toBeDefined();
+    expect(
+      screen.getByRole('link', { name: 'Google Cloud credits and billing' }),
+    ).toBeDefined();
+  });
 });

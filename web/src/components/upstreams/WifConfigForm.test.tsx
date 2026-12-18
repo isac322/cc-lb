@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, describe, expect, test } from 'vitest';
 import type {
@@ -264,5 +264,55 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     ).toBe(
       '//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s',
     );
+  });
+
+  test('inherits existing Vertex quota_project_id without falling back to project_id and surfaces missing identity or split-mode skip', () => {
+    const seededDraft = initialWifDraft(
+      'vertex_credential',
+      null,
+      null,
+      SAMPLE_IDENTITIES,
+      'billing-quota-proj',
+    );
+    expect(seededDraft.googleQuotaProjectId).toBe('billing-quota-proj');
+    expect(seededDraft.googleDirectQuotaProjectId).toBe('billing-quota-proj');
+
+    const emptyQuotaDraft = initialWifDraft(
+      'vertex_credential',
+      null,
+      null,
+      SAMPLE_IDENTITIES,
+      null,
+    );
+    expect(emptyQuotaDraft.googleQuotaProjectId).toBe('');
+    expect(emptyQuotaDraft.googleDirectQuotaProjectId).toBe('');
+
+    const missingIdentityDraft = {
+      ...seededDraft,
+      identityId: 'removed-identity',
+    };
+    render(
+      <WifConfigForm
+        kind="vertex_credential"
+        draft={missingIdentityDraft}
+        onChange={() => {}}
+        catalog={{
+          ...SAMPLE_CATALOG,
+          wif_runtime: {
+            ...SAMPLE_CATALOG.wif_runtime,
+            preflight_supported: false,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByRole('status').textContent).toContain(
+      'removed-identity',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Advanced options/i }));
+    const skipToggle = screen.getByRole('checkbox', {
+      name: /Skip live token preflight/i,
+    }) as HTMLInputElement;
+    expect(skipToggle.checked).toBe(true);
+    expect(skipToggle.disabled).toBe(true);
   });
 });

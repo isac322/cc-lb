@@ -1,5 +1,5 @@
 import { ShieldCheck } from 'lucide-react';
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   preflightWifCandidate,
@@ -26,8 +26,10 @@ import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,
+  defaultExchangeKindFor,
   derivedAudienceFor,
   initialWifDraft,
+  providerKeyForKind,
   WifConfigForm,
   type WifExchangeKind,
   type WifFormDraft,
@@ -96,6 +98,18 @@ export function useWifConnect({
     'anthropic_api_key';
   const effectiveProvider = providerOf(effectiveKind);
 
+  const [openedSpecRevision, setOpenedSpecRevision] = useState<number | null>(
+    () => replace?.spec_revision ?? null,
+  );
+  const replaceIdRef = useRef<string | null>(replace?.id ?? null);
+  useEffect(() => {
+    const nextId = replace?.id ?? null;
+    if (nextId !== replaceIdRef.current) {
+      replaceIdRef.current = nextId;
+      setOpenedSpecRevision(replace?.spec_revision ?? null);
+    }
+  }, [replace?.id, replace?.spec_revision]);
+
   const [name, setName] = useState(() =>
     replace ? replace.name : defaultWifName(effectiveProvider),
   );
@@ -110,10 +124,22 @@ export function useWifConnect({
       replace?.wif_config,
       replace?.base_url,
       identities,
+      replace?.vertex?.quota_project_id ?? null,
     );
-    return initialIdentityId
-      ? { ...base, identityId: initialIdentityId }
-      : base;
+    if (!replace && initialIdentityId) {
+      const compatible = compatibleIdentitiesFor(
+        identities,
+        effectiveKind,
+        base.exchangeKind,
+      );
+      if (
+        identities.length === 0 ||
+        compatible.some((item) => item.id === initialIdentityId)
+      ) {
+        return { ...base, identityId: initialIdentityId };
+      }
+    }
+    return base;
   });
   const [error, setError] = useState<string | null>(null);
 
@@ -126,12 +152,18 @@ export function useWifConnect({
   const [preflightResult, setPreflightResult] =
     useState<WifCandidatePreflightResponse | null>(null);
 
+  const prevProviderRef = useRef(provider);
   useEffect(() => {
-    if (isReplace) return;
-    const base = initialWifDraft(effectiveKind, null, null, identities);
+    if (isReplace || prevProviderRef.current === provider) return;
+    prevProviderRef.current = provider;
+    const nextKind: UpstreamKind =
+      provider === 'gemini'
+        ? geminiTargetKind
+        : (wifUpstreamKindForProvider(provider) ?? 'anthropic_api_key');
+    const base = initialWifDraft(nextKind, null, null, identities);
     const compatible = compatibleIdentitiesFor(
       identities,
-      effectiveKind,
+      nextKind,
       base.exchangeKind,
     );
     const matchedInitial =
@@ -140,19 +172,17 @@ export function useWifConnect({
         ? initialIdentityId
         : null;
     setDraft(matchedInitial ? { ...base, identityId: matchedInitial } : base);
-    setName(defaultWifName(effectiveProvider));
+    setName(defaultWifName(provider));
     setWizardStep('setup');
     setPreflightResult(null);
     setError(null);
-  }, [
-    isReplace,
-    effectiveKind,
-    effectiveProvider,
-    identities,
-    initialIdentityId,
-  ]);
+  }, [geminiTargetKind, identities, initialIdentityId, isReplace, provider]);
 
+  const hydratedIdentitiesRef = useRef(identities.length > 0);
   useEffect(() => {
+    if (identities.length === 0) return;
+    if (hydratedIdentitiesRef.current) return;
+    hydratedIdentitiesRef.current = true;
     if (
       isReplace &&
       replace?.wif_config?.subject_source &&
@@ -160,27 +190,61 @@ export function useWifConnect({
     ) {
       return;
     }
-    if (!draft.identityId && identities.length > 0) {
-      const base = initialWifDraft(
-        effectiveKind,
-        isReplace ? replace?.wif_config : null,
-        isReplace ? replace?.base_url : null,
+    const base = initialWifDraft(
+      effectiveKind,
+      isReplace ? replace?.wif_config : null,
+      isReplace ? replace?.base_url : null,
+      identities,
+      isReplace ? (replace?.vertex?.quota_project_id ?? null) : null,
+    );
+    setDraft((prev) => {
+      const nextExchangeKind =
+        !replace?.wif_config &&
+        prev.exchangeKind ===
+          defaultExchangeKindFor(effectiveKind, EMPTY_IDENTITIES)
+          ? base.exchangeKind
+          : prev.exchangeKind;
+      const exchangeCompatible = compatibleIdentitiesFor(
         identities,
+        effectiveKind,
+        nextExchangeKind,
       );
-      setDraft(
+      const keepExistingId =
+        Boolean(prev.identityId.trim()) &&
+        (isReplace ||
+          exchangeCompatible.some((item) => item.id === prev.identityId));
+      const matchedInitial =
         !isReplace && initialIdentityId
-          ? { ...base, identityId: initialIdentityId }
-          : base,
+          ? exchangeCompatible.find((item) => item.id === initialIdentityId)?.id
+          : undefined;
+      return {
+        ...prev,
+        exchangeKind: nextExchangeKind,
+        identityId: keepExistingId
+          ? prev.identityId
+          : (matchedInitial ?? exchangeCompatible[0]?.id ?? base.identityId),
+      };
+    });
+  }, [effectiveKind, identities, initialIdentityId, isReplace, replace]);
+
+  const handleGeminiTargetKindChange = (
+    nextTarget: 'vertex_credential' | 'gemini_api_key',
+  ) => {
+    setGeminiTargetKind(nextTarget);
+    const nextCompatible = compatibleIdentitiesFor(
+      identities,
+      nextTarget,
+      draft.exchangeKind,
+    );
+    setDraft((prev) => {
+      const keepIdentity = nextCompatible.some(
+        (item) => item.id === prev.identityId,
       );
-    }
-  }, [
-    draft.identityId,
-    effectiveKind,
-    identities,
-    initialIdentityId,
-    isReplace,
-    replace,
-  ]);
+      return keepIdentity
+        ? prev
+        : { ...prev, identityId: nextCompatible[0]?.id ?? prev.identityId };
+    });
+  };
 
   useEffect(() => {
     void effectiveKind;
@@ -195,13 +259,16 @@ export function useWifConnect({
       compatibleIdentitiesFor(identities, effectiveKind, draft.exchangeKind),
     [identities, effectiveKind, draft.exchangeKind],
   );
-  const selectedIdentity = useMemo(
-    () =>
-      compatibleIdentities.find((item) => item.id === draft.identityId) ??
-      compatibleIdentities[0] ??
-      null,
-    [compatibleIdentities, draft.identityId],
-  );
+  const selectedIdentity = useMemo(() => {
+    if (draft.legacySubjectSource && !draft.identityId.trim()) return null;
+    if (draft.identityId.trim()) {
+      return (
+        compatibleIdentities.find((item) => item.id === draft.identityId) ??
+        null
+      );
+    }
+    return null;
+  }, [compatibleIdentities, draft.identityId, draft.legacySubjectSource]);
 
   const busy = createUpstream.isPending || installWif.isPending || verifying;
   const preflightSupported =
@@ -213,7 +280,7 @@ export function useWifConnect({
   const runVerify = async () => {
     if (busy) return;
     setError(null);
-    if (!isReplace && effectiveKind === 'vertex_credential') {
+    if (effectiveKind === 'vertex_credential') {
       if (!projectId.trim()) {
         setError(
           'Enter a Google Cloud project ID before verifying Vertex WIF.',
@@ -241,24 +308,30 @@ export function useWifConnect({
           : {}),
         ...(effectiveKind === 'vertex_credential'
           ? {
-              vertex: {
-                project_id: projectId.trim(),
-                location: location.trim() || 'global',
-                express: false,
-              },
+              project_id: projectId.trim(),
+              location: location.trim() || 'global',
+              express: replace?.vertex?.express ?? false,
+              ...(replace?.vertex?.api_version
+                ? { api_version: replace.vertex.api_version }
+                : {}),
             }
           : {}),
       });
       setPreflightResult(res);
       if (res.verdict === 'ok') {
-        toast.success('All 3 WIF verification checks passed');
+        toast.success(
+          res.stages.stage3.status === 'passed'
+            ? 'All 3 WIF verification checks passed'
+            : res.detail,
+        );
       } else {
         toast.error(res.detail ?? 'WIF verification failed');
       }
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'WIF verification request failed.',
-      );
+      const msg =
+        err instanceof Error ? err.message : 'WIF verification request failed.';
+      setError(msg);
+      toast.error(msg);
     } finally {
       setVerifying(false);
     }
@@ -319,7 +392,7 @@ export function useWifConnect({
       if (isReplace && replace) {
         const updated = await installWif.mutateAsync({
           id: replace.id,
-          spec_revision: replace.spec_revision,
+          spec_revision: openedSpecRevision ?? replace.spec_revision,
           body: {
             wif_config: built.config,
             ...(draft.baseUrlOpen && trimmedBaseUrl
@@ -327,7 +400,7 @@ export function useWifConnect({
               : replace.base_url && !draft.baseUrlOpen
                 ? { clear_base_url: true }
                 : {}),
-            skip_preflight: draft.skipPreflight,
+            skip_preflight: !preflightSupported || draft.skipPreflight,
           },
         });
         toast.success(`${updated.name} WIF configuration saved`);
@@ -382,7 +455,7 @@ export function useWifConnect({
             disabled={busy}
             className="w-full"
             onChange={(next) =>
-              setGeminiTargetKind(
+              handleGeminiTargetKindChange(
                 next as 'vertex_credential' | 'gemini_api_key',
               )
             }
@@ -424,16 +497,21 @@ export function useWifConnect({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-body-sm font-medium text-text">
-            Mandatory 3-stage exchange verification
+            {isReplace
+              ? '3-stage exchange verification'
+              : 'Mandatory 3-stage exchange verification'}
           </div>
           <div className="text-caption text-text-muted">
             Validates Stage 1 token mint, Stage 2 federation exchange, and Stage
-            3 {PROVIDER_LABELS[effectiveProvider]} probe before creation.
+            3 {PROVIDER_LABELS[effectiveProvider]} probe before{' '}
+            {isReplace ? 'saving' : 'creation'}.
           </div>
         </div>
         <Button
           size="sm"
-          variant={verifiedOk ? 'secondary' : 'primary'}
+          variant={
+            isReplace ? 'secondary' : verifiedOk ? 'secondary' : 'primary'
+          }
           iconLeft={<ShieldCheck />}
           loading={verifying}
           disabled={busy && !verifying}
@@ -496,6 +574,7 @@ export function useWifConnect({
           catalog={catalogQ?.data ?? null}
           busy={busy}
         />
+        {verificationPanel}
       </div>
     );
     const footer = (
@@ -581,7 +660,7 @@ export function useWifConnect({
                   disabled={busy}
                   className="w-full"
                   onChange={(next) =>
-                    setGeminiTargetKind(
+                    handleGeminiTargetKindChange(
                       next as 'vertex_credential' | 'gemini_api_key',
                     )
                   }
@@ -670,6 +749,7 @@ export function useWifConnect({
             <WifSetupGuide
               identityId={selectedIdentity.id}
               provider={effectiveProvider}
+              targetProvider={providerKeyForKind(effectiveKind)}
               exchangeKind={draft.exchangeKind}
               onInspectChange={setInspectResponse}
             />
@@ -769,9 +849,15 @@ export function useWifConnect({
                   ? `${draft.anthropicFederationRuleId} -> ${draft.anthropicServiceAccountId}`
                   : draft.exchangeKind === 'openai_rfc8693'
                     ? `${draft.openaiIdentityProviderId} -> ${draft.openaiServiceAccountId}`
-                    : draft.exchangeKind === 'google_sts'
-                      ? `${projectId} · ${draft.googleWorkloadIdentityProvider}`
-                      : `${projectId} (${location})`}
+                    : effectiveKind === 'gemini_api_key'
+                      ? `Gemini Direct API · ${
+                          draft.exchangeKind === 'google_sts'
+                            ? draft.googleWorkloadIdentityProvider
+                            : 'GCP Metadata direct'
+                        }`
+                      : draft.exchangeKind === 'google_sts'
+                        ? `${projectId} · ${draft.googleWorkloadIdentityProvider}`
+                        : `${projectId} (${location})`}
               </span>
             </DetailFact>
           </DetailFacts>

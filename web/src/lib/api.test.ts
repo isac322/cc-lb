@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   API_KEY_ACCESS_NOT_CHECKED,
+  ApiError,
   apiKeyAccessOf,
   FinalRequestEventUpdateSchema,
   fetchWithAuth,
+  preflightWifCandidate,
   RequestEventPartialSchema,
   UpstreamSchema,
+  WifCandidatePreflightResponseSchema,
 } from './api';
 
 vi.mock('./auth', () => ({
@@ -533,5 +536,111 @@ describe('FinalRequestEventUpdateSchema', () => {
       expect(final.data.event.cost_source).toBe('catalog');
       expect(final.data.event.server_side_tool_usage).toBeNull();
     }
+  });
+});
+
+describe('fetchWithAuth error message fallback & preflightWifCandidate wire DTO', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('falls back to error code and HTTP status when statusText and detail are empty (HTTP/2)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: 'invalid_wif_preflight_request' }),
+          {
+            status: 400,
+            statusText: '',
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      ),
+    );
+
+    await expect(
+      fetchWithAuth('/admin/v1/upstreams/wif/preflight'),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      code: 'invalid_wif_preflight_request',
+      message: 'invalid_wif_preflight_request',
+    });
+  });
+
+  it('falls back to Request failed (status) on non-JSON HTTP/2 errors without statusText', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('not-json', {
+          status: 502,
+          statusText: '',
+        }),
+      ),
+    );
+
+    try {
+      await fetchWithAuth('/admin/v1/upstreams/wif/preflight');
+      expect.unreachable('expected ApiError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).message).toBe('Request failed (502)');
+    }
+  });
+
+  it('sends flat top-level Vertex fields and accepts unverified stage3 status', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          verdict: 'ok',
+          detail: 'Stage 1 & Stage 2 verified (Stage 3 unverified)',
+          checked_at: 1700000000,
+          stages: {
+            stage1: { status: 'passed', detail: 'ok', summary: null },
+            stage2: { status: 'passed', detail: 'ok', summary: null },
+            stage3: {
+              status: 'unverified',
+              detail: 'Stage 3 unverified',
+              summary: 'HTTP 404',
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const parsed = await preflightWifCandidate({
+      kind: 'vertex_credential',
+      wif_config: {
+        version: 1,
+        identity_id: 'gke-runbear-local-metadata',
+        exchange: {
+          kind: 'google_direct_metadata',
+          quota_project_id: 'project-9860b797-ff6a-42bc-bcc',
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      },
+      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      location: 'global',
+      express: false,
+      api_version: 'v1beta1',
+    });
+
+    expect(parsed.stages.stage3.status).toBe('unverified');
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sent = JSON.parse(String(init.body));
+    expect(sent).toMatchObject({
+      kind: 'vertex_credential',
+      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      location: 'global',
+      express: false,
+      api_version: 'v1beta1',
+    });
+    expect(sent.vertex).toBeUndefined();
+    expect(WifCandidatePreflightResponseSchema.safeParse(parsed).success).toBe(
+      true,
+    );
   });
 });

@@ -1511,3 +1511,381 @@ async fn inspect_stage1_covers_all_24_provider_source_cells_including_azure_and_
         }
     }
 }
+
+#[tokio::test]
+async fn vertex_wif_preflight_flat_dto_and_error_detail_contracts() {
+    let temp = tempfile::tempdir().unwrap();
+    let token_path = temp.path().join("vertex-preflight.jwt");
+    std::fs::write(&token_path, "eyJ.vertex.sig").unwrap();
+
+    let (app, _storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allowed_file_roots: vec![temp.path().to_path_buf()],
+        allow_cloud_metadata: true,
+        allowed_upstream_hosts: vec!["127.0.0.1".to_owned()],
+        identities: vec![UpstreamWifIdentityConfig {
+            id: "gcp-meta".to_owned(),
+            label: Some("GKE Metadata".to_owned()),
+            kind: UpstreamWifIdentityKind::GcpMetadata,
+            allowed_providers: Vec::new(),
+            fixed_audience: None,
+            issuer_url: None,
+            jwks_public_hint: None,
+            path: None,
+            namespace: None,
+            service_account: Some("default".to_owned()),
+            expiration_seconds: None,
+            region: None,
+            client_id: None,
+            object_id: None,
+            msi_res_id: None,
+            spiffe_id: None,
+            socket_path: None,
+        }],
+        ..UpstreamWifConfig::default()
+    })
+    .await;
+
+    let valid_gcp_wif = json!({
+        "version": 1,
+        "identity_id": "gcp-meta",
+        "exchange": {
+            "kind": "google_direct_metadata",
+            "quota_project_id": "project-9860b797-ff6a-42bc-bcc",
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+    });
+
+    // 1. Flat Vertex fields deserialize cleanly and reach split-mode preflight response (200 OK).
+    let flat_ok = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/preflight",
+        Some(json!({
+            "kind": "vertex_credential",
+            "wif_config": valid_gcp_wif,
+            "project_id": "project-9860b797-ff6a-42bc-bcc",
+            "location": "global",
+            "express": false,
+            "api_version": "v1beta1"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(flat_ok.status, StatusCode::OK, "{}", flat_ok.body);
+    assert_eq!(flat_ok.body["stages"]["stage1"]["status"], "failed");
+
+    // 2. Legacy nested `vertex` object is rejected with non-empty `detail` mentioning `vertex`.
+    let legacy_nested = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/preflight",
+        Some(json!({
+            "kind": "vertex_credential",
+            "wif_config": valid_gcp_wif,
+            "vertex": {
+                "project_id": "project-9860b797-ff6a-42bc-bcc",
+                "location": "global",
+                "express": false
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        legacy_nested.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        legacy_nested.body
+    );
+    assert_eq!(legacy_nested.body["error"], "invalid_wif_preflight_request");
+    let detail = legacy_nested.body["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("vertex"),
+        "expected diagnostic detail mentioning unknown field `vertex`: {}",
+        legacy_nested.body
+    );
+
+    // 3. Invalid / partial / forbidden Vertex & workspace inputs are rejected as invalid_input.
+    let bad_cases = [
+        (
+            "empty project_id",
+            json!({
+                "kind": "vertex_credential",
+                "wif_config": valid_gcp_wif,
+                "project_id": "",
+                "location": "global"
+            }),
+            "project_id",
+        ),
+        (
+            "partial location only",
+            json!({
+                "kind": "vertex_credential",
+                "wif_config": valid_gcp_wif,
+                "location": "global"
+            }),
+            "project_id",
+        ),
+        (
+            "express true on vertex_credential",
+            json!({
+                "kind": "vertex_credential",
+                "wif_config": valid_gcp_wif,
+                "express": true
+            }),
+            "express",
+        ),
+        (
+            "vertex fields on non-vertex kind",
+            json!({
+                "kind": "anthropic_api_key",
+                "wif_config": sample_anthropic_wif(&token_path),
+                "project_id": "some-project"
+            }),
+            "vertex",
+        ),
+        (
+            "workspace_id on non-anthropic kind",
+            json!({
+                "kind": "vertex_credential",
+                "wif_config": valid_gcp_wif,
+                "workspace_id": "wrkspc_01"
+            }),
+            "workspace_id",
+        ),
+    ];
+    for (label, payload, expected_field) in bad_cases {
+        let res = send(
+            &app,
+            "POST",
+            "/admin/v1/upstreams/wif/preflight",
+            Some(payload),
+            None,
+        )
+        .await;
+        assert_eq!(res.status, StatusCode::BAD_REQUEST, "{label}: {}", res.body);
+        assert_eq!(res.body["error"], "invalid_input", "{label}: {}", res.body);
+        assert_eq!(res.body["field"], expected_field, "{label}: {}", res.body);
+    }
+
+    // 4. Non-secret WIF inspect & put routes also include diagnostic `detail` on JSON rejection.
+    let bad_inspect = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({ "identity_id": "gcp-meta", "unknown_flag": true })),
+        None,
+    )
+    .await;
+    assert_eq!(bad_inspect.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_inspect.body["error"], "invalid_wif_inspect_request");
+    assert!(!bad_inspect.body["detail"].as_str().unwrap_or("").is_empty());
+}
+
+#[tokio::test]
+async fn vertex_credential_stored_secret_to_wif_transition_preserves_target_and_updates_audit() {
+    let (app, storage, _dir) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allow_cloud_metadata: true,
+        identities: vec![UpstreamWifIdentityConfig {
+            id: "gcp-meta".to_owned(),
+            label: Some("GKE Metadata".to_owned()),
+            kind: UpstreamWifIdentityKind::GcpMetadata,
+            allowed_providers: Vec::new(),
+            fixed_audience: None,
+            issuer_url: None,
+            jwks_public_hint: None,
+            path: None,
+            namespace: None,
+            service_account: Some("default".to_owned()),
+            expiration_seconds: None,
+            region: None,
+            client_id: None,
+            object_id: None,
+            msi_res_id: None,
+            spiffe_id: None,
+            socket_path: None,
+        }],
+        ..UpstreamWifConfig::default()
+    })
+    .await;
+
+    // 1. Create a stored_secret Vertex upstream with a ServiceAccount JSON credential (quota_project_id = None).
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-sa-to-wif",
+            "kind": "vertex_credential",
+            "vertex_credential_type": "service_account",
+            "project_id": "project-9860b797-ff6a-42bc-bcc",
+            "location": "global",
+            "api_version": "v1beta1"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().unwrap();
+    let uid: uuid::Uuid = id.parse().unwrap();
+
+    let installed_sa = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/google-credential"),
+        Some(json!({
+            "google_credential": json!({
+                "type": "service_account",
+                "project_id": "project-9860b797-ff6a-42bc-bcc",
+                "private_key_id": "key-id",
+                "private_key": include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
+                "client_email": "sa@project-9860b797-ff6a-42bc-bcc.iam.gserviceaccount.com",
+                "client_id": "1234567890",
+                "token_uri": "https://oauth2.googleapis.com/token"
+            }).to_string(),
+            "vertex_credential_type": "service_account",
+            "skip_preflight": true
+        })),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(installed_sa.status, StatusCode::OK, "{}", installed_sa.body);
+    assert_eq!(installed_sa.body["credential_mode"], "stored_secret");
+    assert_eq!(
+        installed_sa.body["vertex"]["credential_type"],
+        "service_account"
+    );
+
+    // 2. When preflight cannot pass (split mode, skip_preflight: false), stored SA secret MUST remain untouched.
+    let wif_with_quota = json!({
+        "version": 1,
+        "identity_id": "gcp-meta",
+        "exchange": {
+            "kind": "google_direct_metadata",
+            "quota_project_id": "project-9860b797-ff6a-42bc-bcc",
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+    });
+    let rejected_switch = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/wif-credential"),
+        Some(json!({
+            "wif_config": wif_with_quota,
+            "skip_preflight": false
+        })),
+        Some(&installed_sa.etag()),
+    )
+    .await;
+    assert_eq!(
+        rejected_switch.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        rejected_switch.body
+    );
+    let intact = UpstreamStore::get_by_id(storage.as_ref(), uid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(intact.credential_mode, CredentialMode::StoredSecret);
+    assert!(intact.api_key_ciphertext.is_some());
+
+    // 3. Switch to WIF -> sets vertex.quota_project_id, clears vertex.credential_type & secret, logs accurate fields_changed.
+    let switched = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/wif-credential"),
+        Some(json!({
+            "wif_config": wif_with_quota,
+            "skip_preflight": true
+        })),
+        Some(&installed_sa.etag()),
+    )
+    .await;
+    assert_eq!(switched.status, StatusCode::OK, "{}", switched.body);
+    assert_eq!(switched.body["credential_mode"], "wif");
+    assert_eq!(
+        switched.body["vertex"]["project_id"],
+        "project-9860b797-ff6a-42bc-bcc"
+    );
+    assert_eq!(switched.body["vertex"]["location"], "global");
+    assert!(switched.body["vertex"]["credential_type"].is_null());
+    assert_eq!(
+        switched.body["vertex"]["quota_project_id"],
+        "project-9860b797-ff6a-42bc-bcc"
+    );
+
+    let after_switch = UpstreamStore::get_by_id(storage.as_ref(), uid)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_switch.api_key_ciphertext.is_none());
+
+    let audit_rows = storage
+        .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 20, true)
+        .await
+        .unwrap();
+    let switch_audit = audit_rows
+        .iter()
+        .find(|row| {
+            row.route == format!("/admin/v1/upstreams/{id}/wif-credential") && row.status == 200
+        })
+        .expect("switch audit row");
+    assert_eq!(
+        switch_audit
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("UpstreamUpdate"))
+            .and_then(|u| u.get("fields_changed")),
+        Some(&json!([
+            "wif_config",
+            "credential_mode",
+            "vertex_credential_type",
+            "vertex_quota_project_id"
+        ]))
+    );
+
+    // 4. Subsequent WIF edit clearing quota_project_id omits unchanged credential_mode & vertex_credential_type.
+    let wif_no_quota = json!({
+        "version": 1,
+        "identity_id": "gcp-meta",
+        "exchange": {
+            "kind": "google_direct_metadata",
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+    });
+    let cleared = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/wif-credential"),
+        Some(json!({
+            "wif_config": wif_no_quota,
+            "skip_preflight": true
+        })),
+        Some(&switched.etag()),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(cleared.body["vertex"]["quota_project_id"].is_null());
+
+    let audit_rows_after = storage
+        .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 20, true)
+        .await
+        .unwrap();
+    let latest_audit = audit_rows_after
+        .iter()
+        .find(|row| {
+            row.route == format!("/admin/v1/upstreams/{id}/wif-credential") && row.status == 200
+        })
+        .expect("latest audit");
+    assert_eq!(
+        latest_audit
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("UpstreamUpdate"))
+            .and_then(|u| u.get("fields_changed")),
+        Some(&json!(["wif_config", "vertex_quota_project_id"]))
+    );
+}
