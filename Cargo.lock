@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-pdk-wasmtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cc-lb-pdk-wasmtime-macros",
  "cc-lb-plugin-wire",
@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-pdk-wasmtime-macros"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-plugin-conformance"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cc-lb-plugin-wire",
  "cc-lb-runtime-wasmtime",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-plugin-wire"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "blake3",
  "rkyv",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "cc-lb-runtime-wasmtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arc-swap",
