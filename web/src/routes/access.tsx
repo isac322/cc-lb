@@ -5,13 +5,14 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { createFileRoute } from '@tanstack/react-router';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { AccessMode } from '../components/access/AccessMode';
 import {
-  AccessActorRow,
   AccessDefaultRole,
+  AccessPeopleTable,
 } from '../components/access/AccessPeople';
 import { AccessRelease } from '../components/access/AccessRelease';
+import { AccessRolesList } from '../components/access/AccessRoles';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
@@ -22,6 +23,7 @@ import {
   Section,
   Skeleton,
 } from '../components/ui/primitives';
+import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import { ApiError, isPermissionDenied } from '../lib/api';
 import { type AdminSession, useAuthSessionContext } from '../lib/authSession';
 import {
@@ -52,6 +54,8 @@ function AccessPolicy({ session }: { session: AdminSession }) {
   const readBindings = can(RBAC.bindingsRead);
   const readRoles = can(RBAC.rolesRead);
   const editable = can(RBAC.bindingsWrite);
+  const [selectedTab, setSelectedTab] = useState<'people' | 'roles'>('people');
+
   const actorQuery = useQuery({
     ...rbacQueries.actors(),
     enabled: readBindings,
@@ -119,8 +123,13 @@ function AccessPolicy({ session }: { session: AdminSession }) {
     onChange: submit,
   };
 
+  const activeTab: 'people' | 'roles' =
+    readBindings && readRoles ? selectedTab : readBindings ? 'people' : 'roles';
+  const peopleCount = actorQuery.data?.actors.length;
+  const rolesCount = roleData?.roles.length;
+
   return (
-    <div className="max-w-3xl space-y-12 lg:space-y-16">
+    <div className="space-y-6">
       <AccessMode
         mode={settings?.mode ?? session.mode}
         etag={settings?.etag ?? session.settings_etag}
@@ -129,11 +138,6 @@ function AccessPolicy({ session }: { session: AdminSession }) {
         pending={update.isPending}
         onChange={submit}
       >
-        {update.error ? (
-          <Notice tone="warning" role="status" title="Change not applied">
-            {policyErrorMessage(update.error)}
-          </Notice>
-        ) : null}
         {readBindings ? (
           settingsQuery.isError ? (
             <PolicyReadError
@@ -153,7 +157,14 @@ function AccessPolicy({ session }: { session: AdminSession }) {
         ) : null}
       </AccessMode>
 
+      {update.error ? (
+        <Notice tone="warning" role="status" title="Change not applied">
+          {policyErrorMessage(update.error)}
+        </Notice>
+      ) : null}
+
       {!readBindings && !readRoles ? <PermissionState /> : null}
+
       {readRoles &&
       (showProposals || rolesQuery.isError || rolesQuery.isPending) ? (
         <Section
@@ -199,8 +210,35 @@ function AccessPolicy({ session }: { session: AdminSession }) {
         </Section>
       ) : null}
 
-      {readBindings ? (
-        <Section title="People">
+      {readBindings && readRoles ? (
+        <Tabs
+          ariaLabel="Access sections"
+          idPrefix="access-sections"
+          value={activeTab}
+          onChange={setSelectedTab}
+          items={[
+            {
+              value: 'people',
+              label:
+                peopleCount !== undefined
+                  ? `People (${peopleCount})`
+                  : 'People',
+            },
+            {
+              value: 'roles',
+              label:
+                rolesCount !== undefined ? `Roles (${rolesCount})` : 'Roles',
+            },
+          ]}
+        />
+      ) : null}
+
+      {readBindings && activeTab === 'people' ? (
+        <div
+          {...(readBindings && readRoles
+            ? tabPanelProps('access-sections', 'people')
+            : {})}
+        >
           {actorQuery.isError ? (
             <PolicyReadError
               error={actorQuery.error}
@@ -208,29 +246,50 @@ function AccessPolicy({ session }: { session: AdminSession }) {
             />
           ) : actorQuery.data ? (
             actorQuery.data.actors.length ? (
-              <ul
-                aria-label="Enrolled identities"
-                className="divide-y divide-row border-y border-row"
-              >
-                {actorQuery.data.actors.map((record) => (
-                  <AccessActorRow
-                    key={record.actor.id}
-                    {...bindingEditor}
-                    record={record}
-                    roles={roles}
-                  />
-                ))}
-              </ul>
+              <AccessPeopleTable
+                {...bindingEditor}
+                actors={actorQuery.data.actors}
+                roles={roles}
+                starred={starred}
+              />
             ) : (
               <EmptyState
                 title="No enrolled identities"
-                description="Have an identity sign in once to add it to this list."
+                description="Human and service identities appear here after their first verified sign-in."
               />
             )
           ) : (
             <PolicyLoading label="Loading enrolled identities" />
           )}
-        </Section>
+        </div>
+      ) : null}
+
+      {readRoles && activeTab === 'roles' ? (
+        <div
+          {...(readBindings && readRoles
+            ? tabPanelProps('access-sections', 'roles')
+            : {})}
+        >
+          {rolesQuery.isError ? (
+            <PolicyReadError
+              error={rolesQuery.error}
+              retry={rolesQuery.refetch}
+            />
+          ) : rolesQuery.isPending ? (
+            <PolicyLoading label="Loading roles" />
+          ) : (
+            <AccessRolesList
+              roles={roles}
+              actors={
+                readBindings && !actorQuery.isError
+                  ? actorQuery.data?.actors
+                  : undefined
+              }
+              defaultRoleId={settings?.default_role_id}
+              starred={starred}
+            />
+          )}
+        </div>
       ) : null}
     </div>
   );
@@ -238,8 +297,8 @@ function AccessPolicy({ session }: { session: AdminSession }) {
 
 function PolicyLoading({ label }: { label: string }) {
   return (
-    <div role="status" aria-label={label}>
-      <Skeleton className="h-5 w-40" />
+    <div role="status" aria-label={label} className="space-y-2 py-2">
+      <Skeleton className="h-5 w-48" />
     </div>
   );
 }
@@ -249,21 +308,17 @@ function PolicyReadError({
   retry,
 }: {
   error: unknown;
-  retry: () => unknown;
+  retry: () => void;
 }) {
-  return isPermissionDenied(error) ? (
-    <PermissionState headingLevel={3} />
-  ) : (
-    <Notice
-      tone="danger"
-      title="Could not load access policy"
-      action={
-        <Button size="sm" onClick={() => void retry()}>
-          Retry
-        </Button>
-      }
-    >
-      Check the admin connection and try again.
-    </Notice>
+  if (isPermissionDenied(error)) {
+    return <PermissionState headingLevel={3} />;
+  }
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 py-2 text-body-sm text-text-muted">
+      <span>Could not load access data.</span>
+      <Button size="sm" variant="secondary" onClick={retry}>
+        Retry
+      </Button>
+    </div>
   );
 }

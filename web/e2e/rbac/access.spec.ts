@@ -117,7 +117,12 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
   const emergency = await open(state.emergency);
   const policy = emergency.getByRole('heading', { name: 'Authorization mode' });
   const defaultRole = emergency.getByRole('combobox', { name: 'Default role' });
-  const addRole = (page: Page, name: string) => page.getByRole('combobox', { name: `Add role for ${name}`, exact: true });
+  const toggleActorRole = async (page: Page, actorName: string, roleLabel: RegExp | string) => {
+    const trigger = page.getByRole('button', { name: `Manage roles for ${actorName}`, exact: true });
+    await trigger.click();
+    await page.getByRole('checkbox', { name: roleLabel }).click();
+    await page.keyboard.press('Escape');
+  };
   const removeRole = (page: Page, roleName: string, actorName: string) => page.getByRole('button', { name: `Remove ${roleName} from ${actorName}`, exact: true });
   const applyAdmin = emergency.getByRole('button', { name: 'Apply Admin update' });
   const applyViewer = emergency.getByRole('button', { name: 'Apply Viewer update' });
@@ -141,7 +146,8 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       : await open(state.emergency, '/access', { ...reader, permissions: ['admin_roles:read'] });
     await expect(readOnly.getByText('plugins:upload', { exact: true })).toBeVisible();
     await expect(readOnly.getByRole('button', { name: /^Apply/ })).toHaveCount(0);
-    await expect(readOnly.getByRole('heading', { name: 'People' })).toHaveCount(0);
+    await expect(readOnly.getByRole('tab', { name: /^People/ })).toHaveCount(0);
+    await expect(readOnly.getByRole('table', { name: 'Enrolled identities' })).toHaveCount(0);
     await readOnly.context().close();
 
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
@@ -157,12 +163,11 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
   });
 
   await test.step('add and remove built-in and custom role bindings', async () => {
-    const automation = addRole(emergency, 'automation');
     await expect(removeRole(emergency, 'automation-observer', 'automation')).toBeVisible();
-    await select(automation, emergency, 'Viewer');
+    await toggleActorRole(emergency, 'automation', /^Viewer\b/);
     await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER].sort());
-    await select(automation, emergency, 'Admin (replaces Viewer)');
+    await toggleActorRole(emergency, 'automation', /Admin.*Replaces Viewer/);
     await expect(removeRole(emergency, 'Admin', 'automation')).toBeVisible();
     await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, ADMIN].sort());
@@ -186,7 +191,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       return route.continue({ headers });
     };
     await emergency.route(noCas, stripCas, { times: 1 });
-    await select(automation, emergency, 'Admin (replaces Viewer)');
+    await toggleActorRole(emergency, 'automation', /Admin.*Replaces Viewer/);
     await expect(emergency.getByText('The server needs a fresh review', { exact: false })).toBeVisible();
     await expect(removeRole(emergency, 'Admin', 'automation')).toHaveCount(0);
     await removeRole(emergency, 'Viewer', 'automation').click();
@@ -204,9 +209,9 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(enabled).toBeChecked();
     if (people) expect((await session('agent')).permissions).toEqual([]);
 
-    await select(addRole(emergency, 'manager@example.test'), emergency, 'Admin');
+    await toggleActorRole(emergency, 'manager@example.test', /^Admin\b/);
     await expect(removeRole(emergency, 'Admin', 'manager@example.test')).toBeVisible();
-    await select(addRole(emergency, 'viewer@example.test'), emergency, 'Viewer');
+    await toggleActorRole(emergency, 'viewer@example.test', /^Viewer\b/);
     await expect(removeRole(emergency, 'Viewer', 'viewer@example.test')).toBeVisible();
   });
 
@@ -269,9 +274,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(applyViewer).toBeEnabled();
     await applyViewer.click();
     await expect(applyViewer).toHaveCount(0);
-    await expect(
-      emergency.getByText('Grants higher-risk permissions to every new sign-in'),
-    ).toBeVisible();
+    await expect(emergency.getByText('Elevated default')).toBeVisible();
     await select(defaultRole, emergency, 'None');
     await expect(defaultRole).toHaveText('None');
     if (people) {
