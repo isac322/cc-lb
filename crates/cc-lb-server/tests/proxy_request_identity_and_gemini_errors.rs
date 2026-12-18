@@ -131,7 +131,7 @@ impl Drop for Harness {
 
 impl Harness {
     async fn new(mode: ProviderMode) -> TestResult<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("storage.sqlite");
         let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);

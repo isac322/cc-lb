@@ -23,6 +23,7 @@ pub mod split_admin_bridge;
 pub mod subscription_metadata_hook;
 pub mod subscription_quota_snapshots;
 pub mod subscription_quotas;
+mod tls;
 pub mod traits;
 pub mod upstream_validation;
 pub mod warmup_ports;

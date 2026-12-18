@@ -270,7 +270,7 @@ async fn openai_transform_response_wasm_plugin_relays_chunked_binary_stream_with
     use tokio::time::timeout;
     use uuid::Uuid;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let flushed = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let upstream = serve_loopback(
@@ -535,7 +535,7 @@ async fn openai_shape_wasm_plugin_preserves_emitted_cf_access_headers_upstream()
     use sha2::{Digest, Sha256};
     use uuid::Uuid;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let recorded_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let upstream = serve_loopback(Router::new().route(
         "/v1/responses",

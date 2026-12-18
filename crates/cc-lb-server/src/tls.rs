@@ -200,7 +200,7 @@ impl Listener for ReloadableListener {
 pub fn load_certs(cert_path: &Path, key_path: &Path) -> Result<rustls::ServerConfig, TlsError> {
     let certs = load_certificate_chain(cert_path)?;
     let key = load_private_key(key_path)?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|source| TlsError::BuildConfig { source })?

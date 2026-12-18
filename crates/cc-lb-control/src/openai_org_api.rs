@@ -12,7 +12,7 @@ use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -301,8 +301,7 @@ impl fmt::Debug for OpenAiOrgApi {
 }
 
 fn http_client() -> HttpClient {
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+    let connector = crate::tls::webpki_connector_builder()
         .https_or_http()
         .enable_http1()
         .build();

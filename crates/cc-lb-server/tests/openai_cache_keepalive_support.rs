@@ -275,7 +275,7 @@ pub struct OpenAiFixture {
 
 impl OpenAiFixture {
     pub async fn start() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let now = unix_secs(SystemClock.now()) + 86_400;
         let clock = Arc::new(TestClock::new_at_secs(now));
         let server = common::spawn_inprocess_server_with_two_upstreams_and_clock(

@@ -488,7 +488,7 @@ fn client_config(
     trust_cert: &Path,
     versions: &[&'static SupportedProtocolVersion],
 ) -> ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .expect("protocol versions")

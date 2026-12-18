@@ -26,7 +26,7 @@ use tokio_tungstenite::tungstenite::{
 
 #[tokio::test]
 async fn backend_codex_websocket_preserves_frames_query_and_authentication() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -148,7 +148,7 @@ fn large_oauth_websocket_create(extra_fields: &str) -> String {
 
 #[tokio::test]
 async fn oauth_responses_websocket_large_create_preserves_or_normalizes_wire() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;
     // Reproduce the deployed limits: a 32 MiB body cap and 100 bulkhead slots.
     let server = common::spawn_test_server_with_messages_cap("", 32 << 20).await;
@@ -214,7 +214,7 @@ async fn oauth_responses_websocket_large_create_preserves_or_normalizes_wire() {
 async fn oauth_responses_websocket_rejects_invalid_utf8_and_oversize_frames() {
     const CAP: usize = 1 << 10;
     const PATH: &str = "/openai/backend-api/codex/responses";
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;
     let server = common::spawn_test_server_with_messages_cap("", CAP as u64).await;
     openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
@@ -263,7 +263,7 @@ async fn oauth_responses_websocket_rejects_invalid_utf8_and_oversize_frames() {
 
 #[tokio::test]
 async fn backend_codex_websocket_rejects_unauthenticated_upgrade() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -294,7 +294,7 @@ async fn backend_codex_websocket_rejects_unauthenticated_upgrade() {
 
 #[tokio::test]
 async fn backend_codex_websocket_rejects_traversal_without_upstream_contact() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -324,7 +324,7 @@ async fn backend_codex_websocket_rejects_traversal_without_upstream_contact() {
 
 #[tokio::test]
 async fn backend_codex_websocket_strips_actor_authorization_on_responses() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -415,7 +415,7 @@ async fn backend_codex_websocket_strips_actor_authorization_on_responses() {
 
 #[tokio::test]
 async fn backend_codex_websocket_strips_ingress_proxy_and_cf_cookies_preserves_client_headers() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -543,7 +543,7 @@ async fn backend_codex_websocket_strips_ingress_proxy_and_cf_cookies_preserves_c
 #[tokio::test]
 async fn responses_websocket_raw_api_key_fallback_strips_ingress_proxy_and_cf_cookies() {
     type RecordedHeaderPairs = Vec<(String, String)>;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let recorded_headers = Arc::new(Mutex::new(RecordedHeaderPairs::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fake_addr = listener.local_addr().unwrap();
@@ -703,7 +703,7 @@ async fn responses_websocket_raw_api_key_fallback_strips_ingress_proxy_and_cf_co
 
 #[tokio::test]
 async fn backend_codex_realtime_websocket_supports_standalone_sideband_and_pinning() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget(&format!(
         "[openai_public_api]\nrealtime_origin = \"{}\"\n",
@@ -1062,7 +1062,7 @@ async fn backend_codex_realtime_websocket_supports_standalone_sideband_and_pinni
 
 #[tokio::test]
 async fn backend_codex_realtime_websocket_never_routes_to_api_key_or_api_key_calls() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget(&format!(
         "[openai_public_api]\nrealtime_origin = \"{}\"\n",
@@ -1169,7 +1169,7 @@ async fn backend_codex_realtime_websocket_never_routes_to_api_key_or_api_key_cal
 
 #[tokio::test]
 async fn backend_codex_root_supports_standalone_realtime_ws_and_rejects_http_with_authn() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget(&format!(
         "[openai_public_api]\nrealtime_origin = \"{}\"\n",
@@ -1322,7 +1322,7 @@ async fn backend_codex_root_supports_standalone_realtime_ws_and_rejects_http_wit
 
 #[tokio::test]
 async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = crate::backend_api_codex::spawn_codex_media_realtime_fake().await;
     let server = common::spawn_test_server_with_openai_budget(&format!(
         "[openai_public_api]\nrealtime_origin = \"{}\"\n",
@@ -1863,7 +1863,7 @@ async fn recv_text(
 
 #[tokio::test]
 async fn backend_codex_websocket_forwards_response_interrupt_and_continues_session() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let upstream = spawn_interactive_ws_upstream().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -1936,7 +1936,7 @@ async fn backend_codex_websocket_forwards_response_interrupt_and_continues_sessi
 
 #[tokio::test]
 async fn public_responses_websocket_interrupt_enforces_lane_and_reports_unknown_types() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let upstream = spawn_interactive_ws_upstream().await;
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
@@ -2056,7 +2056,7 @@ async fn backend_codex_websocket_forwards_response_failed_after_in_response_erro
     use axum::routing::get;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Upstream 1: turn 1 sends response.created -> in_progress -> statusless `error` (seq=3)
     // -> responsesapi.websocket_timing -> `response.failed` (seq=4), then closes WS.
@@ -2440,7 +2440,7 @@ async fn codex_backend_root_non_upgrade_persists_auth_failure_and_local_404_rows
     use sqlx::{Row as _, sqlite::SqlitePoolOptions};
     use std::time::Duration;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
 
@@ -2666,7 +2666,7 @@ async fn backend_codex_ws_disabled_oauth_owner_keeps_reasoning_on_open_and_fresh
         })
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let state = WsFailoverState::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3121,7 +3121,7 @@ async fn backend_codex_ws_429_handshake_and_live_usage_limit_failover() {
         .into_response()
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let state = QuotaWsFailoverState {
         reject_first_handshake_once: Arc::new(AtomicBool::new(true)),
         ..Default::default()
@@ -3444,7 +3444,7 @@ async fn backend_codex_websocket_persists_sent_service_tier_without_mutating_fra
     use sqlx::{Row, sqlite::SqlitePoolOptions};
     use std::time::Duration;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let app = Router::new().route(
         "/backend-api/codex/responses",
         axum::routing::get(|ws: WebSocketUpgrade| async move {

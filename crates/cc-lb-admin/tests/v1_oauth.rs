@@ -1819,7 +1819,8 @@ pub(crate) async fn spawn_mock_anthropic(state: MockOAuthState) -> (SocketAddr, 
 
 pub(crate) async fn authorize_code(authorize_url: &str) -> String {
     let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
         .https_or_http()
         .enable_http1()
         .build();

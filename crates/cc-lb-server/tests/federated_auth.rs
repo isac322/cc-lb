@@ -1662,7 +1662,7 @@ async fn federated_postgres_multi_replica_and_split_mode_propagation() {
         return;
     };
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let db =
         common::IsolatedPostgresDb::create(&admin_pg_url, "cc_lb_fed_qa", "CC_LB_PG_FULL_TEMPLATE")
             .await
@@ -1994,7 +1994,7 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
     use tokio::net::TcpListener;
     use tower::ServiceExt as _;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let sqlite_path = dir.path().join("rate_limit_ip.sqlite");
     let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
@@ -2189,7 +2189,7 @@ async fn federation_disabled_flag_disables_existing_proxy_tokens_and_exchange() 
     use cc_lb_server::federation::JWT_BEARER_GRANT_TYPE;
     use cc_lb_storage_api::{FederationSigningKeyCreate, FederationStore as _};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let sqlite_path = dir.path().join("fed_disabled.sqlite");
     let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);

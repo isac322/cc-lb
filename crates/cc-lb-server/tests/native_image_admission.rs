@@ -205,7 +205,7 @@ impl Drop for Harness {
 
 impl Harness {
     async fn start(provider: Provider) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let catalog_guard = common::lock_custom_catalog().await;
         let state = FixtureState {
             provider,

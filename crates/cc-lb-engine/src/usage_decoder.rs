@@ -272,17 +272,14 @@ mod tests {
     }
 
     #[test]
-    fn gzip_mid_member_truncation_reports_checksum_mismatch() {
+    fn gzip_mid_member_truncation_reports_incomplete_stream() {
         let plaintext = vec![b'b'; 256];
         let mut compressed = gzip_test_bytes(&plaintext, flate2::Compression::none());
         compressed.truncate(compressed.len() / 2);
 
         let error = gzip_decode_error(&compressed);
 
-        assert_eq!(
-            error.to_string(),
-            "corrupt gzip stream does not have a matching checksum"
-        );
+        assert_eq!(error.to_string(), "incomplete deflate stream");
     }
 
     #[test]

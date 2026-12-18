@@ -172,7 +172,7 @@ async fn proxy(
 
 #[tokio::test]
 async fn account_owned_resources_route_only_to_a_single_owner() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let c = reqwest::Client::new();
     disable_seeded_upstreams(&c, &s).await;
@@ -224,7 +224,7 @@ async fn account_owned_resources_route_only_to_a_single_owner() {
 
 #[tokio::test]
 async fn realtime_hangup_for_an_unknown_call_reaches_no_account() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let c = reqwest::Client::new();
     disable_seeded_upstreams(&c, &s).await;

@@ -23,6 +23,7 @@ cc-lb-storage-api = { path = "../cc-lb-storage-api" }
 http.workspace = true
 http-body-util.workspace = true
 hyper-rustls.workspace = true
+rustls.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio"] }
 metrics.workspace = true
 serde = { workspace = true, features = ["derive"] }

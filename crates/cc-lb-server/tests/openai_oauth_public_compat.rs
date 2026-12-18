@@ -479,7 +479,7 @@ pub(crate) async fn setup(s: &common::TestServer, base: &str, c: &reqwest::Clien
 
 #[tokio::test]
 async fn openai_oauth_public_responses_and_models() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn().await;
     let c = reqwest::Client::new();
@@ -579,7 +579,7 @@ async fn openai_oauth_public_responses_and_models() {
 
 #[tokio::test]
 async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn().await;
     let c = reqwest::Client::new();
@@ -626,7 +626,7 @@ async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
 
 #[tokio::test]
 async fn openai_oauth_chat_stream_failure_before_output_is_http_error() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn().await;
     let c = reqwest::Client::new();
@@ -654,7 +654,7 @@ async fn openai_oauth_chat_stream_failure_before_output_is_http_error() {
 
 #[tokio::test]
 async fn openai_oauth_chat_fanout_retries_all_choices_after_rate_limit() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn_mixed_failover().await;
     let c = reqwest::Client::new();
@@ -712,7 +712,7 @@ async fn openai_oauth_chat_fanout_retries_all_choices_after_rate_limit() {
 
 #[tokio::test]
 async fn openai_oauth_chat_fanout_n_three_runs_concurrently() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn_fanout().await;
     let c = reqwest::Client::new();
@@ -744,7 +744,7 @@ async fn openai_oauth_chat_fanout_n_three_runs_concurrently() {
 
 #[tokio::test]
 async fn openai_oauth_chat_completions_usage_contract() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
     let f = spawn().await;
     let c = reqwest::Client::new();
@@ -788,7 +788,7 @@ async fn openai_oauth_chat_completions_usage_contract() {
 #[tokio::test]
 async fn openai_oauth_resolves_sent_service_tier_and_pricing_across_http_and_chat_and_preserves_api_key_tier()
  {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let catalog_guard = common::lock_custom_catalog().await;
 
     let catalog = json!({
@@ -1192,7 +1192,7 @@ event: response.completed\ndata: {completed_ev}\n\n"
 
 #[tokio::test]
 async fn openai_oauth_chat_fanout_prices_each_choice_independently_regardless_of_order() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let catalog_guard = common::lock_custom_catalog().await;
 
     let catalog = json!({
@@ -1419,7 +1419,7 @@ event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_nu
 #[tokio::test]
 async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwriting_explicit_originator()
  {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_test_server_with_openai_budget("").await;
     let fake = spawn().await;
     let client = reqwest::Client::new();
@@ -1517,7 +1517,7 @@ async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwrit
 #[tokio::test]
 async fn non_streaming_chat_truncated_sse_surfaces_incomplete_stream_message_in_502_and_event_log()
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_test_server_with_openai_budget("").await;
     let fake = spawn().await;
     let client = reqwest::Client::new();

@@ -281,7 +281,8 @@ fn select_trusted_xai_oauth_overlay_sources_from(
 
 fn build_http_client() -> HttpClient {
     let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
         .https_or_http()
         .enable_http1()
         .enable_http2()

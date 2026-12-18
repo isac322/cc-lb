@@ -214,7 +214,7 @@ fn assert_client_metadata(record: &RecordedRequest) {
 
 #[tokio::test]
 async fn authenticated_responses_accepts_uncompressed_and_zstd_requests() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server().await;
     let fake = spawn_fake_openai().await;
     configure_openai(&server, &fake).await;
@@ -273,7 +273,7 @@ async fn advertised_body_without_auth(
 
 #[tokio::test]
 async fn advertised_zstd_body_is_rejected_before_authentication_reads_body() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server().await;
     let fake = spawn_fake_openai().await;
     configure_openai(&server, &fake).await;
@@ -288,7 +288,7 @@ async fn advertised_zstd_body_is_rejected_before_authentication_reads_body() {
 
 #[tokio::test]
 async fn malformed_zstd_body_is_rejected_without_upstream_request() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server().await;
     let fake = spawn_fake_openai().await;
     configure_openai(&server, &fake).await;
@@ -309,7 +309,7 @@ async fn malformed_zstd_body_is_rejected_without_upstream_request() {
 
 #[tokio::test]
 async fn decoded_zstd_body_obeys_messages_cap_without_upstream_request() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
         "",
         vec![],
@@ -338,7 +338,7 @@ async fn decoded_zstd_body_obeys_messages_cap_without_upstream_request() {
 
 #[tokio::test]
 async fn valid_large_window_zstd_body_is_accepted_with_small_messages_cap() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
         "",
         vec![],

@@ -4562,7 +4562,7 @@ mod tests {
             .unwrap();
         let endpoint = base.join("token").unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(140));
         let storage = Arc::new(
             cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
@@ -4769,7 +4769,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve");
         });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let (device, verification_url) =
             start_xai_device(&client, &format!("http://{addr}/device"), 100)

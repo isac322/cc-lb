@@ -423,7 +423,8 @@ fn instrumented_dispatcher(
         None => CachingDnsConnector::new(&config).expect("default DNS resolver builds"),
     };
     let https = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
         .https_or_http()
         .enable_http1()
         .enable_http2()

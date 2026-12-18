@@ -108,9 +108,10 @@ impl MockServer {
 }
 
 fn http_client() -> WarmupHttpClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+        .expect("the aws-lc-rs provider supports rustls' default protocol versions")
         .https_or_http()
         .enable_http1()
         .build();

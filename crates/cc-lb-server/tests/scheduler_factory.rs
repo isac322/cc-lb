@@ -128,7 +128,7 @@ async fn scheduler_factory_postgres_happy_path_sets_up_tables_and_index() {
             .fetch_one(postgres.pool())
             .await
             .expect("apalis._sqlx_migrations count succeeds");
-    assert_eq!(apalis_ledger_rows, 23);
+    assert_eq!(apalis_ledger_rows, apalis_migration_count());
     let legacy_ledger_exists: bool =
         sqlx::query_scalar("SELECT to_regclass('cc_lb_scheduler._sqlx_migrations') IS NOT NULL")
             .fetch_one(postgres.pool())
@@ -219,6 +219,15 @@ async fn scheduler_factory_postgres_bad_url_returns_connection_failed() {
         error,
         SchedulerFactoryError::ConnectionFailed { .. }
     ));
+}
+
+/// Number of migrations the linked apalis-postgres release ships.
+#[cfg(feature = "postgres")]
+fn apalis_migration_count() -> i64 {
+    let count = apalis_postgres::PostgresStorage::<()>::migrations()
+        .iter()
+        .count();
+    i64::try_from(count).expect("migration count fits in i64")
 }
 
 #[cfg(feature = "postgres")]
@@ -476,7 +485,7 @@ async fn scheduler_factory_postgres_upgrades_pre_1_0_apalis_ledger_and_restarts_
                 .fetch_one(postgres.pool())
                 .await
                 .expect("count apalis._sqlx_migrations");
-        assert_eq!(apalis_rows, 23);
+        assert_eq!(apalis_rows, apalis_migration_count());
         let public_rows_after: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM public._sqlx_migrations")
                 .fetch_one(postgres.pool())
@@ -522,7 +531,7 @@ async fn scheduler_factory_postgres_upgrades_pre_1_0_apalis_ledger_and_restarts_
                 .fetch_one(reopened_pg.pool())
                 .await
                 .expect("count apalis._sqlx_migrations after restart");
-        assert_eq!(apalis_rows_second, 23);
+        assert_eq!(apalis_rows_second, apalis_migration_count());
         reopened_pg.pool().close().await;
         inspect_pool.close().await;
     })
@@ -562,7 +571,7 @@ async fn scheduler_factory_postgres_recovers_after_failed_2_2_0_empty_apalis_led
                 .fetch_one(postgres.pool())
                 .await
                 .expect("count apalis._sqlx_migrations");
-        assert_eq!(apalis_rows, 23);
+        assert_eq!(apalis_rows, apalis_migration_count());
         postgres.pool().close().await;
     })
     .await;
@@ -725,7 +734,7 @@ async fn scheduler_factory_postgres_drops_empty_legacy_ledger_on_fresh_database(
                 .fetch_one(postgres.pool())
                 .await
                 .expect("count apalis._sqlx_migrations");
-        assert_eq!(apalis_rows, 23);
+        assert_eq!(apalis_rows, apalis_migration_count());
         postgres.pool().close().await;
     })
     .await;

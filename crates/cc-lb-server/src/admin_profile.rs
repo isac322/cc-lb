@@ -21,7 +21,7 @@ async fn run(
     clock: ClockHandle,
     output: &mut impl Write,
 ) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match command {
         AdminProfileCommand::Show { config } => {
             let config = load_config(&config)?;

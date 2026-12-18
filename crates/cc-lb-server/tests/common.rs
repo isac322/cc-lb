@@ -722,7 +722,7 @@ async fn spawn_inprocess_server_with_options(
     clock: ClockHandle,
     acquire_catalog_read: bool,
 ) -> InProcessServer {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let catalog_read = if acquire_catalog_read {
         Some(global_catalog_lock().read().await)
     } else {
