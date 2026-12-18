@@ -4603,6 +4603,7 @@ mod tests {
             display_name: None,
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         };
         let state_token = "xai-draft-disconnect";
         let flow = InFlightPkce {

@@ -287,6 +287,8 @@ function AccessPolicy({ session }: { session: AdminSession }) {
               }
               defaultRoleId={settings?.default_role_id}
               starred={starred}
+              activeViewAsRoleId={session.view_as?.role_id ?? null}
+              onViewAs={(roleId) => void session.setViewAsRole(roleId)}
             />
           )}
         </div>

@@ -190,6 +190,7 @@ Resolve the actor's pre-write grants under the policy lock. Validate the **entir
 | Set or clear the default | `admin_role_bindings:write`. Setting also requires possession of the target role's adopted permission set or `admin_roles:escalate`. Clearing grants nothing. |
 | Advance `off → shadow → enforce` | Live human holding all three manager capabilities, or verified break-glass. Adjacent steps only. Entering enforce also checks readiness and the manager invariant. |
 | Any downgrade, including `enforce → shadow` | Verified break-glass only. There is no `rbac_settings:update`. |
+| View as role (`X-CC-LB-View-As-Role`) | Caller holding `admin_roles:read` or verified break-glass. Strictly down-scopes effective permissions to `caller_grants ∩ target_role_grants` (never escalates, disables break-glass bypass/downgrade), enforces ordinary routes and projections even in `off`/`shadow`, allows writes permitted by the intersection, and preserves the real authenticated actor with `view_as_role` in audit payloads. |
 
 Enroll by verified `(authority, subject)`, never by email or provider alias. Kind is an eligibility check, not a separate identity key. On mismatch, deny the current identity; correct the issuer or explicitly bind a distinct verified replacement. Do not edit the kind, transfer grants or enroll a second row automatically. Store first-seen email and display name snapshots; use current verified claims for the session and audit.
 

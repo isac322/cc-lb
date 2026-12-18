@@ -11,6 +11,8 @@ pub struct AdminIdentity {
     pub display_name: Option<String>,
     pub groups: Vec<String>,
     pub expires_at_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_as_role: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

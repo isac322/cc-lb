@@ -73,7 +73,7 @@ pub(super) enum Operation {
 }
 
 struct Authority<'a> {
-    identity: &'a AdminIdentity,
+    effective_break_glass: bool,
     enrolled: Option<&'a RbacActorRow>,
     grants: BTreeSet<&'static str>,
 }
@@ -84,8 +84,9 @@ impl<'a> Authority<'a> {
         snapshot: &'a RbacSnapshot,
         identity: &'a AdminIdentity,
     ) -> Result<Self, RbacRejection> {
-        let (enrolled, grants) = if identity.kind == AdminActorKind::BreakGlass {
-            (None, BTreeSet::new())
+        let is_break_glass = identity.kind == AdminActorKind::BreakGlass;
+        let (enrolled, caller_grants) = if is_break_glass {
+            (None, catalog.desired(false))
         } else {
             let actor = enrolled_actor(snapshot, identity).ok_or_else(forbidden)?;
             verify_actor(actor, identity)?;
@@ -94,15 +95,30 @@ impl<'a> Authority<'a> {
                 catalog.grants(adopted_permissions(snapshot, &actor.id)),
             )
         };
+        let (effective_break_glass, grants) = if let Some(role_id) =
+            identity.view_as_role.as_deref()
+        {
+            if !is_break_glass && !caller_grants.contains(ROLES_READ) {
+                return Err(forbidden());
+            }
+            let target_role = role(snapshot, role_id)?;
+            let role_grants = catalog.grants(target_role.permissions.iter().map(String::as_str));
+            (
+                false,
+                caller_grants.intersection(&role_grants).copied().collect(),
+            )
+        } else {
+            (is_break_glass, caller_grants)
+        };
         Ok(Self {
-            identity,
+            effective_break_glass,
             enrolled,
             grants,
         })
     }
 
     fn has(&self, grant: &str) -> bool {
-        self.identity.kind == AdminActorKind::BreakGlass || self.grants.contains(grant)
+        self.effective_break_glass || self.grants.contains(grant)
     }
 
     fn require(&self, grants: &[&str]) -> Result<(), RbacRejection> {
@@ -531,7 +547,8 @@ pub(super) fn plan(
         }
         Operation::TransitionMode { etag, from, to } => {
             caller.require(&MANAGER)?;
-            let break_glass = identity.kind == AdminActorKind::BreakGlass;
+            let break_glass =
+                identity.kind == AdminActorKind::BreakGlass && identity.view_as_role.is_none();
             if !break_glass
                 && (identity.kind != AdminActorKind::Human
                     || !ctx.profile.admits_humans_from(&identity.authority))

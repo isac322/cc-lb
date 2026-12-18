@@ -1,13 +1,19 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { HelpCircle, Search, UserRound, X } from 'lucide-react';
+import { Eye, HelpCircle, Search, UserRound, X } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { useDesignNavigation } from '../../designs/registry';
 import { useAuthSessionContext } from '../../lib/authSession';
 import { PreviewControls } from '../../lib/previewControls';
 import { useHealth } from '../../lib/queries';
 import { ThemeToggle } from '../ThemeToggle';
-import { cx, Hint, ShellPageTitleProvider } from '../ui/primitives';
+import {
+  Badge,
+  Button,
+  cx,
+  Hint,
+  ShellPageTitleProvider,
+} from '../ui/primitives';
 import {
   BrandMark,
   SidebarBrand,
@@ -149,6 +155,7 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
           onCommandPalette={onCommandPalette}
           connection={connection}
         />
+        <ViewAsBanner />
         {/* Content renders into normal flow — body scrolls naturally on overflow.
             Below `lg` it clears the fixed tab bar (`--shell-bottom`). */}
         <main
@@ -162,6 +169,52 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
         </main>
       </div>
       <SidebarTabBar moreOpen={mobileOpen} onMore={() => setMobileOpen(true)} />
+    </div>
+  );
+}
+
+function ViewAsBanner() {
+  const session = useAuthSessionContext();
+  const [exiting, setExiting] = useState(false);
+  if (!session?.view_as) return null;
+  const { role_name, role_kind } = session.view_as;
+
+  const handleExit = async () => {
+    setExiting(true);
+    try {
+      await session.setViewAsRole(null);
+    } finally {
+      setExiting(false);
+    }
+  };
+
+  return (
+    <div
+      role="status"
+      data-testid="view-as-banner"
+      className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-warn-border bg-warn-bg px-4 py-2 text-body-sm text-warn-text md:px-6"
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Eye className="size-4 shrink-0" aria-hidden="true" />
+        <span className="wrap-anywhere">
+          Viewing as <strong className="font-semibold">{role_name}</strong>
+        </span>
+        <Badge tone="warn">
+          {role_kind === 'builtin' ? 'Built-in' : 'Custom'}
+        </Badge>
+        <span className="text-caption text-text-muted">
+          {session.permissions.length} permissions · writes allowed and audited
+          under your account
+        </span>
+      </div>
+      <Button
+        size="sm"
+        variant="secondary"
+        disabled={exiting}
+        onClick={() => void handleExit()}
+      >
+        Exit role view
+      </Button>
     </div>
   );
 }

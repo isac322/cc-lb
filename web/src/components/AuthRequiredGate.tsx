@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { toast } from 'sonner';
 import {
   ApiError,
   AUTH_REQUIRED_EVENT,
@@ -25,6 +26,11 @@ import {
 import { AuthSessionProvider } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
+import {
+  clearViewAsRoleId,
+  getViewAsRoleId,
+  setViewAsRoleId,
+} from '../lib/viewAsRole';
 import { BrandMark } from './layout/Sidebar';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
@@ -53,13 +59,16 @@ function oauthCacheScope({
   kind,
   mode,
   permissions,
+  view_as,
 }: AuthSession) {
+  const enforced = mode === 'enforce' || view_as != null;
   return JSON.stringify([
     authority,
     subject,
     kind,
-    mode !== 'enforce' || permissions.includes('upstreams:read'),
-    mode !== 'enforce' || permissions.includes('upstreams:read_account'),
+    view_as?.role_id ?? null,
+    !enforced || permissions.includes('upstreams:read'),
+    !enforced || permissions.includes('upstreams:read_account'),
   ]);
 }
 
@@ -100,6 +109,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       const requestId = ++requestSequence.current;
       let sentStoredToken = Boolean(getAdminToken());
       let retriedWithoutToken = false;
+      let retriedWithoutViewAs = false;
       if (showLoading) {
         endOAuthSession();
         setSessionState({ status: 'loading' });
@@ -142,9 +152,25 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           }
           if (
             error instanceof ApiError &&
+            !retriedWithoutViewAs &&
+            getViewAsRoleId() !== null &&
+            ((error.status === 404 && error.code === 'rbac_not_found') ||
+              (error.status === 403 && error.code === 'forbidden') ||
+              (error.status === 400 && error.code === 'invalid_view_as_role'))
+          ) {
+            clearViewAsRoleId();
+            retriedWithoutViewAs = true;
+            toast.warning(
+              'Exited role view because the selected role is no longer available.',
+            );
+            continue;
+          }
+          if (
+            error instanceof ApiError &&
             error.status === 403 &&
             error.code === 'actor_disabled'
           ) {
+            clearViewAsRoleId();
             setSessionState({ status: 'disabled' });
             return 'disabled';
           }
@@ -205,11 +231,24 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     await loadSession(false);
   }, [loadSession]);
 
+  const setViewAsRole = useCallback(
+    async (roleId: string | null) => {
+      setViewAsRoleId(roleId);
+      const status = await loadSession(false);
+      if (status === 'authenticated') {
+        queryClient.removeQueries({ type: 'inactive' });
+        await queryClient.resetQueries();
+      }
+    },
+    [loadSession],
+  );
+
   if (sessionState.status === 'authenticated') {
     return (
       <AuthSessionProvider
         session={sessionState.session}
         refreshSession={refreshSession}
+        setViewAsRole={setViewAsRole}
       >
         {children}
       </AuthSessionProvider>

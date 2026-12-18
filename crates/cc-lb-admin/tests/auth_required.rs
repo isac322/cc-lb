@@ -202,6 +202,7 @@ impl FakeVerifiedProvider {
             display_name: Some(subject.to_owned()),
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         }
     }
 }

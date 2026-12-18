@@ -6,6 +6,7 @@ import { useAuthSessionContext } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
+import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
 
 function SessionConsumer() {
@@ -33,6 +34,7 @@ function unauthorizedResponse(authMode: 'static_token' | 'external') {
 describe('AuthRequiredGate', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
@@ -75,6 +77,50 @@ describe('AuthRequiredGate', () => {
 
     expect(await screen.findByText('Protected content')).toBeDefined();
     expect(screen.getByText('alice:external')).toBeDefined();
+  });
+
+  it('sends X-CC-LB-View-As-Role and recovers if the viewed role is deleted', async () => {
+    setViewAsRoleId('deleted-role');
+    const seenHeaders: Array<string | null> = [];
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const roleHeader = headers.get('X-CC-LB-View-As-Role');
+        seenHeaders.push(roleHeader);
+        if (roleHeader === 'deleted-role') {
+          return new Response(
+            JSON.stringify({
+              error: 'rbac_not_found',
+              message: 'The requested view-as role does not exist.',
+            }),
+            { status: 404, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return Response.json({
+          authority: 'https://access.example.com',
+          subject: 'alice',
+          kind: 'human',
+          provider_id: 'cloudflare',
+          email: 'alice@example.com',
+          display_name: 'Alice',
+          ...ENROLLED_SESSION_POLICY,
+          expires_at_unix_secs: null,
+          auth_mode: 'external',
+          view_as: null,
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthRequiredGate>
+        <SessionConsumer />
+      </AuthRequiredGate>,
+    );
+
+    expect(await screen.findByText('alice:external')).toBeDefined();
+    expect(seenHeaders).toEqual(['deleted-role', null]);
+    clearViewAsRoleId();
   });
 
   it('evicts OAuth inventory and detail when account permission is revoked or the session ends', async () => {

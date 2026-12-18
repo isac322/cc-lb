@@ -36,6 +36,7 @@ impl AdminAuthProvider for HumanFixture {
                     display_name: None,
                     groups: vec!["never-audited-claim".into()],
                     expires_at_unix_secs: None,
+                    view_as_role: None,
                 })
             })
     }
@@ -360,4 +361,424 @@ async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
     );
     assert!(!audit.to_string().contains(marker));
     assert!(!audit.to_string().contains("never-audited-claim"));
+}
+
+async fn call_with_view_as(
+    app: &Router,
+    caller: Option<&str>,
+    view_as: &[&str],
+    method: &str,
+    path: &str,
+    etag: Option<&Value>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path);
+    req = match caller {
+        Some(subject) => req.header("x-fixture-subject", subject),
+        None => req.header("authorization", "Bearer fixture-bearer"),
+    };
+    for value in view_as {
+        req = req.header(VIEW_AS_ROLE_HEADER, *value);
+    }
+    if let Some(etag) = etag {
+        req = req.header("if-match", etag.to_string());
+    }
+    let body = if let Some(value) = body {
+        req = req.header("content-type", "application/json");
+        Body::from(value.to_string())
+    } else {
+        Body::empty()
+    };
+    let response = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).expect("JSON response"),
+    )
+}
+
+#[tokio::test]
+async fn view_as_role_downscopes_enforces_and_audits_without_escalation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = crate::routes::tests::test_state_without_storage();
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("rbac-view-as.sqlite").display()
+    );
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(&url, state.clock.clone())
+            .await
+            .unwrap(),
+    );
+    storage.initialize().await.unwrap();
+    let mut config = Config::default();
+    config.admin.auth = AdminAuthConfig {
+        providers: vec![
+            AdminAuthProviderConfig::StaticToken {
+                id: "token".into(),
+                token_env: "FIXTURE_SELECTOR".into(),
+            },
+            AdminAuthProviderConfig::CloudflareAccess {
+                id: "fixture".into(),
+                team_domain: ISSUER.into(),
+                audiences: vec!["fixture".into()],
+                header: "x-fixture-subject".into(),
+            },
+        ],
+    };
+    crate::rbac::reconcile_startup(
+        storage.as_ref(),
+        &config.admin.auth,
+        cc_lb_clock::unix_secs(state.clock.now()),
+    )
+    .await
+    .unwrap();
+    let auth = Arc::new(AdminAuthenticator::new(vec![
+        Arc::new(StaticTokenProvider::new("token", "fixture-bearer".into())),
+        Arc::new(HumanFixture),
+    ]));
+    state.config = Arc::new(config);
+    state.storage = Some(storage.clone());
+    state.admin_auth = auth.clone();
+    let app = crate::routes::build_router(state);
+
+    // 1. Unauthenticated request with view-as header is rejected at AuthN (401).
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri("/admin/v1/auth/session")
+        .header(VIEW_AS_ROLE_HEADER, "builtin:viewer")
+        .body(Body::empty())
+        .unwrap();
+    let unauth_res = app.clone().oneshot(unauth_req).await.unwrap();
+    assert_eq!(unauth_res.status(), StatusCode::UNAUTHORIZED);
+
+    // Enroll three humans: alice (Admin), bob (no admin_roles:read), carol (admin_roles:read + status:read).
+    let (_, alice) = call(
+        &app,
+        Some("alice"),
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    let (_, _bob) = call(
+        &app,
+        Some("bob"),
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    let (_, carol) = call(
+        &app,
+        Some("carol"),
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert!(alice["view_as"].is_null());
+
+    // Bind alice to builtin:admin.
+    let (_, roles_res) = call(&app, None, "GET", "/admin/v1/rbac/roles", None, None).await;
+    let admin_role = roles_res["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == RBAC_BUILTIN_ADMIN_ID)
+        .unwrap();
+    assert_eq!(
+        call(
+            &app,
+            None,
+            "POST",
+            &format!(
+                "/admin/v1/rbac/actors/{}/bindings",
+                alice["actor_id"].as_str().unwrap()
+            ),
+            Some(&alice["actor_etag"]),
+            Some(json!({"role_id": RBAC_BUILTIN_ADMIN_ID, "role_etag": admin_role["etag"]})),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    // Create a custom role with admin_roles:read + status:read (for carol) and one with principals:read + principals:create.
+    let (status, reader_role) = call(
+        &app,
+        None,
+        "POST",
+        "/admin/v1/rbac/roles",
+        None,
+        Some(json!({
+            "key": "role-reader",
+            "name": "Role Reader",
+            "permissions": ["admin_roles:read", "status:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        call(
+            &app,
+            None,
+            "POST",
+            &format!(
+                "/admin/v1/rbac/actors/{}/bindings",
+                carol["actor_id"].as_str().unwrap()
+            ),
+            Some(&carol["actor_etag"]),
+            Some(json!({"role_id": reader_role["id"], "role_etag": reader_role["etag"]})),
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let (status, principal_writer) = call(
+        &app,
+        None,
+        "POST",
+        "/admin/v1/rbac/roles",
+        None,
+        Some(json!({
+            "key": "principal-writer",
+            "name": "Principal Writer",
+            "permissions": ["principals:read", "principals:create"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let writer_role_id = principal_writer["id"].as_str().unwrap().to_owned();
+
+    // 2. Malformed headers -> 400 invalid_view_as_role.
+    let (s, b) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &[""],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"], "invalid_view_as_role");
+    let (s, b) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &[" builtin:viewer "],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"], "invalid_view_as_role");
+    let (s, b) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &["builtin:viewer", "builtin:admin"],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(b["error"], "invalid_view_as_role");
+
+    // 3. Unauthorized caller (bob lacks admin_roles:read) -> 403 even in off mode.
+    let (s, _) = call_with_view_as(
+        &app,
+        Some("bob"),
+        &["builtin:viewer"],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 4. Unknown role ID -> 404 rbac_not_found.
+    let (s, b) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &["no-such-role"],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(b["error"], "rbac_not_found");
+
+    // 5. Escalation attempt: carol (admin_roles:read + status:read) views as builtin:admin -> gets ONLY intersection.
+    let (s, carol_as_admin) = call_with_view_as(
+        &app,
+        Some("carol"),
+        &[RBAC_BUILTIN_ADMIN_ID],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(carol_as_admin["view_as"]["role_id"], RBAC_BUILTIN_ADMIN_ID);
+    let perms: Vec<&str> = carol_as_admin["permissions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(perms, vec!["admin_roles:read", "status:read"]);
+    let (s, _) = call_with_view_as(
+        &app,
+        Some("carol"),
+        &[RBAC_BUILTIN_ADMIN_ID],
+        "POST",
+        "/admin/v1/principals",
+        None,
+        Some(json!({"name": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 6. Down-scoping enforces even in off mode: alice (Admin) views as builtin:viewer.
+    let (s, alice_as_viewer) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &["builtin:viewer"],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        alice_as_viewer["view_as"],
+        json!({"role_id": "builtin:viewer", "role_name": "Viewer", "role_kind": "builtin"})
+    );
+    assert!(
+        !alice_as_viewer["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("principals:create"))
+    );
+    let (s, _) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &["builtin:viewer"],
+        "POST",
+        "/admin/v1/principals",
+        None,
+        Some(json!({"name": "blocked"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // 7. Writes allowed under intersection + audit preserves real actor and records view_as_role.
+    let (s, created) = call_with_view_as(
+        &app,
+        Some("alice"),
+        &[&writer_role_id],
+        "POST",
+        "/admin/v1/principals",
+        None,
+        Some(json!({"name": "allowed-under-view-as", "kind": "human"})),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "write permitted by role intersection: {created}"
+    );
+
+    // 8. BreakGlass down-scoping disables BreakGlass bypass & downgrade.
+    let (s, bg_as_viewer) = call_with_view_as(
+        &app,
+        None,
+        &["builtin:viewer"],
+        "GET",
+        "/admin/v1/auth/session",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(bg_as_viewer["permissions"].as_array().unwrap().len(), 7);
+    let (s, _) = call_with_view_as(
+        &app,
+        None,
+        &["builtin:viewer"],
+        "POST",
+        "/admin/v1/principals",
+        None,
+        Some(json!({"name": "bg-blocked"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Advance mode to shadow (without view-as), then verify break-glass cannot downgrade while viewing as builtin:admin.
+    let (_, settings) = call(&app, None, "GET", "/admin/v1/auth/session", None, None).await;
+    assert_eq!(
+        call(
+            &app,
+            None,
+            "POST",
+            "/admin/v1/rbac/settings/mode",
+            Some(&settings["settings_etag"]),
+            Some(json!({"from": "off", "to": "shadow"})),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, settings) = call(&app, None, "GET", "/admin/v1/auth/session", None, None).await;
+    assert_eq!(
+        call_with_view_as(
+            &app,
+            None,
+            &[RBAC_BUILTIN_ADMIN_ID],
+            "POST",
+            "/admin/v1/rbac/settings/mode",
+            Some(&settings["settings_etag"]),
+            Some(json!({"from": "shadow", "to": "off"})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 9. Verify audit trail preserves real actor and records view_as_role on denials and writes.
+    drain_audit_tasks(&auth).await;
+    let (_, audit) = call(&app, None, "GET", "/admin/v1/audit?limit=200", None, None).await;
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|row| row["admin_action"] == "authz_denied"
+                && row["actor_subject"] == "alice"
+                && row["payload"]["view_as_role"] == "builtin:viewer"),
+        "expected alice denial audit to record view_as_role=builtin:viewer"
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|row| row["route"] == "/admin/v1/principals"
+                && row["status"] == 201
+                && row["actor_subject"] == "alice"
+                && row["payload"]["view_as_role"] == writer_role_id),
+        "expected alice principal create audit to record view_as_role={writer_role_id}"
+    );
 }

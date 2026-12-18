@@ -135,6 +135,7 @@ impl CloudflareAccessProvider {
                 display_name,
                 groups: Vec::new(),
                 expires_at_unix_secs: Some(claims.exp),
+                view_as_role: None,
             });
         }
 
@@ -150,6 +151,7 @@ impl CloudflareAccessProvider {
             display_name: Some(common_name),
             groups: Vec::new(),
             expires_at_unix_secs: Some(claims.exp),
+            view_as_role: None,
         })
     }
 }

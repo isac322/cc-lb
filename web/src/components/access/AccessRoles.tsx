@@ -1,11 +1,18 @@
-import { ChevronRight, Star } from 'lucide-react';
+import { ChevronRight, Eye, Star } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
   type ActorAssignment,
   analyzeDefaultRoleRisk,
   type RbacRole,
 } from '../../lib/rbac';
-import { Badge, Card, CardBody, cx, EmptyState } from '../ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  cx,
+  EmptyState,
+} from '../ui/primitives';
 import { buildRoleLabels, sortRoles } from './AccessPeople';
 
 function groupPermissionsByResource(
@@ -29,11 +36,15 @@ export function AccessRolesList({
   actors,
   defaultRoleId,
   starred,
+  activeViewAsRoleId,
+  onViewAs,
 }: {
   roles: readonly RbacRole[];
   actors?: readonly ActorAssignment[];
   defaultRoleId?: string | null;
   starred: ReadonlySet<string>;
+  activeViewAsRoleId?: string | null;
+  onViewAs?: (roleId: string) => void;
 }) {
   const ordered = useMemo(() => sortRoles(roles), [roles]);
   const labels = useMemo(() => buildRoleLabels(roles), [roles]);
@@ -64,45 +75,63 @@ export function AccessRolesList({
         const groups = expanded
           ? groupPermissionsByResource(role.permissions)
           : [];
+        const viewingThis = activeViewAsRoleId === role.id;
         return (
           <Card key={role.id} className="overflow-hidden">
-            <button
-              type="button"
-              aria-expanded={expanded}
-              onClick={() => setExpandedId(expanded ? null : role.id)}
-              className="flex w-full cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
-            >
-              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                <ChevronRight
-                  className={cx(
-                    'size-4 shrink-0 text-text-faint transition-transform',
-                    expanded && 'rotate-90',
-                  )}
-                  aria-hidden="true"
-                />
-                <span className="font-medium text-text wrap-anywhere">
-                  {label}
-                </span>
-                <Badge>{role.kind === 'builtin' ? 'Built-in' : 'Custom'}</Badge>
-                {defaultRoleId === role.id ? (
-                  <Badge
-                    tone={
-                      risk.accessManagement.length > 0
-                        ? 'danger'
-                        : risk.starred.length > 0
-                          ? 'warn'
-                          : 'neutral'
-                    }
-                  >
-                    Default
+            <div className="flex items-center gap-2 pr-3">
+              <button
+                type="button"
+                aria-expanded={expanded}
+                onClick={() => setExpandedId(expanded ? null : role.id)}
+                className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <ChevronRight
+                    className={cx(
+                      'size-4 shrink-0 text-text-faint transition-transform',
+                      expanded && 'rotate-90',
+                    )}
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium text-text wrap-anywhere">
+                    {label}
+                  </span>
+                  <Badge>
+                    {role.kind === 'builtin' ? 'Built-in' : 'Custom'}
                   </Badge>
-                ) : null}
-              </div>
-              <div className="flex shrink-0 items-center gap-4 text-caption tabular-nums text-text-muted">
-                {holders !== null ? <span>{holders} assigned</span> : null}
-                <span>{role.permissions.length} permissions</span>
-              </div>
-            </button>
+                  {defaultRoleId === role.id ? (
+                    <Badge
+                      tone={
+                        risk.accessManagement.length > 0
+                          ? 'danger'
+                          : risk.starred.length > 0
+                            ? 'warn'
+                            : 'neutral'
+                      }
+                    >
+                      Default
+                    </Badge>
+                  ) : null}
+                </div>
+                <div className="flex shrink-0 items-center gap-4 text-caption tabular-nums text-text-muted">
+                  {holders !== null ? <span>{holders} assigned</span> : null}
+                  <span>{role.permissions.length} permissions</span>
+                </div>
+              </button>
+              {viewingThis ? (
+                <Badge tone="warn">Viewing</Badge>
+              ) : onViewAs ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  iconLeft={<Eye className="size-3.5" aria-hidden="true" />}
+                  aria-label={`View as ${label}`}
+                  onClick={() => onViewAs(role.id)}
+                >
+                  View as
+                </Button>
+              ) : null}
+            </div>
             {expanded ? (
               <CardBody className="border-t border-row pt-3">
                 {groups.length > 0 ? (
