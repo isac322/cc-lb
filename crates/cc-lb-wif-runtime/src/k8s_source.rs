@@ -87,7 +87,7 @@ impl K8sTokenRequestProvider {
         validate_k8s_path_segment("namespace", &self.namespace)?;
         validate_k8s_path_segment("service_account", &self.service_account)?;
         let path = format!(
-            "/apis/authentication.k8s.io/v1/namespaces/{}/serviceaccounts/{}/token",
+            "/api/v1/namespaces/{}/serviceaccounts/{}/token",
             self.namespace, self.service_account
         );
         if let Some(base) = &self.endpoint_override {
@@ -261,7 +261,7 @@ mod tests {
         let url = valid.resolve_request_url().expect("valid url");
         assert_eq!(
             url.path(),
-            "/apis/authentication.k8s.io/v1/namespaces/prod/serviceaccounts/cc-lb-proxy/token"
+            "/api/v1/namespaces/prod/serviceaccounts/cc-lb-proxy/token"
         );
     }
 }
