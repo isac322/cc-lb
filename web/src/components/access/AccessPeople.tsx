@@ -32,8 +32,24 @@ function fallbackRoleName(roleId: string): string {
 
 function sortRoles(roles: readonly RbacRole[]): RbacRole[] {
   return [...roles].sort(
-    (a, b) => roleRank(a.id) - roleRank(b.id) || a.name.localeCompare(b.name),
+    (a, b) =>
+      roleRank(a.id) - roleRank(b.id) ||
+      a.name.localeCompare(b.name) ||
+      a.key.localeCompare(b.key),
   );
+}
+
+function buildRoleLabels(roles: readonly RbacRole[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const role of roles) {
+    counts.set(role.name, (counts.get(role.name) ?? 0) + 1);
+  }
+  const labels = new Map<string, string>();
+  for (const role of roles) {
+    const duplicate = (counts.get(role.name) ?? 0) > 1;
+    labels.set(role.id, duplicate ? `${role.name} (${role.key})` : role.name);
+  }
+  return labels;
 }
 
 export function AccessActorRow({
@@ -59,17 +75,19 @@ export function AccessActorRow({
     () => new Map(roles.map((role) => [role.id, role])),
     [roles],
   );
+  const roleLabels = useMemo(() => buildRoleLabels(roles), [roles]);
   const assignedIds = useMemo(
     () => new Set(bindings.map(({ role_id }) => role_id)),
     [bindings],
   );
+  const hasBuiltIn = assignedIds.has(VIEWER) || assignedIds.has(ADMIN);
   const assignedRoles = useMemo(
     () =>
       bindings
         .map((binding) => ({
           binding,
           label:
-            roleById.get(binding.role_id)?.name ??
+            roleLabels.get(binding.role_id) ??
             fallbackRoleName(binding.role_id),
         }))
         .sort(
@@ -77,7 +95,7 @@ export function AccessActorRow({
             roleRank(a.binding.role_id) - roleRank(b.binding.role_id) ||
             a.label.localeCompare(b.label),
         ),
-    [bindings, roleById],
+    [bindings, roleLabels],
   );
   const addOptions = useMemo(
     () =>
@@ -85,18 +103,21 @@ export function AccessActorRow({
         .filter((role) => !assignedIds.has(role.id))
         .map((role) => ({
           value: role.id,
-          label: role.name,
+          label: roleLabels.get(role.id) ?? role.name,
           disabled: !mayAssign(role, can),
         })),
-    [roles, assignedIds, can],
+    [roles, assignedIds, roleLabels, can],
   );
 
   const addRole = (value: string) => {
     if (!value) return;
     const role = roleById.get(value);
     if (!role) return;
+    // The server allows at most one built-in role per actor; atomically swap
+    // when the actor already holds the other built-in role.
+    const kind = role.kind === 'builtin' && hasBuiltIn ? 'replace' : 'bind';
     onChange({
-      kind: 'bind',
+      kind,
       actorId: actor.id,
       etag: actor.etag,
       role: { role_id: role.id, role_etag: role.etag },
@@ -169,9 +190,9 @@ export function AccessActorRow({
           assignedRoles.map(({ binding, label }) => (
             <span
               key={binding.id}
-              className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-bg-sub px-2 py-0.5 text-caption text-text"
+              className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-sm border border-subtle bg-bg-sub px-2 py-0.5 text-caption text-text"
             >
-              <span>{label}</span>
+              <span className="min-w-0 wrap-anywhere">{label}</span>
               {editable && !disabled ? (
                 <button
                   type="button"
@@ -185,7 +206,7 @@ export function AccessActorRow({
                       bindingId: binding.id,
                     })
                   }
-                  className="inline-flex items-center justify-center rounded-sm p-0.5 text-text-faint transition-colors hover:text-danger-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent control-disabled"
+                  className="inline-flex shrink-0 items-center justify-center rounded-sm p-0.5 text-text-faint transition-colors hover:text-danger-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent control-disabled"
                 >
                   <X className="size-3" aria-hidden="true" />
                 </button>
@@ -241,9 +262,10 @@ export function AccessDefaultRole({
   } | null>(null);
 
   const orderedRoles = useMemo(() => sortRoles(roles), [roles]);
+  const roleLabels = useMemo(() => buildRoleLabels(roles), [roles]);
   const options = orderedRoles.map((role) => ({
     value: role.id,
-    label: role.name,
+    label: roleLabels.get(role.id) ?? role.name,
     disabled: !mayAssign(role, can),
   }));
   const anyAssignable = options.some((option) => !option.disabled);

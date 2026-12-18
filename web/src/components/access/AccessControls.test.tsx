@@ -111,6 +111,16 @@ test('lists all assigned built-in and custom roles and adds or removes any bindi
     role: { role_id: developer.id, role_etag: 9 },
   });
 
+  // Switching from Viewer to Admin uses atomic built-in replacement.
+  await user.click(picker);
+  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  expect(onChange).toHaveBeenLastCalledWith({
+    kind: 'replace',
+    actorId: 'actor-1',
+    etag: 7,
+    role: { role_id: ADMIN, role_etag: 5 },
+  });
+
   await user.click(
     screen.getByRole('button', { name: 'Remove History from Ada' }),
   );
@@ -120,6 +130,39 @@ test('lists all assigned built-in and custom roles and adds or removes any bindi
     etag: 7,
     bindingId: 'custom-binding',
   });
+});
+
+test('disambiguates duplicate role display names using role keys', async () => {
+  const user = userEvent.setup();
+  const customAdmin: RbacRole = {
+    ...developer,
+    id: 'custom:ops-admin',
+    key: 'ops-admin',
+    name: 'Admin',
+    etag: 12,
+  };
+  render(
+    <ul>
+      <AccessActorRow
+        record={{
+          ...actor,
+          bindings: [{ id: 'custom-admin-b', role_id: customAdmin.id }],
+        }}
+        roles={[viewer, admin, customAdmin]}
+        editable
+        pending={false}
+        can={canManage}
+        onChange={vi.fn()}
+      />
+    </ul>,
+  );
+  expect(
+    screen.getByRole('button', { name: 'Remove Admin (ops-admin) from Ada' }),
+  ).toBeDefined();
+  await user.click(screen.getByRole('combobox', { name: 'Add role for Ada' }));
+  expect(
+    await screen.findByRole('option', { name: 'Admin (admin)' }),
+  ).toBeDefined();
 });
 
 test('keeps unbinding available without possession of unassigned roles', async () => {

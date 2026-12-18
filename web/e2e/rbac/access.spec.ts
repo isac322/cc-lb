@@ -164,7 +164,8 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER].sort());
     await select(automation, emergency, 'Admin');
     await expect(removeRole(emergency, 'Admin', 'automation')).toBeVisible();
-    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER, ADMIN].sort());
+    await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
+    expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, ADMIN].sort());
 
     const reviewed = await actorState(agent.actor_id!);
     const roles = await api<{ roles: { id: string; etag: number }[] }>('/rbac/roles');
@@ -173,12 +174,12 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       body: { role_id: VIEWER, role_etag: roles.roles.find(({ id }) => id === VIEWER)!.etag },
     });
     const current = await actorState(agent.actor_id!);
-    await removeRole(emergency, 'Viewer', 'automation').click();
+    await removeRole(emergency, 'Admin', 'automation').click();
     await expect(emergency.getByText('Access changed before this update.', { exact: false })).toBeVisible();
     await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
     expect((await actorState(agent.actor_id!)).actor.etag).toBe(current.actor.etag);
 
-    const noCas = `${state.web}/admin/v1/rbac/actors/${agent.actor_id}/bindings`;
+    const noCas = `${state.web}/admin/v1/rbac/actors/${agent.actor_id}/bindings/builtin`;
     const stripCas = (route: Route) => {
       const headers = { ...route.request().headers(), ...state.emergency };
       delete headers['if-match'];
