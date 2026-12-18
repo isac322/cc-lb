@@ -1837,18 +1837,26 @@ fn build_vertex_sources(
                 )
                 .ok()?;
                 let wif_config = record.wif_config.as_ref()?;
-                let material_hash = resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
-                let source = registry.get(&upstream_id, material_hash.as_bytes()).or_else(|| {
-                    let minter = cc_lb_wif_runtime::build_wif_minter(
-                        record.kind,
-                        wif_config,
-                        &runtime.wif_config,
-                        Arc::clone(&runtime.wif_stage1_transport),
-                        Arc::clone(&runtime.wif_stage2_transport),
-                    )
-                    .ok()?;
-                    Some(registry.source_for(upstream_id, material_hash.as_bytes(), minter, clock.clone()))
-                })?;
+                let material_hash =
+                    resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
+                let source = registry
+                    .get(&upstream_id, material_hash.as_bytes())
+                    .or_else(|| {
+                        let minter = cc_lb_wif_runtime::build_wif_minter(
+                            record.kind,
+                            wif_config,
+                            &runtime.wif_config,
+                            Arc::clone(&runtime.wif_stage1_transport),
+                            Arc::clone(&runtime.wif_stage2_transport),
+                        )
+                        .ok()?;
+                        Some(registry.source_for(
+                            upstream_id,
+                            material_hash.as_bytes(),
+                            minter,
+                            clock.clone(),
+                        ))
+                    })?;
                 return Some((record.id, source));
             }
             let ciphertext = record.api_key_ciphertext.as_deref()?;
@@ -2236,7 +2244,8 @@ fn build_wif_signer_for_record(
                         quota_project_id, ..
                     }
                     | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
-                        quota_project_id, ..
+                        quota_project_id,
+                        ..
                     } => quota_project_id.clone(),
                     _ => None,
                 })

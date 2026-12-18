@@ -338,7 +338,9 @@ export function WifPreflightStages({
     >
       <div className="text-caption font-medium text-text">
         {verdict === 'ok'
-          ? 'All 3 verification checks passed'
+          ? stages.stage3.status === 'skipped'
+            ? 'Stage 1 & Stage 2 verified (Stage 3 skipped)'
+            : 'All 3 verification checks passed'
           : 'Verification blocked — resolve failing stage'}
       </div>
       <div className="flex flex-col gap-1.5">

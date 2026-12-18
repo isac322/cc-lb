@@ -83,7 +83,8 @@ pub fn ensure_source_allowed_by_config(
     config: &UpstreamWifConfig,
     source: &WifSubjectSource,
 ) -> Result<(), WifRuntimeError> {
-    if let Some(reason) = identity_kind_restriction(config, identity_kind_for_subject_source(source))
+    if let Some(reason) =
+        identity_kind_restriction(config, identity_kind_for_subject_source(source))
     {
         return Err(WifRuntimeError::Disabled(reason.to_owned()));
     }

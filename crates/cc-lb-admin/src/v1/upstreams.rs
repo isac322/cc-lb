@@ -2851,6 +2851,7 @@ async fn check_stored_vertex(
             config,
             base_url,
             minted.secret.as_str(),
+            minted.quota_project.as_deref(),
         )
         .await;
         require_vertex_probe_ok(outcome)?;
@@ -2943,12 +2944,11 @@ async fn install_upstream_api_key(
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::XaiApiKey => {
-            let existing_details =
-                if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
-                    None
-                } else {
-                    storage(&state)?.get_api_key_details(current.id).await?
-                };
+            let existing_details = if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                None
+            } else {
+                storage(&state)?.get_api_key_details(current.id).await?
+            };
             prepare_api_key_update(
                 &state,
                 &current,

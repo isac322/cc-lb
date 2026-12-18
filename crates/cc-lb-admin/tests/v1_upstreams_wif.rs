@@ -5,7 +5,8 @@ use axum::http::StatusCode;
 use cc_lb_admin::{AdminState, router};
 use cc_lb_clock::TestClock;
 use cc_lb_config::{
-    Config, UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider,
+    Config, UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind,
+    WifTargetProvider,
 };
 use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_scheduler::admin::SchedulerAdminHandle;
@@ -599,11 +600,7 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         "{}",
         secret_created.body
     );
-    let anth_id: uuid::Uuid = secret_created.body["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let anth_id: uuid::Uuid = secret_created.body["id"].as_str().unwrap().parse().unwrap();
     let installed_secret = send(
         &app,
         "PUT",
@@ -688,7 +685,12 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         Some(&switched.etag()),
     )
     .await;
-    assert_eq!(bad_proj.status, StatusCode::BAD_REQUEST, "{}", bad_proj.body);
+    assert_eq!(
+        bad_proj.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        bad_proj.body
+    );
     assert_eq!(bad_proj.body["error"], "unexpected_project_id");
 
     let with_ws = send(
@@ -728,7 +730,12 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         None,
     )
     .await;
-    assert_eq!(openai_wif.status, StatusCode::CREATED, "{}", openai_wif.body);
+    assert_eq!(
+        openai_wif.status,
+        StatusCode::CREATED,
+        "{}",
+        openai_wif.body
+    );
     let openai_usage = send(
         &app,
         "GET",
@@ -765,7 +772,12 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         None,
     )
     .await;
-    assert_eq!(gemini_wif.status, StatusCode::CREATED, "{}", gemini_wif.body);
+    assert_eq!(
+        gemini_wif.status,
+        StatusCode::CREATED,
+        "{}",
+        gemini_wif.body
+    );
     let gemini_usage = send(
         &app,
         "GET",
@@ -808,7 +820,12 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         None,
     )
     .await;
-    assert_eq!(vertex_wif.status, StatusCode::CREATED, "{}", vertex_wif.body);
+    assert_eq!(
+        vertex_wif.status,
+        StatusCode::CREATED,
+        "{}",
+        vertex_wif.body
+    );
     let vertex_id = vertex_wif.body["id"].as_str().unwrap();
     let vertex_usage = send(
         &app,
@@ -908,9 +925,9 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     let disabled_app = spawn_wif_state_for_storage(
         storage.clone(),
         clock2.clone(),
-        SchedulerAdminHandle::new(SchedulerBackend::Sqlite(
-            SqliteSchedulerBackend::new(sched_pool, clock2),
-        )),
+        SchedulerAdminHandle::new(SchedulerBackend::Sqlite(SqliteSchedulerBackend::new(
+            sched_pool, clock2,
+        ))),
         UpstreamWifConfig::default(),
     );
     let status_disabled = send(&disabled_app, "GET", "/admin/v1/status", None, None).await;
@@ -1082,7 +1099,10 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         .iter()
         .find(|i| i["id"] == "aws-sts-prod")
         .unwrap();
-    assert_eq!(aws_entry["compatible_providers"], json!(["gemini", "vertex"]));
+    assert_eq!(
+        aws_entry["compatible_providers"],
+        json!(["gemini", "vertex"])
+    );
     assert_eq!(aws_entry["supports_google_direct"], false);
 
     // 2. inspect-stage1 reports private K8s inline JWKS guidance and rejects aws_sts+anthropic compatibility cleanly.
@@ -1097,7 +1117,12 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         None,
     )
     .await;
-    assert_eq!(inspect_priv_k8s.status, StatusCode::OK, "{}", inspect_priv_k8s.body);
+    assert_eq!(
+        inspect_priv_k8s.status,
+        StatusCode::OK,
+        "{}",
+        inspect_priv_k8s.body
+    );
     assert_eq!(inspect_priv_k8s.body["compatible"], true);
     assert_eq!(inspect_priv_k8s.body["issuer_reachability"], "private");
     assert_eq!(
@@ -1117,8 +1142,18 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         None,
     )
     .await;
-    assert_eq!(inspect_priv_gcp.status, StatusCode::OK, "{}", inspect_priv_gcp.body);
-    assert!(inspect_priv_gcp.body.to_string().contains("JWK file (JSON)"));
+    assert_eq!(
+        inspect_priv_gcp.status,
+        StatusCode::OK,
+        "{}",
+        inspect_priv_gcp.body
+    );
+    assert!(
+        inspect_priv_gcp
+            .body
+            .to_string()
+            .contains("JWK file (JSON)")
+    );
 
     let inspect_oai_k8s = send(
         &app,
@@ -1131,7 +1166,12 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         None,
     )
     .await;
-    assert_eq!(inspect_oai_k8s.status, StatusCode::OK, "{}", inspect_oai_k8s.body);
+    assert_eq!(
+        inspect_oai_k8s.status,
+        StatusCode::OK,
+        "{}",
+        inspect_oai_k8s.body
+    );
     let oai_dump = inspect_oai_k8s.body.to_string();
     assert!(oai_dump.contains("idp_..."));
     assert!(!oai_dump.contains("wip_"));
@@ -1147,7 +1187,12 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         None,
     )
     .await;
-    assert_eq!(inspect_aws_ant.status, StatusCode::OK, "{}", inspect_aws_ant.body);
+    assert_eq!(
+        inspect_aws_ant.status,
+        StatusCode::OK,
+        "{}",
+        inspect_aws_ant.body
+    );
     assert_eq!(inspect_aws_ant.body["compatible"], false);
     assert!(
         inspect_aws_ant.body["incompatibility_reason"]
@@ -1244,7 +1289,10 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
     .await;
     assert_eq!(inspect_missing_file.status, StatusCode::OK);
     let inspect_file_dump = inspect_missing_file.body.to_string();
-    assert!(!inspect_file_dump.contains("must-never-leak"), "{inspect_file_dump}");
+    assert!(
+        !inspect_file_dump.contains("must-never-leak"),
+        "{inspect_file_dump}"
+    );
     assert!(
         !inspect_file_dump.contains(&temp.path().display().to_string()),
         "{inspect_file_dump}"
@@ -1260,7 +1308,10 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
     .await;
     assert_eq!(inspect_missing_spire.status, StatusCode::OK);
     let inspect_spire_dump = inspect_missing_spire.body.to_string();
-    assert!(!inspect_spire_dump.contains("must-never-leak"), "{inspect_spire_dump}");
+    assert!(
+        !inspect_spire_dump.contains("must-never-leak"),
+        "{inspect_spire_dump}"
+    );
     assert!(
         !inspect_spire_dump.contains(&temp.path().display().to_string()),
         "{inspect_spire_dump}"
@@ -1269,7 +1320,10 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
     // Note: spawn_wif_harness uses split mode here; also test runtime mode Stage 1 error redaction
     // by spawning a minimal runtime-enabled router or checking preflight response stays clean.
     let preflight_dump = preflight.body.to_string();
-    assert!(!preflight_dump.contains("must-never-leak"), "{preflight_dump}");
+    assert!(
+        !preflight_dump.contains("must-never-leak"),
+        "{preflight_dump}"
+    );
     assert!(
         !preflight_dump.contains(&temp.path().display().to_string()),
         "{preflight_dump}"
@@ -1429,7 +1483,12 @@ async fn inspect_stage1_covers_all_24_provider_source_cells_including_azure_and_
                 None,
             )
             .await;
-            assert_eq!(res.status, StatusCode::OK, "({id}, {provider}, {ex}): {}", res.body);
+            assert_eq!(
+                res.status,
+                StatusCode::OK,
+                "({id}, {provider}, {ex}): {}",
+                res.body
+            );
             let expect_compat = match (id, ex) {
                 ("aws", "anthropic_rfc7523" | "openai_rfc8693") => false,
                 ("gcp", "google_direct_metadata") => true,
@@ -1439,7 +1498,10 @@ async fn inspect_stage1_covers_all_24_provider_source_cells_including_azure_and_
             assert_eq!(res.body["compatible"], expect_compat, "({id}, {ex})");
             if expect_compat {
                 assert!(
-                    !res.body["registration_steps"].as_array().unwrap().is_empty(),
+                    !res.body["registration_steps"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty(),
                     "missing steps for ({id}, {ex})"
                 );
             }

@@ -296,4 +296,35 @@ describe('WifSetupGuide & WifPreflightStages', () => {
     expect(screen.getByText('SKIP')).toBeTruthy();
     expect(screen.getByRole('alert').textContent).toContain('invalid_grant');
   });
+
+  test('renders skipped Stage 3 summary header when verdict is ok without Vertex target', () => {
+    render(
+      <WifPreflightStages
+        verdict="ok"
+        detail="Stage 1 & Stage 2 succeeded (Stage 3 Vertex probe skipped: Vertex project/location not provided)"
+        stages={{
+          stage1: {
+            status: 'passed',
+            detail: 'Acquired Stage 1 proof',
+            summary: null,
+          },
+          stage2: {
+            status: 'passed',
+            detail: 'Federated upstream token minted',
+            summary: null,
+          },
+          stage3: {
+            status: 'skipped',
+            detail:
+              'Stage 1 & Stage 2 verified (Vertex API probe skipped: Vertex project/location not provided)',
+            summary: null,
+          },
+        }}
+      />,
+    );
+    expect(
+      screen.getByText('Stage 1 & Stage 2 verified (Stage 3 skipped)'),
+    ).toBeTruthy();
+    expect(screen.getByText('SKIP')).toBeTruthy();
+  });
 });

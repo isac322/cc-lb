@@ -2596,3 +2596,166 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   });
   cleanup();
 });
+
+test('split admin deployment (preflight_supported: false) skips live verification and submits skip_preflight: true', async () => {
+  const createdBodies: Record<string, unknown>[] = [];
+  let preflightCalled = false;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: true,
+              cloud_metadata_enabled: false,
+              spiffe_socket_enabled: false,
+              preflight_supported: false,
+              identities: [
+                {
+                  id: 'k8s-prod',
+                  label: 'Kubernetes TokenRequest',
+                  kind: 'k8s_token_request',
+                  target_summary: 'sa: cc-lb',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['anthropic', 'openai', 'vertex'],
+                  supports_google_direct: false,
+                  issuer_url: 'https://k8s.example.com',
+                  jwks_public_hint: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'k8s-prod',
+            provider: 'anthropic',
+            exchange_kind: 'anthropic_rfc7523',
+            compatible: true,
+            incompatibility_reason: null,
+            recommended_alternative: null,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Claude Console',
+            probe_ok: false,
+            probe_error: 'split admin mode',
+            issuer_reachability: 'public',
+            claims: null,
+            default_audience: 'https://api.anthropic.com',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1 · Issuer (Kubernetes)',
+                action: 'Copy issuer',
+                fields: [],
+                note: null,
+                cli_label: null,
+                cli_command: null,
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        preflightCalled = true;
+        return new Response(JSON.stringify({}), { status: 500 });
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        createdBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            id: 'up-split-1',
+            name: 'Anthropic WIF',
+            kind: 'anthropic_api_key',
+            credential_mode: 'wif',
+            enabled: true,
+            warmup_enabled: true,
+            revision: 1,
+            spec_revision: 1,
+            wif_config: body.wif_config,
+            oauth_credentials_present: false,
+            created_at: 1700000000,
+            updated_at: 1700000000,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'k8s-prod',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
+  await vi.waitFor(() => {
+    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(nextToBind);
+
+  await within(dialog).findByRole('heading', {
+    name: 'Bind Anthropic IDs',
+  });
+  expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
+  expect(
+    within(dialog).getByText(/Live 3-stage verification is unavailable/),
+  ).toBeTruthy();
+
+  // Attempting to advance before required Stage 2 IDs are filled surfaces validation error.
+  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
+  await within(dialog).findByRole('alert');
+
+  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
+    target: { value: 'fdrl_split_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
+    target: { value: 'org_split_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
+    target: { value: 'svac_split_01' },
+  });
+
+  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
+  await within(dialog).findByText('Ready to save WIF upstream');
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(preflightCalled).toBe(false);
+  expect(createdBodies[0]?.skip_preflight).toBe(true);
+  cleanup();
+});

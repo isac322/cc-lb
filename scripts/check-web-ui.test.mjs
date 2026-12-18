@@ -42,7 +42,7 @@ function createValidRepoFixture() {
       '---',
       '',
       '# Design',
-      'Invariants: FR1 FR2 FR3 FR4 H1 H2 H3 T1 T2 T3 T4 T5 T6 L1 L2 S1 S2 N1.',
+      'Invariants: FR1 FR2 FR3 FR4 H1 H2 H3 T1 T2 T3 T4 T5 T6 L1 L2 S1 S2 N1 D1 D2 D3 D4 D5 D6.',
       'See `src/components/ui/Select.tsx` for `/` and `/connect`.',
       '',
     ].join('\n'),
@@ -210,9 +210,26 @@ describe('check-web-ui', () => {
 
   test('catches hex literals and raw white/black classes while allowing danger-solid text-white in primitives.tsx', () => {
     const { root, write } = createValidRepoFixture();
+    const dialogFixtureLines = [
+      'export function Modal() {',
+      '  return (',
+      '    <BaseDialog.Viewport>',
+      '      <BaseDialog.Popup className="grid-rows-[auto_minmax(0,1fr)_auto]">',
+      '        <div data-slot="dialog-header" />',
+      '        <div data-slot="dialog-body" />',
+      '        <div data-slot="dialog-footer" />',
+      '      </BaseDialog.Popup>',
+      '    </BaseDialog.Viewport>',
+      '  );',
+      '}',
+      'export function ConfirmDialog() {',
+      '  return <BaseAlertDialog.Viewport />;',
+      '}',
+    ];
     write(
       'web/src/components/ui/primitives.tsx',
       [
+        ...dialogFixtureLines,
         'export function DangerButton() {',
         '  return <button className="bg-danger-solid border border-danger-solid text-white">Delete</button>;',
         '}',
@@ -245,6 +262,7 @@ describe('check-web-ui', () => {
     write(
       'web/src/components/ui/primitives.tsx',
       [
+        ...dialogFixtureLines,
         'export function DangerButton() {',
         '  return <button className="bg-danger-solid text-white bg-white">Bad</button>;',
         '}',
@@ -253,7 +271,35 @@ describe('check-web-ui', () => {
     const resPrimitivesBad = runWebUiChecks(root);
     expect(resPrimitivesBad.ok).toBe(false);
     expect(
-      resPrimitivesBad.errors.some((e) => e.includes('primitives.tsx:2 [banned-raw-white-black]')),
+      resPrimitivesBad.errors.some((e) => e.includes('primitives.tsx:') && e.includes('[banned-raw-white-black]')),
     ).toBe(true);
+  });
+
+  test('enforces dialog geometry invariants D1, D2, D4, and D5', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/CustomDialog.tsx',
+      'export function CustomDialog() { return <BaseDialog.Popup className="-translate-y-1/2 transition-[height] interpolate-size" />; }\n',
+    );
+    write(
+      'web/src/components/upstreams/connect/BadWizard.tsx',
+      'export function BadWizard() { return <div className="min-h-[24rem]" />; }\n',
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('[dialog-primitive-owner]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-interpolate-size]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-layout-transition]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[wizard-no-adhoc-min-height]'))).toBe(true);
+
+    write(
+      'web/src/components/ui/primitives.tsx',
+      'export function Modal() { return <BaseDialog.Popup className="-translate-y-1/2" />; }\n',
+    );
+    const resPrimitives = runWebUiChecks(root);
+    expect(resPrimitives.ok).toBe(false);
+    expect(resPrimitives.errors.some((e) => e.includes('[dialog-no-center-translate]'))).toBe(true);
+    expect(resPrimitives.errors.some((e) => e.includes('[dialog-slots-required]'))).toBe(true);
   });
 });

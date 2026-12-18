@@ -137,7 +137,10 @@ async fn preflight(
     let kind = body.kind.unwrap_or(UpstreamKind::AnthropicApiKey);
     let is_wif = body.credential_mode == Some(CredentialMode::Wif) || body.wif_config.is_some();
     if is_wif {
-        if body.credential_mode.is_some_and(|mode| mode != CredentialMode::Wif) {
+        if body
+            .credential_mode
+            .is_some_and(|mode| mode != CredentialMode::Wif)
+        {
             return Err(UpstreamError::InvalidInput {
                 field: "credential_mode".to_owned(),
                 reason: "wif_config requires credential_mode 'wif'".to_owned(),
@@ -155,10 +158,13 @@ async fn preflight(
                 reason: "google_credential is not valid for WIF preflight".to_owned(),
             });
         }
-        let wif_config = body.wif_config.as_ref().ok_or_else(|| UpstreamError::InvalidInput {
-            field: "wif_config".to_owned(),
-            reason: "WIF preflight requires wif_config".to_owned(),
-        })?;
+        let wif_config = body
+            .wif_config
+            .as_ref()
+            .ok_or_else(|| UpstreamError::InvalidInput {
+                field: "wif_config".to_owned(),
+                reason: "WIF preflight requires wif_config".to_owned(),
+            })?;
         let base_url = destination_update(
             kind,
             body.base_url
@@ -638,10 +644,12 @@ pub(crate) async fn wif_provider_preflight(
         cc_lb_wif_runtime::resolve_wif_config(kind, wif_config, &state.config.upstream_wif)
     {
         return match error {
-            cc_lb_wif_runtime::WifRuntimeError::Disabled(detail) => Err(UpstreamError::BadRequest {
-                error: "wif_policy_disabled",
-                detail,
-            }),
+            cc_lb_wif_runtime::WifRuntimeError::Disabled(detail) => {
+                Err(UpstreamError::BadRequest {
+                    error: "wif_policy_disabled",
+                    detail,
+                })
+            }
             other => Err(UpstreamError::InvalidInput {
                 field: "wif_config".to_owned(),
                 reason: other.to_string(),
@@ -752,11 +760,7 @@ pub(crate) async fn probe_wif_minted_outcome(
         _ => unreachable!(),
     };
     Ok(provider_outcome_with_hint(
-        None,
-        now,
-        kind,
-        project_id,
-        result,
+        None, now, kind, project_id, result,
     ))
 }
 
@@ -765,6 +769,7 @@ pub(crate) async fn vertex_api_key_preflight_bearer(
     config: &VertexUpstreamConfig,
     base_url: Option<&Url>,
     bearer_token: &str,
+    quota_project: Option<&str>,
 ) -> PreflightOutcome {
     let default_origin;
     let origin = match base_url {
@@ -780,7 +785,7 @@ pub(crate) async fn vertex_api_key_preflight_bearer(
         config,
         "authorization",
         &format!("Bearer {bearer_token}"),
-        None,
+        quota_project,
     )
     .await;
     provider_outcome_with_hint(
@@ -844,12 +849,12 @@ async fn anthropic_wif_probe(
         .to_bytes();
         Ok::<_, ProviderProbeResult>(status)
     };
-    let status = match tokio::time::timeout(state.anthropic_org_api.limits().per_probe, exchange).await
-    {
-        Ok(Ok(status)) => status,
-        Ok(Err(err)) => return err,
-        Err(_) => return ProviderProbeResult::Unreachable { timed_out: true },
-    };
+    let status =
+        match tokio::time::timeout(state.anthropic_org_api.limits().per_probe, exchange).await {
+            Ok(Ok(status)) => status,
+            Ok(Err(err)) => return err,
+            Err(_) => return ProviderProbeResult::Unreachable { timed_out: true },
+        };
     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
 }
 

@@ -165,7 +165,10 @@ impl UpstreamWifIdentityKind {
     /// Returns whether this Stage 1 source kind supports the given target provider.
     pub const fn supports_target_provider(self, provider: WifTargetProvider) -> bool {
         match self {
-            Self::AwsSts => matches!(provider, WifTargetProvider::Gemini | WifTargetProvider::Vertex),
+            Self::AwsSts => matches!(
+                provider,
+                WifTargetProvider::Gemini | WifTargetProvider::Vertex
+            ),
             Self::File
             | Self::K8sTokenRequest
             | Self::GcpMetadata
@@ -176,7 +179,9 @@ impl UpstreamWifIdentityKind {
 }
 
 /// WIF-capable target provider identifier used in identity `allowed_providers` allowlists and guides.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum WifTargetProvider {
     Anthropic,

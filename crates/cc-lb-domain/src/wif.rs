@@ -315,8 +315,10 @@ impl WifConfig {
                         "aws_sts subject_source is only supported with google_sts exchange",
                     ));
                 }
-                if matches!(self.exchange, WifExchangeConfig::GoogleDirectMetadata { .. })
-                    && !matches!(src, WifSubjectSource::GcpMetadata { .. })
+                if matches!(
+                    self.exchange,
+                    WifExchangeConfig::GoogleDirectMetadata { .. }
+                ) && !matches!(src, WifSubjectSource::GcpMetadata { .. })
                 {
                     return Err(WifValidationError::new(
                         "subject_source",
@@ -443,7 +445,10 @@ impl WifConfig {
         Ok(())
     }
 
-    fn validate_subject_source(&self, subject_source: &WifSubjectSource) -> Result<(), WifValidationError> {
+    fn validate_subject_source(
+        &self,
+        subject_source: &WifSubjectSource,
+    ) -> Result<(), WifValidationError> {
         match subject_source {
             WifSubjectSource::File { path } => {
                 validate_clean_non_empty("subject_source.path", path)?;
@@ -895,7 +900,11 @@ mod tests {
                 expected_audience: "https://api.anthropic.com".to_owned(),
             },
         );
-        assert!(anthropic.validate_for_kind(UpstreamKind::AnthropicApiKey).is_err());
+        assert!(
+            anthropic
+                .validate_for_kind(UpstreamKind::AnthropicApiKey)
+                .is_err()
+        );
 
         let openai = WifConfig::inline(
             WifSubjectSource::AwsSts {
@@ -909,7 +918,11 @@ mod tests {
                 expected_audience: "https://api.openai.com/v1".to_owned(),
             },
         );
-        assert!(openai.validate_for_kind(UpstreamKind::OpenaiApiKey).is_err());
+        assert!(
+            openai
+                .validate_for_kind(UpstreamKind::OpenaiApiKey)
+                .is_err()
+        );
     }
 
     #[test]

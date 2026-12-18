@@ -840,7 +840,10 @@ fn validate_wif_identity(
 
     if let Some(issuer) = identity.issuer_url.as_deref() {
         let parsed = url::Url::parse(issuer).map_err(|err| {
-            ValidationError::new(format!("{prefix}.issuer_url"), format!("invalid URL: {err}"))
+            ValidationError::new(
+                format!("{prefix}.issuer_url"),
+                format!("invalid URL: {err}"),
+            )
         })?;
         if parsed.scheme() != "https"
             || parsed.host_str().map(str::is_empty).unwrap_or(true)
@@ -947,17 +950,16 @@ fn validate_wif_identity(
             }
         }
         Kind::AwsSts => {
-            if let Some(region) = identity.region.as_deref() {
-                if region.is_empty()
+            if let Some(region) = identity.region.as_deref()
+                && (region.is_empty()
                     || !region
                         .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                {
-                    return Err(ValidationError::new(
-                        format!("{prefix}.region"),
-                        "must be a lowercase AWS region identifier (e.g. us-east-1)",
-                    ));
-                }
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.region"),
+                    "must be a lowercase AWS region identifier (e.g. us-east-1)",
+                ));
             }
         }
         Kind::AzureImds => {
@@ -981,13 +983,13 @@ fn validate_wif_identity(
             if let Some(v) = identity.object_id.as_deref() {
                 validate_non_empty_no_ws(&format!("{prefix}.object_id"), v)?;
             }
-            if let Some(v) = identity.msi_res_id.as_deref() {
-                if v.trim().is_empty() || v.bytes().any(|b| b == 0 || b.is_ascii_control()) {
-                    return Err(ValidationError::new(
-                        format!("{prefix}.msi_res_id"),
-                        "must not be empty or contain control characters",
-                    ));
-                }
+            if let Some(v) = identity.msi_res_id.as_deref()
+                && (v.trim().is_empty() || v.bytes().any(|b| b == 0 || b.is_ascii_control()))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.msi_res_id"),
+                    "must not be empty or contain control characters",
+                ));
             }
         }
         Kind::SpiffeSocket => {

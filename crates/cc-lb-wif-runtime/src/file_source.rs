@@ -96,9 +96,7 @@ pub fn read_jailed_file(
                 .map(|rel| (root.as_path(), rel))
         })
         .ok_or_else(|| {
-            WifError::Stage1(
-                "file path is outside upstream_wif.allowed_file_roots".to_owned(),
-            )
+            WifError::Stage1("file path is outside upstream_wif.allowed_file_roots".to_owned())
         })?;
 
     read_beneath_root_confined(matched.0, matched.1)
@@ -380,8 +378,9 @@ fn read_bytes_beneath_root_confined(
         ));
     };
 
-    let mut file = std::fs::File::open(&final_path)
-        .map_err(|e| WifError::Stage1(format!("failed opening subject token file: {}", e.kind())))?;
+    let mut file = std::fs::File::open(&final_path).map_err(|e| {
+        WifError::Stage1(format!("failed opening subject token file: {}", e.kind()))
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| WifError::Stage1(format!("failed reading file metadata: {e}")))?;

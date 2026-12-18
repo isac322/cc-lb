@@ -171,7 +171,10 @@ pub(super) fn resolve_exchange_kind(
     }
 }
 
-fn k8s_subject(identity: &UpstreamWifIdentityConfig, claims: Option<&UnverifiedJwtClaims>) -> String {
+fn k8s_subject(
+    identity: &UpstreamWifIdentityConfig,
+    claims: Option<&UnverifiedJwtClaims>,
+) -> String {
     if let Some(sub) = claims.and_then(|c| c.sub.as_deref()) {
         return sub.to_owned();
     }
@@ -206,8 +209,7 @@ fn extract_entra_tenant_id(issuer: Option<&str>) -> Option<String> {
 }
 
 fn is_github_issuer(iss: Option<&str>) -> bool {
-    iss.map(|s| s.trim_end_matches('/'))
-        == Some("https://token.actions.githubusercontent.com")
+    iss.map(|s| s.trim_end_matches('/')) == Some("https://token.actions.githubusercontent.com")
 }
 
 fn is_aws_outbound_issuer(iss: Option<&str>) -> bool {
@@ -224,8 +226,8 @@ pub(super) fn build_inspect_response(
     claims: Option<&UnverifiedJwtClaims>,
     reachability: IssuerReachability,
 ) -> InspectStage1Response {
-    let provider_restricted = !identity.allowed_providers.is_empty()
-        && !identity.allowed_providers.contains(&provider);
+    let provider_restricted =
+        !identity.allowed_providers.is_empty() && !identity.allowed_providers.contains(&provider);
 
     if provider_restricted {
         return InspectStage1Response {
@@ -332,7 +334,10 @@ pub(super) fn build_inspect_response(
         if let Some(fixed) = identity.fixed_audience.as_deref()
             && let Some(expected_default) = default_audience.as_deref()
             && fixed != expected_default
-            && !matches!(provider, WifTargetProvider::Gemini | WifTargetProvider::Vertex)
+            && !matches!(
+                provider,
+                WifTargetProvider::Gemini | WifTargetProvider::Vertex
+            )
         {
             warnings.push(format!(
                 "Mounted token fixes `aud` to `{fixed}` (provider default is `{expected_default}`). Set provider Audience and Step 2 Expected audience to `{fixed}`."
@@ -342,7 +347,10 @@ pub(super) fn build_inspect_response(
             && let Some(expected_default) = default_audience.as_deref()
             && !claims.aud.is_empty()
             && !claims.aud.iter().any(|a| a == expected_default)
-            && !matches!(provider, WifTargetProvider::Gemini | WifTargetProvider::Vertex)
+            && !matches!(
+                provider,
+                WifTargetProvider::Gemini | WifTargetProvider::Vertex
+            )
         {
             warnings.push(format!(
                 "Inspected file JWT `aud` is [{}]. Make sure Step 2 Expected audience matches `{}`.",
@@ -1324,7 +1332,8 @@ mod tests {
                     _ => true,
                 };
                 assert_eq!(
-                    res.compatible, expected_compatible,
+                    res.compatible,
+                    expected_compatible,
                     "cell ({}, {ex})",
                     kind.as_str()
                 );
@@ -1356,11 +1365,7 @@ mod tests {
         );
         assert!(ant_priv.compatible);
         assert!(ant_priv.registration_steps[0].cli_expanded_by_default);
-        assert!(
-            ant_priv.registration_steps[0]
-                .title
-                .contains("Inline keys")
-        );
+        assert!(ant_priv.registration_steps[0].title.contains("Inline keys"));
 
         let gcp_priv = build_inspect_response(
             &priv_k8s,

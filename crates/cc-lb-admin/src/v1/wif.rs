@@ -11,7 +11,7 @@ use cc_lb_config::{
     UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider,
 };
 use cc_lb_control::AuditPayload;
-use cc_lb_control::anthropic_api_key::PreflightVerdict;
+use cc_lb_control::anthropic_api_key::{PreflightOutcome, PreflightVerdict};
 use cc_lb_domain::{CredentialMode, Provider, UpstreamKind, WifConfig, WifExchangeConfig};
 use cc_lb_provider_spi::ProviderWifDescriptor;
 use cc_lb_providers::builtin_provider_registry;
@@ -21,9 +21,9 @@ use cc_lb_storage_api::{
 };
 use cc_lb_wif::{Stage2Transport, SubjectTokenKind, decode_unverified_jwt_claims};
 use cc_lb_wif_runtime::{
-    HardenedHttpsTransport, LocalPlatformTransport, WifRuntimeError,
-    build_identity_probe_provider, build_two_stage_minter, classify_issuer_reachability,
-    identity_kind_restriction, resolve_wif_config, validate_wif_base_url,
+    HardenedHttpsTransport, LocalPlatformTransport, WifRuntimeError, build_identity_probe_provider,
+    build_two_stage_minter, classify_issuer_reachability, identity_kind_restriction,
+    resolve_wif_config, validate_wif_base_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -37,9 +37,7 @@ use super::upstreams::{
     etag_value, key_handling_response, list_all_upstreams, respond_with_etag, stale_or_conflict,
     storage_arc, upstream_for_write, upstream_response,
 };
-use super::wif_guide::{
-    InspectStage1Request, build_inspect_response, resolve_exchange_kind,
-};
+use super::wif_guide::{InspectStage1Request, build_inspect_response, resolve_exchange_kind};
 use crate::AdminState;
 use crate::auth::AdminIdentity;
 
@@ -209,7 +207,10 @@ fn build_catalog_identity(
         .collect();
     CatalogWifIdentity {
         id: identity.id.clone(),
-        label: identity.label.clone().unwrap_or_else(|| identity.id.clone()),
+        label: identity
+            .label
+            .clone()
+            .unwrap_or_else(|| identity.id.clone()),
         kind: identity.kind,
         target_summary: identity_target_summary(identity),
         available,
@@ -389,7 +390,9 @@ fn probe_audience_for_inspect(
         (_, "google_direct_metadata") => "https://accounts.google.com",
         (_, "google_sts") => match identity.kind {
             UpstreamWifIdentityKind::GcpMetadata => "https://accounts.google.com",
-            _ => "//iam.googleapis.com/projects/0/locations/global/workloadIdentityPools/probe/providers/probe",
+            _ => {
+                "//iam.googleapis.com/projects/0/locations/global/workloadIdentityPools/probe/providers/probe"
+            }
         },
         _ => "https://accounts.google.com",
     }
@@ -445,7 +448,8 @@ pub(super) async fn inspect_wif_stage1(
                 .to_owned()),
             None,
         )
-    } else if let Some(reason) = identity_kind_restriction(&state.config.upstream_wif, identity.kind)
+    } else if let Some(reason) =
+        identity_kind_restriction(&state.config.upstream_wif, identity.kind)
     {
         (false, Some(reason.to_owned()), None)
     } else {
@@ -653,21 +657,17 @@ async fn execute_wif_candidate_preflight(
     };
 
     let stage1_summary = match subject.kind {
-        SubjectTokenKind::Jwt => decode_unverified_jwt_claims(&subject.token)
-            .ok()
-            .map(|c| {
-                format!(
-                    "iss: {} · sub: {}",
-                    c.iss.as_deref().unwrap_or("unknown"),
-                    c.sub.as_deref().unwrap_or("unknown")
-                )
-            }),
+        SubjectTokenKind::Jwt => decode_unverified_jwt_claims(&subject.token).ok().map(|c| {
+            format!(
+                "iss: {} · sub: {}",
+                c.iss.as_deref().unwrap_or("unknown"),
+                c.sub.as_deref().unwrap_or("unknown")
+            )
+        }),
         SubjectTokenKind::AwsSigV4Json => {
             Some("AWS SigV4 GetCallerIdentity envelope signed".to_owned())
         }
-        SubjectTokenKind::GcpAccessToken => {
-            Some("GCP metadata access token fetched".to_owned())
-        }
+        SubjectTokenKind::GcpAccessToken => Some("GCP metadata access token fetched".to_owned()),
     };
     let stage1_res = WifPreflightStageResult {
         status: StageCheckStatus::Passed,
@@ -717,55 +717,27 @@ async fn execute_wif_candidate_preflight(
     };
 
     // Stage 3: verify upstream inference endpoint accepts the minted bearer credential
-    let (stage3_ok, stage3_detail) = if body.kind == UpstreamKind::VertexCredential
-        && body.vertex.is_none()
-    {
-        (
-            true,
-            "Stage 1 & Stage 2 verified (Vertex API probe skipped: Vertex project/location not provided)"
-                .to_owned(),
-        )
+    let outcome = if body.kind == UpstreamKind::VertexCredential && body.vertex.is_none() {
+        None
     } else {
-        let outcome = probe_wif_minted_outcome(
-            state,
-            body.kind,
-            minted.secret.as_str(),
-            minted.quota_project.as_deref(),
-            parsed_base_url.as_ref(),
-            body.workspace_id.as_deref(),
-            body.vertex.as_ref(),
+        Some(
+            probe_wif_minted_outcome(
+                state,
+                body.kind,
+                minted.secret.as_str(),
+                minted.quota_project.as_deref(),
+                parsed_base_url.as_ref(),
+                body.workspace_id.as_deref(),
+                body.vertex.as_ref(),
+            )
+            .await?,
         )
-        .await?;
-        let passed = outcome.wire.verdict == PreflightVerdict::Ok;
-        let msg = if passed {
-            "Upstream inference probe accepted minted bearer credential".to_owned()
-        } else {
-            outcome
-                .access
-                .last_error
-                .unwrap_or_else(|| format!("Upstream probe ended with {:?}", outcome.wire.verdict))
-        };
-        (passed, msg)
     };
 
-    let stage3_res = WifPreflightStageResult {
-        status: if stage3_ok {
-            StageCheckStatus::Passed
-        } else {
-            StageCheckStatus::Failed
-        },
-        detail: stage3_detail.clone(),
-        summary: None,
-    };
-
-    let overall_detail = if stage3_ok {
-        "All 3 WIF verification stages succeeded".to_owned()
-    } else {
-        stage3_detail
-    };
+    let (stage3_res, verdict, overall_detail) = stage3_preflight_outcome(outcome);
 
     Ok(Json(WifCandidatePreflightResponse {
-        verdict: if stage3_ok { "ok" } else { "failed" },
+        verdict,
         detail: overall_detail,
         checked_at,
         stages: WifPreflightStages {
@@ -775,6 +747,52 @@ async fn execute_wif_candidate_preflight(
         },
     })
     .into_response())
+}
+
+fn stage3_preflight_outcome(
+    outcome: Option<PreflightOutcome>,
+) -> (WifPreflightStageResult, &'static str, String) {
+    match outcome {
+        None => {
+            let detail =
+                "Stage 1 & Stage 2 verified (Vertex API probe skipped: Vertex project/location not provided)"
+                    .to_owned();
+            (
+                WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail,
+                    summary: None,
+                },
+                "ok",
+                "Stage 1 & Stage 2 succeeded (Stage 3 Vertex probe skipped: Vertex project/location not provided)"
+                    .to_owned(),
+            )
+        }
+        Some(outcome) if outcome.wire.verdict == PreflightVerdict::Ok => (
+            WifPreflightStageResult {
+                status: StageCheckStatus::Passed,
+                detail: "Upstream inference probe accepted minted bearer credential".to_owned(),
+                summary: None,
+            },
+            "ok",
+            "All 3 WIF verification stages succeeded".to_owned(),
+        ),
+        Some(outcome) => {
+            let msg = outcome
+                .access
+                .last_error
+                .unwrap_or_else(|| format!("Upstream probe ended with {:?}", outcome.wire.verdict));
+            (
+                WifPreflightStageResult {
+                    status: StageCheckStatus::Failed,
+                    detail: msg.clone(),
+                    summary: None,
+                },
+                "failed",
+                msg,
+            )
+        }
+    }
 }
 
 pub(super) async fn mint_wif_for_preflight(
@@ -1066,4 +1084,17 @@ async fn install_upstream_wif_credential(
         Ok(key_handling_response(&updated, response))
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage3_preflight_outcome_marks_skipped_when_vertex_target_omitted() {
+        let (stage3, verdict, detail) = stage3_preflight_outcome(None);
+        assert_eq!(stage3.status, StageCheckStatus::Skipped);
+        assert_eq!(verdict, "ok");
+        assert!(detail.contains("Stage 3 Vertex probe skipped"));
+    }
 }

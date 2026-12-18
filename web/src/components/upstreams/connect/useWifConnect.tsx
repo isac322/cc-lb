@@ -204,6 +204,8 @@ export function useWifConnect({
   );
 
   const busy = createUpstream.isPending || installWif.isPending || verifying;
+  const preflightSupported =
+    catalogQ?.data?.wif_runtime.preflight_supported ?? true;
   const verifiedOk = preflightResult?.verdict === 'ok';
   const stage1Compatible =
     Boolean(selectedIdentity) && inspectResponse?.compatible !== false;
@@ -262,11 +264,30 @@ export function useWifConnect({
     }
   };
 
+  const validateStep2Fields = (): boolean => {
+    if (!isReplace && effectiveKind === 'vertex_credential') {
+      if (!projectId.trim()) {
+        setError('Enter a Google Cloud project ID for Vertex WIF.');
+        return false;
+      }
+      if (!location.trim()) {
+        setError('Enter a Vertex AI location.');
+        return false;
+      }
+    }
+    const built = buildWifConfig(draft, catalogQ?.data ?? null);
+    if (!built.ok) {
+      setError(built.error);
+      return false;
+    }
+    return true;
+  };
+
   const submit = async () => {
     if (busy) return;
     setError(null);
 
-    if (!isReplace && !verifiedOk) {
+    if (!isReplace && preflightSupported && !verifiedOk) {
       setError(
         'Run 3-stage verification and ensure all checks pass before adding this WIF upstream.',
       );
@@ -329,7 +350,7 @@ export function useWifConnect({
               express: false,
             }
           : {}),
-        skip_preflight: false,
+        skip_preflight: !preflightSupported,
       });
       toast.success(`${created.name} added`);
       onDone(created);
@@ -398,7 +419,7 @@ export function useWifConnect({
     </>
   );
 
-  const verificationPanel = (
+  const verificationPanel = preflightSupported ? (
     <div className="flex flex-col gap-3 rounded-sm border border-subtle bg-bg-sub p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
@@ -435,6 +456,14 @@ export function useWifConnect({
         />
       ) : null}
     </div>
+  ) : (
+    <Notice tone="info" role="status">
+      Live 3-stage verification is unavailable in split admin-server mode
+      because this server runs without the proxy runtime lifecycle. Saving will
+      store this WIF configuration unverified (
+      <span className="font-mono">skip_preflight: true</span>); send a test
+      request through the proxy after saving.
+    </Notice>
   );
 
   if (isReplace) {
@@ -497,12 +526,16 @@ export function useWifConnect({
       hint: 'Pick Stage 1 & copy provider fields',
     },
     {
-      title: 'Bind & Verify',
-      hint: 'Enter Stage 2 IDs & run 3-stage check',
+      title: preflightSupported ? 'Bind & Verify' : 'Bind IDs',
+      hint: preflightSupported
+        ? 'Enter Stage 2 IDs & run 3-stage check'
+        : 'Enter Stage 2 federation IDs',
     },
     {
       title: 'Name & Save',
-      hint: 'Confirm verified upstream',
+      hint: preflightSupported
+        ? 'Confirm verified upstream'
+        : 'Save unverified WIF upstream',
     },
   ];
   const activeIndex =
@@ -645,8 +678,16 @@ export function useWifConnect({
       ) : wizardStep === 'verify' ? (
         <>
           <StepHeading
-            title={`Bind ${PROVIDER_LABELS[effectiveProvider]} IDs & verify`}
-            subtitle="Paste the IDs from the provider console, then run the 3-stage check."
+            title={
+              preflightSupported
+                ? `Bind ${PROVIDER_LABELS[effectiveProvider]} IDs & verify`
+                : `Bind ${PROVIDER_LABELS[effectiveProvider]} IDs`
+            }
+            subtitle={
+              preflightSupported
+                ? 'Paste the IDs from the provider console, then run the 3-stage check.'
+                : 'Paste the IDs from the provider console, then continue to save.'
+            }
           />
 
           {selectedIdentity ? (
@@ -686,8 +727,16 @@ export function useWifConnect({
       ) : (
         <>
           <SuccessHeader
-            title="WIF trust & exchange verified"
-            subtitle="All 3 live checks passed. Name this upstream and save."
+            title={
+              preflightSupported
+                ? 'WIF trust & exchange verified'
+                : 'Ready to save WIF upstream'
+            }
+            subtitle={
+              preflightSupported
+                ? 'All 3 live checks passed. Name this upstream and save.'
+                : 'Live verification is unavailable in split admin-server mode. Name this upstream and save with skip_preflight.'
+            }
           />
 
           <Field label="Name">
@@ -768,10 +817,13 @@ export function useWifConnect({
         </Button>
         <Button
           variant="primary"
-          disabled={!verifiedOk || busy}
+          disabled={(preflightSupported && !verifiedOk) || busy}
           data-testid="wif-wizard-next"
           onClick={() => {
             setError(null);
+            if (!preflightSupported && !validateStep2Fields()) {
+              return;
+            }
             setWizardStep('confirm');
           }}
         >
@@ -793,7 +845,7 @@ export function useWifConnect({
         <Button
           variant="primary"
           loading={createUpstream.isPending}
-          disabled={!verifiedOk || busy}
+          disabled={(preflightSupported && !verifiedOk) || busy}
           data-testid="wif-connect-submit"
           onClick={() => void submit()}
         >

@@ -174,9 +174,10 @@ fn derive_identity_stage1_audience(
     ) {
         return Ok(String::new());
     }
-    let expected = config.exchange.expected_audience().ok_or_else(|| {
-        WifRuntimeError::Config("exchange has no expected_audience".to_owned())
-    })?;
+    let expected = config
+        .exchange
+        .expected_audience()
+        .ok_or_else(|| WifRuntimeError::Config("exchange has no expected_audience".to_owned()))?;
     let requested = config.audience_override.as_deref().unwrap_or(expected);
     if let Some(fixed) = identity.fixed_audience.as_deref() {
         if !google_or_exact_audience_matches(fixed, expected, &config.exchange) {
@@ -259,10 +260,7 @@ pub fn build_identity_probe_provider(
     probe_audience: &str,
     stage1_transport: Arc<LocalPlatformTransport>,
 ) -> Result<Arc<dyn SubjectTokenProvider>, WifRuntimeError> {
-    let eff_aud = identity
-        .fixed_audience
-        .as_deref()
-        .unwrap_or(probe_audience);
+    let eff_aud = identity.fixed_audience.as_deref().unwrap_or(probe_audience);
     let source = synthesize_subject_source(identity, eff_aud)?;
     ensure_source_allowed_by_config(runtime_cfg, &source)?;
     let spiffe_override = identity
@@ -503,7 +501,10 @@ mod tests {
             .await
             .expect_err("outside root must fail")
             .to_string();
-        assert!(!outside_err.contains(&temp.path().display().to_string()), "{outside_err}");
+        assert!(
+            !outside_err.contains(&temp.path().display().to_string()),
+            "{outside_err}"
+        );
         assert!(!outside_err.contains("secret"), "{outside_err}");
 
         // Oversized (> 64 KiB) rejected.
@@ -525,7 +526,10 @@ mod tests {
                 .await
                 .expect_err("escaping symlink must fail")
                 .to_string();
-            assert!(!link_err.contains(&temp.path().display().to_string()), "{link_err}");
+            assert!(
+                !link_err.contains(&temp.path().display().to_string()),
+                "{link_err}"
+            );
 
             let missing_socket = root.join("missing-spire.sock");
             let spire_provider = SpiffeSocketSubjectProvider::new(
@@ -540,7 +544,10 @@ mod tests {
                 .expect_err("missing socket must fail")
                 .to_string();
             assert!(!spire_err.contains("missing-spire.sock"), "{spire_err}");
-            assert!(!spire_err.contains(&temp.path().display().to_string()), "{spire_err}");
+            assert!(
+                !spire_err.contains(&temp.path().display().to_string()),
+                "{spire_err}"
+            );
 
             let rel_escape = root.join("rel-escape-link");
             std::os::unix::fs::symlink("../outside/secret", &rel_escape).unwrap();
@@ -1032,7 +1039,10 @@ mod tests {
                     id: "k8s-prod".to_owned(),
                     label: Some("Cluster SA".to_owned()),
                     kind: UpstreamWifIdentityKind::K8sTokenRequest,
-                    allowed_providers: vec![WifTargetProvider::Anthropic, WifTargetProvider::Openai],
+                    allowed_providers: vec![
+                        WifTargetProvider::Anthropic,
+                        WifTargetProvider::Openai,
+                    ],
                     fixed_audience: None,
                     issuer_url: Some("https://oidc.eks.us-east-1.amazonaws.com/id/EX1".to_owned()),
                     jwks_public_hint: Some(true),
@@ -1118,8 +1128,12 @@ mod tests {
             },
         );
         assert!(
-            resolve_wif_config(UpstreamKind::VertexCredential, &vtx_with_restricted, &runtime_cfg)
-                .is_err()
+            resolve_wif_config(
+                UpstreamKind::VertexCredential,
+                &vtx_with_restricted,
+                &runtime_cfg
+            )
+            .is_err()
         );
 
         // aws_sts cannot pair with OpenAI even when allowed_providers is empty.
@@ -1132,9 +1146,7 @@ mod tests {
                 expected_audience: "https://api.openai.com/v1".to_owned(),
             },
         );
-        assert!(
-            resolve_wif_config(UpstreamKind::OpenaiApiKey, &aws_openai, &runtime_cfg).is_err()
-        );
+        assert!(resolve_wif_config(UpstreamKind::OpenaiApiKey, &aws_openai, &runtime_cfg).is_err());
 
         // azure_imds + google_sts derives Azure IMDS resource from exchange.expected_audience.
         let azure_vtx = WifConfig::for_identity(
@@ -1160,11 +1172,17 @@ mod tests {
     #[test]
     fn classify_issuer_reachability_distinguishes_public_private_and_hints() {
         assert_eq!(
-            classify_issuer_reachability(Some("https://oidc.eks.us-east-1.amazonaws.com/id/ABC"), None),
+            classify_issuer_reachability(
+                Some("https://oidc.eks.us-east-1.amazonaws.com/id/ABC"),
+                None
+            ),
             IssuerReachability::Public
         );
         assert_eq!(
-            classify_issuer_reachability(Some("https://kubernetes.default.svc.cluster.local"), None),
+            classify_issuer_reachability(
+                Some("https://kubernetes.default.svc.cluster.local"),
+                None
+            ),
             IssuerReachability::Private
         );
         assert_eq!(
@@ -1179,6 +1197,9 @@ mod tests {
             classify_issuer_reachability(Some("https://kubernetes.default.svc"), Some(true)),
             IssuerReachability::Public
         );
-        assert_eq!(classify_issuer_reachability(None, None), IssuerReachability::Unknown);
+        assert_eq!(
+            classify_issuer_reachability(None, None),
+            IssuerReachability::Unknown
+        );
     }
 }

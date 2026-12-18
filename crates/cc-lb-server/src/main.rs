@@ -344,9 +344,7 @@ fn split_credential(
     let google = spec
         .remove("google_credential")
         .filter(|value| !value.is_null());
-    let wif = spec
-        .remove("wif_config")
-        .filter(|value| !value.is_null());
+    let wif = spec.remove("wif_config").filter(|value| !value.is_null());
     let mut body = Map::new();
     let subresource = match (tokens, key, google, wif) {
         (Some(tokens), None, None, None) => {

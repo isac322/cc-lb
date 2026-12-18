@@ -555,6 +555,7 @@ pub async fn exchange_openai_rfc8693(
 }
 
 /// Executes Google Cloud STS RFC 8693 exchange (plus optional IAM Service Account impersonation).
+#[allow(clippy::too_many_arguments)]
 pub async fn exchange_google_sts(
     transport: Arc<dyn Stage2Transport>,
     subject_provider: &dyn SubjectTokenProvider,
