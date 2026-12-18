@@ -925,9 +925,8 @@ fn suppressed_failover_retained_bytes(error: &WebSocketError, upstream_name: &st
 struct Turn {
     auth: Authenticated,
     prepared: PreparedWebSocketTurn,
-    /// Signer, captured credential revision, and signing OAuth generation per
-    /// prepared upstream.
-    prepared_signers: HashMap<Uuid, (Arc<dyn Signer>, Option<u64>, Option<u64>)>,
+    /// Signer and captured credential provenance per prepared upstream.
+    prepared_signers: HashMap<Uuid, (Arc<dyn Signer>, ConnectionCredential)>,
     initial_selected_upstream_id: Option<Uuid>,
     candidate_oauth: HashMap<Uuid, bool>,
     body: Arc<Value>,
@@ -3073,7 +3072,13 @@ impl ResponsesWebSocketGateway {
             turn.metrics.sign_ms = Some(sign_ms);
             turn.prepared_signers.insert(
                 upstream_id,
-                (signer, credential_revision, oauth_token_generation),
+                (
+                    signer,
+                    ConnectionCredential {
+                        revision: credential_revision,
+                        oauth_token_generation,
+                    },
+                ),
             );
         }
     }
@@ -3288,20 +3293,14 @@ impl ResponsesWebSocketGateway {
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.prepared.oauth_transport = is_oauth;
             turn.prepared.store = turn.prepared.explicit_store.unwrap_or(!is_oauth);
-            if let Some((signer, credential_revision, oauth_token_generation)) =
-                turn.prepared_signers.remove(&upstream_id)
+            if let Some((signer, credential)) = turn.prepared_signers.remove(&upstream_id)
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     self.connection_signers.entry(connection_id)
             {
                 entry.insert(signer);
-                if credential_revision.is_some() || oauth_token_generation.is_some() {
-                    self.connection_credentials.insert(
-                        connection_id,
-                        ConnectionCredential {
-                            revision: credential_revision,
-                            oauth_token_generation,
-                        },
-                    );
+                if credential.revision.is_some() || credential.oauth_token_generation.is_some() {
+                    self.connection_credentials
+                        .insert(connection_id, credential);
                 }
             }
             turn.connection_id = Some(connection_id);
@@ -8361,12 +8360,16 @@ pub(crate) mod tests {
         let secret = "opaque_custom_cred_xyz987";
         let signer: Arc<dyn Signer> =
             Arc::new(ProviderKeySigner::new(ProviderKeyKind::Openai, secret).unwrap());
-        gateway
-            .turns
-            .get_mut(&1)
-            .unwrap()
-            .prepared_signers
-            .insert(Uuid::nil(), (signer.clone(), None, Some(5)));
+        gateway.turns.get_mut(&1).unwrap().prepared_signers.insert(
+            Uuid::nil(),
+            (
+                signer.clone(),
+                ConnectionCredential {
+                    revision: None,
+                    oauth_token_generation: Some(5),
+                },
+            ),
+        );
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
         assert_eq!(
@@ -8379,12 +8382,16 @@ pub(crate) mod tests {
         let rotated_signer: Arc<dyn Signer> = Arc::new(
             ProviderKeySigner::new(ProviderKeyKind::Openai, "rotated_custom_cred_abc123").unwrap(),
         );
-        gateway
-            .turns
-            .get_mut(&1)
-            .unwrap()
-            .prepared_signers
-            .insert(Uuid::nil(), (rotated_signer, None, Some(6)));
+        gateway.turns.get_mut(&1).unwrap().prepared_signers.insert(
+            Uuid::nil(),
+            (
+                rotated_signer,
+                ConnectionCredential {
+                    revision: None,
+                    oauth_token_generation: Some(6),
+                },
+            ),
+        );
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
         // A later credential prepared for the same connection must not
