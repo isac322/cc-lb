@@ -297,6 +297,7 @@ export function AccessDefaultRole({
         <ConfirmDialog
           open={riskReview.open}
           onOpenChange={(open) => setRiskReview({ ...riskReview, open })}
+          size="md"
           title={`Set ${riskReview.role.name} as default role?`}
           description={`Every newly enrolled human identity will automatically receive ${riskReview.role.name} on first sign-in.`}
           confirmLabel="Set default role"
@@ -307,7 +308,7 @@ export function AccessDefaultRole({
           confirmDisabled={pending || !editable}
           onConfirm={() => applyDefault(riskReview.role, riskReview.etag)}
         >
-          <div className="max-h-56 space-y-3 overflow-y-auto pt-1 text-body-sm">
+          <div className="space-y-3 pt-1 text-body-sm">
             {riskReview.risk.accessManagement.length > 0 ? (
               <RiskPermissionGroup
                 label="Access management"
@@ -350,10 +351,15 @@ function RiskPermissionGroup({
 }) {
   return (
     <div className="min-w-0">
-      <p className={`text-label ${tone}`}>{label}</p>
-      <ul className="mt-1 space-y-0.5">
+      <p className={`text-label ${tone}`}>
+        {label}{' '}
+        <span className="font-normal tabular-nums text-text-faint">
+          ({permissions.length})
+        </span>
+      </p>
+      <ul className="mt-1 grid gap-x-4 gap-y-0.5 sm:grid-cols-2">
         {permissions.map((name) => (
-          <li key={name} className="flex items-center gap-1.5">
+          <li key={name} className="flex min-w-0 items-center gap-1.5">
             <code className="font-mono text-data text-text wrap-anywhere">
               {name}
             </code>
