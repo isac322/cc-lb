@@ -512,7 +512,7 @@ mod tests {
                         label.key() == "reason" && label.value() == LOG_DROPPED_EVENT_REASON
                     })
                 {
-                    Counter::from_arc(self.log_dropped_handle.clone())
+                    Counter::from_arc(Arc::clone(&self.log_dropped_handle))
                 } else {
                     Counter::noop()
                 }

@@ -9,10 +9,10 @@ publish = false
 [dependencies]
 aho-corasick = { version = "1.1.5", features = ["perf-literal", "std"] }
 anyhow = { version = "1.0.105", features = ["std"] }
-apalis = { version = "1.4.0", default-features = false, features = ["catch-panic", "limit", "prometheus", "timeout"] }
-apalis-core = { version = "1.4.0", features = ["sleep"] }
-apalis-postgres = "1.2.0"
-apalis-sqlite = "1.2.0"
+apalis = { version = "1.0.0", default-features = false, features = ["catch-panic", "limit", "prometheus", "timeout"] }
+apalis-core = { version = "1.0.0", features = ["sleep"] }
+apalis-postgres = "1.0.0"
+apalis-sqlite = "1.0.0"
 axum = { version = "0.8.9", features = ["form", "http1", "json", "matched-path", "multipart", "original-uri", "query", "tokio", "tower-log", "tracing", "ws"] }
 base64_22 = { package = "base64", version = "0.22.1", features = ["alloc", "std"] }
 blake3 = { version = "1.8.9", features = ["std"] }
@@ -41,8 +41,8 @@ ipnet = { version = "2.12.3", features = ["serde", "std"] }
 libc = { version = "0.2.191", features = ["extra_traits", "std"] }
 libsqlite3-sys = { version = "0.40.0", features = ["bundled", "unlock_notify"] }
 log = { version = "0.4.35", features = ["std"] }
-metrics-exporter-prometheus = { version = "0.19.0", default-features = false, features = ["http-listener"] }
-metrics-util = { version = "0.21.0", features = ["debugging", "layer-filter", "layer-router", "layers", "recency", "registry", "storage"] }
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false, features = ["http-listener"] }
+metrics-util = { version = "0.20.4", features = ["debugging", "layer-filter", "layer-router", "layers", "recency", "registry", "storage"] }
 mime_guess = { version = "2.0.5", features = ["rev-mappings"] }
 num-traits = { version = "0.2.19", features = ["std"] }
 once_cell = { version = "1.21.4", features = ["alloc", "critical-section", "portable-atomic", "race", "std"] }
