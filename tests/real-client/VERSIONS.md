@@ -4,12 +4,12 @@ Pinned versions are installed by `tests/real-client/install.sh` under `target/te
 
 | Client | npm package | Binary | Pinned version | Confirmation command | Output |
 | --- | --- | --- | --- | --- | --- |
-| `claude-code` | `@anthropic-ai/claude-code` | `claude` | `2.1.303` | `npm view @anthropic-ai/claude-code version` | `2.1.303` |
-| `opencode` | `opencode-ai` | `opencode` | `1.19.3` | `npm view opencode-ai version` | `1.19.3` |
-| `pi` | `@earendil-works/pi-coding-agent` | `pi` | `1.3.0` | `npm view @earendil-works/pi-coding-agent version` | `1.3.0` |
-| `senpi` | `@code-yeongyu/senpi` | `senpi` | `2026.10.18-1` | `npm view @code-yeongyu/senpi@2026.10.18-1 version` | `2026.10.18-1` |
+| `claude-code` | `@anthropic-ai/claude-code` | `claude` | `2.1.345` | `npm view @anthropic-ai/claude-code@stable version` | `2.1.345` |
+| `opencode` | `opencode-ai` | `opencode` | `1.19.6` | `npm view opencode-ai version` | `1.19.6` |
+| `pi` | `@earendil-works/pi-coding-agent` | `pi` | `1.10.0` | `npm view @earendil-works/pi-coding-agent version` | `1.10.0` |
+| `senpi` | `@code-yeongyu/senpi` | `senpi` | `2026.12.18-7` | `npm view @code-yeongyu/senpi@2026.12.18-7 version` | `2026.12.18-7` |
 
-The `pi` install pins `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, and `@earendil-works/pi-tui` to `1.3.0`; `@earendil-works/pi-coding-agent` is the package that exposes the tested `pi` binary.
+The `pi` install pins `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, and `@earendil-works/pi-tui` to `1.10.0`; `@earendil-works/pi-coding-agent` is the package that exposes the tested `pi` binary.
 
 ## Multi-Provider Live E2E CLI Suite (`tests/real-client/provider-e2e/`)
 

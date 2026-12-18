@@ -231,18 +231,18 @@ PY
 }
 
 if [ -z "${REAL_CLIENT_ONLY:-}" ] && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]; then
-  install_client claude-code @anthropic-ai/claude-code 2.1.303 claude CLAUDE_CODE_BIN &
+  install_client claude-code @anthropic-ai/claude-code 2.1.345 claude CLAUDE_CODE_BIN &
   pid_claude=$!
-  install_client opencode opencode-ai 1.19.3 opencode OPENCODE_BIN &
+  install_client opencode opencode-ai 1.19.6 opencode OPENCODE_BIN &
   pid_opencode=$!
-  # Pin the published 1.3.0 package set explicitly so the tested pi binary and
+  # Pin the published 1.10.0 package set explicitly so the tested pi binary and
   # its companion packages stay in lockstep.
-  install_client pi @earendil-works/pi-coding-agent 1.3.0 pi PI_BIN npm \
-    @earendil-works/pi-ai@1.3.0 \
-    @earendil-works/pi-agent-core@1.3.0 \
-    @earendil-works/pi-tui@1.3.0 &
+  install_client pi @earendil-works/pi-coding-agent 1.10.0 pi PI_BIN npm \
+    @earendil-works/pi-ai@1.10.0 \
+    @earendil-works/pi-agent-core@1.10.0 \
+    @earendil-works/pi-tui@1.10.0 &
   pid_pi=$!
-  install_client senpi @code-yeongyu/senpi 2026.10.18-1 senpi SENPI_BIN &
+  install_client senpi @code-yeongyu/senpi 2026.12.18-7 senpi SENPI_BIN &
   pid_senpi=$!
 
   install_failed=0
@@ -269,15 +269,15 @@ if [ -z "${REAL_CLIENT_ONLY:-}" ] && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]
     "$OPENCODE_BIN" --version >/dev/null
   fi
 else
-  install_requested claude-code @anthropic-ai/claude-code 2.1.303 claude CLAUDE_CODE_BIN
-  install_requested opencode opencode-ai 1.19.3 opencode OPENCODE_BIN
-  # Pin the published 1.3.0 package set explicitly so the tested pi binary and
+  install_requested claude-code @anthropic-ai/claude-code 2.1.345 claude CLAUDE_CODE_BIN
+  install_requested opencode opencode-ai 1.19.6 opencode OPENCODE_BIN
+  # Pin the published 1.10.0 package set explicitly so the tested pi binary and
   # its companion packages stay in lockstep.
-  install_requested pi @earendil-works/pi-coding-agent 1.3.0 pi PI_BIN npm \
-    @earendil-works/pi-ai@1.3.0 \
-    @earendil-works/pi-agent-core@1.3.0 \
-    @earendil-works/pi-tui@1.3.0
-  install_requested senpi @code-yeongyu/senpi 2026.10.18-1 senpi SENPI_BIN
+  install_requested pi @earendil-works/pi-coding-agent 1.10.0 pi PI_BIN npm \
+    @earendil-works/pi-ai@1.10.0 \
+    @earendil-works/pi-agent-core@1.10.0 \
+    @earendil-works/pi-tui@1.10.0
+  install_requested senpi @code-yeongyu/senpi 2026.12.18-7 senpi SENPI_BIN
 fi
 if { [ -z "${REAL_CLIENT_ONLY:-}" ] || [ "$REAL_CLIENT_ONLY" = "senpi" ]; } && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]; then
   verify_senpi_markers
