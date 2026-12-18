@@ -120,7 +120,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
   const toggleActorRole = async (page: Page, actorName: string, roleLabel: RegExp | string) => {
     const trigger = page.getByRole('button', { name: `Manage roles for ${actorName}`, exact: true });
     await trigger.click();
-    await page.getByRole('menuitemcheckbox', { name: roleLabel }).click();
+    await page.getByRole('checkbox', { name: roleLabel }).click();
     await page.keyboard.press('Escape');
   };
   const removeRole = (page: Page, roleName: string, actorName: string) => page.getByRole('button', { name: `Remove ${roleName} from ${actorName}`, exact: true });
@@ -146,7 +146,8 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       : await open(state.emergency, '/access', { ...reader, permissions: ['admin_roles:read'] });
     await expect(readOnly.getByText('plugins:upload', { exact: true })).toBeVisible();
     await expect(readOnly.getByRole('button', { name: /^Apply/ })).toHaveCount(0);
-    await expect(readOnly.getByRole('heading', { name: 'People' })).toHaveCount(0);
+    await expect(readOnly.getByRole('tab', { name: /^People/ })).toHaveCount(0);
+    await expect(readOnly.getByRole('table', { name: 'Enrolled identities' })).toHaveCount(0);
     await readOnly.context().close();
 
     for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {

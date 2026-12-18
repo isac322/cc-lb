@@ -202,11 +202,11 @@ function RoleMultiPopover({
       </BasePopover.Trigger>
       <BasePopover.Portal>
         <BasePopover.Positioner sideOffset={6} align="start" className="z-50">
-          <BasePopover.Popup className="w-64 rounded-md border border-subtle-strong bg-panel p-1.5 shadow-overlay outline-none">
-            <div className="px-2 py-1 text-caption font-medium text-text-faint truncate">
+          <BasePopover.Popup className="flex max-h-[min(20rem,var(--available-height))] w-64 flex-col rounded-md border border-subtle-strong bg-panel p-1.5 shadow-overlay outline-none">
+            <div className="shrink-0 truncate px-2 py-1 text-caption font-medium text-text-faint">
               Roles · {name}
             </div>
-            <div className="mt-0.5 space-y-0.5">
+            <div className="mt-0.5 min-h-0 space-y-0.5 overflow-y-auto">
               {ordered.map((role) => {
                 const checked = bindingByRoleId.has(role.id);
                 const allowed = checked || mayAssign(role, can);
@@ -220,7 +220,7 @@ function RoleMultiPopover({
                   <button
                     key={role.id}
                     type="button"
-                    role="menuitemcheckbox"
+                    role="checkbox"
                     aria-checked={checked}
                     disabled={pending || !allowed}
                     onClick={() => toggleRole(role)}

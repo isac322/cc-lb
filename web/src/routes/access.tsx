@@ -23,7 +23,7 @@ import {
   Section,
   Skeleton,
 } from '../components/ui/primitives';
-import { Tabs } from '../components/ui/Tabs';
+import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import { ApiError, isPermissionDenied } from '../lib/api';
 import { type AdminSession, useAuthSessionContext } from '../lib/authSession';
 import {
@@ -234,46 +234,62 @@ function AccessPolicy({ session }: { session: AdminSession }) {
       ) : null}
 
       {readBindings && activeTab === 'people' ? (
-        actorQuery.isError ? (
-          <PolicyReadError
-            error={actorQuery.error}
-            retry={actorQuery.refetch}
-          />
-        ) : actorQuery.data ? (
-          actorQuery.data.actors.length ? (
-            <AccessPeopleTable
-              {...bindingEditor}
-              actors={actorQuery.data.actors}
-              roles={roles}
-              starred={starred}
+        <div
+          {...(readBindings && readRoles
+            ? tabPanelProps('access-sections', 'people')
+            : {})}
+        >
+          {actorQuery.isError ? (
+            <PolicyReadError
+              error={actorQuery.error}
+              retry={actorQuery.refetch}
             />
+          ) : actorQuery.data ? (
+            actorQuery.data.actors.length ? (
+              <AccessPeopleTable
+                {...bindingEditor}
+                actors={actorQuery.data.actors}
+                roles={roles}
+                starred={starred}
+              />
+            ) : (
+              <EmptyState
+                title="No enrolled identities"
+                description="Human and service identities appear here after their first verified sign-in."
+              />
+            )
           ) : (
-            <EmptyState
-              title="No enrolled identities"
-              description="Human and service identities appear here after their first verified sign-in."
-            />
-          )
-        ) : (
-          <PolicyLoading label="Loading enrolled identities" />
-        )
+            <PolicyLoading label="Loading enrolled identities" />
+          )}
+        </div>
       ) : null}
 
       {readRoles && activeTab === 'roles' ? (
-        rolesQuery.isError ? (
-          <PolicyReadError
-            error={rolesQuery.error}
-            retry={rolesQuery.refetch}
-          />
-        ) : rolesQuery.isPending ? (
-          <PolicyLoading label="Loading roles" />
-        ) : (
-          <AccessRolesList
-            roles={roles}
-            actors={actorQuery.data?.actors}
-            defaultRoleId={settings?.default_role_id}
-            starred={starred}
-          />
-        )
+        <div
+          {...(readBindings && readRoles
+            ? tabPanelProps('access-sections', 'roles')
+            : {})}
+        >
+          {rolesQuery.isError ? (
+            <PolicyReadError
+              error={rolesQuery.error}
+              retry={rolesQuery.refetch}
+            />
+          ) : rolesQuery.isPending ? (
+            <PolicyLoading label="Loading roles" />
+          ) : (
+            <AccessRolesList
+              roles={roles}
+              actors={
+                readBindings && !actorQuery.isError
+                  ? actorQuery.data?.actors
+                  : undefined
+              }
+              defaultRoleId={settings?.default_role_id}
+              starred={starred}
+            />
+          )}
+        </div>
       ) : null}
     </div>
   );

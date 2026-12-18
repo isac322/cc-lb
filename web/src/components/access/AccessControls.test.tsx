@@ -117,7 +117,7 @@ test('lists all assigned built-in and custom roles and adds or removes via popov
   });
   await user.click(trigger);
 
-  const devItem = await screen.findByRole('menuitemcheckbox', {
+  const devItem = await screen.findByRole('checkbox', {
     name: /Developer/,
   });
   expect(devItem.getAttribute('aria-checked')).toBe('false');
@@ -130,7 +130,7 @@ test('lists all assigned built-in and custom roles and adds or removes via popov
   });
 
   // Switching from Viewer to Admin uses atomic built-in replacement.
-  const adminItem = screen.getByRole('menuitemcheckbox', {
+  const adminItem = screen.getByRole('checkbox', {
     name: /Admin.*Replaces Viewer/,
   });
   await user.click(adminItem);
@@ -184,7 +184,7 @@ test('disambiguates duplicate role display names using role keys', async () => {
     screen.getByRole('button', { name: 'Manage roles for Ada' }),
   );
   expect(
-    await screen.findByRole('menuitemcheckbox', { name: /Admin \(admin\)/ }),
+    await screen.findByRole('checkbox', { name: /Admin \(admin\)/ }),
   ).toBeDefined();
 });
 
@@ -209,7 +209,7 @@ test('keeps unbinding available without possession of unassigned roles', async (
   await user.click(
     screen.getByRole('button', { name: 'Manage roles for Ada' }),
   );
-  const adminItem = (await screen.findByRole('menuitemcheckbox', {
+  const adminItem = (await screen.findByRole('checkbox', {
     name: /Admin/,
   })) as HTMLButtonElement;
   expect(adminItem.disabled).toBe(true);
