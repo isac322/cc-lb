@@ -124,8 +124,8 @@ pub(crate) async fn fetch_spiffe_jwt_unix_with_timeout(
 
         let stream = UnixStream::connect(socket_path).await.map_err(|e| {
             WifError::Stage1(format!(
-                "failed connecting to SPIFFE workload socket `{}`: {e}",
-                socket_path.display()
+                "failed connecting to SPIFFE workload socket: {}",
+                e.kind()
             ))
         })?;
         let (mut sender, connection) = h2::client::handshake(stream)

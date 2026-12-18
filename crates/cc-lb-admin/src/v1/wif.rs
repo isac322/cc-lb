@@ -730,6 +730,7 @@ async fn execute_wif_candidate_preflight(
             state,
             body.kind,
             minted.secret.as_str(),
+            minted.quota_project.as_deref(),
             parsed_base_url.as_ref(),
             body.workspace_id.as_deref(),
             body.vertex.as_ref(),
@@ -962,10 +963,10 @@ pub(super) async fn put_upstream_wif_credential(
             install_upstream_wif_credential(state, &id, &headers, identity, body).await
         }
         Err(rejection) => {
-            return super::upstreams::credential_body_error(
+            return no_store(super::upstreams::credential_body_error(
                 rejection,
                 "invalid_wif_credential_request",
-            );
+            ));
         }
     };
     no_store(result.into_response())

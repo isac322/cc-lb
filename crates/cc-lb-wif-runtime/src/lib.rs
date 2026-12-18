@@ -495,10 +495,16 @@ mod tests {
         assert_eq!(subject.kind, SubjectTokenKind::Jwt);
         assert_eq!(subject.token.as_str(), "header.payload.sig");
 
-        // Outside root rejected.
+        // Outside root rejected without leaking filesystem paths.
         let outside_provider =
             FileSubjectTokenProvider::new(&outside_file, vec![root.clone()]).unwrap();
-        assert!(outside_provider.fetch_subject_token().await.is_err());
+        let outside_err = outside_provider
+            .fetch_subject_token()
+            .await
+            .expect_err("outside root must fail")
+            .to_string();
+        assert!(!outside_err.contains(&temp.path().display().to_string()), "{outside_err}");
+        assert!(!outside_err.contains("secret"), "{outside_err}");
 
         // Oversized (> 64 KiB) rejected.
         let big_file = root.join("big");
@@ -514,7 +520,27 @@ mod tests {
             std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
             let link_provider =
                 FileSubjectTokenProvider::new(&link_path, vec![root.clone()]).unwrap();
-            assert!(link_provider.fetch_subject_token().await.is_err());
+            let link_err = link_provider
+                .fetch_subject_token()
+                .await
+                .expect_err("escaping symlink must fail")
+                .to_string();
+            assert!(!link_err.contains(&temp.path().display().to_string()), "{link_err}");
+
+            let missing_socket = root.join("missing-spire.sock");
+            let spire_provider = SpiffeSocketSubjectProvider::new(
+                Some(&missing_socket),
+                vec!["aud-1".to_owned()],
+                None,
+            )
+            .unwrap();
+            let spire_err = spire_provider
+                .fetch_subject_token()
+                .await
+                .expect_err("missing socket must fail")
+                .to_string();
+            assert!(!spire_err.contains("missing-spire.sock"), "{spire_err}");
+            assert!(!spire_err.contains(&temp.path().display().to_string()), "{spire_err}");
 
             let rel_escape = root.join("rel-escape-link");
             std::os::unix::fs::symlink("../outside/secret", &rel_escape).unwrap();

@@ -2418,3 +2418,181 @@ test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight pass
   );
   cleanup();
 });
+
+test('switching Google exchange from google_sts to google_direct_metadata re-aligns identityId to compatible gcp_metadata identity', async () => {
+  const preflightBodies: Record<string, unknown>[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'aws-ec2',
+                  label: 'AWS EC2 Role',
+                  kind: 'aws_sts',
+                  target_summary: 'AWS STS (us-east-1)',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['gemini', 'vertex'],
+                  supports_google_direct: false,
+                  upstream_count: 0,
+                },
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'metadata default SA',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: [
+                    'anthropic',
+                    'openai',
+                    'gemini',
+                    'vertex',
+                  ],
+                  supports_google_direct: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: body.identity_id ?? 'gke-main',
+            provider: 'vertex',
+            exchange_kind: body.exchange_kind ?? 'google_sts',
+            compatible: true,
+            console_url:
+              'https://console.cloud.google.com/iam-admin/workload-identity-pools',
+            console_label: 'Open Google Cloud Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1',
+                action: 'Configure access',
+                fields: [],
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        preflightBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            verdict: 'ok',
+            detail: 'All 3 WIF verification stages succeeded',
+            checked_at: 1700000000,
+            stages: {
+              stage1: { status: 'passed', detail: 'OK' },
+              stage2: { status: 'passed', detail: 'OK' },
+              stage3: { status: 'passed', detail: 'OK' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'aws-ec2',
+          initialProvider: 'gemini',
+        }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByRole('heading', {
+    name: 'Register trust in Gemini',
+  });
+
+  const user = userEvent.setup();
+  // Wait for initial `aws-ec2` identity to finish settling before switching.
+  await within(dialog).findByText('Using');
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Workload identity' })
+        .textContent,
+    ).toContain('aws-ec2');
+  });
+
+  // Switch Google exchange to Direct metadata: identityId must automatically
+  // re-align from incompatible `aws-ec2` to compatible `gke-main`.
+  const exchangeTrigger = within(dialog).getByRole('combobox', {
+    name: 'Google exchange',
+  });
+  await user.click(exchangeTrigger);
+  const directOption = await screen.findByRole('option', {
+    name: 'GCP Metadata direct access token',
+  });
+  await user.click(directOption);
+
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Workload identity' })
+        .textContent,
+    ).toContain('gke-main');
+  });
+
+  await vi.waitFor(() => {
+    expect(
+      (within(dialog).getByTestId('wif-wizard-next') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+  await user.click(within(dialog).getByTestId('wif-wizard-next'));
+
+  await within(dialog).findByLabelText('Project ID');
+  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
+    target: { value: 'demo-proj-1' },
+  });
+
+  await user.click(within(dialog).getByTestId('wif-verify-btn'));
+  await within(dialog).findByTestId('wif-preflight-stages');
+
+  expect(preflightBodies.at(-1)?.wif_config).toEqual({
+    version: 1,
+    identity_id: 'gke-main',
+    exchange: {
+      kind: 'google_direct_metadata',
+      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    },
+  });
+  cleanup();
+});

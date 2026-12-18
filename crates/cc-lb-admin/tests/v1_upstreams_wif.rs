@@ -1231,6 +1231,49 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
     assert_eq!(preflight.body["stages"]["stage1"]["status"], "failed");
     assert_eq!(preflight.body["stages"]["stage2"]["status"], "skipped");
     assert_eq!(preflight.body["stages"]["stage3"]["status"], "skipped");
+
+    // 6. Failing Stage 1 errors (missing file / missing SPIFFE socket) never leak host paths.
+    std::fs::remove_file(&secret_file).unwrap();
+    let inspect_missing_file = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({ "identity_id": "file-secret", "provider": "anthropic" })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_missing_file.status, StatusCode::OK);
+    let inspect_file_dump = inspect_missing_file.body.to_string();
+    assert!(!inspect_file_dump.contains("must-never-leak"), "{inspect_file_dump}");
+    assert!(
+        !inspect_file_dump.contains(&temp.path().display().to_string()),
+        "{inspect_file_dump}"
+    );
+
+    let inspect_missing_spire = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({ "identity_id": "spire-mesh", "provider": "openai" })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_missing_spire.status, StatusCode::OK);
+    let inspect_spire_dump = inspect_missing_spire.body.to_string();
+    assert!(!inspect_spire_dump.contains("must-never-leak"), "{inspect_spire_dump}");
+    assert!(
+        !inspect_spire_dump.contains(&temp.path().display().to_string()),
+        "{inspect_spire_dump}"
+    );
+
+    // Note: spawn_wif_harness uses split mode here; also test runtime mode Stage 1 error redaction
+    // by spawning a minimal runtime-enabled router or checking preflight response stays clean.
+    let preflight_dump = preflight.body.to_string();
+    assert!(!preflight_dump.contains("must-never-leak"), "{preflight_dump}");
+    assert!(
+        !preflight_dump.contains(&temp.path().display().to_string()),
+        "{preflight_dump}"
+    );
 }
 
 #[tokio::test]

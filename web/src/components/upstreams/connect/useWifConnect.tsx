@@ -139,13 +139,7 @@ export function useWifConnect({
       compatible.some((item) => item.id === initialIdentityId)
         ? initialIdentityId
         : null;
-    setDraft(
-      matchedInitial
-        ? { ...base, identityId: matchedInitial }
-        : initialIdentityId
-          ? { ...base, identityId: initialIdentityId }
-          : base,
-    );
+    setDraft(matchedInitial ? { ...base, identityId: matchedInitial } : base);
     setName(defaultWifName(effectiveProvider));
     setWizardStep('setup');
     setPreflightResult(null);
@@ -580,12 +574,24 @@ export function useWifConnect({
                   ]}
                   disabled={busy}
                   className="w-full"
-                  onChange={(next) =>
+                  onChange={(next) => {
+                    const exchangeKind = next as WifExchangeKind;
+                    const nextCompatible = compatibleIdentitiesFor(
+                      identities,
+                      effectiveKind,
+                      exchangeKind,
+                    );
                     setDraft((prev) => ({
                       ...prev,
-                      exchangeKind: next as WifExchangeKind,
-                    }))
-                  }
+                      exchangeKind,
+                      identityId:
+                        nextCompatible.find(
+                          (item) => item.id === prev.identityId,
+                        )?.id ??
+                        nextCompatible[0]?.id ??
+                        prev.identityId,
+                    }));
+                  }}
                 />
               </Field>
             </div>

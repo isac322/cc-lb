@@ -414,7 +414,7 @@ pub(in crate::v1) async fn vertex_api_key_preflight(
             &default_origin
         }
     };
-    let result = vertex_probe(state, origin, config, "x-goog-api-key", key.as_str()).await;
+    let result = vertex_probe(state, origin, config, "x-goog-api-key", key.as_str(), None).await;
     provider_outcome_with_hint(
         key_hint(key.as_str()),
         now_unix_secs(state),
@@ -544,7 +544,7 @@ async fn vertex_credential_outcome(
                     field: "google_credential".to_owned(),
                     reason: "invalid Google credential".to_owned(),
                 })?;
-            vertex_probe(state, origin, config, "authorization", bearer).await
+            vertex_probe(state, origin, config, "authorization", bearer, None).await
         }
         Err(error) => {
             tracing::warn!(error_kind = %error, "Vertex credential preflight mint failed");
@@ -576,6 +576,7 @@ async fn vertex_probe(
     config: &VertexUpstreamConfig,
     header_name: &'static str,
     header_raw: &str,
+    quota_project: Option<&str>,
 ) -> ProviderProbeResult {
     let header_value = HeaderValue::from_str(header_raw).ok();
     let Some(header_value) = header_value else {
@@ -602,12 +603,16 @@ async fn vertex_probe(
     let mut count = base_url.clone();
     count.set_path(&format!("{path}:countTokens"));
     count.set_query(None);
-    provider_request(
+    provider_request_with_headers(
         state,
         Method::POST,
         count,
         header_name,
         header_value,
+        quota_project
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|qp| ("x-goog-user-project", qp)),
         Some(json!({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]})),
     )
     .await
@@ -683,6 +688,7 @@ pub(crate) async fn wif_provider_preflight(
         state,
         kind,
         minted.secret.as_str(),
+        minted.quota_project.as_deref(),
         base_url,
         workspace_id,
         vertex,
@@ -694,6 +700,7 @@ pub(crate) async fn probe_wif_minted_outcome(
     state: &AdminState,
     kind: UpstreamKind,
     bearer_token: &str,
+    quota_project: Option<&str>,
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
@@ -720,6 +727,7 @@ pub(crate) async fn probe_wif_minted_outcome(
                 config,
                 "authorization",
                 &format!("Bearer {bearer_token}"),
+                quota_project,
             )
             .await
         }
@@ -772,6 +780,7 @@ pub(crate) async fn vertex_api_key_preflight_bearer(
         config,
         "authorization",
         &format!("Bearer {bearer_token}"),
+        None,
     )
     .await;
     provider_outcome_with_hint(
@@ -1063,6 +1072,19 @@ async fn provider_request(
     header_value: HeaderValue,
     payload: Option<Value>,
 ) -> Result<(StatusCode, bool, Bytes), ProviderProbeResult> {
+    provider_request_with_headers(state, method, url, header_name, header_value, None, payload)
+        .await
+}
+
+async fn provider_request_with_headers(
+    state: &AdminState,
+    method: Method,
+    url: Url,
+    header_name: &'static str,
+    header_value: HeaderValue,
+    extra_header: Option<(&'static str, &str)>,
+    payload: Option<Value>,
+) -> Result<(StatusCode, bool, Bytes), ProviderProbeResult> {
     let body = match payload {
         Some(payload) => serde_json::to_vec(&payload)
             .map(Bytes::from)
@@ -1073,11 +1095,17 @@ async fn provider_request(
             })?,
         None => Full::new(Bytes::new()),
     };
-    let request = axum::http::Request::builder()
+    let mut builder = axum::http::Request::builder()
         .method(method)
         .uri(url.as_str())
         .header(header_name, header_value)
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some((extra_name, extra_val)) = extra_header
+        && let Ok(val) = HeaderValue::from_str(extra_val)
+    {
+        builder = builder.header(extra_name, val);
+    }
+    let request = builder
         .body(body)
         .map_err(|error| {
             tracing::warn!(error_kind = "request_build", error = ?error, "Vertex preflight request construction failed");
