@@ -8652,7 +8652,16 @@ impl Lifecycle {
             None
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
-                if let Some(input) = local_cache_input {
+                if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
+                    estimator.estimate_max_body_bounded_cache_for_context(
+                        &limit_request.model,
+                        max_input_estimate.max(0) as u64,
+                        limit_request.max_tokens.unwrap_or(0).max(0) as u64,
+                        limit_request.use_image_rates,
+                        sent_service_tier.as_deref(),
+                        pricing_context,
+                    )
+                } else if let Some(input) = local_cache_input {
                     estimator.estimate_max_with_local_cache_and_images_for_context(
                         &limit_request.model,
                         input,

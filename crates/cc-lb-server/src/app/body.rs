@@ -272,6 +272,27 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_body_bounded_cache_for_context(
+                model,
+                max_input,
+                max_output,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
+
     fn estimate_xai_image_generation(
         &self,
         model: &str,

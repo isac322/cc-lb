@@ -2095,6 +2095,26 @@ impl LimitCostEstimator for CatalogLimitCostEstimator {
             )
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_body_bounded_cache_for_context(
+                model,
+                max_input,
+                max_output,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
 }
 
 fn priced_catalog() -> Arc<PriceCatalog> {
@@ -2773,17 +2793,10 @@ async fn local_limit_retryability_permanent_failures_preserve_declaration_order(
     }
 }
 
-#[tokio::test]
-async fn cache_bearing_request_below_body_cliff_reserves_cliff_cost_and_cache_token_bound() {
-    // Base input rate is $1/M (4,000 min tokens => 4,000 micros), while above-200k cliff input
-    // rate is $10/M. A request with a 4,000-token body estimate and an opaque cache marker
-    // reserves the policy worst-case bound (1,048,576 total tokens = 4,000 input + 1,044,576
-    // cache tokens at $10/M => 10,485,760 micros), covering even a 1,000,000-token cached
-    // prefix (10,040,000 micros). A 10,000,000-micro cap (well above the 2,000,010-micro
-    // minimum cliff-crossing amount) is rejected, while an 11,000,000-micro cap is admitted.
+async fn assert_responses_cost_boundary(body: String, boundary_micros: i64) {
     for (cap_micros, expected_status, expected_calls) in [
-        (10_000_000, StatusCode::TOO_MANY_REQUESTS, 0),
-        (11_000_000, StatusCode::OK, 1),
+        (boundary_micros - 1, StatusCode::TOO_MANY_REQUESTS, 0),
+        (boundary_micros, StatusCode::OK, 1),
     ] {
         let state = TestState::default();
         let lifecycle =
@@ -2792,18 +2805,58 @@ async fn cache_bearing_request_below_body_cliff_reserves_cliff_cost_and_cache_to
             .method("POST")
             .uri("/v1/responses")
             .header("x-api-key", managed_api_key())
-            .body(Bytes::from_static(
-                br#"{"model":"gpt-limit-test","prompt_cache_key":"cache-ns-1","input":"hi"}"#,
-            ))
+            .body(Bytes::from(body.clone()))
             .expect("OpenAI request builds");
         let response = handle(&lifecycle, request).await;
         let (status, _headers, _body) = collect_body(response).await;
-        assert_eq!(status, expected_status, "cap {cap_micros}");
+        assert_eq!(status, expected_status, "{body}, cap {cap_micros}");
         assert_eq!(
             state.upstream_calls.load(Ordering::Relaxed),
             expected_calls,
-            "cap {cap_micros}"
+            "{body}, cap {cap_micros}"
         );
+    }
+}
+
+#[tokio::test]
+async fn opaque_cache_reference_reserves_the_worst_case_cliff_bound() {
+    // A `container` reference adds provider-held content the body cannot bound:
+    // 1,048,576 total tokens at the above-200k $10/M rate => 10,485,760 micros.
+    assert_responses_cost_boundary(
+        r#"{"model":"gpt-limit-test","container":"cntr_opaque","input":"hi"}"#.to_owned(),
+        10_485_760,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cache_hint_with_provider_held_input_keeps_the_opaque_bound() {
+    // A stored prompt or a comparison response is provider-held input the body
+    // cannot size, so a hint next to it keeps the 10,485,760-micro opaque bound.
+    for body in [
+        r#"{"model":"gpt-limit-test","prompt_cache_key":"k","prompt":{"id":"pmpt_1"},"input":"hi"}"#,
+        r#"{"model":"gpt-limit-test","prompt_cache_options":{"comparison_response_id":"resp_1"},"input":"hi"}"#,
+    ] {
+        assert_responses_cost_boundary(body.to_owned(), 10_485_760).await;
+    }
+}
+
+#[tokio::test]
+async fn request_level_cache_hints_reserve_the_body_estimate_not_the_opaque_worst_case() {
+    // A request-level hint caches a prefix of this request's own input, so the
+    // cached prompt never exceeds the body. API-key writes may settle at the
+    // 12-hour rate (2.5x the $1/M input): the 4,000-token floor reserves
+    // 10,000 micros instead of the 10,485,760-micro opaque bound.
+    for hint in [
+        r#""prompt_cache_key":"cache-ns-1""#,
+        r#""prompt_cache_retention":"24h""#,
+        r#""prompt_cache_options":{"mode":"explicit","ttl":"12h"}"#,
+    ] {
+        assert_responses_cost_boundary(
+            format!(r#"{{"model":"gpt-limit-test",{hint},"input":"hi"}}"#),
+            10_000,
+        )
+        .await;
     }
 }
 
@@ -3212,7 +3265,7 @@ async fn admission_automatic_and_explicit_local_markers_share_request_floor_once
 async fn admission_local_plus_opaque_marker_preserves_local_precedence() {
     let body = serde_json::json!({
         "model":PRICED_RAW_CLAUDE_ALIAS, "max_tokens":1,
-        "prompt_cache_key":"opaque-context",
+        "previous_response_id":"resp_opaque",
         "system":[{"type":"text","text":"p".repeat(16_000),"cache_control":{"type":"ephemeral","ttl":"5m"}}],
         "messages":[{"role":"user","content":[{"type":"text","text":"t".repeat(40_000)}]}]
     });

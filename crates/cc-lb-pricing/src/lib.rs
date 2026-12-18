@@ -1877,6 +1877,58 @@ impl PriceCatalog {
         Some(u64::try_from(total).unwrap_or(u64::MAX))
     }
 
+    /// Admission estimate for a request-level prompt-cache hint whose cached
+    /// prefix is part of the request's own input. Every body token is priced
+    /// at the highest input-side rate it can settle at: the image-aware input
+    /// rate, the 5-minute write and cache-read rates, and, where cache writes
+    /// carry a separate surcharge, the 12-hour write rate (2.5x input), which
+    /// also covers the derived 1-hour rate.
+    pub fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        let snapshot = self.current();
+        let resolved = resolve_admission_rates_for_context(
+            &snapshot,
+            model,
+            service_tier,
+            pricing_context,
+            use_image_rates,
+            |_| ((), max_input),
+        )?;
+        let surcharge_write_price =
+            subscription_rules::has_separate_cache_write_surcharge(pricing_context).then(|| {
+                UsdPerMillion::from_micros_usd(
+                    resolved.input_price.as_micros_usd().saturating_mul(5) / 2,
+                )
+            });
+        let input_unit_price = [
+            resolved.cache_creation_price,
+            resolved.cache_read_price,
+            surcharge_write_price,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(resolved.non_cache_input_price, |max, candidate| {
+            if candidate.as_micros_usd() > max.as_micros_usd() {
+                candidate
+            } else {
+                max
+            }
+        });
+        let input_cost =
+            u128::from(max_input) * u128::from(input_unit_price.as_micros_usd()) / 1_000_000;
+        let output_cost = u128::from(max_output)
+            * u128::from(resolved.non_cache_output_price.as_micros_usd())
+            / 1_000_000;
+        Some(u64::try_from(input_cost.saturating_add(output_cost)).unwrap_or(u64::MAX))
+    }
+
     pub fn status(&self) -> CatalogStatus {
         self.current().status
     }
@@ -2137,6 +2189,46 @@ mod tests {
             xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         }
+    }
+
+    #[test]
+    fn body_bounded_cache_hint_prices_each_body_token_at_its_highest_settlement_rate() {
+        let catalog = PriceCatalog::new_empty();
+        let mut snapshot = snapshot_with(
+            "hint-model",
+            pricing_with_images("hint-model", 2, 10, Some(8), None),
+        );
+        catalog.install_snapshot(snapshot.clone());
+        let estimate = |use_image_rates, context| {
+            catalog.estimate_max_body_bounded_cache_for_context(
+                "hint-model",
+                10_000,
+                100,
+                use_image_rates,
+                None,
+                context,
+            )
+        };
+        let subscription = PricingContext::openai_subscription(None);
+        // Subscription writes carry no surcharge: text input only, plus output.
+        assert_eq!(estimate(false, subscription), Some(10_000 * 2 + 100 * 10));
+        // Image-capable operations keep the image input rate.
+        assert_eq!(estimate(true, subscription), Some(10_000 * 8 + 100 * 10));
+        // API-key writes may settle at the 12-hour rate, 2.5x input.
+        assert_eq!(
+            estimate(false, PricingContext::Api),
+            Some(10_000 * 5 + 100 * 10)
+        );
+        assert_eq!(
+            estimate(true, PricingContext::Api),
+            Some(10_000 * 8 + 100 * 10)
+        );
+
+        snapshot
+            .cache_creation_per_million_usd
+            .insert("hint-model".to_owned(), UsdPerMillion::from_whole_usd(9));
+        catalog.install_snapshot(snapshot);
+        assert_eq!(estimate(false, subscription), Some(10_000 * 9 + 100 * 10));
     }
 
     #[test]
