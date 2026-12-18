@@ -31,7 +31,7 @@ pub(super) struct RequestIdentityMetadata {
     pub(super) session_id_source: Option<String>,
 }
 
-pub(super) fn metadata_identity(value: &Value) -> MetadataIdentity {
+pub(crate) fn metadata_identity(value: &Value) -> MetadataIdentity {
     let Some(user_id) = value
         .get("metadata")
         .and_then(|metadata| metadata.get("user_id"))

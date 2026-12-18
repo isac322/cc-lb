@@ -3516,6 +3516,9 @@ impl ResponsesWebSocketGateway {
                 )
             })?;
             turn.prepared.prompt_cache_observation_context = resized.cache_context;
+            if let Some(estimate) = resized.input_tokens_estimate {
+                turn.prepared.input_tokens_estimate = Some(estimate);
+            }
             if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
                 deferred.reserved_upstream_id = upstream_id;
                 if turn.deferred_unestablished.is_none() {
@@ -7485,9 +7488,30 @@ fn compact_owner_body(body: &Value) -> Arc<Value> {
                 map.insert("metadata".to_owned(), val.clone());
             } else {
                 let mut compact_meta = serde_json::Map::new();
-                for (k, max_len) in [("user_id", 1024), ("session_id", 512), ("sessionId", 512)] {
+                if let Some(Value::String(user_id)) = meta_obj.get("user_id") {
+                    if user_id.len() <= 1024 {
+                        compact_meta.insert("user_id".to_owned(), Value::String(user_id.clone()));
+                    } else {
+                        let resolved = crate::lifecycle::identity::metadata_identity(body);
+                        if resolved.session_id.is_some() || resolved.parent_session_id.is_some() {
+                            let mut compact_uid = serde_json::Map::new();
+                            if let Some(sid) = resolved.session_id {
+                                compact_uid.insert("session_id".to_owned(), Value::String(sid));
+                            }
+                            if let Some(psid) = resolved.parent_session_id {
+                                compact_uid
+                                    .insert("parent_session_id".to_owned(), Value::String(psid));
+                            }
+                            if let Ok(encoded) = serde_json::to_string(&Value::Object(compact_uid))
+                            {
+                                compact_meta.insert("user_id".to_owned(), Value::String(encoded));
+                            }
+                        }
+                    }
+                }
+                for k in ["session_id", "sessionId"] {
                     if let Some(Value::String(s)) = meta_obj.get(k)
-                        && s.len() <= max_len
+                        && s.len() <= 512
                     {
                         compact_meta.insert(k.to_owned(), Value::String(s.clone()));
                     }
@@ -25006,5 +25030,35 @@ body_charged_bytes: 0,
         assert!(compact["metadata"].get("blob").is_none());
         assert_eq!(compact["client_metadata"]["session_id"], "cm_sess_1");
         assert!(compact["client_metadata"].get("blob").is_none());
+
+        let long_uid_prefix = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "metadata": {
+                "user_id": format!("{}_session_long_prefix_id", "p".repeat(2000)),
+                "blob": "q".repeat(10_000),
+            }
+        });
+        let compact = compact_owner_body(&long_uid_prefix);
+        let resolved = crate::lifecycle::identity::metadata_identity(&compact);
+        assert_eq!(resolved.session_id.as_deref(), Some("long_prefix_id"));
+
+        let long_uid_json = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "metadata": {
+                "user_id": serde_json::json!({
+                    "session_id": "sess_json_long",
+                    "parent_session_id": "parent_json_long",
+                    "padding": "r".repeat(2000),
+                }).to_string(),
+                "blob": "s".repeat(10_000),
+            }
+        });
+        let compact = compact_owner_body(&long_uid_json);
+        let resolved = crate::lifecycle::identity::metadata_identity(&compact);
+        assert_eq!(resolved.session_id.as_deref(), Some("sess_json_long"));
+        assert_eq!(
+            resolved.parent_session_id.as_deref(),
+            Some("parent_json_long")
+        );
     }
 }

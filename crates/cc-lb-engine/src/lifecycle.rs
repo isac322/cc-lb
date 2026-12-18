@@ -615,6 +615,7 @@ fn try_http_failover<'v, 'a>(
 
 pub(crate) struct ResizedWebSocketDeferredLimit {
     pub(crate) cache_context: Option<PromptCacheObservationContext>,
+    pub(crate) input_tokens_estimate: Option<i64>,
 }
 
 impl Lifecycle {
@@ -2819,7 +2820,10 @@ impl Lifecycle {
             self.limit_subject_provider.as_ref(),
             reservation_id,
         ) else {
-            return Ok(ResizedWebSocketDeferredLimit { cache_context });
+            return Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                input_tokens_estimate: None,
+            });
         };
         let subject = match deferred.limit_subject.as_ref() {
             Some(bound) => {
@@ -2868,7 +2872,10 @@ impl Lifecycle {
             max_input_estimate,
             cost_estimate,
         ) {
-            Ok(true) => Ok(ResizedWebSocketDeferredLimit { cache_context }),
+            Ok(true) => Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                input_tokens_estimate: Some(limit_request.input_tokens_estimate),
+            }),
             Ok(false) => Err(WebSocketError::new(
                 503,
                 "reservation_expired",
