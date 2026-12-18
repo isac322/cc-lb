@@ -54,7 +54,7 @@ Therefore the existing `prefix_hash` cannot be used as the token-count cache key
 
 ### 5.1 Keep the proxy-local structural hash
 
-The performance-only remediation kept the then-current schema-5 BLAKE3 chain and hash version unchanged. That identity remained the key for cache affinity, lookback matching, and persisted warm observations during this optimization. The later schema-6 and schema-7 identity corrections are documented in ADR 0008 and does not change the independent token-prefix cache described below.
+The performance-only remediation kept the then-current schema-5 BLAKE3 chain and hash version unchanged. That identity remained the key for cache affinity, lookback matching, and persisted warm observations during this optimization. The later schema-6 and schema-7 identity corrections are documented in ADR 0008 and do not change the independent token-prefix cache described below.
 
 ### 5.2 Separate exact token-prefix identity
 
