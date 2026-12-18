@@ -218,16 +218,23 @@ pub(crate) async fn get_upstream_usage(
 
     let now_unix_secs = cc_lb_clock::unix_secs(state.clock.now());
     let (month_start_unix_secs, month_end_unix_secs) = utc_month_bounds(now_unix_secs);
+    let last_reported_unix_secs = details
+        .as_ref()
+        .and_then(|details| details.usage_last_success_at_unix_secs);
 
     let (usage, month_totals) = match &provenance.subject {
         Some(subject) => {
             let usage = reported_series(storage, record.id, subject, range, now_unix_secs).await?;
+            // OpenAI reports project costs only in daily buckets.
+            let hourly_from_poll_unix_secs = (record.kind == UpstreamKind::AnthropicApiKey)
+                .then_some(last_reported_unix_secs.unwrap_or(now_unix_secs));
             let month = reported_month(
                 storage,
                 record.id,
                 subject,
                 month_start_unix_secs,
                 month_end_unix_secs,
+                hourly_from_poll_unix_secs,
             )
             .await?;
             (usage, month)
@@ -311,9 +318,7 @@ pub(crate) async fn get_upstream_usage(
             .filter(|subject| subject.attribution == ApiUsageAttribution::Workspace)
             .map(|subject| subject.subject_id.clone()),
         stale: provenance.stale,
-        last_reported_unix_secs: details
-            .as_ref()
-            .and_then(|details| details.usage_last_success_at_unix_secs),
+        last_reported_unix_secs,
         totals: KeyUsageTotals {
             cost_usd_micros,
             cost_is_estimate: true,
@@ -646,42 +651,56 @@ struct MonthTotals {
     pricing: PricingCompletenessInput,
 }
 
-/// Reported month: the subject's `1d` buckets from the 1st.
+/// Reported month: use daily buckets before the poll's UTC day and hourly
+/// buckets from that day onward, so a partial daily bucket never overlaps.
+/// Without an hourly cutover, use daily buckets for the whole month.
 async fn reported_month(
     storage: &dyn Storage,
     upstream_id: Uuid,
     subject: &ReportSubject,
     month_start_unix_secs: u64,
     month_end_unix_secs: u64,
+    hourly_from_poll_unix_secs: Option<u64>,
 ) -> Result<MonthTotals, UpstreamError> {
-    let buckets = storage
-        .query_upstream_api_usage_buckets(&bucket_query(
-            upstream_id,
-            subject,
-            DAY_BUCKET_WIDTH,
-            month_start_unix_secs,
-            month_end_unix_secs,
-        ))
-        .await?;
+    let cutover = hourly_from_poll_unix_secs.map_or(month_end_unix_secs, |poll_unix_secs| {
+        (poll_unix_secs / DAY_SECS * DAY_SECS).clamp(month_start_unix_secs, month_end_unix_secs)
+    });
     let mut totals = MonthTotals {
         start_unix_secs: month_start_unix_secs,
         tokens: 0,
         cost_usd_micros: 0,
         pricing: PricingCompletenessInput::default(),
     };
-    for bucket in &buckets {
-        totals.tokens = [
-            bucket.uncached_input_tokens,
-            bucket.cache_creation_5m_input_tokens,
-            bucket.cache_creation_1h_input_tokens,
-            bucket.cache_read_input_tokens,
-            bucket.output_tokens,
-        ]
-        .into_iter()
-        .fold(totals.tokens, u64::saturating_add);
-        totals.cost_usd_micros = totals
-            .cost_usd_micros
-            .saturating_add(bucket.list_cost_micros);
+    for (width, start, end) in [
+        (DAY_BUCKET_WIDTH, month_start_unix_secs, cutover),
+        (HOUR_BUCKET_WIDTH, cutover, month_end_unix_secs),
+    ] {
+        if start == end {
+            continue;
+        }
+        let buckets = storage
+            .query_upstream_api_usage_buckets(&bucket_query(
+                upstream_id,
+                subject,
+                width,
+                start,
+                end,
+            ))
+            .await?;
+        for bucket in buckets {
+            totals.tokens = [
+                bucket.uncached_input_tokens,
+                bucket.cache_creation_5m_input_tokens,
+                bucket.cache_creation_1h_input_tokens,
+                bucket.cache_read_input_tokens,
+                bucket.output_tokens,
+            ]
+            .into_iter()
+            .fold(totals.tokens, u64::saturating_add);
+            totals.cost_usd_micros = totals
+                .cost_usd_micros
+                .saturating_add(bucket.list_cost_micros);
+        }
     }
     Ok(totals)
 }
