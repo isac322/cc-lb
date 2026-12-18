@@ -96,10 +96,7 @@ pub fn read_jailed_file(
                 .map(|rel| (root.as_path(), rel))
         })
         .ok_or_else(|| {
-            WifError::Stage1(format!(
-                "file path `{}` is outside upstream_wif.allowed_file_roots",
-                path.display()
-            ))
+            WifError::Stage1("file path is outside upstream_wif.allowed_file_roots".to_owned())
         })?;
 
     read_beneath_root_confined(matched.0, matched.1)
@@ -109,15 +106,12 @@ pub fn read_jailed_file(
 /// in-cluster `/var/run/secrets/kubernetes.io/serviceaccount/token` or `ca.crt`) with
 /// confined symlink resolution inside its parent mount directory and 64 KiB read cap.
 pub(crate) fn read_bounded_platform_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, WifError> {
-    let parent = path.parent().ok_or_else(|| {
-        WifError::Stage1(format!("platform path `{}` has no parent", path.display()))
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        WifError::Stage1(format!(
-            "platform path `{}` has no filename",
-            path.display()
-        ))
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| WifError::Stage1("platform file path has no parent directory".to_owned()))?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| WifError::Stage1("platform file path has no filename".to_owned()))?;
     read_bytes_beneath_root_confined(parent, Path::new(file_name))
 }
 
@@ -140,10 +134,9 @@ fn resolve_confined_symlink_target(
 ) -> Result<Vec<OsString>, WifError> {
     let mut resolved: Vec<OsString> = if target.is_absolute() {
         let Ok(stripped) = target.strip_prefix(root) else {
-            return Err(WifError::Stage1(format!(
-                "refusing symlink resolving outside allowed root `{}`",
-                root.display()
-            )));
+            return Err(WifError::Stage1(
+                "refusing symlink resolving outside allowed root".to_owned(),
+            ));
         };
         if stripped.as_os_str().is_empty() {
             return Err(WifError::Stage1(
@@ -205,8 +198,8 @@ fn read_bytes_beneath_root_confined(
     let jail_fd: OwnedFd =
         openat(rustix::fs::CWD, root, root_flags, Mode::empty()).map_err(|e| {
             WifError::Stage1(format!(
-                "failed opening directory `{}`: {e}",
-                root.display()
+                "failed opening allowed file root directory: {}",
+                e.kind()
             ))
         })?;
 
@@ -250,8 +243,8 @@ fn read_bytes_beneath_root_confined(
                     let link_target = readlinkat(base_fd, segment.as_os_str(), Vec::new())
                         .map_err(|_| {
                             WifError::Stage1(format!(
-                                "failed opening path component `{}` cleanly: {err}",
-                                segment.to_string_lossy()
+                                "failed opening subject file component cleanly: {}",
+                                err.kind()
                             ))
                         })?;
                     hops += 1;
@@ -274,8 +267,8 @@ fn read_bytes_beneath_root_confined(
                 }
                 Err(err) => {
                     return Err(WifError::Stage1(format!(
-                        "failed opening path component `{}` cleanly: {err}",
-                        segment.to_string_lossy()
+                        "failed opening subject file component cleanly: {}",
+                        err.kind()
                     )));
                 }
             }
@@ -315,7 +308,12 @@ fn read_bytes_beneath_root_confined(
     use std::io::Read as _;
 
     if !std::fs::metadata(root)
-        .map_err(|e| WifError::Stage1(format!("failed checking root `{}`: {e}", root.display())))?
+        .map_err(|e| {
+            WifError::Stage1(format!(
+                "failed checking allowed file root directory: {}",
+                e.kind()
+            ))
+        })?
         .is_dir()
     {
         return Err(WifError::Stage1(
@@ -344,7 +342,7 @@ fn read_bytes_beneath_root_confined(
         for (idx, segment) in pending.iter().enumerate() {
             current.push(segment);
             let meta = std::fs::symlink_metadata(&current).map_err(|e| {
-                WifError::Stage1(format!("failed inspecting `{}`: {e}", current.display()))
+                WifError::Stage1(format!("failed inspecting subject file path: {}", e.kind()))
             })?;
             if meta.file_type().is_symlink() {
                 hops += 1;
@@ -354,10 +352,7 @@ fn read_bytes_beneath_root_confined(
                     ));
                 }
                 let target = std::fs::read_link(&current).map_err(|e| {
-                    WifError::Stage1(format!(
-                        "failed reading symlink `{}`: {e}",
-                        current.display()
-                    ))
+                    WifError::Stage1(format!("failed reading subject file symlink: {}", e.kind()))
                 })?;
                 pending = resolve_confined_symlink_target(
                     root,
@@ -383,8 +378,9 @@ fn read_bytes_beneath_root_confined(
         ));
     };
 
-    let mut file = std::fs::File::open(&final_path)
-        .map_err(|e| WifError::Stage1(format!("failed opening `{}`: {e}", final_path.display())))?;
+    let mut file = std::fs::File::open(&final_path).map_err(|e| {
+        WifError::Stage1(format!("failed opening subject token file: {}", e.kind()))
+    })?;
     let meta = file
         .metadata()
         .map_err(|e| WifError::Stage1(format!("failed reading file metadata: {e}")))?;

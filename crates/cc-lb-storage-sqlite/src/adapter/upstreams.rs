@@ -658,6 +658,11 @@ async fn set_split_wif_credential(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+    sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ?")
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
     sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
         .bind(id.to_string())
         .execute(&mut *tx)
@@ -869,14 +874,7 @@ async fn update_split_api_key_secret_in_tx(
         .execute(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-    let kind: Option<String> = sqlx::query_scalar("SELECT kind FROM upstream_spec_v1 WHERE id = ?")
-        .bind(id.to_string())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlite_error)?;
-    if kind.as_deref() == Some("vertex_credential") {
-        clear_split_apply_error_in_tx(tx, id).await?;
-    }
+    clear_split_apply_error_in_tx(tx, id).await?;
     Ok(())
 }
 

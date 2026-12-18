@@ -27,27 +27,28 @@ Preserve the wire-stable `UpstreamKind` enum (`cc-lb-plugin-wire` ABI stability)
 
 Split WIF into pure HTTP-less signing/protocol builders (`crates/cc-lb-wif`, runtime-agnostic types in `crates/cc-lb-domain/src/wif.rs` and `crates/cc-lb-provider-spi/src/wif.rs`) and sandboxed/local I/O runtime sources (`crates/cc-lb-wif-runtime`):
 
-- **Stage 1 (`WifSubjectSource` -> `SubjectProof`)**: Acquires a short-lived local workload proof:
+- **Stage 1 (`[[upstream_wif.identities]]` / `WifSubjectSource` -> `SubjectProof`)**: Operators declare named deployment-owned identities (`UpstreamWifIdentityConfig` with `id`, `label`, `kind`, `allowed_providers`, `fixed_audience`, `issuer_url`, `jwks_public_hint`, and kind-specific source fields) under `[[upstream_wif.identities]]`, while `WifConfig` binds `identity_id` + optional `audience_override` (keeping legacy inline `subject_source` 100% compatible without SQL migrations). Stage 1 runtime adapters:
   - `file`: Root-jailed reader (`[upstream_wif.allowed_file_roots]`). On Unix uses `rustix::fs::openat` with `O_NOFOLLOW | O_CLOEXEC` for final leaves and resolves symlinks strictly confined inside `allowed_file_roots` (up to 8 hops, supporting Kubernetes projected ServiceAccount volume symlinks) while blocking escaping symlinks; non-Unix verifies canonical containment within `allowed_file_roots`.
   - `k8s_token_request`: In-cluster Kubernetes ServiceAccount `TokenRequest` API (`/var/run/secrets/kubernetes.io/serviceaccount/token` + `ca.crt`).
   - `gcp_metadata`: Metadata server (`169.254.169.254`) `/identity` (for `GoogleSts` / Anthropic / OpenAI) or direct `/token` (`GoogleDirectMetadata`).
-  - `aws_sts`: IMDSv2-only (`PUT /latest/api/token`, no IMDSv1 fallback) / IRSA / ECS / env credentials -> `ring::hmac` + `sha2` SigV4 presigned `GetCallerIdentity`.
-  - `azure_imds`: Azure IMDS (`169.254.169.254/metadata/identity/oauth2/token`, `Metadata: true`).
-  - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over `[upstream_wif.spiffe_socket_path]`.
+  - `aws_sts`: IMDSv2-only (`PUT /latest/api/token`, no IMDSv1 fallback) / IRSA / ECS / env credentials -> `ring::hmac` + `sha2` SigV4 presigned `GetCallerIdentity` (`GoogleSts` only; rejected for Anthropic/OpenAI).
+  - `azure_imds`: Azure IMDS (`169.254.169.254/metadata/identity/oauth2/token`, `Metadata: true`), paired with Entra App Registration URIs (`api://<APP_ID>`) via `expected_audience` / `audience_override` (including `GoogleSts.expected_audience` when GCP configures custom Allowed audiences).
+  - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over identity `socket_path` or `[upstream_wif.spiffe_socket_path]`.
 - **Stage 2 (`WifExchangeConfig` -> cached token)**: Single-flight coalesced `TwoStageWifMinter` with `SecretString` / `Zeroizing`, TTL refresh before expiry, and `FailurePolicy::ReplicaLocalBackoffOnly` (transient Stage 1/2 errors back off per replica without writing terminal latches to shared DB).
 
 ### 3. Security Guardrails
 
-1. **`DeploymentOwned` runtime policy**: `[upstream_wif]` host/filesystem/socket settings are editable only in `config.toml` and rejected at runtime admin config writes.
-2. **Confused-deputy audience check**: `verify_jwt_audience` verifies Stage 1 JWT `aud` matches `expected_audience` before transmitting the assertion to Stage 2.
+1. **`DeploymentOwned` runtime policy**: `[upstream_wif]` host/filesystem/socket/identities settings are editable only in `config.toml` / Helm and rejected at runtime admin config writes.
+2. **Confused-deputy audience check**: `verify_jwt_audience` verifies Stage 1 JWT `aud` matches `expected_audience` (or `GoogleSts.expected_audience` when set) before transmitting the assertion to Stage 2.
 3. **Hardcoded Stage 2 HTTPS transport**: Stage 2 HTTP client rejects redirects (`Policy::none()`), caps responses at 64 KiB, enforces a 30 s timeout, and requires HTTPS (`HardenedHttpsTransport`, loopback HTTP permitted only when explicitly listed in `[upstream_wif.allowed_upstream_hosts]`).
 4. **Validated `base_url`**: Custom upstream `base_url` is validated both at Admin API write time and runtime signer build time (`validate_wif_base_url`).
 5. **Isolated Stage 1 transport**: Local metadata/K8s/socket Stage 1 calls use `LocalPlatformTransport`, physically separate from upstream egress.
-6. **Zero secret persistence & atomic `stored_secret -> wif` transition**: `PUT /admin/v1/upstreams/{id}/wif-credential` atomically deletes `upstream_secrets`, updates `credential_mode = 'wif'` + `wif_config`, bumps `revision` / `owner_epoch`, and excludes `credential_mode = 'wif'` from API-key usage polling (`AND spec.credential_mode = 'stored_secret'`).
-7. **Hotpath & authn rail isolation**: `authn_rail` and hot-path routing (`check-hotpath-firewall.mjs`) remain untouched; token minting stays behind `dynamic_view_builder` and the signer trait.
-8. **Fail-closed split admin preflight**: `cc-lb-admin-server` (without local proxy host roots/metadata access) refuses live preflight and requires `skip_preflight = true` or integrated deployment preflight.
+6. **Zero secret or path leakage**: `GET /admin/v1/upstreams/catalog`, `POST /admin/v1/upstreams/wif/inspect-stage1`, and `POST /admin/v1/upstreams/wif/preflight` sanitize all outputs — never returning raw Stage 1/2 tokens or deployment filesystem/socket paths.
+7. **Atomic `stored_secret -> wif` transition**: `PUT /admin/v1/upstreams/{id}/wif-credential` atomically deletes `upstream_secrets`, updates `credential_mode = 'wif'` + `wif_config`, bumps `revision` / `owner_epoch`, and excludes `credential_mode = 'wif'` from API-key usage polling (`AND spec.credential_mode = 'stored_secret'`).
+8. **Hotpath & authn rail isolation**: `authn_rail` and hot-path routing (`check-hotpath-firewall.mjs`) remain untouched; token minting stays behind `dynamic_view_builder` and the signer trait.
+9. **Fail-closed split admin preflight**: `cc-lb-admin-server` (without local proxy host roots/metadata access) refuses live preflight and requires `skip_preflight = true` or integrated deployment preflight.
 
 ## Consequences
 
-- Operators manage Anthropic, OpenAI, and Google WIF upstreams uniformly via `GET /admin/v1/upstreams/catalog`, `POST /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}/wif-credential`, and Admin Web (`/upstreams`).
+- Operators manage Anthropic, OpenAI, and Google WIF upstreams uniformly via `GET /admin/v1/upstreams/catalog`, `POST /admin/v1/upstreams/wif/inspect-stage1` (live claim inspection + 24-cell provider registration guidance), `POST /admin/v1/upstreams/wif/preflight` (3-stage check), `POST /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}/wif-credential`, and Admin Web (`/settings` + `/upstreams`).
 - Switching a stored-secret upstream to WIF removes its encrypted API key immediately with no downtime while old dynamic views finish draining.

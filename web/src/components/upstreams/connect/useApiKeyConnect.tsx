@@ -551,13 +551,8 @@ export function useApiKeyConnect({
       Cancel
     </Button>
   );
-  const backButton = (onClick: () => void, variant?: 'ghost') => (
-    <Button
-      variant={variant}
-      className="mr-auto"
-      disabled={busy}
-      onClick={onClick}
-    >
+  const backButton = (onClick: () => void) => (
+    <Button className="mr-auto" disabled={busy} onClick={onClick}>
       Back
     </Button>
   );
@@ -568,6 +563,7 @@ export function useApiKeyConnect({
   if (step === 'guide') {
     footer = (
       <>
+        {backFromKey}
         {cancelButton}
         <Button variant="ghost" onClick={() => setStep('key')}>
           Paste a key instead
@@ -591,7 +587,7 @@ export function useApiKeyConnect({
     if (problem === 'key_oat' && onSignInInstead) {
       footer = (
         <>
-          {onBackToKind ? backButton(onBackToKind, 'ghost') : null}
+          {backFromKey}
           {cancelButton}
           <Button variant="primary" onClick={onSignInInstead}>
             Sign in with Claude instead

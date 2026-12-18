@@ -1,8 +1,9 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
-use cc_lb_config::UpstreamWifConfig;
+use cc_lb_config::{UpstreamWifConfig, UpstreamWifIdentityKind, WifTargetProvider};
 use cc_lb_domain::{UpstreamKind, WifSubjectSource};
 use cc_lb_wif::WifError;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
@@ -23,50 +24,167 @@ pub enum WifRuntimeError {
     Wif(#[from] WifError),
 }
 
+/// Maps an [`UpstreamKind`] to its corresponding WIF target provider classification.
+pub const fn target_provider_for_upstream_kind(kind: UpstreamKind) -> Option<WifTargetProvider> {
+    match kind {
+        UpstreamKind::AnthropicApiKey => Some(WifTargetProvider::Anthropic),
+        UpstreamKind::OpenaiApiKey => Some(WifTargetProvider::Openai),
+        UpstreamKind::GeminiApiKey => Some(WifTargetProvider::Gemini),
+        UpstreamKind::VertexCredential => Some(WifTargetProvider::Vertex),
+        _ => None,
+    }
+}
+
+/// Maps a domain [`WifSubjectSource`] to its corresponding config [`UpstreamWifIdentityKind`].
+pub const fn identity_kind_for_subject_source(
+    source: &WifSubjectSource,
+) -> UpstreamWifIdentityKind {
+    match source {
+        WifSubjectSource::File { .. } => UpstreamWifIdentityKind::File,
+        WifSubjectSource::K8sTokenRequest { .. } => UpstreamWifIdentityKind::K8sTokenRequest,
+        WifSubjectSource::GcpMetadata { .. } => UpstreamWifIdentityKind::GcpMetadata,
+        WifSubjectSource::AwsSts { .. } => UpstreamWifIdentityKind::AwsSts,
+        WifSubjectSource::AzureImds { .. } => UpstreamWifIdentityKind::AzureImds,
+        WifSubjectSource::SpiffeSocket { .. } => UpstreamWifIdentityKind::SpiffeSocket,
+    }
+}
+
+/// Returns `Some(reason)` when `[upstream_wif]` disables `kind`, or `None` when permitted.
+pub fn identity_kind_restriction(
+    config: &UpstreamWifConfig,
+    kind: UpstreamWifIdentityKind,
+) -> Option<&'static str> {
+    if !config.enabled {
+        return Some("upstream_wif.enabled must be true in deployment config");
+    }
+    match kind {
+        UpstreamWifIdentityKind::File if config.allowed_file_roots.is_empty() => {
+            Some("upstream_wif.allowed_file_roots must configure at least one root directory")
+        }
+        UpstreamWifIdentityKind::K8sTokenRequest if !config.allow_k8s_token_request => {
+            Some("upstream_wif.allow_k8s_token_request must be true")
+        }
+        UpstreamWifIdentityKind::GcpMetadata
+        | UpstreamWifIdentityKind::AwsSts
+        | UpstreamWifIdentityKind::AzureImds
+            if !config.allow_cloud_metadata =>
+        {
+            Some("upstream_wif.allow_cloud_metadata must be true")
+        }
+        UpstreamWifIdentityKind::SpiffeSocket if !config.allow_spiffe_socket => {
+            Some("upstream_wif.allow_spiffe_socket must be true")
+        }
+        _ => None,
+    }
+}
+
 /// Ensures `[upstream_wif]` enables the requested Stage 1 [`WifSubjectSource`].
 pub fn ensure_source_allowed_by_config(
     config: &UpstreamWifConfig,
     source: &WifSubjectSource,
 ) -> Result<(), WifRuntimeError> {
-    if !config.enabled {
-        return Err(WifRuntimeError::Disabled(
-            "upstream_wif.enabled must be true in deployment config".to_owned(),
-        ));
-    }
-    match source {
-        WifSubjectSource::File { .. } => {
-            if config.allowed_file_roots.is_empty() {
-                return Err(WifRuntimeError::Disabled(
-                    "upstream_wif.allowed_file_roots must configure at least one root directory"
-                        .to_owned(),
-                ));
-            }
-        }
-        WifSubjectSource::K8sTokenRequest { .. } => {
-            if !config.allow_k8s_token_request {
-                return Err(WifRuntimeError::Disabled(
-                    "upstream_wif.allow_k8s_token_request must be true".to_owned(),
-                ));
-            }
-        }
-        WifSubjectSource::GcpMetadata { .. }
-        | WifSubjectSource::AwsSts { .. }
-        | WifSubjectSource::AzureImds { .. } => {
-            if !config.allow_cloud_metadata {
-                return Err(WifRuntimeError::Disabled(
-                    "upstream_wif.allow_cloud_metadata must be true".to_owned(),
-                ));
-            }
-        }
-        WifSubjectSource::SpiffeSocket { .. } => {
-            if !config.allow_spiffe_socket {
-                return Err(WifRuntimeError::Disabled(
-                    "upstream_wif.allow_spiffe_socket must be true".to_owned(),
-                ));
-            }
-        }
+    if let Some(reason) =
+        identity_kind_restriction(config, identity_kind_for_subject_source(source))
+    {
+        return Err(WifRuntimeError::Disabled(reason.to_owned()));
     }
     Ok(())
+}
+
+/// Classification of whether an OIDC issuer's discovery/JWKS URL is reachable from external providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssuerReachability {
+    /// Issuer OIDC discovery endpoint is reachable over public HTTPS.
+    Public,
+    /// Issuer is private/in-cluster/non-public and requires inline JWKS upload.
+    Private,
+    /// Reachability cannot be inferred because no issuer URL or hint is configured.
+    Unknown,
+}
+
+impl IssuerReachability {
+    /// Canonical lowercase identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Infers whether `issuer_url` is publicly reachable by cloud providers or requires inline JWKS upload.
+pub fn classify_issuer_reachability(
+    issuer_url: Option<&str>,
+    jwks_public_hint: Option<bool>,
+) -> IssuerReachability {
+    if let Some(public) = jwks_public_hint {
+        return if public {
+            IssuerReachability::Public
+        } else {
+            IssuerReachability::Private
+        };
+    }
+    let Some(raw) = issuer_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return IssuerReachability::Unknown;
+    };
+    let Ok(parsed) = Url::parse(raw) else {
+        return IssuerReachability::Unknown;
+    };
+    if parsed.scheme() != "https" {
+        return IssuerReachability::Private;
+    }
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            let is_private_domain = lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+                || lower.ends_with(".svc")
+                || lower.ends_with(".cluster.local")
+                || !lower.contains('.');
+            if is_private_domain {
+                IssuerReachability::Private
+            } else {
+                IssuerReachability::Public
+            }
+        }
+        Some(Host::Ipv4(ip)) => {
+            if is_non_public_ipv4(ip) {
+                IssuerReachability::Private
+            } else {
+                IssuerReachability::Public
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            let seg0 = ip.segments()[0];
+            let is_non_public = ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80;
+            if is_non_public {
+                IssuerReachability::Private
+            } else {
+                IssuerReachability::Public
+            }
+        }
+        None => IssuerReachability::Unknown,
+    }
+}
+
+fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_documentation()
+        || is_cgnat
 }
 
 /// Validates an optional upstream `base_url` before forwarding minted WIF Bearer credentials.

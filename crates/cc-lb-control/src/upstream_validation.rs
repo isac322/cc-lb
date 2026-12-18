@@ -193,19 +193,18 @@ mod tests {
     #[test]
     fn validates_wif_upstream_without_api_key_ciphertext() {
         let aead = AeadService::from_master_key([3; 32]);
-        let wif = cc_lb_domain::WifConfig {
-            version: 1,
-            subject_source: cc_lb_domain::WifSubjectSource::File {
+        let wif = cc_lb_domain::WifConfig::inline(
+            cc_lb_domain::WifSubjectSource::File {
                 path: "/var/run/secrets/token".to_owned(),
             },
-            exchange: cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
                 federation_rule_id: "fdrl_1".to_owned(),
                 organization_id: "org_1".to_owned(),
                 service_account_id: "svac_1".to_owned(),
                 workspace_id: None,
                 expected_audience: "https://api.anthropic.com".to_owned(),
             },
-        };
+        );
         let upstream = UpstreamRecord {
             id: Uuid::new_v4(),
             name: "wif-anthropic".to_owned(),

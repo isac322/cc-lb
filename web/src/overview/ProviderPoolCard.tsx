@@ -184,7 +184,7 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
       <div className="flex flex-1 flex-col p-4">
         {!hasSubscription ? (
           <p className="py-8 text-body-sm text-text-muted">
-            No subscription quota - API keys only
+            No subscription quota
           </p>
         ) : denied ? (
           <PermissionState headingLevel={4} />

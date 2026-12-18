@@ -3,7 +3,7 @@
 // `invalid_input`), `meta.inlineError` and the shared Query/MutationCache toast
 // rules run for real. QA ids are named in each test.
 
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   act,
   cleanup,
@@ -273,13 +273,7 @@ function openApiKeyStep() {
     within(rendered.dialog).getByRole('button', { name: /Anthropic/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   return rendered;
 }
@@ -366,40 +360,38 @@ describe('provider selection and imported credentials', () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
     expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
+    expect(
       within(dialog).getAllByRole('button', {
         name: /Anthropic|OpenAI|Gemini/,
       }),
     ).toHaveLength(3);
-    expect(within(dialog).queryAllByRole('radio')).toHaveLength(0);
     expect(dialog.textContent).not.toContain('API key');
     expect(dialog.textContent).not.toContain('Subscription');
 
     fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
     expect(
       within(dialog).getByText('Google AI Pro/Ultra via Gemini/Antigravity'),
     ).toBeDefined();
     expect(within(dialog).getByText('Google AI Studio')).toBeDefined();
     expect(
-      within(dialog).getByRole('radio', { name: /API key/ }),
+      within(dialog).getByRole('button', { name: /API key/ }),
     ).toBeDefined();
     expect(
-      within(dialog).getByRole('radio', { name: /Subscription/ }),
+      within(dialog).getByRole('button', { name: /Subscription/ }),
     ).toBeDefined();
 
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-    expect(
-      within(dialog)
-        .getByRole('button', { name: /Gemini/ })
-        .getAttribute('aria-pressed'),
-    ).toBe('true');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    expect(
-      within(dialog)
-        .getByRole('radio', { name: /API key/ })
-        .getAttribute('aria-checked'),
-    ).toBe('true');
+    const backFromKind = within(dialog).getByRole('button', { name: 'Back' });
+    expect(backFromKind.className).toContain('border-subtle-strong');
+    fireEvent.click(backFromKind);
+    expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    expect(currentStep(dialog)).toBe('Key');
   });
 
   test('resets a checked API-key draft when switching providers', async () => {
@@ -409,18 +401,14 @@ describe('provider selection and imported credentials', () => {
         : { status: 404, body: {} };
     const { dialog } = renderDialog({ mode: 'create' });
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
     fireEvent.click(within(dialog).getByRole('button', { name: /OpenAI/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     const input = await within(dialog).findByPlaceholderText(
       'Paste the provider key',
     );
@@ -462,9 +450,7 @@ describe('provider selection and imported credentials', () => {
           name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
         }),
       );
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-      fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+      fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
       await paste(dialog, key);
       await within(dialog).findByText(`${label} key verified`);
       expect(within(dialog).queryByText(/Workspace|Anthropic/)).toBeNull();
@@ -509,13 +495,7 @@ describe('provider-native API-key checks', () => {
       within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
     );
     fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+      within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'openai-invalid-key');
     const alert = await within(rendered.dialog).findByRole('alert');
@@ -540,13 +520,7 @@ describe('provider-native API-key checks', () => {
       within(rendered.dialog).getByRole('button', { name: /Gemini/ }),
     );
     fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-    );
-    fireEvent.click(
-      within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+      within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'AIza-unreachable-key');
     fireEvent.click(
@@ -588,13 +562,7 @@ test('saves optional OpenAI project provenance without workspace fields', async 
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   await paste(rendered.dialog, 'sk-proj-with-provenance');
   await within(rendered.dialog).findByRole('heading', {
@@ -632,13 +600,7 @@ test('does not preflight or save an empty custom endpoint', async () => {
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
   fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('radio', { name: /API key/ }),
-  );
-  fireEvent.click(
-    within(rendered.dialog).getByRole('button', { name: 'Continue' }),
+    within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   fireEvent.click(
     within(rendered.dialog).getByRole('button', {
@@ -699,31 +661,29 @@ describe('provider-native replacement', () => {
 // ─── Kind step and rail ──────────────────────────────────────────────────────
 
 describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
-  test('UI-D-01: provider then two kind cards; choosing API key goes to Key', () => {
+  test('UI-D-01: provider then kind cards; choosing API key goes straight to Key', () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    const radios = within(dialog).getAllByRole('radio');
-    expect(radios).toHaveLength(3);
-    const subscription = within(dialog)
-      .getByText('Subscription')
-      .closest('label');
-    expect(subscription?.textContent).not.toContain('Recommended');
-    expect(railTitles(dialog)).toEqual([
-      'Provider',
-      'Connect',
-      'Sign in',
-      'Paste code',
-      'Name & save',
-    ]);
+    const subscription = within(dialog).getByRole('button', {
+      name: /Subscription/,
+    });
+    expect(subscription.textContent).not.toContain('Recommended');
+    expect(
+      within(dialog).getByRole('button', { name: /API key/ }),
+    ).toBeDefined();
+    expect(
+      within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+    ).toBeDefined();
     expect(currentStep(dialog)).toBe('Connect');
-    expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
-      'Continue',
-    ]);
+    expect(
+      within(dialog).queryByRole('button', { name: 'Continue' }),
+    ).toBeNull();
 
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     expect(railTitles(dialog)).toEqual([
       'Provider',
       'Connect',
@@ -1686,19 +1646,17 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   const cloud = renderDialog({ mode: 'create' });
   fireEvent.click(within(cloud.dialog).getByRole('button', { name: /Gemini/ }));
   fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
+    within(cloud.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
+  // Vertex mode selection is also single-click (no Continue) and has a bordered Back button.
+  expect(
+    within(cloud.dialog).queryByRole('button', { name: 'Continue' }),
+  ).toBeNull();
+  expect(
+    within(cloud.dialog).getByRole('button', { name: 'Back' }).className,
+  ).toContain('border-subtle-strong');
   fireEvent.click(
-    within(cloud.dialog).getByRole('radio', { name: /Google Cloud/ }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('radio', { name: /Cloud API key/ }),
-  );
-  fireEvent.click(
-    within(cloud.dialog).getByRole('button', { name: 'Continue' }),
+    within(cloud.dialog).getByRole('button', { name: /Cloud API key/ }),
   );
   fireEvent.change(within(cloud.dialog).getByLabelText('API key'), {
     target: { value: 'AIza-cloud-key' },
@@ -1735,19 +1693,10 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     within(express.dialog).getByRole('button', { name: /Gemini/ }),
   );
   fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
+    within(express.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
   fireEvent.click(
-    within(express.dialog).getByRole('radio', { name: /Google Cloud/ }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('radio', { name: /Express key/ }),
-  );
-  fireEvent.click(
-    within(express.dialog).getByRole('button', { name: 'Continue' }),
+    within(express.dialog).getByRole('button', { name: /Express key/ }),
   );
   fireEvent.change(within(express.dialog).getByLabelText('API key'), {
     target: { value: 'AIza-express-key' },
@@ -1783,11 +1732,10 @@ test('Vertex permission copy for a forbidden preflight', async () => {
       : { status: 404, body: {} };
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
   fireEvent.change(within(dialog).getByLabelText('API key'), {
     target: { value: 'AIza-forbidden' },
   });
@@ -1831,13 +1779,10 @@ test('Vertex connects by creating the typed spec then installing credentials', a
   };
   const { dialog, onCreated } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
   fireEvent.click(
-    within(dialog).getByRole('radio', { name: /Credential file/ }),
+    within(dialog).getByRole('button', { name: /Credential file/ }),
   );
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   const pasteField = within(dialog).getByLabelText('Paste credential JSON');
   fireEvent.paste(pasteField, {
     clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
@@ -2102,11 +2047,10 @@ test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Cloud API key/ }),
+  );
   fireEvent.change(within(dialog).getByLabelText('API key'), {
     target: { value: '{"type":"authorized_user"}' },
   });
@@ -2173,9 +2117,7 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
 
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
   fireEvent.change(input, { target: { value: 'xai-test-key-value-123456' } });
@@ -2230,9 +2172,7 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
 
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
   fireEvent.change(input, { target: { value: 'xai-media-only-key-123456' } });
@@ -2254,5 +2194,568 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
       (saveCall?.body as Record<string, unknown> | undefined)?.skip_preflight,
     ).toBeUndefined();
   });
+  cleanup();
+});
+
+test('bordered Back button is present on API-key guide, WIF, and Vertex mode/input steps', () => {
+  // Anthropic API-key guide step has bordered Back
+  const { dialog } = openApiKeyStep();
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Don't have a key/i }),
+  );
+  const guideBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(guideBack.className).toContain('border-subtle-strong');
+  fireEvent.click(guideBack);
+  expect(currentStep(dialog)).toBe('Connect');
+
+  // WIF step has bordered Back
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
+  );
+  const wifBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(wifBack.className).toContain('border-subtle-strong');
+  fireEvent.click(wifBack);
+  expect(currentStep(dialog)).toBe('Connect');
+
+  // Return to Provider -> Gemini -> Google Cloud -> Express -> Back chain
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  const modeBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(modeBack.className).toContain('border-subtle-strong');
+  fireEvent.click(within(dialog).getByRole('button', { name: /Express key/ }));
+  const inputBack = within(dialog).getByRole('button', { name: 'Back' });
+  expect(inputBack.className).toContain('border-subtle-strong');
+  fireEvent.click(inputBack);
+  expect(within(dialog).getByText('Connect Google Cloud')).toBeDefined();
+  cleanup();
+});
+
+test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight passes and submits identity_id', async () => {
+  const fetchMock = vi.fn(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: true,
+              cloud_metadata_enabled: false,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'k8s-prod',
+                  label: 'Cluster SA',
+                  kind: 'k8s_token_request',
+                  target_summary: 'ns: cc-lb · sa: proxy',
+                  available: true,
+                  allowed_providers: ['anthropic'],
+                  compatible_providers: ['anthropic'],
+                  supports_google_direct: false,
+                  issuer_url:
+                    'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'k8s-prod',
+            provider: 'anthropic',
+            exchange_kind: 'anthropic_rfc7523',
+            compatible: true,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Claude Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1 · Issuer (Kubernetes)',
+                action: 'Click Connect workload → Kubernetes',
+                fields: [
+                  {
+                    label: 'Cluster issuer URL',
+                    value: 'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+                    copyable: true,
+                  },
+                ],
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        return new Response(
+          JSON.stringify({
+            verdict: 'ok',
+            detail: 'All 3 WIF verification stages succeeded',
+            checked_at: 1700000000,
+            stages: {
+              stage1: {
+                status: 'passed',
+                detail: 'Acquired Stage 1 proof',
+                summary: 'sub: system:serviceaccount:cc-lb:proxy',
+              },
+              stage2: {
+                status: 'passed',
+                detail: 'Federated upstream token minted',
+              },
+              stage3: {
+                status: 'passed',
+                detail:
+                  'Upstream inference probe accepted minted bearer credential',
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        return new Response(
+          JSON.stringify({
+            id: 'u-wif-1',
+            name: body.name ?? 'Anthropic WIF',
+            kind: 'anthropic_api_key',
+            credential_mode: 'wif',
+            enabled: true,
+            base_url: null,
+            wif_config: body.wif_config,
+            warmup_enabled: false,
+            warmup_dialect_plugin: null,
+            spec_revision: 1,
+            status: {
+              last_apply_error: null,
+              last_apply_at_unix_secs: null,
+              last_warmup_at_unix_secs: null,
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    },
+  );
+  vi.stubGlobal('fetch', fetchMock);
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'k8s-prod',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByRole('heading', {
+    name: 'Register trust in Anthropic',
+  });
+  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+
+  const nextToVerify = within(dialog).getByTestId('wif-wizard-next');
+  await vi.waitFor(() => {
+    expect((nextToVerify as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(nextToVerify);
+
+  await within(dialog).findByRole('heading', {
+    name: 'Bind Anthropic IDs & verify',
+  });
+  const nextToConfirm = within(dialog).getByTestId('wif-wizard-next');
+  expect((nextToConfirm as HTMLButtonElement).disabled).toBe(true);
+
+  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
+    target: { value: 'fdrl_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
+    target: { value: 'org_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
+    target: { value: 'svac_01' },
+  });
+
+  fireEvent.click(within(dialog).getByTestId('wif-verify-btn'));
+  await within(dialog).findByTestId('wif-preflight-stages');
+  await vi.waitFor(() => {
+    expect((nextToConfirm as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  fireEvent.click(nextToConfirm);
+  await within(dialog).findByText('WIF trust & exchange verified');
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(onCreated.mock.calls[0]?.[0]?.wif_config?.identity_id).toBe(
+    'k8s-prod',
+  );
+  cleanup();
+});
+
+test('switching Google exchange from google_sts to google_direct_metadata re-aligns identityId to compatible gcp_metadata identity', async () => {
+  const preflightBodies: Record<string, unknown>[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'aws-ec2',
+                  label: 'AWS EC2 Role',
+                  kind: 'aws_sts',
+                  target_summary: 'AWS STS (us-east-1)',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['gemini', 'vertex'],
+                  supports_google_direct: false,
+                  upstream_count: 0,
+                },
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'metadata default SA',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: [
+                    'anthropic',
+                    'openai',
+                    'gemini',
+                    'vertex',
+                  ],
+                  supports_google_direct: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: body.identity_id ?? 'gke-main',
+            provider: 'vertex',
+            exchange_kind: body.exchange_kind ?? 'google_sts',
+            compatible: true,
+            console_url:
+              'https://console.cloud.google.com/iam-admin/workload-identity-pools',
+            console_label: 'Open Google Cloud Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1',
+                action: 'Configure access',
+                fields: [],
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        preflightBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            verdict: 'ok',
+            detail: 'All 3 WIF verification stages succeeded',
+            checked_at: 1700000000,
+            stages: {
+              stage1: { status: 'passed', detail: 'OK' },
+              stage2: { status: 'passed', detail: 'OK' },
+              stage3: { status: 'passed', detail: 'OK' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'aws-ec2',
+          initialProvider: 'gemini',
+        }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByRole('heading', {
+    name: 'Register trust in Gemini',
+  });
+
+  const user = userEvent.setup();
+  // Wait for initial `aws-ec2` identity to finish settling before switching.
+  await within(dialog).findByText('Using');
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Workload identity' })
+        .textContent,
+    ).toContain('aws-ec2');
+  });
+
+  // Switch Google exchange to Direct metadata: identityId must automatically
+  // re-align from incompatible `aws-ec2` to compatible `gke-main`.
+  const exchangeTrigger = within(dialog).getByRole('combobox', {
+    name: 'Google exchange',
+  });
+  await user.click(exchangeTrigger);
+  const directOption = await screen.findByRole('option', {
+    name: 'GCP Metadata direct access token',
+  });
+  await user.click(directOption);
+
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Workload identity' })
+        .textContent,
+    ).toContain('gke-main');
+  });
+
+  await vi.waitFor(() => {
+    expect(
+      (within(dialog).getByTestId('wif-wizard-next') as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
+  });
+  await user.click(within(dialog).getByTestId('wif-wizard-next'));
+
+  await within(dialog).findByLabelText('Project ID');
+  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
+    target: { value: 'demo-proj-1' },
+  });
+
+  await user.click(within(dialog).getByTestId('wif-verify-btn'));
+  await within(dialog).findByTestId('wif-preflight-stages');
+
+  expect(preflightBodies.at(-1)?.wif_config).toEqual({
+    version: 1,
+    identity_id: 'gke-main',
+    exchange: {
+      kind: 'google_direct_metadata',
+      scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+    },
+  });
+  cleanup();
+});
+
+test('split admin deployment (preflight_supported: false) skips live verification and submits skip_preflight: true', async () => {
+  const createdBodies: Record<string, unknown>[] = [];
+  let preflightCalled = false;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: true,
+              cloud_metadata_enabled: false,
+              spiffe_socket_enabled: false,
+              preflight_supported: false,
+              identities: [
+                {
+                  id: 'k8s-prod',
+                  label: 'Kubernetes TokenRequest',
+                  kind: 'k8s_token_request',
+                  target_summary: 'sa: cc-lb',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['anthropic', 'openai', 'vertex'],
+                  supports_google_direct: false,
+                  issuer_url: 'https://k8s.example.com',
+                  jwks_public_hint: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'k8s-prod',
+            provider: 'anthropic',
+            exchange_kind: 'anthropic_rfc7523',
+            compatible: true,
+            incompatibility_reason: null,
+            recommended_alternative: null,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Claude Console',
+            probe_ok: false,
+            probe_error: 'split admin mode',
+            issuer_reachability: 'public',
+            claims: null,
+            default_audience: 'https://api.anthropic.com',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [
+              {
+                title: 'Step 1 · Issuer (Kubernetes)',
+                action: 'Copy issuer',
+                fields: [],
+                note: null,
+                cli_label: null,
+                cli_command: null,
+                cli_expanded_by_default: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        preflightCalled = true;
+        return new Response(JSON.stringify({}), { status: 500 });
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        createdBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            id: 'up-split-1',
+            name: 'Anthropic WIF',
+            kind: 'anthropic_api_key',
+            credential_mode: 'wif',
+            enabled: true,
+            warmup_enabled: true,
+            revision: 1,
+            spec_revision: 1,
+            wif_config: body.wif_config,
+            oauth_credentials_present: false,
+            created_at: 1700000000,
+            updated_at: 1700000000,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'k8s-prod',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
+  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
+  await vi.waitFor(() => {
+    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
+  });
+  fireEvent.click(nextToBind);
+
+  await within(dialog).findByRole('heading', {
+    name: 'Bind Anthropic IDs',
+  });
+  expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
+  expect(
+    within(dialog).getByText(/Live 3-stage verification is unavailable/),
+  ).toBeTruthy();
+
+  // Attempting to advance before required Stage 2 IDs are filled surfaces validation error.
+  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
+  await within(dialog).findByRole('alert');
+
+  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
+    target: { value: 'fdrl_split_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
+    target: { value: 'org_split_01' },
+  });
+  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
+    target: { value: 'svac_split_01' },
+  });
+
+  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
+  await within(dialog).findByText('Ready to save WIF upstream');
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(preflightCalled).toBe(false);
+  expect(createdBodies[0]?.skip_preflight).toBe(true);
   cleanup();
 });

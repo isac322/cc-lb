@@ -1,11 +1,12 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { ChevronDown, Download } from 'lucide-react';
+import { ChevronDown, Download, Plus } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
 import {
+  Badge,
   Button,
   Card,
   CardBody,
@@ -30,7 +31,11 @@ import {
 } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
-import { useConfigHistory } from '../lib/queries';
+import {
+  useConfigHistory,
+  useUpstreamCatalog,
+  useUpstreams,
+} from '../lib/queries';
 
 const ALL_BCP47_LOCALES = [
   'af-ZA',
@@ -277,6 +282,8 @@ function SettingsPage() {
         onNavigate={handleEditorNavigate}
       />
 
+      <WorkloadIdentitiesSection />
+
       {isPermissionDenied(configHistory.error) ? null : (
         <ConfigHistorySection history={configHistory} collapsible />
       )}
@@ -522,4 +529,158 @@ async function downloadDatabaseResourcesSnapshot() {
   } catch (e) {
     toast.error(`Database snapshot download failed: ${String(e)}`);
   }
+}
+
+function WorkloadIdentitiesSection() {
+  const navigate = useNavigate();
+  const can = useOrdinaryPermission();
+  const canCreate = can('upstreams:create');
+  const catalogQ = useUpstreamCatalog(true);
+  const upstreamsQ = useUpstreams();
+  const runtime = catalogQ?.data?.wif_runtime;
+  const identities = runtime?.identities ?? [];
+  const boundCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of upstreamsQ?.data?.upstreams ?? []) {
+      const id = u.wif_config?.identity_id;
+      if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  }, [upstreamsQ?.data]);
+
+  const openAddUpstreamForIdentity = (
+    identityId: string,
+    compatibleProviders: readonly (
+      | 'anthropic'
+      | 'openai'
+      | 'vertex'
+      | 'gemini'
+    )[],
+  ) => {
+    const mapped = Array.from(
+      new Set(compatibleProviders.map((p) => (p === 'vertex' ? 'gemini' : p))),
+    );
+    const singleProvider = mapped.length === 1 ? mapped[0] : undefined;
+    void navigate({
+      to: '/upstreams',
+      search: {
+        action: 'new',
+        wifIdentity: identityId,
+        ...(singleProvider ? { wifProvider: singleProvider } : {}),
+      },
+    });
+  };
+
+  return (
+    <Section
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          Workload identities
+          <HelpIcon
+            label="Deployment workload identities"
+            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
+          />
+        </span>
+      }
+    >
+      {catalogQ?.isLoading ? (
+        <Skeleton className="h-24 w-full max-w-3xl" />
+      ) : !runtime?.enabled ? (
+        <p className="text-body text-text-muted">
+          Upstream WIF is disabled in this deployment (
+          <span className="font-mono">[upstream_wif].enabled = false</span>).
+        </p>
+      ) : identities.length === 0 ? (
+        <p className="text-body text-text-muted">
+          No workload identities declared in{' '}
+          <span className="font-mono">[[upstream_wif.identities]]</span>.
+        </p>
+      ) : (
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHead sticky={false}>
+                <tr>
+                  <TableHeadCell>ID</TableHeadCell>
+                  <TableHeadCell>Source</TableHeadCell>
+                  <TableHeadCell>Target</TableHeadCell>
+                  <TableHeadCell>Restrictions</TableHeadCell>
+                  <TableHeadCell className="text-right">
+                    Upstreams
+                  </TableHeadCell>
+                  <TableHeadCell className="text-right">
+                    <span className="sr-only">Action</span>
+                  </TableHeadCell>
+                </tr>
+              </TableHead>
+              <tbody>
+                {identities.map((item) => {
+                  const restrictedProviders =
+                    item.allowed_providers && item.allowed_providers.length > 0
+                      ? item.allowed_providers
+                      : item.compatible_providers.length > 0 &&
+                          item.compatible_providers.length < 4
+                        ? item.compatible_providers
+                        : [];
+                  const targetPool =
+                    item.compatible_providers.length > 0
+                      ? item.compatible_providers
+                      : restrictedProviders;
+                  const hasRestriction =
+                    restrictedProviders.length > 0 ||
+                    Boolean(item.restriction_reason);
+
+                  return (
+                    <TableRow key={item.id} dense>
+                      <TableCell className="font-mono text-data font-medium whitespace-nowrap">
+                        {item.id}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        {item.label}
+                      </TableCell>
+                      <TableCell className="font-mono text-data text-text-muted">
+                        {item.target_summary}
+                      </TableCell>
+                      <TableCell>
+                        {hasRestriction ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {item.restriction_reason ? (
+                              <Badge>{item.restriction_reason}</Badge>
+                            ) : null}
+                            {restrictedProviders.length > 0 ? (
+                              <span className="font-mono text-caption text-text-muted">
+                                {restrictedProviders.join(', ')} only
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-text-faint">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {boundCounts.get(item.id) ?? item.upstream_count ?? 0}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          iconLeft={<Plus className="size-3.5" />}
+                          disabled={!canCreate}
+                          data-testid={`wif-add-upstream-${item.id}`}
+                          onClick={() =>
+                            openAddUpstreamForIdentity(item.id, targetPool)
+                          }
+                        >
+                          Add upstream
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </tbody>
+            </Table>
+          </div>
+        </Card>
+      )}
+    </Section>
+  );
 }

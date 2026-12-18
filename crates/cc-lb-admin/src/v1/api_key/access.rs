@@ -43,15 +43,17 @@ pub(crate) fn api_key_access_response(
     record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> Option<ApiKeyAccessResponse> {
-    if !matches!(
-        record.kind,
-        UpstreamKind::AnthropicApiKey
-            | UpstreamKind::OpenaiApiKey
-            | UpstreamKind::GeminiApiKey
-            | UpstreamKind::XaiApiKey
-            | UpstreamKind::VertexApiKey
-            | UpstreamKind::VertexCredential
-    ) {
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif
+        || !matches!(
+            record.kind,
+            UpstreamKind::AnthropicApiKey
+                | UpstreamKind::OpenaiApiKey
+                | UpstreamKind::GeminiApiKey
+                | UpstreamKind::XaiApiKey
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
+        )
+    {
         return None;
     }
     let details = details?;

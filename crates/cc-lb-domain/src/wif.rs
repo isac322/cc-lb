@@ -18,14 +18,56 @@ pub struct WifConfig {
     /// Config schema version (must equal [`WIF_CONFIG_SCHEMA_VERSION`]).
     #[serde(default = "default_wif_schema_version")]
     pub version: u8,
-    /// Stage 1 runtime subject assertion source.
-    pub subject_source: WifSubjectSource,
+    /// Reference to a deployment-configured `[[upstream_wif.identities]]` entry.
+    /// Mutually exclusive with `subject_source`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_id: Option<String>,
+    /// Optional Stage 1 audience override when using `identity_id`.
+    /// Must still match `exchange.expected_audience()` to preserve confused-deputy safety.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience_override: Option<String>,
+    /// Legacy inline Stage 1 runtime subject assertion source.
+    /// Mutually exclusive with `identity_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_source: Option<WifSubjectSource>,
     /// Stage 2 upstream provider token exchange parameters.
     pub exchange: WifExchangeConfig,
 }
 
+impl WifConfig {
+    /// Constructs a legacy inline `WifConfig` specifying `subject_source` directly.
+    pub fn inline(subject_source: WifSubjectSource, exchange: WifExchangeConfig) -> Self {
+        Self {
+            version: WIF_CONFIG_SCHEMA_VERSION,
+            identity_id: None,
+            audience_override: None,
+            subject_source: Some(subject_source),
+            exchange,
+        }
+    }
+
+    /// Constructs a two-stage `WifConfig` bound to a deployment-configured `identity_id`.
+    pub fn for_identity(identity_id: impl Into<String>, exchange: WifExchangeConfig) -> Self {
+        Self {
+            version: WIF_CONFIG_SCHEMA_VERSION,
+            identity_id: Some(identity_id.into()),
+            audience_override: None,
+            subject_source: None,
+            exchange,
+        }
+    }
+}
+
 const fn default_wif_schema_version() -> u8 {
     WIF_CONFIG_SCHEMA_VERSION
+}
+
+fn default_anthropic_wif_audience() -> String {
+    "https://api.anthropic.com".to_owned()
+}
+
+fn default_openai_wif_audience() -> String {
+    "https://api.openai.com/v1".to_owned()
 }
 
 /// Stage 1 runtime source that acquires the short-lived workload identity proof.
@@ -127,6 +169,7 @@ pub enum WifExchangeConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_id: Option<String>,
         /// Expected `aud` claim verified on Stage 1 JWT before transmitting to Stage 2.
+        #[serde(default = "default_anthropic_wif_audience")]
         expected_audience: String,
     },
     /// OpenAI RFC 8693 token exchange at `https://auth.openai.com/oauth/token`.
@@ -139,12 +182,17 @@ pub enum WifExchangeConfig {
         #[serde(default)]
         subject_token_type: OpenaiSubjectTokenType,
         /// Expected `aud` claim verified on Stage 1 JWT before transmitting to Stage 2.
+        #[serde(default = "default_openai_wif_audience")]
         expected_audience: String,
     },
     /// Google Cloud Security Token Service (STS RFC 8693) + optional IAM impersonation.
     GoogleSts {
         /// Full resource name: `//iam.googleapis.com/projects/.../locations/global/workloadIdentityPools/.../providers/...`.
         workload_identity_provider: String,
+        /// Optional custom `Allowed audiences` value (e.g. `api://<APP_ID>` for Microsoft Entra ID)
+        /// used as the Stage 1 audience and JWT `aud` expectation while STS still receives `workload_identity_provider`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_audience: Option<String>,
         /// Optional Google Service Account email for `generateAccessToken` impersonation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_account_email: Option<String>,
@@ -190,7 +238,12 @@ impl WifExchangeConfig {
                 expected_audience, ..
             } => Some(expected_audience.as_str()),
             Self::GoogleSts {
+                expected_audience: Some(aud),
+                ..
+            } => Some(aud.as_str()),
+            Self::GoogleSts {
                 workload_identity_provider,
+                expected_audience: None,
                 ..
             } => Some(workload_identity_provider.as_str()),
             Self::GoogleDirectMetadata { .. } => None,
@@ -234,8 +287,66 @@ impl WifConfig {
         }
 
         self.validate_exchange_matches_kind(kind)?;
-        self.validate_subject_source()?;
-        self.validate_audience_binding()?;
+        match (self.identity_id.as_deref(), &self.subject_source) {
+            (None, None) => {
+                return Err(WifValidationError::new(
+                    "identity_id",
+                    "must specify either identity_id or subject_source",
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(WifValidationError::new(
+                    "subject_source",
+                    "identity_id and subject_source are mutually exclusive",
+                ));
+            }
+            (None, Some(src)) => {
+                if self.audience_override.is_some() {
+                    return Err(WifValidationError::new(
+                        "audience_override",
+                        "audience_override is only valid with identity_id",
+                    ));
+                }
+                if matches!(src, WifSubjectSource::AwsSts { .. })
+                    && !matches!(self.exchange, WifExchangeConfig::GoogleSts { .. })
+                {
+                    return Err(WifValidationError::new(
+                        "subject_source",
+                        "aws_sts subject_source is only supported with google_sts exchange",
+                    ));
+                }
+                if matches!(
+                    self.exchange,
+                    WifExchangeConfig::GoogleDirectMetadata { .. }
+                ) && !matches!(src, WifSubjectSource::GcpMetadata { .. })
+                {
+                    return Err(WifValidationError::new(
+                        "subject_source",
+                        "google_direct_metadata requires subject_source.kind = gcp_metadata",
+                    ));
+                }
+                self.validate_subject_source(src)?;
+                self.validate_audience_binding(src)?;
+            }
+            (Some(id), None) => {
+                validate_identity_id("identity_id", id)?;
+                if let Some(aud) = self.audience_override.as_deref() {
+                    let Some(expected) = self.exchange.expected_audience() else {
+                        return Err(WifValidationError::new(
+                            "audience_override",
+                            "audience_override is not valid for google_direct_metadata",
+                        ));
+                    };
+                    validate_audience("audience_override", aud)?;
+                    if !google_or_exact_audience_matches(aud, expected, &self.exchange) {
+                        return Err(WifValidationError::new(
+                            "audience_override",
+                            "audience_override must match exchange expected_audience",
+                        ));
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -286,12 +397,16 @@ impl WifConfig {
                 UpstreamKind::VertexCredential | UpstreamKind::GeminiApiKey,
                 WifExchangeConfig::GoogleSts {
                     workload_identity_provider,
+                    expected_audience,
                     service_account_email,
                     quota_project_id,
                     scopes,
                 },
             ) => {
                 validate_google_wip(workload_identity_provider)?;
+                if let Some(aud) = expected_audience.as_deref() {
+                    validate_audience("exchange.expected_audience", aud)?;
+                }
                 if let Some(email) = service_account_email.as_deref() {
                     validate_url_segment("exchange.service_account_email", email)?;
                 }
@@ -308,12 +423,6 @@ impl WifConfig {
                     scopes,
                 },
             ) => {
-                if !matches!(self.subject_source, WifSubjectSource::GcpMetadata { .. }) {
-                    return Err(WifValidationError::new(
-                        "subject_source",
-                        "google_direct_metadata requires subject_source.kind = gcp_metadata",
-                    ));
-                }
                 if let Some(sa) = service_account.as_deref() {
                     validate_url_segment("exchange.service_account", sa)?;
                 }
@@ -336,8 +445,11 @@ impl WifConfig {
         Ok(())
     }
 
-    fn validate_subject_source(&self) -> Result<(), WifValidationError> {
-        match &self.subject_source {
+    fn validate_subject_source(
+        &self,
+        subject_source: &WifSubjectSource,
+    ) -> Result<(), WifValidationError> {
+        match subject_source {
             WifSubjectSource::File { path } => {
                 validate_clean_non_empty("subject_source.path", path)?;
                 if !path.starts_with('/') {
@@ -443,11 +555,14 @@ impl WifConfig {
         Ok(())
     }
 
-    fn validate_audience_binding(&self) -> Result<(), WifValidationError> {
+    fn validate_audience_binding(
+        &self,
+        subject_source: &WifSubjectSource,
+    ) -> Result<(), WifValidationError> {
         let Some(expected) = self.exchange.expected_audience() else {
             return Ok(());
         };
-        match &self.subject_source {
+        match subject_source {
             WifSubjectSource::File { .. } => Ok(()),
             WifSubjectSource::K8sTokenRequest { audience, .. }
             | WifSubjectSource::GcpMetadata { audience, .. }
@@ -485,7 +600,8 @@ impl WifConfig {
     }
 }
 
-fn google_or_exact_audience_matches(
+/// Returns whether Stage 1 `stage1_aud` satisfies Stage 2 `stage2_expected` for `exchange`.
+pub fn google_or_exact_audience_matches(
     stage1_aud: &str,
     stage2_expected: &str,
     exchange: &WifExchangeConfig,
@@ -493,8 +609,14 @@ fn google_or_exact_audience_matches(
     if stage1_aud == stage2_expected {
         return true;
     }
-    if matches!(exchange, WifExchangeConfig::GoogleSts { .. }) {
-        // Google STS accepts both `//iam.googleapis.com/<wip>` and `https://iam.googleapis.com/<wip>`.
+    if matches!(
+        exchange,
+        WifExchangeConfig::GoogleSts {
+            expected_audience: None,
+            ..
+        }
+    ) {
+        // Google STS Default audience accepts both `//iam.googleapis.com/<wip>` and `https://iam.googleapis.com/<wip>`.
         let stripped1 = stage1_aud
             .strip_prefix("https://iam.googleapis.com/")
             .or_else(|| stage1_aud.strip_prefix("//iam.googleapis.com/"));
@@ -506,6 +628,21 @@ fn google_or_exact_audience_matches(
         }
     }
     false
+}
+
+fn validate_identity_id(field: &str, id: &str) -> Result<(), WifValidationError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(WifValidationError::new(
+            field,
+            "must be 1..=64 characters of `[a-zA-Z0-9._-]`",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_clean_non_empty(field: &str, value: &str) -> Result<(), WifValidationError> {
@@ -632,19 +769,18 @@ mod tests {
     use super::*;
 
     fn sample_anthropic_file() -> WifConfig {
-        WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::File {
+        WifConfig::inline(
+            WifSubjectSource::File {
                 path: "/var/run/secrets/tokens/anthropic".to_owned(),
             },
-            exchange: WifExchangeConfig::AnthropicRfc7523 {
+            WifExchangeConfig::AnthropicRfc7523 {
                 federation_rule_id: "fdrl_01".to_owned(),
                 organization_id: "org_01".to_owned(),
                 service_account_id: "svac_01".to_owned(),
                 workspace_id: Some("wrkspc_01".to_owned()),
                 expected_audience: "https://api.anthropic.com".to_owned(),
             },
-        }
+        )
     }
 
     #[test]
@@ -657,25 +793,26 @@ mod tests {
             canonical_wif_config_hash(&cfg).expect("hash1"),
             canonical_wif_config_hash(&parsed).expect("hash2")
         );
+        assert!(!json.contains("identity_id"));
+        assert!(!json.contains("audience_override"));
     }
 
     #[test]
     fn rejects_mismatched_stage1_and_stage2_audiences() {
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::K8sTokenRequest {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::K8sTokenRequest {
                 namespace: "default".to_owned(),
                 service_account: "cc-lb".to_owned(),
                 audience: "https://wrong.example.com".to_owned(),
                 expiration_seconds: Some(900),
             },
-            exchange: WifExchangeConfig::OpenaiRfc8693 {
+            WifExchangeConfig::OpenaiRfc8693 {
                 identity_provider_id: "idp_1".to_owned(),
                 service_account_id: "sa_1".to_owned(),
                 subject_token_type: OpenaiSubjectTokenType::Jwt,
                 expected_audience: "https://api.openai.com/v1".to_owned(),
             },
-        };
+        );
         let err = cfg
             .validate_for_kind(UpstreamKind::OpenaiApiKey)
             .expect_err("audience mismatch must fail");
@@ -706,21 +843,21 @@ mod tests {
 
     #[test]
     fn google_sts_accepts_https_or_slash_iam_audience() {
-        let cfg = WifConfig {
-            version: 1,
-            subject_source: WifSubjectSource::K8sTokenRequest {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::K8sTokenRequest {
                 namespace: "prod".to_owned(),
                 service_account: "proxy".to_owned(),
                 audience: "https://iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
                 expiration_seconds: Some(3600),
             },
-            exchange: WifExchangeConfig::GoogleSts {
+            WifExchangeConfig::GoogleSts {
                 workload_identity_provider: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/k8s".to_owned(),
+                expected_audience: None,
                 service_account_email: Some("sa@proj.iam.gserviceaccount.com".to_owned()),
                 quota_project_id: Some("proj-123".to_owned()),
                 scopes: vec!["https://www.googleapis.com/auth/cloud-platform".to_owned()],
             },
-        };
+        );
         cfg.validate_for_kind(UpstreamKind::VertexCredential)
             .expect("vertex sts valid");
         cfg.validate_for_kind(UpstreamKind::GeminiApiKey)
@@ -728,25 +865,111 @@ mod tests {
     }
 
     #[test]
+    fn google_sts_supports_custom_expected_audience_for_azure_imds() {
+        let cfg = WifConfig::inline(
+            WifSubjectSource::AzureImds {
+                resource: "api://00000000-0000-0000-0000-000000000001".to_owned(),
+                client_id: None,
+                object_id: None,
+                msi_res_id: None,
+            },
+            WifExchangeConfig::GoogleSts {
+                workload_identity_provider: "//iam.googleapis.com/projects/123456/locations/global/workloadIdentityPools/p/providers/entra".to_owned(),
+                expected_audience: Some("api://00000000-0000-0000-0000-000000000001".to_owned()),
+                service_account_email: None,
+                quota_project_id: Some("proj-123".to_owned()),
+                scopes: vec![],
+            },
+        );
+        cfg.validate_for_kind(UpstreamKind::VertexCredential)
+            .expect("azure_imds with custom GoogleSts expected_audience must pass");
+    }
+
+    #[test]
+    fn rejects_aws_sts_with_anthropic_or_openai() {
+        let anthropic = WifConfig::inline(
+            WifSubjectSource::AwsSts {
+                audience: "https://api.anthropic.com".to_owned(),
+                region: None,
+            },
+            WifExchangeConfig::AnthropicRfc7523 {
+                federation_rule_id: "fdrl_01".to_owned(),
+                organization_id: "org_01".to_owned(),
+                service_account_id: "svac_01".to_owned(),
+                workspace_id: None,
+                expected_audience: "https://api.anthropic.com".to_owned(),
+            },
+        );
+        assert!(
+            anthropic
+                .validate_for_kind(UpstreamKind::AnthropicApiKey)
+                .is_err()
+        );
+
+        let openai = WifConfig::inline(
+            WifSubjectSource::AwsSts {
+                audience: "https://api.openai.com/v1".to_owned(),
+                region: Some("us-east-1".to_owned()),
+            },
+            WifExchangeConfig::OpenaiRfc8693 {
+                identity_provider_id: "wip_01".to_owned(),
+                service_account_id: "svc_01".to_owned(),
+                subject_token_type: OpenaiSubjectTokenType::Jwt,
+                expected_audience: "https://api.openai.com/v1".to_owned(),
+            },
+        );
+        assert!(
+            openai
+                .validate_for_kind(UpstreamKind::OpenaiApiKey)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dual_mode_identity_id_validation() {
+        let mut cfg = WifConfig::for_identity(
+            "gke-prod",
+            WifExchangeConfig::AnthropicRfc7523 {
+                federation_rule_id: "fdrl_01".to_owned(),
+                organization_id: "org_01".to_owned(),
+                service_account_id: "svac_01".to_owned(),
+                workspace_id: None,
+                expected_audience: "https://api.anthropic.com".to_owned(),
+            },
+        );
+        cfg.validate_for_kind(UpstreamKind::AnthropicApiKey)
+            .expect("identity_id config valid");
+
+        cfg.subject_source = Some(WifSubjectSource::GcpMetadata {
+            service_account: None,
+            audience: "https://api.anthropic.com".to_owned(),
+        });
+        assert!(
+            cfg.validate_for_kind(UpstreamKind::AnthropicApiKey)
+                .is_err(),
+            "mutually exclusive"
+        );
+    }
+
+    #[test]
     fn rejects_url_path_injection_in_url_segments() {
         for bad in [
             "../admin", "a/b", "sa?x=1", "sa#frag", "sa%2f", ".", "..", "a\\b",
         ] {
-            let k8s_ns = WifConfig {
-                version: 1,
-                subject_source: WifSubjectSource::K8sTokenRequest {
+            let k8s_ns = WifConfig::inline(
+                WifSubjectSource::K8sTokenRequest {
                     namespace: bad.to_owned(),
                     service_account: "proxy".to_owned(),
                     audience: "https://api.openai.com/v1".to_owned(),
                     expiration_seconds: Some(900),
                 },
-                exchange: WifExchangeConfig::OpenaiRfc8693 {
+                WifExchangeConfig::OpenaiRfc8693 {
                     identity_provider_id: "idp_1".to_owned(),
                     service_account_id: "sa_1".to_owned(),
                     subject_token_type: OpenaiSubjectTokenType::Jwt,
                     expected_audience: "https://api.openai.com/v1".to_owned(),
                 },
-            };
+            );
             assert!(
                 k8s_ns
                     .validate_for_kind(UpstreamKind::OpenaiApiKey)
@@ -754,21 +977,20 @@ mod tests {
                 "namespace `{bad}` must fail"
             );
 
-            let k8s_sa = WifConfig {
-                version: 1,
-                subject_source: WifSubjectSource::K8sTokenRequest {
+            let k8s_sa = WifConfig::inline(
+                WifSubjectSource::K8sTokenRequest {
                     namespace: "prod".to_owned(),
                     service_account: bad.to_owned(),
                     audience: "https://api.openai.com/v1".to_owned(),
                     expiration_seconds: Some(900),
                 },
-                exchange: WifExchangeConfig::OpenaiRfc8693 {
+                WifExchangeConfig::OpenaiRfc8693 {
                     identity_provider_id: "idp_1".to_owned(),
                     service_account_id: "sa_1".to_owned(),
                     subject_token_type: OpenaiSubjectTokenType::Jwt,
                     expected_audience: "https://api.openai.com/v1".to_owned(),
                 },
-            };
+            );
             assert!(
                 k8s_sa
                     .validate_for_kind(UpstreamKind::OpenaiApiKey)
@@ -776,18 +998,17 @@ mod tests {
                 "service_account `{bad}` must fail"
             );
 
-            let gcp_sa = WifConfig {
-                version: 1,
-                subject_source: WifSubjectSource::GcpMetadata {
+            let gcp_sa = WifConfig::inline(
+                WifSubjectSource::GcpMetadata {
                     service_account: Some(bad.to_owned()),
                     audience: String::new(),
                 },
-                exchange: WifExchangeConfig::GoogleDirectMetadata {
+                WifExchangeConfig::GoogleDirectMetadata {
                     service_account: Some(bad.to_owned()),
                     quota_project_id: None,
                     scopes: vec![],
                 },
-            };
+            );
             assert!(
                 gcp_sa
                     .validate_for_kind(UpstreamKind::VertexCredential)

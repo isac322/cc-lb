@@ -120,6 +120,17 @@ impl UpstreamStore for MemoryUpstreamStore {
         expected_revision: u64,
         wif_config: WifConfig,
     ) -> StorageResult<UpstreamRecord> {
+        self.set_wif_credential_with_destination(id, expected_revision, wif_config, None)
+            .await
+    }
+
+    async fn set_wif_credential_with_destination(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        base_url_update: Option<Option<Url>>,
+    ) -> StorageResult<UpstreamRecord> {
         let now = unix_secs(self.clock.now());
         let mut records = self.records.lock().await;
         let record = records
@@ -139,6 +150,20 @@ impl UpstreamStore for MemoryUpstreamStore {
         record.credential_mode = CredentialMode::Wif;
         if record.kind == UpstreamKind::VertexCredential {
             record.vertex_credential_type = None;
+            match &wif_config.exchange {
+                cc_lb_domain::WifExchangeConfig::GoogleSts {
+                    quota_project_id, ..
+                }
+                | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    quota_project_id, ..
+                } => {
+                    record.vertex_quota_project_id = quota_project_id.clone();
+                }
+                _ => {}
+            }
+        }
+        if let Some(next_base_url) = base_url_update {
+            record.base_url = next_base_url;
         }
         record.api_key_ciphertext = None;
         record.oauth_credentials = None;
@@ -242,7 +267,7 @@ impl UpstreamStore for MemoryUpstreamStore {
             if let Some(quota_project_id) = update.vertex_quota_project_id {
                 record.vertex_quota_project_id = quota_project_id;
             }
-            if api_key_changed && record.kind == UpstreamKind::VertexCredential {
+            if api_key_changed {
                 record.last_apply_error = None;
             }
             if (api_key_changed || previous_vertex != record.vertex)

@@ -13,6 +13,7 @@ import {
   defaultEndpointFor,
   installationFromUpstreams,
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   isOAuthUpstreamKind,
   parseProviders,
   providerOf,
@@ -20,6 +21,7 @@ import {
   requestEventKindsForProvider,
   upstreamAuthMode,
   upstreamKindLabel,
+  upstreamMatchesAuthFilter,
   vertexBillingUrl,
   vertexHostFor,
 } from './providers';
@@ -297,5 +299,33 @@ describe('provider capability and display truth', () => {
     expect(
       isDefaultProviderEndpoint('gemini_api_key', 'https://api.anthropic.com'),
     ).toBe(false);
+  });
+
+  test('classifies WIF credential mode across auth filter, labels, and missing-credential errors', () => {
+    expect(upstreamMatchesAuthFilter('anthropic_api_key', 'wif', 'wif')).toBe(
+      true,
+    );
+    expect(
+      upstreamMatchesAuthFilter('anthropic_api_key', 'api_key', 'wif'),
+    ).toBe(false);
+    expect(
+      upstreamMatchesAuthFilter(
+        'anthropic_api_key',
+        'api_key',
+        'stored_secret',
+      ),
+    ).toBe(true);
+    expect(upstreamKindLabel('vertex_credential', 'wif')).toBe(
+      'Vertex Workload identity (WIF)',
+    );
+    expect(upstreamKindLabel('openai_api_key', 'wif')).toBe(
+      'OpenAI Workload identity (WIF)',
+    );
+    expect(isMissingCredentialError('WIF upstream missing wif_config')).toBe(
+      true,
+    );
+    expect(isMissingCredentialError('WIF token exchange returned 401')).toBe(
+      false,
+    );
   });
 });

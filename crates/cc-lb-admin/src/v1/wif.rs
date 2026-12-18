@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -6,7 +7,11 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header::ETAG},
     response::{IntoResponse, Response},
 };
+use cc_lb_config::{
+    UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider,
+};
 use cc_lb_control::AuditPayload;
+use cc_lb_control::anthropic_api_key::{PreflightOutcome, PreflightVerdict};
 use cc_lb_domain::{CredentialMode, Provider, UpstreamKind, WifConfig, WifExchangeConfig};
 use cc_lb_provider_spi::ProviderWifDescriptor;
 use cc_lb_providers::builtin_provider_registry;
@@ -14,25 +19,49 @@ use cc_lb_storage_api::{
     StorageError, UpstreamStore, UpstreamWarmupDialectPlugin, UpstreamWifCreate,
     VertexUpstreamConfig, WarmupLane,
 };
-use cc_lb_wif::Stage2Transport;
+use cc_lb_wif::{Stage2Transport, SubjectTokenKind, decode_unverified_jwt_claims};
 use cc_lb_wif_runtime::{
-    HardenedHttpsTransport, LocalPlatformTransport, WifRuntimeError, build_two_stage_minter,
-    ensure_source_allowed_by_config, validate_wif_base_url,
+    HardenedHttpsTransport, LocalPlatformTransport, WifRuntimeError, build_identity_probe_provider,
+    build_two_stage_minter, classify_issuer_reachability, identity_kind_restriction,
+    resolve_wif_config, validate_wif_base_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
 use super::add_dynamic_rebind_headers;
-use super::api_key::preflight::{no_store, validate_base_url_input};
+use super::api_key::preflight::{no_store, probe_wif_minted_outcome};
 use super::post_commit::{complete_after_commit, rebuild_after_audit_failure};
 use super::upstreams::{
     UpstreamError, api_key_details_after_commit, audit_upstream_action, destination_update,
-    etag_value, key_handling_response, respond_with_etag, stale_or_conflict, storage_arc,
-    upstream_for_write, upstream_response,
+    etag_value, key_handling_response, list_all_upstreams, respond_with_etag, stale_or_conflict,
+    storage_arc, upstream_for_write, upstream_response,
 };
+use super::wif_guide::{InspectStage1Request, build_inspect_response, resolve_exchange_kind};
 use crate::AdminState;
 use crate::auth::AdminIdentity;
+
+#[derive(Debug, Serialize)]
+struct CatalogWifIdentity {
+    id: String,
+    label: String,
+    kind: UpstreamWifIdentityKind,
+    target_summary: String,
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restriction_reason: Option<String>,
+    #[serde(default)]
+    allowed_providers: Vec<WifTargetProvider>,
+    compatible_providers: Vec<WifTargetProvider>,
+    supports_google_direct: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fixed_audience: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issuer_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jwks_public_hint: Option<bool>,
+    upstream_count: usize,
+}
 
 #[derive(Debug, Serialize)]
 struct WifRuntimeCapabilities {
@@ -42,6 +71,7 @@ struct WifRuntimeCapabilities {
     cloud_metadata_enabled: bool,
     spiffe_socket_enabled: bool,
     preflight_supported: bool,
+    identities: Vec<CatalogWifIdentity>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,9 +154,104 @@ const ALL_UPSTREAM_KINDS: [UpstreamKind; 10] = [
     UpstreamKind::VertexCredential,
 ];
 
+fn identity_target_summary(identity: &UpstreamWifIdentityConfig) -> String {
+    match identity.kind {
+        // Never leak filesystem paths (`path`, `socket_path`) via catalog API responses.
+        UpstreamWifIdentityKind::File => "Configured projected token file".to_owned(),
+        UpstreamWifIdentityKind::K8sTokenRequest => format!(
+            "ns: {} · sa: {}",
+            identity.namespace.as_deref().unwrap_or("default"),
+            identity.service_account.as_deref().unwrap_or("default")
+        ),
+        UpstreamWifIdentityKind::GcpMetadata => match identity.service_account.as_deref() {
+            Some(sa) if sa != "default" => format!("metadata SA {sa}"),
+            _ => "metadata default SA".to_owned(),
+        },
+        UpstreamWifIdentityKind::AwsSts => match identity.region.as_deref() {
+            Some(region) => format!("AWS STS ({region})"),
+            None => "AWS STS (default region)".to_owned(),
+        },
+        UpstreamWifIdentityKind::AzureImds => {
+            if let Some(cid) = identity.client_id.as_deref() {
+                format!("Managed Identity client_id {cid}")
+            } else if let Some(oid) = identity.object_id.as_deref() {
+                format!("Managed Identity object_id {oid}")
+            } else if identity.msi_res_id.is_some() {
+                "Managed Identity resource ID".to_owned()
+            } else {
+                "System-assigned Managed Identity".to_owned()
+            }
+        }
+        UpstreamWifIdentityKind::SpiffeSocket => identity
+            .spiffe_id
+            .clone()
+            .unwrap_or_else(|| "SPIFFE Workload API socket".to_owned()),
+    }
+}
+
+fn build_catalog_identity(
+    identity: &UpstreamWifIdentityConfig,
+    cfg: &UpstreamWifConfig,
+    upstream_count: usize,
+) -> CatalogWifIdentity {
+    let restriction_reason = identity_kind_restriction(cfg, identity.kind).map(str::to_owned);
+    let available = restriction_reason.is_none();
+    let compatible_providers = WifTargetProvider::ALL
+        .iter()
+        .copied()
+        .filter(|provider| {
+            identity.kind.supports_target_provider(*provider)
+                && (identity.allowed_providers.is_empty()
+                    || identity.allowed_providers.contains(provider))
+        })
+        .collect();
+    CatalogWifIdentity {
+        id: identity.id.clone(),
+        label: identity
+            .label
+            .clone()
+            .unwrap_or_else(|| identity.id.clone()),
+        kind: identity.kind,
+        target_summary: identity_target_summary(identity),
+        available,
+        restriction_reason,
+        allowed_providers: identity.allowed_providers.clone(),
+        compatible_providers,
+        supports_google_direct: identity.kind == UpstreamWifIdentityKind::GcpMetadata,
+        fixed_audience: identity.fixed_audience.clone(),
+        issuer_url: identity.issuer_url.clone(),
+        jwks_public_hint: identity.jwks_public_hint,
+        upstream_count,
+    }
+}
+
 pub(super) async fn get_upstream_catalog(State(state): State<AdminState>) -> Response {
     let registry = builtin_provider_registry();
     let cfg = &state.config.upstream_wif;
+    let mut identity_counts: HashMap<String, usize> = HashMap::new();
+    if state.storage.is_some()
+        && let Ok(upstreams) = list_all_upstreams(&state).await
+    {
+        for record in upstreams {
+            if record.deleted_at_unix_secs.is_none()
+                && record.credential_mode == CredentialMode::Wif
+                && let Some(id) = record
+                    .wif_config
+                    .as_ref()
+                    .and_then(|w| w.identity_id.as_ref())
+            {
+                *identity_counts.entry(id.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+    let identities = cfg
+        .identities
+        .iter()
+        .map(|entry| {
+            let count = identity_counts.get(&entry.id).copied().unwrap_or(0);
+            build_catalog_identity(entry, cfg, count)
+        })
+        .collect();
     let wif_runtime = WifRuntimeCapabilities {
         enabled: cfg.enabled,
         file_roots_configured: !cfg.allowed_file_roots.is_empty(),
@@ -134,6 +259,7 @@ pub(super) async fn get_upstream_catalog(State(state): State<AdminState>) -> Res
         cloud_metadata_enabled: cfg.allow_cloud_metadata,
         spiffe_socket_enabled: cfg.allow_spiffe_socket,
         preflight_supported: state.lifecycle.is_some(),
+        identities,
     };
     let kinds = ALL_UPSTREAM_KINDS
         .iter()
@@ -209,14 +335,7 @@ pub(super) async fn validate_and_preflight_wif(
             field: "wif_config".to_owned(),
             reason: error.to_string(),
         })?;
-    if let Err(error) =
-        ensure_source_allowed_by_config(&state.config.upstream_wif, &wif_config.subject_source)
-    {
-        return Err(UpstreamError::BadRequest {
-            error: "wif_policy_disabled",
-            detail: error.to_string(),
-        });
-    }
+    resolve_wif_config(kind, wif_config, &state.config.upstream_wif).map_err(map_runtime_error)?;
     validate_wif_base_url_for_state(state, kind, base_url)?;
     // Verify runtime minter construction independently of live preflight so unimplemented
     // or invalid runtime sources cannot be admitted even with `skip_preflight: true`.
@@ -229,7 +348,15 @@ pub(super) async fn validate_and_preflight_wif(
         probe_stage1,
         probe_stage2,
     )
-    .map_err(|error| match error {
+    .map_err(map_runtime_error)?;
+    if !skip_preflight {
+        run_wif_live_preflight(state, kind, wif_config).await?;
+    }
+    Ok(())
+}
+
+fn map_runtime_error(error: WifRuntimeError) -> UpstreamError {
+    match error {
         WifRuntimeError::Disabled(detail) => UpstreamError::BadRequest {
             error: "wif_policy_disabled",
             detail,
@@ -246,18 +373,433 @@ pub(super) async fn validate_and_preflight_wif(
             error: "wif_preflight_failed",
             detail: err.to_string(),
         },
-    })?;
-    if !skip_preflight {
-        run_wif_live_preflight(state, kind, wif_config).await?;
     }
-    Ok(())
 }
 
-pub(super) async fn run_wif_live_preflight(
+fn probe_audience_for_inspect(
+    identity: &UpstreamWifIdentityConfig,
+    provider: WifTargetProvider,
+    exchange_kind: &str,
+) -> &'static str {
+    if identity.kind == UpstreamWifIdentityKind::AzureImds {
+        return "api://cc-lb-wif-probe";
+    }
+    match (provider, exchange_kind) {
+        (WifTargetProvider::Anthropic, _) => "https://api.anthropic.com",
+        (WifTargetProvider::Openai, _) => "https://api.openai.com/v1",
+        (_, "google_direct_metadata") => "https://accounts.google.com",
+        (_, "google_sts") => match identity.kind {
+            UpstreamWifIdentityKind::GcpMetadata => "https://accounts.google.com",
+            _ => {
+                "//iam.googleapis.com/projects/0/locations/global/workloadIdentityPools/probe/providers/probe"
+            }
+        },
+        _ => "https://accounts.google.com",
+    }
+}
+
+pub(super) async fn inspect_wif_stage1(
+    State(state): State<AdminState>,
+    body: Result<Json<InspectStage1Request>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            return no_store(super::upstreams::credential_body_error(
+                rejection,
+                "invalid_wif_inspect_request",
+            ));
+        }
+    };
+    let Some(identity) = state
+        .config
+        .upstream_wif
+        .identities
+        .iter()
+        .find(|entry| entry.id == body.identity_id)
+    else {
+        return no_store(
+            UpstreamError::InvalidInput {
+                field: "identity_id".to_owned(),
+                reason: format!("unknown WIF identity_id `{}`", body.identity_id),
+            }
+            .into_response(),
+        );
+    };
+
+    let exchange_kind = resolve_exchange_kind(body.provider, body.exchange_kind.as_deref());
+    let preliminary = build_inspect_response(
+        identity,
+        body.provider,
+        exchange_kind,
+        false,
+        None,
+        None,
+        classify_issuer_reachability(identity.issuer_url.as_deref(), identity.jwks_public_hint),
+    );
+    if !preliminary.compatible {
+        return no_store(Json(preliminary).into_response());
+    }
+
+    let (probe_ok, probe_error, decoded_claims) = if state.lifecycle.is_none() {
+        (
+            false,
+            Some("Split admin-server mode cannot invoke live Stage 1 workload sources; showing deployment configuration values."
+                .to_owned()),
+            None,
+        )
+    } else if let Some(reason) =
+        identity_kind_restriction(&state.config.upstream_wif, identity.kind)
+    {
+        (false, Some(reason.to_owned()), None)
+    } else {
+        const STAGE1_INSPECT_PROBE_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(1500);
+        let probe_aud = probe_audience_for_inspect(identity, body.provider, exchange_kind);
+        let stage1_transport = Arc::new(LocalPlatformTransport::new());
+        match build_identity_probe_provider(
+            identity,
+            &state.config.upstream_wif,
+            probe_aud,
+            stage1_transport,
+        ) {
+            Ok(provider) => match tokio::time::timeout(
+                STAGE1_INSPECT_PROBE_TIMEOUT,
+                provider.fetch_subject_token(),
+            )
+            .await
+            {
+                Ok(Ok(subject)) => match subject.kind {
+                    SubjectTokenKind::Jwt => match decode_unverified_jwt_claims(&subject.token) {
+                        Ok(claims) => (true, None, Some(claims)),
+                        Err(err) => (false, Some(err.to_string()), None),
+                    },
+                    SubjectTokenKind::AwsSigV4Json | SubjectTokenKind::GcpAccessToken => {
+                        (true, None, None)
+                    }
+                },
+                Ok(Err(err)) => (false, Some(err.to_string()), None),
+                Err(_) => (
+                    false,
+                    Some("stage 1 live probe timed out after 1.5s".to_owned()),
+                    None,
+                ),
+            },
+            Err(err) => (false, Some(err.to_string()), None),
+        }
+    };
+
+    let reachability = classify_issuer_reachability(
+        decoded_claims
+            .as_ref()
+            .and_then(|c| c.iss.as_deref())
+            .or(identity.issuer_url.as_deref()),
+        identity.jwks_public_hint,
+    );
+    let response = build_inspect_response(
+        identity,
+        body.provider,
+        exchange_kind,
+        probe_ok,
+        probe_error,
+        decoded_claims.as_ref(),
+        reachability,
+    );
+    no_store(Json(response).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WifCandidatePreflightRequest {
+    kind: UpstreamKind,
+    wif_config: WifConfig,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
+    vertex: Option<VertexUpstreamConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum StageCheckStatus {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct WifPreflightStageResult {
+    status: StageCheckStatus,
+    detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct WifPreflightStages {
+    stage1: WifPreflightStageResult,
+    stage2: WifPreflightStageResult,
+    stage3: WifPreflightStageResult,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct WifCandidatePreflightResponse {
+    verdict: &'static str,
+    detail: String,
+    checked_at: u64,
+    stages: WifPreflightStages,
+}
+
+pub(super) async fn wif_candidate_preflight(
+    State(state): State<AdminState>,
+    body: Result<Json<WifCandidatePreflightRequest>, JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(req)) => req,
+        Err(rejection) => {
+            return no_store(super::upstreams::credential_body_error(
+                rejection,
+                "invalid_wif_preflight_request",
+            ));
+        }
+    };
+    let result = execute_wif_candidate_preflight(&state, body).await;
+    no_store(result.into_response())
+}
+
+async fn execute_wif_candidate_preflight(
+    state: &AdminState,
+    body: WifCandidatePreflightRequest,
+) -> Result<Response, UpstreamError> {
+    if !body.kind.supports_wif() {
+        return Err(UpstreamError::InvalidInput {
+            field: "kind".to_owned(),
+            reason: format!(
+                "upstream kind `{}` does not support WIF",
+                body.kind.as_str()
+            ),
+        });
+    }
+    let parsed_base_url = parse_optional_create_base_url(body.kind, body.base_url.as_deref())?;
+    validate_wif_base_url_for_state(state, body.kind, parsed_base_url.as_ref())?;
+    resolve_wif_config(body.kind, &body.wif_config, &state.config.upstream_wif)
+        .map_err(map_runtime_error)?;
+
+    let checked_at = cc_lb_clock::unix_secs(state.clock.now());
+    if state.lifecycle.is_none() {
+        return Ok(Json(WifCandidatePreflightResponse {
+            verdict: "failed",
+            detail: "Split admin-server mode cannot execute live Stage 1 probes".to_owned(),
+            checked_at,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Failed,
+                    detail: "WIF live preflight requires proxy runtime lifecycle ports (unavailable in split admin-server mode)".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail: "Skipped after Stage 1 check could not run".to_owned(),
+                    summary: None,
+                },
+                stage3: WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail: "Skipped after Stage 1 check could not run".to_owned(),
+                    summary: None,
+                },
+            },
+        })
+        .into_response());
+    }
+
+    let stage1_transport = Arc::new(LocalPlatformTransport::new());
+    let stage2_transport: Arc<dyn Stage2Transport> = Arc::new(HardenedHttpsTransport::new());
+    let minter = build_two_stage_minter(
+        body.kind,
+        &body.wif_config,
+        &state.config.upstream_wif,
+        stage1_transport,
+        stage2_transport,
+    )
+    .map_err(map_runtime_error)?;
+
+    // Stage 1: acquire runtime workload identity proof
+    let subject = match minter.fetch_stage1_subject().await {
+        Ok(subject) => subject,
+        Err(err) => {
+            let detail = err.to_string();
+            return Ok(Json(WifCandidatePreflightResponse {
+                verdict: "failed",
+                detail: detail.clone(),
+                checked_at,
+                stages: WifPreflightStages {
+                    stage1: WifPreflightStageResult {
+                        status: StageCheckStatus::Failed,
+                        detail,
+                        summary: None,
+                    },
+                    stage2: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
+                        summary: None,
+                    },
+                    stage3: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
+                        summary: None,
+                    },
+                },
+            })
+            .into_response());
+        }
+    };
+
+    let stage1_summary = match subject.kind {
+        SubjectTokenKind::Jwt => decode_unverified_jwt_claims(&subject.token).ok().map(|c| {
+            format!(
+                "iss: {} · sub: {}",
+                c.iss.as_deref().unwrap_or("unknown"),
+                c.sub.as_deref().unwrap_or("unknown")
+            )
+        }),
+        SubjectTokenKind::AwsSigV4Json => {
+            Some("AWS SigV4 GetCallerIdentity envelope signed".to_owned())
+        }
+        SubjectTokenKind::GcpAccessToken => Some("GCP metadata access token fetched".to_owned()),
+    };
+    let stage1_res = WifPreflightStageResult {
+        status: StageCheckStatus::Passed,
+        detail: "Acquired Stage 1 workload proof".to_owned(),
+        summary: stage1_summary,
+    };
+
+    // Stage 2: exchange proof with upstream federation endpoint
+    let minted = match minter.exchange_stage2_subject(&subject).await {
+        Ok(minted) => minted,
+        Err(err) => {
+            let detail = err.to_string();
+            return Ok(Json(WifCandidatePreflightResponse {
+                verdict: "failed",
+                detail: detail.clone(),
+                checked_at,
+                stages: WifPreflightStages {
+                    stage1: stage1_res,
+                    stage2: WifPreflightStageResult {
+                        status: StageCheckStatus::Failed,
+                        detail,
+                        summary: None,
+                    },
+                    stage3: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 2 token exchange failed".to_owned(),
+                        summary: None,
+                    },
+                },
+            })
+            .into_response());
+        }
+    };
+
+    let is_direct = matches!(
+        body.wif_config.exchange,
+        WifExchangeConfig::GoogleDirectMetadata { .. }
+    );
+    let stage2_res = WifPreflightStageResult {
+        status: StageCheckStatus::Passed,
+        detail: if is_direct {
+            "Direct metadata token validated (STS hop bypassed)".to_owned()
+        } else {
+            "Federated upstream token minted".to_owned()
+        },
+        summary: Some(format!("Expires at unix {}", minted.expires_at_unix)),
+    };
+
+    // Stage 3: verify upstream inference endpoint accepts the minted bearer credential
+    let outcome = if body.kind == UpstreamKind::VertexCredential && body.vertex.is_none() {
+        None
+    } else {
+        Some(
+            probe_wif_minted_outcome(
+                state,
+                body.kind,
+                minted.secret.as_str(),
+                minted.quota_project.as_deref(),
+                parsed_base_url.as_ref(),
+                body.workspace_id.as_deref(),
+                body.vertex.as_ref(),
+            )
+            .await?,
+        )
+    };
+
+    let (stage3_res, verdict, overall_detail) = stage3_preflight_outcome(outcome);
+
+    Ok(Json(WifCandidatePreflightResponse {
+        verdict,
+        detail: overall_detail,
+        checked_at,
+        stages: WifPreflightStages {
+            stage1: stage1_res,
+            stage2: stage2_res,
+            stage3: stage3_res,
+        },
+    })
+    .into_response())
+}
+
+fn stage3_preflight_outcome(
+    outcome: Option<PreflightOutcome>,
+) -> (WifPreflightStageResult, &'static str, String) {
+    match outcome {
+        None => {
+            let detail =
+                "Stage 1 & Stage 2 verified (Vertex API probe skipped: Vertex project/location not provided)"
+                    .to_owned();
+            (
+                WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail,
+                    summary: None,
+                },
+                "ok",
+                "Stage 1 & Stage 2 succeeded (Stage 3 Vertex probe skipped: Vertex project/location not provided)"
+                    .to_owned(),
+            )
+        }
+        Some(outcome) if outcome.wire.verdict == PreflightVerdict::Ok => (
+            WifPreflightStageResult {
+                status: StageCheckStatus::Passed,
+                detail: "Upstream inference probe accepted minted bearer credential".to_owned(),
+                summary: None,
+            },
+            "ok",
+            "All 3 WIF verification stages succeeded".to_owned(),
+        ),
+        Some(outcome) => {
+            let msg = outcome
+                .access
+                .last_error
+                .unwrap_or_else(|| format!("Upstream probe ended with {:?}", outcome.wire.verdict));
+            (
+                WifPreflightStageResult {
+                    status: StageCheckStatus::Failed,
+                    detail: msg.clone(),
+                    summary: None,
+                },
+                "failed",
+                msg,
+            )
+        }
+    }
+}
+
+pub(super) async fn mint_wif_for_preflight(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
-) -> Result<(), UpstreamError> {
+) -> Result<cc_lb_wif::MintedCredential, UpstreamError> {
     // Split admin-server deployments run without runtime proxy lifecycle ports
     // and must fail closed instead of attempting token acquisition/exchanges.
     if state.lifecycle.is_none() {
@@ -295,20 +837,26 @@ pub(super) async fn run_wif_live_preflight(
         .map_err(|error| UpstreamError::BadRequest {
             error: "wif_preflight_failed",
             detail: error.to_string(),
-        })?;
+        })
+}
+
+pub(super) async fn run_wif_live_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+) -> Result<(), UpstreamError> {
+    let _minted = mint_wif_for_preflight(state, kind, wif_config).await?;
     Ok(())
 }
 
-fn parse_optional_create_base_url(raw: Option<&str>) -> Result<Option<Url>, UpstreamError> {
+fn parse_optional_create_base_url(
+    kind: UpstreamKind,
+    raw: Option<&str>,
+) -> Result<Option<Url>, UpstreamError> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let url = Url::parse(trimmed).map_err(|_| UpstreamError::InvalidInput {
-        field: "base_url".to_owned(),
-        reason: "base_url must be an absolute http or https URL".to_owned(),
-    })?;
-    validate_base_url_input(&url)?;
-    Ok(Some(url))
+    destination_update(kind, Some(trimmed), false).map(|opt| opt.flatten())
 }
 
 pub(super) async fn create_wif_upstream(
@@ -317,7 +865,7 @@ pub(super) async fn create_wif_upstream(
     params: CreateWifParams,
 ) -> Result<Response, UpstreamError> {
     let storage = storage_arc(&state)?;
-    let base_url = parse_optional_create_base_url(params.base_url.as_deref())?;
+    let base_url = parse_optional_create_base_url(params.kind, params.base_url.as_deref())?;
     validate_and_preflight_wif(
         &state,
         params.kind,
@@ -433,10 +981,10 @@ pub(super) async fn put_upstream_wif_credential(
             install_upstream_wif_credential(state, &id, &headers, identity, body).await
         }
         Err(rejection) => {
-            return super::upstreams::credential_body_error(
+            return no_store(super::upstreams::credential_body_error(
                 rejection,
                 "invalid_wif_credential_request",
-            );
+            ));
         }
     };
     no_store(result.into_response())
@@ -536,4 +1084,17 @@ async fn install_upstream_wif_credential(
         Ok(key_handling_response(&updated, response))
     })
     .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage3_preflight_outcome_marks_skipped_when_vertex_target_omitted() {
+        let (stage3, verdict, detail) = stage3_preflight_outcome(None);
+        assert_eq!(stage3.status, StageCheckStatus::Skipped);
+        assert_eq!(verdict, "ok");
+        assert!(detail.contains("Stage 3 Vertex probe skipped"));
+    }
 }

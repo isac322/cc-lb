@@ -54,6 +54,7 @@ function CalendarContent({
     <DayPicker
       mode="single"
       showOutsideDays
+      fixedWeeks
       selected={selected}
       defaultMonth={selected}
       className="cclb-calendar"

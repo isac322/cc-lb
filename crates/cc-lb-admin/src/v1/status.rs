@@ -73,9 +73,12 @@ struct ExportResponse {
 struct ExportUpstream {
     name: String,
     kind: UpstreamKind,
+    credential_mode: cc_lb_domain::CredentialMode,
     enabled: bool,
     oauth_credentials_present: bool,
     expires_at_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_config: Option<cc_lb_domain::WifConfig>,
     revision: u64,
 }
 
@@ -183,6 +186,29 @@ async fn build_status(state: &AdminState) -> Result<StatusResponse, StatusError>
                 } else if let Err(message) = cc_lb_control::validate_upstream(&record, &state.aead)
                 {
                     ("error", Some(message))
+                } else if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                    let wif_err = record
+                        .wif_config
+                        .as_ref()
+                        .ok_or_else(|| "WIF upstream missing wif_config".to_owned())
+                        .and_then(|wif| {
+                            cc_lb_wif_runtime::resolve_wif_config(
+                                record.kind,
+                                wif,
+                                &state.config.upstream_wif,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            cc_lb_wif_runtime::validate_wif_base_url(
+                                record.kind,
+                                record.base_url.as_ref(),
+                                &state.config.upstream_wif.allowed_upstream_hosts,
+                            )
+                            .map_err(|error| error.to_string())
+                        });
+                    match wif_err {
+                        Ok(()) => ("active", None),
+                        Err(message) => ("error", Some(message)),
+                    }
                 } else {
                     ("active", None)
                 };
@@ -412,10 +438,12 @@ fn export_upstream(record: UpstreamRecord) -> ExportUpstream {
     ExportUpstream {
         name: record.name,
         kind: record.kind,
+        credential_mode: record.credential_mode,
         enabled: record.enabled,
         oauth_credentials_present: record.oauth_credentials.is_some(),
         // UpstreamRecord does not expose OAuth expiry as plaintext metadata; do not decrypt it here.
         expires_at_unix_secs: None,
+        wif_config: record.wif_config,
         revision: record.revision,
     }
 }

@@ -26,6 +26,8 @@ import { Route } from './upstreams';
 let searchState: {
   selectedId?: string;
   action?: 'new' | 'reconnect';
+  wifIdentity?: string;
+  wifProvider?: 'anthropic' | 'openai' | 'gemini' | 'xai';
   q?: string;
 } = {};
 const navigateMock = vi.fn();
@@ -66,6 +68,7 @@ vi.mock('../lib/queries', async () => {
     useTriggerSubscriptionMetadataRefresh: vi.fn(),
     useUpdateUpstreamWarmupSettings: vi.fn(),
     useUpstreamOAuthStatus: vi.fn(),
+    useUpstreamCatalog: vi.fn(),
     useUpstreamSubscriptionMetadata: vi.fn(),
     useUpstreamKeyUsage: vi.fn(),
     useUpstreams: vi.fn(),
@@ -503,8 +506,7 @@ async function openCreateToSignIn() {
 async function continueToSignIn() {
   const dialog = screen.getByRole('dialog', { name: 'New upstream' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Subscription/ }));
   // The 'Link valid for' timer only renders once the draft session is ready.
   await within(dialog).findByText(/Link valid for/);
   return dialog;
@@ -2070,9 +2072,7 @@ describe('/upstreams mutation pending UX', () => {
 
     let dialog = screen.getByRole('dialog', { name: 'New upstream' });
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     fireEvent.change(within(dialog).getByPlaceholderText(/sk-ant-/), {
       target: { value: 'sk-ant-api03-test' },
     });

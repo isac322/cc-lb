@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw } from 'lucide-react';
+import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
 
@@ -45,11 +45,16 @@ export function CredentialIcon({
   size = 12,
   className,
 }: {
-  credential: 'subscription' | 'api_key';
+  credential: 'subscription' | 'api_key' | 'wif';
   size?: number;
   className?: string;
 }): ReactElement {
-  const Icon = credential === 'api_key' ? KeyRound : RefreshCw;
+  const Icon =
+    credential === 'wif'
+      ? ShieldCheck
+      : credential === 'api_key'
+        ? KeyRound
+        : RefreshCw;
   return (
     <Icon
       aria-hidden="true"

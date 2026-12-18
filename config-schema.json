@@ -275,6 +275,7 @@
         "allowed_file_roots": [],
         "allowed_upstream_hosts": [],
         "enabled": false,
+        "identities": [],
         "spiffe_socket_path": null
       }
     },
@@ -1799,7 +1800,7 @@
       "additionalProperties": false
     },
     "UpstreamWifConfig": {
-      "description": "Deployment-owned feature gates and filesystem/host allowlists for two-stage\nupstream Workload Identity Federation (`[upstream_wif]`).",
+      "description": "Deployment-owned feature gates, filesystem/host allowlists, and named Stage 1 identities\nfor two-stage upstream Workload Identity Federation (`[upstream_wif]`).",
       "type": "object",
       "properties": {
         "allow_cloud_metadata": {
@@ -1838,6 +1839,14 @@
           "type": "boolean",
           "default": false
         },
+        "identities": {
+          "description": "Named, deployment-owned Stage 1 workload identities (`[[upstream_wif.identities]]`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/UpstreamWifIdentityConfig"
+          }
+        },
         "spiffe_socket_path": {
           "description": "Optional explicit SPIFFE Workload API Unix Domain Socket path override.",
           "type": [
@@ -1848,6 +1857,145 @@
         }
       },
       "additionalProperties": false
+    },
+    "UpstreamWifIdentityConfig": {
+      "description": "Deployment-owned Stage 1 workload identity entry declared under `[[upstream_wif.identities]]`.",
+      "type": "object",
+      "properties": {
+        "allowed_providers": {
+          "description": "Optional allowlist of target providers (`anthropic`, `openai`, `gemini`, `vertex`).\nEmpty permits all providers compatible with `kind`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/WifTargetProvider"
+          }
+        },
+        "client_id": {
+          "description": "`kind = \"azure_imds\"`: Optional User-Assigned Managed Identity client ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expiration_seconds": {
+          "description": "`kind = \"k8s_token_request\"`: Requested TokenRequest lifetime in seconds (`>= 600`).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "fixed_audience": {
+          "description": "Optional fixed OIDC audience minted by this identity (typical for mounted `file` tokens).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable operator-chosen ID referenced by `WifConfig.identity_id` (e.g. `gke-prod-sa`).",
+          "type": "string"
+        },
+        "issuer_url": {
+          "description": "Optional OIDC issuer URL hint displayed in Admin UI guidance.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "jwks_public_hint": {
+          "description": "Optional hint specifying whether the issuer's OIDC/JWKS discovery endpoint is publicly reachable.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Stage 1 runtime source kind.",
+          "$ref": "#/$defs/UpstreamWifIdentityKind"
+        },
+        "label": {
+          "description": "Human-readable display label for Admin UI (defaults to `id` when omitted).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "msi_res_id": {
+          "description": "`kind = \"azure_imds\"`: Optional Azure Resource Manager resource ID (`msi_res_id`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "namespace": {
+          "description": "`kind = \"k8s_token_request\"`: Kubernetes namespace.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "object_id": {
+          "description": "`kind = \"azure_imds\"`: Optional User-Assigned Managed Identity object ID.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "`kind = \"file\"`: Absolute token path inside `allowed_file_roots`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "region": {
+          "description": "`kind = \"aws_sts\"`: Optional AWS STS regional endpoint region (e.g. `us-east-1`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service_account": {
+          "description": "`kind = \"k8s_token_request\"` or `\"gcp_metadata\"`: ServiceAccount name or GCP SA email / `\"default\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "socket_path": {
+          "description": "`kind = \"spiffe_socket\"`: Optional SPIFFE Workload API Unix Domain Socket override.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "spiffe_id": {
+          "description": "`kind = \"spiffe_socket\"`: Optional SPIFFE ID selector (`spiffe://...`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind"
+      ]
+    },
+    "UpstreamWifIdentityKind": {
+      "description": "Stage 1 subject assertion source kind for a deployment-configured WIF identity.",
+      "type": "string",
+      "enum": [
+        "file",
+        "k8s_token_request",
+        "gcp_metadata",
+        "aws_sts",
+        "azure_imds",
+        "spiffe_socket"
+      ]
     },
     "WarmupConfig": {
       "type": "object",
@@ -1956,6 +2104,16 @@
         }
       },
       "additionalProperties": false
+    },
+    "WifTargetProvider": {
+      "description": "WIF-capable target provider identifier used in identity `allowed_providers` allowlists and guides.",
+      "type": "string",
+      "enum": [
+        "anthropic",
+        "openai",
+        "gemini",
+        "vertex"
+      ]
     }
   }
 }

@@ -292,7 +292,228 @@ async function installMockAdminApi(page: Page) {
         public_proxy_url: 'https://cc-lb.runbear.io',
       });
     }
+    if (p === '/admin/v1/upstreams' && route.request().method() === 'POST') {
+      const payload = (route.request().postDataJSON() ?? {}) as {
+        name?: string;
+        kind?: (typeof upstreams)[number]['kind'];
+        credential_mode?: 'wif' | 'oauth' | 'stored_secret';
+      };
+      const created: (typeof upstreams)[number] = {
+        id: `wif-upstream-${upstreams.length + 1}`,
+        name: payload.name ?? 'Anthropic WIF',
+        kind: payload.kind ?? 'anthropic_api_key',
+        enabled: true,
+        base_url: null,
+        spec_revision: 1,
+        warmup_enabled: false,
+        warmup_dialect_plugin: null,
+        credential_mode: payload.credential_mode ?? 'wif',
+        status: {
+          last_apply_error: null,
+          last_apply_at_unix_secs: null,
+          last_warmup_at_unix_secs: null,
+        },
+      };
+      upstreams.push(created);
+      return json(created);
+    }
     if (p === '/admin/v1/upstreams') return json({ upstreams });
+    if (p === '/admin/v1/upstreams/catalog') {
+      return json({
+        wif_runtime: {
+          enabled: true,
+          file_roots_configured: true,
+          k8s_token_request_enabled: true,
+          cloud_metadata_enabled: true,
+          spiffe_socket_enabled: true,
+          preflight_supported: true,
+          identities: [
+            {
+              id: 'k8s-private',
+              label: 'Private K8s SA',
+              kind: 'k8s_token_request',
+              target_summary: 'ns: cc-lb · sa: proxy',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: false,
+              issuer_url: 'https://kubernetes.default.svc.cluster.local',
+              jwks_public_hint: false,
+              upstream_count: 0,
+            },
+            {
+              id: 'aws-sts',
+              label: 'AWS EC2 Role',
+              kind: 'aws_sts',
+              target_summary: 'AWS STS (us-east-1)',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['gemini', 'vertex'],
+              supports_google_direct: false,
+              upstream_count: 0,
+            },
+            {
+              id: 'azure-mi',
+              label: 'Azure Managed Identity',
+              kind: 'azure_imds',
+              target_summary: 'Managed Identity client_id cid-1',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: false,
+              issuer_url: 'https://login.microsoftonline.com/tenant-1/v2.0',
+              upstream_count: 0,
+            },
+            {
+              id: 'gke-main',
+              label: 'GKE Metadata SA',
+              kind: 'gcp_metadata',
+              target_summary: 'metadata default SA',
+              available: true,
+              allowed_providers: [],
+              compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+              supports_google_direct: true,
+              upstream_count: 0,
+            },
+          ],
+        },
+        kinds: [
+          {
+            kind: 'anthropic_oauth',
+            provider: 'anthropic',
+            default_mode: 'oauth',
+            supported_modes: ['oauth'],
+            supports_wif: false,
+            supports_warmup: false,
+            wif_descriptors: [],
+          },
+          {
+            kind: 'anthropic_api_key',
+            provider: 'anthropic',
+            default_mode: 'stored_secret',
+            supported_modes: ['stored_secret', 'wif'],
+            supports_wif: true,
+            supports_warmup: false,
+            wif_descriptors: [
+              {
+                auth_kind_id: 'anthropic_rfc7523',
+                exchange_kinds: ['anthropic_rfc7523'],
+                token_endpoint: 'https://api.anthropic.com/v1/oauth/token',
+                default_audience: 'https://api.anthropic.com',
+                supports_live_websocket: false,
+                default_upstream_hosts: ['api.anthropic.com'],
+                summary: 'RFC 7523 JWT bearer assertion exchange',
+              },
+            ],
+          },
+          {
+            kind: 'vertex_api_key',
+            provider: 'gemini',
+            default_mode: 'stored_secret',
+            supported_modes: ['stored_secret', 'wif'],
+            supports_wif: true,
+            supports_warmup: false,
+            wif_descriptors: [],
+          },
+        ],
+      });
+    }
+    if (p === '/admin/v1/upstreams/wif/inspect-stage1') {
+      const body = (route.request().postDataJSON() ?? {}) as {
+        identity_id?: string;
+        provider?: string;
+        exchange_kind?: string;
+      };
+      const isPrivate = body.identity_id === 'k8s-private';
+      const isAzure = body.identity_id === 'azure-mi';
+      return json({
+        identity_id: body.identity_id ?? 'k8s-private',
+        provider: body.provider ?? 'anthropic',
+        exchange_kind: body.exchange_kind ?? 'anthropic_rfc7523',
+        compatible: true,
+        console_url:
+          body.provider === 'openai'
+            ? 'https://platform.openai.com/settings/organization/security/workload-identity-provider'
+            : body.provider === 'vertex'
+              ? 'https://console.cloud.google.com/iam-admin/workload-identity-pools'
+              : 'https://platform.claude.com/keys/workload-identity',
+        console_label:
+          body.provider === 'openai'
+            ? 'Open OpenAI Console'
+            : body.provider === 'vertex'
+              ? 'Open Google Cloud Console'
+              : 'Open Claude Console',
+        probe_ok: true,
+        issuer_reachability: isPrivate ? 'private' : 'public',
+        requires_custom_audience: isAzure,
+        warnings: isPrivate
+          ? ['Private cluster: inline JWKS upload required.']
+          : [],
+        registration_steps: [
+          {
+            title: isPrivate
+              ? 'Step 1 · Issuer (Custom OIDC · Inline keys)'
+              : isAzure
+                ? 'Step 1 · Microsoft Entra App Registration'
+                : 'Step 1 · Issuer',
+            action: 'Configure provider trust in the upstream console:',
+            fields: [
+              {
+                label: isAzure ? 'Allowed audiences' : 'Issuer URL',
+                value: isAzure
+                  ? 'api://00000000-0000-0000-0000-000000000001'
+                  : 'https://kubernetes.default.svc.cluster.local',
+                copyable: true,
+              },
+              {
+                label: 'Subject',
+                value: 'system:serviceaccount:cc-lb:proxy',
+                copyable: true,
+              },
+            ],
+            cli_label: isPrivate ? 'Fetch inline JWKS' : null,
+            cli_command: isPrivate
+              ? 'kubectl get --raw /openid/v1/jwks'
+              : null,
+            cli_expanded_by_default: isPrivate,
+          },
+          {
+            title: 'Step 2 · Federation rules',
+            action: 'Restrict subject & audience:',
+            fields: [
+              {
+                label: 'Audience',
+                value: 'https://api.anthropic.com',
+                copyable: true,
+              },
+            ],
+            cli_expanded_by_default: false,
+          },
+        ],
+      });
+    }
+    if (p === '/admin/v1/upstreams/wif/preflight') {
+      return json({
+        verdict: 'ok',
+        detail: 'All 3 WIF verification stages succeeded',
+        checked_at: 1700000000,
+        stages: {
+          stage1: {
+            status: 'passed',
+            detail: 'Acquired Stage 1 proof',
+            summary: 'sub: system:serviceaccount:cc-lb:proxy',
+          },
+          stage2: {
+            status: 'passed',
+            detail: 'Federated upstream token minted',
+          },
+          stage3: {
+            status: 'passed',
+            detail: 'Upstream probe accepted bearer credential',
+          },
+        },
+      });
+    }
     if (p === '/admin/v1/upstreams/limit-resets') return json({ upstreams: [] });
     if (p === '/admin/v1/principals') return json({ principals });
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(p)) {
@@ -731,4 +952,210 @@ test('H3/L1/S1/S2/FR3: plugin detail gap (+32px), router trailing link, federati
   });
   expect(wideRect.frameWidth, 'FR3 90rem max-width cap').toBe(1440);
   expect(Math.abs(wideRect.leftMargin - wideRect.rightMargin), 'FR3 centered').toBeLessThanOrEqual(2);
+});
+
+for (const vp of VIEWPORTS) {
+  test(`D2/D3/D4/D6: wizard and auto dialogs stay viewport-centered, contained, and coordinate-stable at ${vp.width}x${vp.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await installMockAdminApi(page);
+
+    await page.goto('/upstreams', { waitUntil: 'domcontentloaded' });
+    const newBtn = page.getByRole('button', { name: 'Add upstream' }).first();
+    await expect(newBtn).toBeVisible({ timeout: 15_000 });
+    await newBtn.click();
+
+    const measureWizard = async () => {
+      const popup = page.locator('[role="dialog"]').last();
+      await expect(popup).toBeVisible();
+      return page.evaluate(async () => {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+        const dlg = dialogs[dialogs.length - 1] as HTMLElement;
+        for (const anim of dlg.getAnimations()) anim.finish();
+        const header = dlg.querySelector('[data-slot="dialog-header"]') as HTMLElement;
+        const footer = dlg.querySelector('[data-slot="dialog-footer"]') as HTMLElement;
+        const stepBody = dlg.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
+        const rail = dlg.querySelector('[data-slot="wizard-rail"]') as HTMLElement | null;
+        const closeBtn = dlg.querySelector('[aria-label="Close dialog"]') as HTMLElement;
+        const buttons = Array.from(footer.querySelectorAll('button')) as HTMLElement[];
+        const primaryBtn = buttons[buttons.length - 1];
+        const r = (el: HTMLElement | null) => {
+          if (!el) return null;
+          const b = el.getBoundingClientRect();
+          return { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right, bottom: b.bottom };
+        };
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          overflowX: dlg.scrollWidth - dlg.clientWidth,
+          scrollTop: stepBody.scrollTop,
+          scrollHeight: stepBody.scrollHeight,
+          clientHeight: stepBody.clientHeight,
+          popup: r(dlg),
+          header: r(header),
+          footer: r(footer),
+          closeBtn: r(closeBtn),
+          primaryBtn: r(primaryBtn),
+          rail: rail ? r(rail) : null,
+        };
+      });
+    };
+
+    const assertWithin1px = (a: number, b: number, label: string) => {
+      expect(Math.abs(a - b), `${label} (${a} vs ${b})`).toBeLessThanOrEqual(1);
+    };
+
+    const assertContained = (m: Awaited<ReturnType<typeof measureWizard>>, stepLabel: string) => {
+      expect(m.popup, `${stepLabel} popup`).not.toBeNull();
+      const p = m.popup!;
+      expect(p.y, `D2 top>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
+      expect(p.bottom, `D2 bottom<=vh ${stepLabel}`).toBeLessThanOrEqual(m.innerHeight + 1);
+      expect(p.x, `D2 left>=0 ${stepLabel}`).toBeGreaterThanOrEqual(-1);
+      expect(p.right, `D2 right<=vw ${stepLabel}`).toBeLessThanOrEqual(m.innerWidth + 1);
+      expect(
+        Math.abs(p.x + p.width / 2 - m.innerWidth / 2),
+        `D2 horizontally centered ${stepLabel}`,
+      ).toBeLessThanOrEqual(2);
+      expect(
+        Math.abs(p.y + p.height / 2 - m.innerHeight / 2),
+        `D2 vertically centered ${stepLabel}`,
+      ).toBeLessThanOrEqual(2);
+      expect(m.overflowX, `D2 overflowX ${stepLabel}`).toBeLessThanOrEqual(1);
+    };
+
+    // Step 0: Provider
+    const step0 = await measureWizard();
+    assertContained(step0, 'provider');
+
+    // Single-click Anthropic -> Step 1: Kind
+    const dlg = page.locator('[role="dialog"]').last();
+    await dlg.getByRole('button', { name: /Anthropic/i }).click();
+    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
+    const step1 = await measureWizard();
+    assertContained(step1, 'kind');
+    expect(step1.scrollTop, 'D4 step scrollTop reset on kind').toBe(0);
+
+    // Single-click Workload identity (WIF) -> Step 2: tall WIF setup guide
+    await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+    await expect(dlg.getByRole('heading', { name: 'Register trust in Anthropic' })).toBeVisible();
+    await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
+    const step2 = await measureWizard();
+    assertContained(step2, 'wif');
+    expect(step2.scrollTop, 'D4 step scrollTop reset on wif').toBe(0);
+
+    for (const [name, s] of [
+      ['kind', step1],
+      ['wif', step2],
+    ] as const) {
+      assertWithin1px(s.popup!.x, step0.popup!.x, `D4 popup.x (${name})`);
+      assertWithin1px(s.popup!.y, step0.popup!.y, `D4 popup.y (${name})`);
+      assertWithin1px(s.popup!.width, step0.popup!.width, `D4 popup.width (${name})`);
+      assertWithin1px(s.popup!.height, step0.popup!.height, `D4 popup.height (${name})`);
+      assertWithin1px(s.header!.bottom, step0.header!.bottom, `D4 header.bottom (${name})`);
+      assertWithin1px(s.closeBtn!.x, step0.closeBtn!.x, `D4 close.x (${name})`);
+      assertWithin1px(s.closeBtn!.y, step0.closeBtn!.y, `D4 close.y (${name})`);
+      assertWithin1px(s.footer!.y, step0.footer!.y, `D4 footer.y (${name})`);
+      assertWithin1px(s.footer!.bottom, step0.footer!.bottom, `D4 footer.bottom (${name})`);
+      assertWithin1px(s.primaryBtn!.bottom, step0.primaryBtn!.bottom, `D4 primary.bottom (${name})`);
+    }
+
+    // D3: scrolling tall WIF step body keeps header, footer, and desktop StepRail pinned
+    await page.evaluate(() => {
+      const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+      const current = dialogs[dialogs.length - 1] as HTMLElement;
+      const body = current.querySelector('[data-slot="wizard-step-body"]') as HTMLElement;
+      body.scrollTop = 240;
+    });
+    const afterScroll = await measureWizard();
+    assertWithin1px(afterScroll.header!.y, step2.header!.y, 'D3 header pinned on body scroll');
+    assertWithin1px(afterScroll.footer!.y, step2.footer!.y, 'D3 footer pinned on body scroll');
+    if (vp.width >= 768) {
+      assertWithin1px(afterScroll.rail!.y, step2.rail!.y, 'D3 wizard rail pinned on body scroll');
+    }
+
+    // Back from WIF resets scrollTop to 0 and keeps coordinates pinned
+    await dlg.getByRole('button', { name: 'Back' }).click();
+    await expect(dlg.getByRole('heading', { name: 'How to connect' })).toBeVisible();
+    const backToKind = await measureWizard();
+    expect(backToKind.scrollTop, 'D4 scrollTop reset after Back').toBe(0);
+    assertWithin1px(backToKind.footer!.bottom, step0.footer!.bottom, 'D4 footer pinned after Back');
+
+    // Also verify D2 on auto modal with expandable accordion (/principals New principal)
+    await page.goto('/principals', { waitUntil: 'domcontentloaded' });
+    const newPrincipalBtn = page.locator('#btn-new-principal');
+    await expect(newPrincipalBtn).toBeVisible({ timeout: 15_000 });
+    await newPrincipalBtn.click();
+    const pDlg = page.locator('[role="dialog"]').last();
+    await expect(pDlg).toBeVisible();
+    await pDlg.evaluate((el) => {
+      for (const anim of el.getAnimations()) anim.finish();
+    });
+    const limitsToggle = pDlg.getByText(/Default limits/i);
+    if (await limitsToggle.isVisible()) {
+      await limitsToggle.click();
+    }
+    const pBox = await pDlg.boundingBox();
+    expect(pBox).not.toBeNull();
+    expect(pBox!.y, 'D2 auto modal top>=0 after expand').toBeGreaterThanOrEqual(-1);
+    expect(pBox!.y + pBox!.height, 'D2 auto modal bottom<=vh after expand').toBeLessThanOrEqual(
+      vp.height + 1,
+    );
+    expect(
+      Math.abs(pBox!.y + pBox!.height / 2 - vp.height / 2),
+      'D2 auto modal vertically centered after expand',
+    ).toBeLessThanOrEqual(2);
+  });
+}
+
+test('Settings Workload identities handoff and 3-step WIF connect flow work end-to-end at 1440px', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installMockAdminApi(page);
+
+  await page.goto('/settings', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('Workload identities')).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText('aws-sts')).toBeVisible();
+  await expect(page.getByText('gemini, vertex only')).toBeVisible();
+
+  // Single compatible provider (aws-sts -> gemini) launches directly into the 3-step Google WIF wizard.
+  await page.getByTestId('wif-add-upstream-aws-sts').click();
+  await expect(page).toHaveURL(/\/upstreams/);
+  const googleDlg = page.locator('[role="dialog"]').last();
+  await expect(
+    googleDlg.getByRole('heading', { name: 'Register trust in Gemini' }),
+  ).toBeVisible();
+  await googleDlg.getByRole('button', { name: 'Cancel' }).click();
+
+  // Full 3-step Anthropic WIF create flow with private K8s inline JWKS + Quick-Paste + 3-stage preflight.
+  await page.getByRole('button', { name: 'Add upstream' }).first().click();
+  const dlg = page.locator('[role="dialog"]').last();
+  await dlg.getByRole('button', { name: /Anthropic/i }).click();
+  await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+  await expect(
+    dlg.getByRole('heading', { name: 'Register trust in Anthropic' }),
+  ).toBeVisible();
+  await expect(dlg.getByText('kubectl get --raw /openid/v1/jwks')).toBeVisible();
+
+  await dlg.getByTestId('wif-wizard-next').click();
+  await expect(
+    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & verify' }),
+  ).toBeVisible();
+
+  // Quick-Paste fills all 4 Anthropic IDs at once.
+  await dlg.getByLabel('Paste Anthropic Step 4 snippet').fill(
+    'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
+  );
+  await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
+  await expect(dlg.getByTestId('wif-wizard-next')).toBeDisabled();
+
+  await dlg.getByTestId('wif-verify-btn').click();
+  await expect(dlg.getByTestId('wif-preflight-stages')).toBeVisible();
+  await expect(dlg.getByTestId('wif-wizard-next')).toBeEnabled();
+
+  await dlg.getByTestId('wif-wizard-next').click();
+  await expect(dlg.getByText('WIF trust & exchange verified')).toBeVisible();
+  await dlg.getByTestId('wif-connect-submit').click();
+  await expect(dlg).toBeHidden();
 });

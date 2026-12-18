@@ -1665,7 +1665,7 @@ async fn apply_upstreams(
             None
         };
         if !upstream.enabled {
-            if !is_oauth && !is_wif && upstream.last_apply_error.is_some() {
+            if !is_oauth && upstream.last_apply_error.is_some() {
                 stores
                     .upstreams
                     .set_last_apply_error(upstream.id, None)
@@ -1837,18 +1837,26 @@ fn build_vertex_sources(
                 )
                 .ok()?;
                 let wif_config = record.wif_config.as_ref()?;
-                let material_hash = record.wif_config_hash.as_deref()?.as_bytes();
-                let source = registry.get(&upstream_id, material_hash).or_else(|| {
-                    let minter = cc_lb_wif_runtime::build_wif_minter(
-                        record.kind,
-                        wif_config,
-                        &runtime.wif_config,
-                        Arc::clone(&runtime.wif_stage1_transport),
-                        Arc::clone(&runtime.wif_stage2_transport),
-                    )
-                    .ok()?;
-                    Some(registry.source_for(upstream_id, material_hash, minter, clock.clone()))
-                })?;
+                let material_hash =
+                    resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
+                let source = registry
+                    .get(&upstream_id, material_hash.as_bytes())
+                    .or_else(|| {
+                        let minter = cc_lb_wif_runtime::build_wif_minter(
+                            record.kind,
+                            wif_config,
+                            &runtime.wif_config,
+                            Arc::clone(&runtime.wif_stage1_transport),
+                            Arc::clone(&runtime.wif_stage2_transport),
+                        )
+                        .ok()?;
+                        Some(registry.source_for(
+                            upstream_id,
+                            material_hash.as_bytes(),
+                            minter,
+                            clock.clone(),
+                        ))
+                    })?;
                 return Some((record.id, source));
             }
             let ciphertext = record.api_key_ciphertext.as_deref()?;
@@ -2148,6 +2156,20 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
     }
 }
 
+fn resolved_wif_material_hash(
+    record: &UpstreamRecord,
+    wif_config: &cc_lb_domain::WifConfig,
+    runtime_cfg: &cc_lb_config::UpstreamWifConfig,
+) -> Option<String> {
+    if let Ok(resolved) =
+        cc_lb_wif_runtime::resolve_wif_config(record.kind, wif_config, runtime_cfg)
+        && let Ok(hash) = cc_lb_domain::canonical_wif_config_hash(&resolved.effective_config)
+    {
+        return Some(hash);
+    }
+    record.wif_config_hash.clone()
+}
+
 fn build_wif_signer_for_record(
     record: &UpstreamRecord,
     vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
@@ -2175,7 +2197,11 @@ fn build_wif_signer_for_record(
         .get(&record.id)
         .cloned()
         .or_else(|| {
-            let hash = record.wif_config_hash.as_deref()?;
+            let hash = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| resolved_wif_material_hash(record, w, wif_config))
+                .or_else(|| record.wif_config_hash.clone())?;
             token_registry.get(&record.id.to_string(), hash.as_bytes())
         })
         .ok_or_else(|| SignerError::MissingCredentials {
@@ -2210,15 +2236,20 @@ fn build_wif_signer_for_record(
                 .ok_or_else(|| SignerError::MissingCredentials {
                     reason: "vertex WIF upstream missing Vertex configuration".to_owned(),
                 })?;
-            let quota_project = record.wif_config.as_ref().and_then(|w| match &w.exchange {
-                cc_lb_domain::WifExchangeConfig::GoogleSts {
-                    quota_project_id, ..
-                }
-                | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
-                    quota_project_id, ..
-                } => quota_project_id.clone(),
-                _ => None,
-            });
+            let quota_project = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| match &w.exchange {
+                    cc_lb_domain::WifExchangeConfig::GoogleSts {
+                        quota_project_id, ..
+                    }
+                    | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        quota_project_id,
+                        ..
+                    } => quota_project_id.clone(),
+                    _ => None,
+                })
+                .or_else(|| record.vertex_quota_project_id.clone());
             Ok(Arc::new(VertexSigner::new(
                 &record.id.to_string(),
                 record.kind,

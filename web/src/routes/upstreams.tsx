@@ -231,6 +231,7 @@ const UPSTREAM_FILTERS = [
   'oauth',
   'api_key',
   'credential',
+  'wif',
 ] as const;
 type UpstreamFilter = (typeof UPSTREAM_FILTERS)[number];
 const UPSTREAM_STATUS_FILTERS = ['all', 'attention', 'disabled'] as const;
@@ -240,6 +241,7 @@ const UPSTREAM_AUTH_FILTERS = [
   'oauth',
   'api_key',
   'credential',
+  'wif',
 ] as const;
 type UpstreamAuthFilter = (typeof UPSTREAM_AUTH_FILTERS)[number];
 const UPSTREAM_PROVIDER_FILTERS = ['all', ...PROVIDER_FAMILIES] as const;
@@ -259,6 +261,8 @@ const UPSTREAM_VIEW_DEFAULTS = {
 const upstreamSearchSchema = z.object({
   selectedId: z.string().optional(),
   action: z.enum(['new', 'reconnect']).optional(),
+  wifIdentity: z.string().optional(),
+  wifProvider: z.enum(PROVIDER_FAMILIES).optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
   status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
@@ -284,6 +288,7 @@ const UPSTREAM_FILTER_OPTIONS: readonly {
   { value: 'oauth', label: 'Subscription' },
   { value: 'api_key', label: 'API key' },
   { value: 'credential', label: 'Credential' },
+  { value: 'wif', label: 'Workload identity (WIF)' },
 ];
 const UPSTREAM_SORT_OPTIONS: readonly {
   value: UpstreamSort;
@@ -550,7 +555,9 @@ function UpstreamSidebarToolbar({
         ? 'API key'
         : auth === 'credential'
           ? 'Credential'
-          : null,
+          : auth === 'wif'
+            ? 'Workload identity (WIF)'
+            : null,
     provider !== 'all' ? PROVIDER_LABELS[provider] : null,
   ].filter((x): x is string => x !== null);
 
@@ -668,6 +675,7 @@ function UpstreamSidebarToolbar({
                           { id: 'oauth', label: 'Subscription' },
                           { id: 'api_key', label: 'API key' },
                           { id: 'credential', label: 'Credential' },
+                          { id: 'wif', label: 'Workload identity (WIF)' },
                         ] as const
                       ).map((opt) => (
                         <button
@@ -821,7 +829,7 @@ function UpstreamsPage() {
   const mayReconnect = can('upstream_credentials:update');
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
-  const { selectedId, action } = search;
+  const { selectedId, action, wifIdentity, wifProvider } = search;
   const legacyFilter = search.filter ?? 'all';
   const searchStatus = search.status ?? 'all';
   const searchAuth = search.auth ?? 'all';
@@ -879,12 +887,23 @@ function UpstreamsPage() {
     }
     if (handledCreateAction.current) return;
     handledCreateAction.current = true;
-    if (mayCreate) openCreate();
+    if (mayCreate) {
+      setConnectTarget({
+        mode: 'create',
+        ...(wifIdentity ? { initialWifIdentityId: wifIdentity } : {}),
+        ...(wifProvider ? { initialProvider: wifProvider } : {}),
+      });
+    }
     navigate({
       replace: true,
-      search: (previous) => ({ ...previous, action: undefined }),
+      search: (previous) => ({
+        ...previous,
+        action: undefined,
+        wifIdentity: undefined,
+        wifProvider: undefined,
+      }),
     });
-  }, [action, mayCreate, navigate, openCreate]);
+  }, [action, mayCreate, navigate, wifIdentity, wifProvider]);
 
   // One clock for every quota judgment on this render: the row figures, the
   // attention filter and the attention sort.
@@ -904,7 +923,7 @@ function UpstreamsPage() {
         return [
           upstream.name,
           upstream.id,
-          upstreamKindLabel(upstream.kind),
+          upstreamKindLabel(upstream.kind, upstream.credential_mode),
           plan,
         ];
       },
@@ -930,6 +949,12 @@ function UpstreamsPage() {
           upstreamMatchesAuthFilter(
             row.upstream.kind,
             'credential',
+            row.upstream.credential_mode,
+          ),
+        wif: (row) =>
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'wif',
             row.upstream.credential_mode,
           ),
       },
@@ -1965,7 +1990,7 @@ export function DetailView({
     'tokens',
   );
   const apiUsageQ = useUpstreamKeyUsage(
-    isApiKey ? upstream.id : null,
+    isApiKey || isWif ? upstream.id : null,
     range,
     range === '7d' || range === '24h' ? 'hour' : 'minute',
   );
@@ -2158,8 +2183,9 @@ export function DetailView({
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [wifSwitchOpen, setWifSwitchOpen] = useState(false);
+  const [wifRevertOpen, setWifRevertOpen] = useState(false);
   const keyUsage =
-    keyAccess && apiUsageQ.data
+    (keyAccess || isWif) && apiUsageQ.data
       ? keyUsageProvenance(apiUsageQ.data, keyAccess)
       : undefined;
   const usageReportsStopped = keyUsage?.stopped === true;
@@ -3070,7 +3096,7 @@ export function DetailView({
               {quotaWindowsSection}
               {capabilities.quotaHistory ? quotaHistory : null}
             </>
-          ) : isApiKey ? (
+          ) : isApiKey || isWif ? (
             <ApiUsageCard
               provider={providerOf(upstream.kind)}
               data={apiUsageQ.data}
@@ -3086,10 +3112,13 @@ export function DetailView({
                 apiUsageQ.error ? errorMessage(apiUsageQ.error) : null
               }
               usageModeShown={
-                providerOf(upstream.kind) !== 'xai' && apiKeyUsable(keyAccess)
+                !isWif &&
+                providerOf(upstream.kind) !== 'xai' &&
+                apiKeyUsable(keyAccess)
               }
               vertexBillingHref={
-                upstream.kind === 'vertex_api_key'
+                upstream.kind === 'vertex_api_key' ||
+                upstream.kind === 'vertex_credential'
                   ? vertexBillingUrl(upstream.vertex?.project_id)
                   : undefined
               }
@@ -3466,10 +3495,17 @@ export function DetailView({
           ) : isWif ? (
             <WifDetailSection
               upstream={upstream}
-              canEdit={canReplace}
+              canEdit={canReplace || canEditVertexTarget}
+              canRecheck={canRecheck}
+              canSwitchToStoredSecret={canReplace}
+              applyErrorOverride={
+                upstream.status.last_apply_error ??
+                upstreamRuntimeStatus?.last_apply_error
+              }
               endpointEditing={activeEditor === 'endpoint'}
               onEndpointEditingChange={editorToggle('endpoint')}
               onEditWif={() => setReplaceOpen(true)}
+              onSwitchToStoredSecret={() => setWifRevertOpen(true)}
             />
           ) : isVertexCredential ? (
             <DetailSection
@@ -3505,17 +3541,19 @@ export function DetailView({
                 </span>
               }
               action={
-                canReplace && vertexCredentialHealth !== 'rejected' ? (
+                canReplace ? (
                   <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      size="sm"
-                      iconLeft={<KeyRound />}
-                      onClick={() => setReplaceOpen(true)}
-                    >
-                      {upstream.api_key_access
-                        ? 'Replace credential'
-                        : 'Install credential'}
-                    </Button>
+                    {vertexCredentialHealth !== 'rejected' ? (
+                      <Button
+                        size="sm"
+                        iconLeft={<KeyRound />}
+                        onClick={() => setReplaceOpen(true)}
+                      >
+                        {upstream.api_key_access
+                          ? 'Replace credential'
+                          : 'Install credential'}
+                      </Button>
+                    ) : null}
                     <Button
                       size="sm"
                       variant="ghost"
@@ -3585,21 +3623,25 @@ export function DetailView({
       {isSubscription ? null : (
         <UpstreamConnectDialog
           target={
-            wifSwitchOpen && canReplace
-              ? { mode: 'wif-replace', upstream }
-              : (canReplace || canEditVertexTarget) && replaceOpen
-                ? isWif
-                  ? { mode: 'wif-replace', upstream }
-                  : { mode: 'replace', upstream }
-                : null
+            wifRevertOpen && canReplace
+              ? { mode: 'replace', upstream }
+              : wifSwitchOpen && canReplace
+                ? { mode: 'wif-replace', upstream }
+                : (canReplace || canEditVertexTarget) && replaceOpen
+                  ? isWif
+                    ? { mode: 'wif-replace', upstream }
+                    : { mode: 'replace', upstream }
+                  : null
           }
           onClose={() => {
             setReplaceOpen(false);
             setWifSwitchOpen(false);
+            setWifRevertOpen(false);
           }}
           onCreated={() => {
             setReplaceOpen(false);
             setWifSwitchOpen(false);
+            setWifRevertOpen(false);
           }}
         />
       )}

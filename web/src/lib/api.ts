@@ -1392,35 +1392,37 @@ export interface KeyUsageProvenance {
 /** The response's own workspace, named when access still describes it. */
 function attributedWorkspace(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): string | null {
   const id = usage.attribution_workspace_id;
   if (id === null) return null;
-  return access.workspace.id === id ? (access.workspace.name ?? id) : id;
+  return access && access.workspace.id === id
+    ? (access.workspace.name ?? id)
+    : id;
 }
 
 export function keyUsageProvenance(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): KeyUsageProvenance {
   const source: ProviderReportState =
     usage.source === 'real' ? 'reported' : usage.source;
   const reported = source === 'reported' || source === 'stale';
-  const provider = usage.provider ?? access.provider ?? undefined;
+  const provider = usage.provider ?? access?.provider ?? undefined;
   const reportState =
     usage.provider_report_state ??
     (usage.source !== 'real' &&
     usage.source !== 'reported' &&
     usage.source !== 'estimated'
       ? usage.source
-      : (access.provider_report_state ?? undefined));
+      : (access?.provider_report_state ?? undefined));
   const fix = usage.fix?.code ?? null;
   return {
     source,
     ...(provider ? { provider } : {}),
     ...(reportState ? { provider_report_state: reportState } : {}),
-    ...((usage.project_id ?? access.project_id)
-      ? { project_id: usage.project_id ?? access.project_id ?? undefined }
+    ...((usage.project_id ?? access?.project_id)
+      ? { project_id: usage.project_id ?? access?.project_id ?? undefined }
       : {}),
     stale: reported && (usage.stale || reportState === 'stale'),
     // R2-2: only Anthropic's refusal stops reports; a 5xx streak is stale.
@@ -1429,12 +1431,12 @@ export function keyUsageProvenance(
     pending_first_report:
       !reported &&
       fix === null &&
-      access.usage_report === 'ok' &&
+      access?.usage_report === 'ok' &&
       (provider === undefined || provider === 'anthropic'),
     attribution: usage.attribution,
     workspace: attributedWorkspace(usage, access),
-    verified: access.verified,
-    key_class: access.key_class,
+    verified: access ? access.verified : true,
+    key_class: access?.key_class ?? 'unknown',
     fix,
   };
 }
@@ -1522,18 +1524,19 @@ export const WifExchangeConfigSchema = z.discriminatedUnion('kind', [
     organization_id: z.string(),
     service_account_id: z.string(),
     workspace_id: z.string().nullable().optional(),
-    expected_audience: z.string(),
+    expected_audience: z.string().optional(),
   }),
   z.object({
     kind: z.literal('openai_rfc8693'),
     identity_provider_id: z.string(),
     service_account_id: z.string(),
     subject_token_type: OpenaiSubjectTokenTypeSchema.optional().default('jwt'),
-    expected_audience: z.string(),
+    expected_audience: z.string().optional(),
   }),
   z.object({
     kind: z.literal('google_sts'),
     workload_identity_provider: z.string(),
+    expected_audience: z.string().nullable().optional(),
     service_account_email: z.string().nullable().optional(),
     quota_project_id: z.string().nullable().optional(),
     scopes: z.array(z.string()).optional().default([]),
@@ -1549,10 +1552,44 @@ export type WifExchangeConfig = z.infer<typeof WifExchangeConfigSchema>;
 
 export const WifConfigSchema = z.object({
   version: z.number().int().positive().optional().default(1),
-  subject_source: WifSubjectSourceSchema,
+  identity_id: z.string().nullable().optional(),
+  audience_override: z.string().nullable().optional(),
+  subject_source: WifSubjectSourceSchema.nullable().optional(),
   exchange: WifExchangeConfigSchema,
 });
 export type WifConfig = z.infer<typeof WifConfigSchema>;
+
+export const WifTargetProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'vertex',
+]);
+export type WifTargetProvider = z.infer<typeof WifTargetProviderSchema>;
+
+export const WifDeploymentIdentitySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum([
+    'file',
+    'k8s_token_request',
+    'gcp_metadata',
+    'aws_sts',
+    'azure_imds',
+    'spiffe_socket',
+  ]),
+  target_summary: z.string(),
+  available: z.boolean(),
+  restriction_reason: z.string().nullable().optional(),
+  allowed_providers: z.array(WifTargetProviderSchema).optional().default([]),
+  compatible_providers: z.array(WifTargetProviderSchema).optional().default([]),
+  supports_google_direct: z.boolean(),
+  fixed_audience: z.string().nullable().optional(),
+  issuer_url: z.string().nullable().optional(),
+  jwks_public_hint: z.boolean().nullable().optional(),
+  upstream_count: z.number().int().nonnegative().optional().default(0),
+});
+export type WifDeploymentIdentity = z.infer<typeof WifDeploymentIdentitySchema>;
 
 export const WifRuntimeCapabilitiesSchema = z.object({
   enabled: z.boolean(),
@@ -1561,10 +1598,125 @@ export const WifRuntimeCapabilitiesSchema = z.object({
   cloud_metadata_enabled: z.boolean(),
   spiffe_socket_enabled: z.boolean(),
   preflight_supported: z.boolean(),
+  identities: z.array(WifDeploymentIdentitySchema).optional().default([]),
 });
 export type WifRuntimeCapabilities = z.infer<
   typeof WifRuntimeCapabilitiesSchema
 >;
+
+export const WifRegistrationFieldSchema = z.object({
+  label: z.string(),
+  value: z.string(),
+  copyable: z.boolean().optional().default(false),
+  hint: z.string().nullable().optional(),
+});
+export type WifRegistrationField = z.infer<typeof WifRegistrationFieldSchema>;
+
+export const WifRegistrationStepSchema = z.object({
+  title: z.string(),
+  action: z.string(),
+  fields: z.array(WifRegistrationFieldSchema).optional().default([]),
+  note: z.string().nullable().optional(),
+  cli_label: z.string().nullable().optional(),
+  cli_command: z.string().nullable().optional(),
+  cli_expanded_by_default: z.boolean().optional().default(false),
+});
+export type WifRegistrationStep = z.infer<typeof WifRegistrationStepSchema>;
+
+export const WifInspectedClaimsSchema = z.object({
+  iss: z.string().nullable().optional(),
+  sub: z.string().nullable().optional(),
+  aud: z.array(z.string()).optional().default([]),
+  email: z.string().nullable().optional(),
+  exp: z.number().int().nullable().optional(),
+  iat: z.number().int().nullable().optional(),
+  azp: z.string().nullable().optional(),
+  appid: z.string().nullable().optional(),
+  oid: z.string().nullable().optional(),
+  google_project_id: z.string().nullable().optional(),
+  k8s_namespace: z.string().nullable().optional(),
+  k8s_service_account: z.string().nullable().optional(),
+});
+
+export const WifStage1InspectResponseSchema = z.object({
+  identity_id: z.string(),
+  provider: WifTargetProviderSchema,
+  exchange_kind: z.string(),
+  compatible: z.boolean(),
+  incompatibility_reason: z.string().nullable().optional(),
+  recommended_alternative: z.string().nullable().optional(),
+  console_url: z.string(),
+  console_label: z.string(),
+  probe_ok: z.boolean(),
+  probe_error: z.string().nullable().optional(),
+  issuer_reachability: z.enum(['public', 'private', 'unknown']),
+  claims: WifInspectedClaimsSchema.nullable().optional(),
+  default_audience: z.string().nullable().optional(),
+  requires_custom_audience: z.boolean().optional().default(false),
+  warnings: z.array(z.string()).optional().default([]),
+  registration_steps: z.array(WifRegistrationStepSchema).optional().default([]),
+});
+export type WifStage1InspectResponse = z.infer<
+  typeof WifStage1InspectResponseSchema
+>;
+
+export const WifPreflightStageResultSchema = z.object({
+  status: z.enum(['passed', 'failed', 'skipped']),
+  detail: z.string(),
+  summary: z.string().nullable().optional(),
+});
+export type WifPreflightStageResult = z.infer<
+  typeof WifPreflightStageResultSchema
+>;
+
+export const WifCandidatePreflightResponseSchema = z.object({
+  verdict: z.enum(['ok', 'failed']),
+  detail: z.string(),
+  checked_at: z.number().int().nonnegative(),
+  stages: z.object({
+    stage1: WifPreflightStageResultSchema,
+    stage2: WifPreflightStageResultSchema,
+    stage3: WifPreflightStageResultSchema,
+  }),
+});
+export type WifCandidatePreflightResponse = z.infer<
+  typeof WifCandidatePreflightResponseSchema
+>;
+
+export async function inspectWifStage1(
+  body: {
+    identity_id: string;
+    provider: WifTargetProvider;
+    exchange_kind?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<WifStage1InspectResponse> {
+  const raw = await postJson<unknown, typeof body>(
+    '/admin/v1/upstreams/wif/inspect-stage1',
+    body,
+    options,
+  );
+  return WifStage1InspectResponseSchema.parse(raw);
+}
+
+export async function preflightWifCandidate(body: {
+  kind: UpstreamKind;
+  wif_config: WifConfig;
+  base_url?: string | null;
+  workspace_id?: string | null;
+  vertex?: {
+    project_id?: string;
+    location?: string;
+    express?: boolean;
+    api_version?: string;
+  } | null;
+}): Promise<WifCandidatePreflightResponse> {
+  const raw = await postJson<unknown, typeof body>(
+    '/admin/v1/upstreams/wif/preflight',
+    body,
+  );
+  return WifCandidatePreflightResponseSchema.parse(raw);
+}
 
 export const CatalogWifDescriptorSchema = z.object({
   auth_kind_id: z.string(),
@@ -1620,6 +1772,8 @@ export const UpstreamSchema = z.object({
   base_url: z.string().nullable(),
 
   vertex: VertexResponseSchema.nullable().optional(),
+
+  workspace_id: z.string().nullable().optional(),
 
   wif_config: WifConfigSchema.nullable().optional(),
 

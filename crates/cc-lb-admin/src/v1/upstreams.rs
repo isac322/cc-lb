@@ -137,6 +137,14 @@ pub(crate) fn router() -> ProtectedRouter {
             post(super::api_key::preflight::preflight_candidate),
         )
         .route(
+            "/admin/v1/upstreams/wif/inspect-stage1",
+            post(super::wif::inspect_wif_stage1),
+        )
+        .route(
+            "/admin/v1/upstreams/wif/preflight",
+            post(super::wif::wif_candidate_preflight),
+        )
+        .route(
             "/admin/v1/upstreams/limit-resets",
             get(super::limit_resets::list_upstream_limit_resets),
         )
@@ -454,6 +462,8 @@ pub(super) struct UpstreamResponse {
     key_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vertex: Option<VertexResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wif_config: Option<cc_lb_domain::WifConfig>,
 }
@@ -1041,6 +1051,12 @@ async fn create_upstream(
     validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
 
     if is_wif_create {
+        if vertex.is_none() && body.project_id.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "unexpected_project_id",
+                detail: format!("{} does not accept project_id", kind.as_str()),
+            });
+        }
         let wif_config = body.wif_config.ok_or_else(|| UpstreamError::InvalidInput {
             field: "wif_config".to_owned(),
             reason: "WIF upstream creation requires wif_config".to_owned(),
@@ -2617,7 +2633,31 @@ async fn update_upstream(
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::XaiApiKey => {
-            if body.workspace_id.is_some() || body.clear_workspace_id || body.project_id.is_some() {
+            if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                if body.project_id.is_some() {
+                    return Err(UpstreamError::BadRequest {
+                        error: "unexpected_project_id",
+                        detail: format!(
+                            "{} in WIF mode does not accept project_id",
+                            current.kind.as_str()
+                        ),
+                    });
+                }
+                let workspace_id = if body.clear_workspace_id {
+                    Some(None)
+                } else {
+                    body.workspace_id.clone().map(Some)
+                };
+                PreparedApiKeyUpdate {
+                    new_key: None,
+                    workspace_id,
+                    check: None,
+                    reset_poll_state: false,
+                }
+            } else if body.workspace_id.is_some()
+                || body.clear_workspace_id
+                || body.project_id.is_some()
+            {
                 let existing_details = storage.get_api_key_details(current.id).await?;
                 prepare_api_key_update(
                     &state,
@@ -2796,6 +2836,27 @@ async fn check_stored_vertex(
     config: &VertexUpstreamConfig,
     base_url: Option<&Url>,
 ) -> Result<Option<KeyCheck>, UpstreamError> {
+    if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        let wif_config = current
+            .wif_config
+            .as_ref()
+            .ok_or_else(|| UpstreamError::Internal {
+                detail: "vertex WIF upstream missing wif_config".to_owned(),
+            })?;
+        let minted =
+            super::wif::mint_wif_for_preflight(state, UpstreamKind::VertexCredential, wif_config)
+                .await?;
+        let outcome = super::api_key::preflight::vertex_api_key_preflight_bearer(
+            state,
+            config,
+            base_url,
+            minted.secret.as_str(),
+            minted.quota_project.as_deref(),
+        )
+        .await;
+        require_vertex_probe_ok(outcome)?;
+        return Ok(None);
+    }
     let Some(ciphertext) = current.api_key_ciphertext.as_deref() else {
         return Ok(None);
     };
@@ -2883,7 +2944,11 @@ async fn install_upstream_api_key(
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::XaiApiKey => {
-            let existing_details = storage(&state)?.get_api_key_details(current.id).await?;
+            let existing_details = if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                None
+            } else {
+                storage(&state)?.get_api_key_details(current.id).await?
+            };
             prepare_api_key_update(
                 &state,
                 &current,
@@ -2906,6 +2971,10 @@ async fn install_upstream_api_key(
         .as_ref()
         .map(|key| encrypt_plaintext_value(&state, key.as_str(), current.id.as_bytes()))
         .transpose()?;
+    let mut fields_changed = vec!["api_key_ciphertext"];
+    if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        fields_changed.extend(["credential_mode", "wif_config"]);
+    }
     write_upstream(
         state,
         identity,
@@ -2917,7 +2986,7 @@ async fn install_upstream_api_key(
             reset_api_key_poll_state: api_key.reset_poll_state,
             ..UpstreamUpdate::default()
         },
-        vec!["api_key_ciphertext"],
+        fields_changed,
         api_key.check,
         "/api-key",
     )
@@ -3002,6 +3071,9 @@ async fn install_upstream_google_credential(
     let mut fields_changed = vec!["google_credential"];
     if current.vertex_credential_type != Some(body.vertex_credential_type) {
         fields_changed.push("vertex_credential_type");
+    }
+    if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        fields_changed.extend(["credential_mode", "wif_config"]);
     }
     write_upstream(
         state,
@@ -3994,6 +4066,7 @@ pub(super) fn upstream_response(
         api_key_access,
         key_hint,
         vertex,
+        workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
     }
 }

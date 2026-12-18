@@ -21,6 +21,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   useContext,
+  useEffect,
   useId,
   useRef,
   useState,
@@ -350,6 +351,23 @@ export function EmptyState({
 }
 
 // ─── Modal (Base UI Dialog) ────────────────────────────────────────────────────
+const MODAL_AUTO_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+  lg: 'max-w-[44rem]',
+} as const;
+
+const MODAL_WIZARD_SIZE_CLASS = {
+  sm: 'md:max-w-[25rem]',
+  md: 'md:max-w-[32rem]',
+  lg: 'md:max-w-[44rem]',
+} as const;
+
+const CONFIRM_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+} as const;
+
 export function Modal({
   open,
   onOpenChange,
@@ -358,6 +376,8 @@ export function Modal({
   children,
   footer,
   size = 'md',
+  layout = 'auto',
+  scrollResetKey,
   preventDismiss = false,
   finalFocus,
 }: {
@@ -371,12 +391,30 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   size?: 'sm' | 'md' | 'lg';
+  layout?: 'auto' | 'wizard';
+  scrollResetKey?: string | number;
   preventDismiss?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: BaseDialog.Popup.Props['finalFocus'];
 }) {
-  const sizeClass =
-    size === 'sm' ? 'max-w-sm' : size === 'lg' ? 'max-w-2xl' : 'max-w-md';
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || scrollResetKey === undefined) return;
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [open, scrollResetKey]);
+
+  const positionClass =
+    layout === 'wizard'
+      ? cx(
+          'h-dvh w-full max-w-none rounded-none border-0',
+          'md:h-[min(38rem,calc(100dvh-3rem))] md:w-full md:rounded-md md:border',
+          MODAL_WIZARD_SIZE_CLASS[size],
+        )
+      : cx(
+          'w-full max-h-[calc(100dvh-2rem)] rounded-md border md:max-h-[min(82dvh,44rem)]',
+          MODAL_AUTO_SIZE_CLASS[size],
+        );
+
   return (
     <BaseDialog.Root
       open={open}
@@ -388,48 +426,76 @@ export function Modal({
       }}
     >
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseDialog.Popup
-          finalFocus={finalFocus}
+        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseDialog.Viewport
+          data-slot="dialog-viewport"
           className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh]',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
-            sizeClass,
+            'fixed inset-0 z-50 flex items-center justify-center',
+            layout === 'wizard' ? 'p-0 md:p-6' : 'p-4 md:p-6',
           )}
         >
-          <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
-            <div className="min-w-0">
-              <BaseDialog.Title className="text-title-section text-text">
-                {title}
-              </BaseDialog.Title>
-              {description ? (
-                <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
-                  {description}
-                </BaseDialog.Description>
-              ) : null}
-            </div>
-            <BaseDialog.Close
-              aria-label="Close dialog"
-              disabled={preventDismiss}
-              aria-disabled={preventDismiss || undefined}
-              className={cx(
-                'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
-                'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
-                'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                'disabled:control-disabled',
-              )}
+          <BaseDialog.Popup
+            finalFocus={finalFocus}
+            data-dialog-layout={layout}
+            data-dialog-size={size}
+            className={cx(
+              'relative outline-none bg-bg-sub border-subtle-strong shadow-overlay',
+              'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+              positionClass,
+            )}
+          >
+            <div
+              data-slot="dialog-header"
+              className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle"
             >
-              <X className="w-4 h-4" />
-            </BaseDialog.Close>
-          </div>
-          <div className="flex-1 p-4 overflow-y-auto">{children}</div>
-          {footer ? (
-            <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
-              {footer}
+              <div className="min-w-0">
+                <BaseDialog.Title className="text-title-section text-text">
+                  {title}
+                </BaseDialog.Title>
+                {description ? (
+                  <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
+                    {description}
+                  </BaseDialog.Description>
+                ) : null}
+              </div>
+              <BaseDialog.Close
+                aria-label="Close dialog"
+                disabled={preventDismiss}
+                aria-disabled={preventDismiss || undefined}
+                className={cx(
+                  'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
+                  'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
+                  'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                  'disabled:control-disabled',
+                )}
+              >
+                <X className="w-4 h-4" />
+              </BaseDialog.Close>
             </div>
-          ) : null}
-        </BaseDialog.Popup>
+            <div
+              ref={bodyRef}
+              data-slot="dialog-body"
+              className={
+                layout === 'wizard'
+                  ? 'min-h-0 flex flex-col md:flex-row overflow-hidden'
+                  : 'min-h-0 overflow-y-auto p-4'
+              }
+            >
+              {children}
+            </div>
+            {footer ? (
+              <div
+                data-slot="dialog-footer"
+                className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+              >
+                {footer}
+              </div>
+            ) : null}
+          </BaseDialog.Popup>
+        </BaseDialog.Viewport>
       </BaseDialog.Portal>
     </BaseDialog.Root>
   );
@@ -442,6 +508,7 @@ export function ConfirmDialog({
   description,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
+  size = 'sm',
   destructive = false,
   onConfirm,
   confirmDisabled = false,
@@ -458,6 +525,7 @@ export function ConfirmDialog({
   children?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
+  size?: 'sm' | 'md';
   destructive?: boolean;
   onConfirm: () => void;
   confirmDisabled?: boolean;
@@ -480,53 +548,68 @@ export function ConfirmDialog({
       }}
     >
       <BaseAlertDialog.Portal>
-        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseAlertDialog.Popup
-          finalFocus={finalFocus}
-          className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh] max-w-sm',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
-          )}
+        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseAlertDialog.Viewport
+          data-slot="dialog-viewport"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
         >
-          <div className="px-4 pt-4">
-            <BaseAlertDialog.Title className="text-title-card text-text">
-              {title}
-            </BaseAlertDialog.Title>
-          </div>
-          <div className="flex-1 px-4 pt-2 pb-4 overflow-y-auto">
-            {description ? (
-              <BaseAlertDialog.Description className="text-body text-text-muted">
-                {description}
-              </BaseAlertDialog.Description>
-            ) : null}
-            {children ? <div className="mt-3">{children}</div> : null}
-          </div>
-          <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
-            {/* A destructive confirm must not be one stray Enter away: focus
+          <BaseAlertDialog.Popup
+            finalFocus={finalFocus}
+            data-dialog-size={size}
+            className={cx(
+              'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
+              'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+              CONFIRM_SIZE_CLASS[size],
+            )}
+          >
+            <div data-slot="dialog-header" className="px-4 pt-4">
+              <BaseAlertDialog.Title className="text-title-card text-text">
+                {title}
+              </BaseAlertDialog.Title>
+            </div>
+            <div
+              data-slot="dialog-body"
+              className="min-h-0 px-4 pt-2 pb-4 overflow-y-auto"
+            >
+              {description ? (
+                <BaseAlertDialog.Description className="text-body text-text-muted">
+                  {description}
+                </BaseAlertDialog.Description>
+              ) : null}
+              {children ? <div className="mt-3">{children}</div> : null}
+            </div>
+            <div
+              data-slot="dialog-footer"
+              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+            >
+              {/* A destructive confirm must not be one stray Enter away: focus
                 lands on Cancel, and on the confirm button otherwise. */}
-            <Button
-              autoFocus={destructive}
-              variant="secondary"
-              disabled={pending}
-              onClick={requestClose}
-            >
-              {cancelLabel}
-            </Button>
-            <Button
-              autoFocus={!destructive}
-              disabled={confirmDisabled}
-              loading={pending}
-              onClick={() => {
-                onConfirm();
-                if (closeOnConfirm) onOpenChange(false);
-              }}
-              variant={destructive ? 'danger-solid' : 'primary'}
-            >
-              {confirmLabel}
-            </Button>
-          </div>
-        </BaseAlertDialog.Popup>
+              <Button
+                autoFocus={destructive}
+                variant="secondary"
+                disabled={pending}
+                onClick={requestClose}
+              >
+                {cancelLabel}
+              </Button>
+              <Button
+                autoFocus={!destructive}
+                disabled={confirmDisabled}
+                loading={pending}
+                onClick={() => {
+                  onConfirm();
+                  if (closeOnConfirm) onOpenChange(false);
+                }}
+                variant={destructive ? 'danger-solid' : 'primary'}
+              >
+                {confirmLabel}
+              </Button>
+            </div>
+          </BaseAlertDialog.Popup>
+        </BaseAlertDialog.Viewport>
       </BaseAlertDialog.Portal>
     </BaseAlertDialog.Root>
   );

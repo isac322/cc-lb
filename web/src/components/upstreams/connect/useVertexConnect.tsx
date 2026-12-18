@@ -1,4 +1,3 @@
-import { RadioGroup } from '@base-ui/react/radio-group';
 import { KeyRound, UserRound } from 'lucide-react';
 import { type ReactNode, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -17,7 +16,7 @@ import {
 } from '../../../lib/queries';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
-import { KindOption, StepHeading } from './parts';
+import { ChoiceCard, StepHeading } from './parts';
 
 type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
 type VertexStep = 'mode' | 'input' | 'finish';
@@ -39,10 +38,12 @@ export interface VertexConnect {
 export function useVertexConnect({
   replace,
   onCancel,
+  onBackToKind,
   onDone,
 }: {
   replace: Upstream | null;
   onCancel: () => void;
+  onBackToKind?: () => void;
   onDone: (upstream: Upstream) => void;
 }): VertexConnect {
   const can = useOrdinaryPermission();
@@ -302,40 +303,42 @@ export function useVertexConnect({
           title="Connect Google Cloud"
           subtitle="Use Vertex AI through the Gemini-compatible API."
         />
-        <RadioGroup
-          name="vertex-mode"
-          value={mode}
-          onValueChange={(value) => {
-            setMode(value as VertexConnectMode);
-            setFieldError(null);
-          }}
-          className="flex flex-col gap-2"
-        >
-          <KindOption
-            value="express"
+        <fieldset className="flex flex-col gap-2">
+          <legend className="sr-only">Google Cloud connection</legend>
+          <ChoiceCard
             selected={mode === 'express'}
             icon={<KeyRound className="w-4 h-4" />}
             title="Express key"
             description="Generate and count content only."
-            onActivate={() => setStep('input')}
+            onClick={() => {
+              setMode('express');
+              setFieldError(null);
+              setStep('input');
+            }}
           />
-          <KindOption
-            value="cloud_api_key"
+          <ChoiceCard
             selected={mode === 'cloud_api_key'}
             icon={<KeyRound className="w-4 h-4" />}
             title="Cloud API key"
             description="A project-bound key for generation, streaming, and token counting."
-            onActivate={() => setStep('input')}
+            onClick={() => {
+              setMode('cloud_api_key');
+              setFieldError(null);
+              setStep('input');
+            }}
           />
-          <KindOption
-            value="credential"
+          <ChoiceCard
             selected={isCredential}
             icon={<UserRound className="w-4 h-4" />}
             title="Credential file"
             description="A Google credential for Vertex generation, caching, model discovery, and Live."
-            onActivate={() => setStep('input')}
+            onClick={() => {
+              setMode('credential');
+              setFieldError(null);
+              setStep('input');
+            }}
           />
-        </RadioGroup>
+        </fieldset>
       </div>
     );
   } else if (step === 'finish') {
@@ -528,35 +531,52 @@ export function useVertexConnect({
     body,
     footer: (
       <>
-        {step === 'finish' || (step === 'input' && !lockedSpec) ? (
+        {step === 'finish' ? (
           <Button
+            className="mr-auto"
             disabled={busy}
             onClick={() => {
               setRequestError(null);
-              setStep(step === 'finish' ? 'input' : 'mode');
+              setStep('input');
             }}
           >
+            Back
+          </Button>
+        ) : step === 'input' && !lockedSpec ? (
+          <Button
+            className="mr-auto"
+            disabled={busy}
+            onClick={() => {
+              setRequestError(null);
+              setStep('mode');
+            }}
+          >
+            Back
+          </Button>
+        ) : step === 'mode' && !opened && onBackToKind ? (
+          <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
             Back
           </Button>
         ) : null}
         <Button disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
-        <Button
-          variant="primary"
-          loading={busy}
-          onClick={() => {
-            if (step === 'mode') setStep('input');
-            else if (step === 'input') void check();
-            else void save();
-          }}
-        >
-          {step === 'finish'
-            ? opened
-              ? saveLabel
-              : 'Add upstream'
-            : 'Continue'}
-        </Button>
+        {step !== 'mode' ? (
+          <Button
+            variant="primary"
+            loading={busy}
+            onClick={() => {
+              if (step === 'input') void check();
+              else void save();
+            }}
+          >
+            {step === 'finish'
+              ? opened
+                ? saveLabel
+                : 'Add upstream'
+              : 'Continue'}
+          </Button>
+        ) : null}
       </>
     ),
     busy,

@@ -1709,6 +1709,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
 
       <ConfirmDialog
         open={canEdit && confirmationOpen}
+        size="md"
         onOpenChange={(open) => {
           setConfirmationOpen(open);
           if (!open) setSelfLockoutAcknowledged(false);

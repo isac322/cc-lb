@@ -58,4 +58,5 @@ pub use vertex::{
 pub use wif::{
     OpenaiSubjectTokenType, WIF_CONFIG_SCHEMA_VERSION, WifConfig, WifExchangeConfig,
     WifSubjectSource, WifValidationError, canonical_wif_config_hash, canonical_wif_config_json,
+    google_or_exact_audience_matches,
 };

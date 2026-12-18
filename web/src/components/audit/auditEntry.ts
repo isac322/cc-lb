@@ -112,6 +112,7 @@ const WORD: Record<string, string> = {
   pnl: 'PnL',
   sha256: 'SHA-256',
   wasm: 'WASM',
+  wif: 'WIF',
 };
 
 /**
