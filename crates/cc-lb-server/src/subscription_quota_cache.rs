@@ -538,11 +538,10 @@ mod tests {
 
         // The old publication already committed when the account changed. By
         // the time its writer publishes to memory, the rebind has completed.
-        cache.install_rebind(
-            &mut cache.oauth_generations.lock().await,
-            [(upstream_id, 2)].into_iter(),
-            &[],
-        );
+        {
+            let mut generations = cache.oauth_generations.lock().await;
+            cache.install_rebind(&mut generations, [(upstream_id, 2)].into_iter(), &[]);
+        }
         assert!(!cache.publish_oauth(upstream_id, 1, None, &[old]).await);
         assert_eq!(meter().state, SubscriptionQuotaDataState::Unobserved);
         assert_eq!(meter().utilization, None);
@@ -560,11 +559,8 @@ mod tests {
 
         // A routine refresh advances the generation but leaves the durable
         // reading in place, so the next rebuild must still show it.
-        cache.install_rebind(
-            &mut cache.oauth_generations.lock().await,
-            [(upstream_id, 3)].into_iter(),
-            &[replacement],
-        );
+        let mut generations = cache.oauth_generations.lock().await;
+        cache.install_rebind(&mut generations, [(upstream_id, 3)].into_iter(), &[replacement]);
         assert_eq!(meter().utilization, Some(0.2));
     }
 
