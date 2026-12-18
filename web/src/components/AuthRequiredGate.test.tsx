@@ -123,6 +123,52 @@ describe('AuthRequiredGate', () => {
     clearViewAsRoleId();
   });
 
+  it('evicts cached request-event details when focus refresh revokes request_events:get', async () => {
+    let mayReadDetail = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          authority: 'https://access.example.com',
+          subject: 'alice',
+          kind: 'human',
+          provider_id: 'cloudflare',
+          email: null,
+          display_name: null,
+          ...ENROLLED_SESSION_POLICY,
+          mode: 'enforce',
+          permissions: mayReadDetail
+            ? ['request_events:list', 'request_events:get']
+            : ['request_events:list'],
+          expires_at_unix_secs: null,
+          auth_mode: 'external',
+          view_as: {
+            role_id: 'role-dev',
+            role_name: 'Developer',
+            role_kind: 'custom',
+          },
+        }),
+      ),
+    );
+    render(
+      <AuthRequiredGate>
+        <SessionConsumer />
+      </AuthRequiredGate>,
+    );
+    await screen.findByText('alice:external');
+
+    queryClient.setQueryData(['request-event-detail', 'evt-1'], {
+      event_id: 'evt-1',
+    });
+    mayReadDetail = false;
+    fireEvent.focus(window);
+    await vi.waitFor(() =>
+      expect(
+        queryClient.getQueryData(['request-event-detail', 'evt-1']),
+      ).toBeUndefined(),
+    );
+  });
+
   it('evicts OAuth inventory and detail when account permission is revoked or the session ends', async () => {
     let mayReadAccount = true;
     let signedOut = false;

@@ -496,6 +496,18 @@ test('only a human manager can advance one step and only break-glass can downgra
     to: 'shadow',
     etag: 3,
   });
+
+  // Break-glass viewing as a role cannot advance or downgrade mode.
+  rerender(
+    <AccessMode
+      {...props}
+      mode="shadow"
+      sessionKind="break_glass"
+      isViewingAs
+    />,
+  );
+  expect(screen.queryByRole('button', { name: 'Move to enforce' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Downgrade/ })).toBeNull();
 });
 
 test('offers View as action per role and shows Viewing badge for active role', async () => {

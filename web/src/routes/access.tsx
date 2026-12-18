@@ -134,6 +134,7 @@ function AccessPolicy({ session }: { session: AdminSession }) {
         mode={settings?.mode ?? session.mode}
         etag={settings?.etag ?? session.settings_etag}
         sessionKind={session.kind}
+        isViewingAs={session.view_as != null}
         can={can}
         pending={update.isPending}
         onChange={submit}

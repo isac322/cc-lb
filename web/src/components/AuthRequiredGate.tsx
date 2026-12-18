@@ -78,6 +78,17 @@ function evictOAuthQueries() {
   queryClient.removeQueries({ queryKey: qk.upstreamSubscriptionMetadataAll });
 }
 
+function evictProtectedQueries() {
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== 'health',
+  });
+}
+
+function effectiveEventDetailAllowed(session: AuthSession): boolean {
+  const enforced = session.mode === 'enforce' || session.view_as != null;
+  return !enforced || session.permissions.includes('request_events:get');
+}
+
 export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [sessionState, setSessionState] = useState<SessionState>({
     status: 'loading',
@@ -87,10 +98,15 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const requestSequence = useRef(0);
   const previousOAuthScope = useRef<string | null>(null);
+  const previousViewAsRole = useRef<string | null | undefined>(undefined);
+  const previousEventDetailAllowed = useRef<boolean | null>(null);
   const endOAuthSession = useCallback(() => {
     if (previousOAuthScope.current == null) return;
     evictOAuthQueries();
+    queryClient.removeQueries({ queryKey: ['request-event-detail'] });
     previousOAuthScope.current = null;
+    previousViewAsRole.current = undefined;
+    previousEventDetailAllowed.current = null;
   }, []);
 
   const showRequired = useCallback((storedTokenRejected: boolean) => {
@@ -120,8 +136,25 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
           const session = await getAuthSession();
           if (requestId !== requestSequence.current) return 'loading';
           const scope = oauthCacheScope(session);
-          if (previousOAuthScope.current !== scope) evictOAuthQueries();
+          const nextViewAs = session.view_as?.role_id ?? null;
+          const nextEventDetail = effectiveEventDetailAllowed(session);
+          if (
+            previousViewAsRole.current !== undefined &&
+            previousViewAsRole.current !== nextViewAs
+          ) {
+            evictProtectedQueries();
+          } else {
+            if (previousOAuthScope.current !== scope) evictOAuthQueries();
+            if (
+              previousEventDetailAllowed.current === true &&
+              !nextEventDetail
+            ) {
+              queryClient.removeQueries({ queryKey: ['request-event-detail'] });
+            }
+          }
           previousOAuthScope.current = scope;
+          previousViewAsRole.current = nextViewAs;
+          previousEventDetailAllowed.current = nextEventDetail;
           setSessionState({ status: 'authenticated', session });
           return 'authenticated';
         } catch (error) {
@@ -236,8 +269,9 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       setViewAsRoleId(roleId);
       const status = await loadSession(false);
       if (status === 'authenticated') {
-        queryClient.removeQueries({ type: 'inactive' });
-        await queryClient.resetQueries();
+        await queryClient.resetQueries({
+          predicate: (query) => query.queryKey[0] !== 'health',
+        });
       }
     },
     [loadSession],

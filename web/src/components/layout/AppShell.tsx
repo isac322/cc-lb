@@ -1,7 +1,13 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Eye, HelpCircle, Search, UserRound, X } from 'lucide-react';
-import { type ReactNode, useEffect, useState } from 'react';
+import {
+  type CSSProperties,
+  type ReactNode,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import { useDesignNavigation } from '../../designs/registry';
 import { useAuthSessionContext } from '../../lib/authSession';
 import { PreviewControls } from '../../lib/previewControls';
@@ -60,6 +66,7 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
     return localStorage.getItem(SIDEBAR_KEY) === '1';
   });
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [bannerHeight, setBannerHeight] = useState(0);
   const pageLabel = useDesignNavigation().current?.label ?? null;
   const health = useHealth();
   useDocumentTitle();
@@ -87,8 +94,13 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
   const version =
     import.meta.env.VITE_CC_LB_VERSION || health.data?.version || null;
 
+  const shellStyle =
+    bannerHeight > 0
+      ? ({ '--shell-top': `calc(3rem + ${bannerHeight}px)` } as CSSProperties)
+      : undefined;
+
   return (
-    <div className="min-h-screen flex bg-bg text-text">
+    <div className="min-h-screen flex bg-bg text-text" style={shellStyle}>
       <a
         href={`#${MAIN_ID}`}
         onClick={(e) => {
@@ -155,7 +167,7 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
           onCommandPalette={onCommandPalette}
           connection={connection}
         />
-        <ViewAsBanner />
+        <ViewAsBanner onHeightChange={setBannerHeight} />
         {/* Content renders into normal flow — body scrolls naturally on overflow.
             Below `lg` it clears the fixed tab bar (`--shell-bottom`). */}
         <main
@@ -173,9 +185,32 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
   );
 }
 
-function ViewAsBanner() {
+function ViewAsBanner({
+  onHeightChange,
+}: {
+  onHeightChange: (height: number) => void;
+}) {
   const session = useAuthSessionContext();
   const [exiting, setExiting] = useState(false);
+  const bannerRef = useRef<HTMLDivElement | null>(null);
+  const active = session?.view_as != null;
+
+  useEffect(() => {
+    if (!active) {
+      onHeightChange(0);
+      return;
+    }
+    const el = bannerRef.current;
+    if (!el) return;
+    const update = () =>
+      onHeightChange(Math.ceil(el.getBoundingClientRect().height));
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [active, onHeightChange]);
+
   if (!session?.view_as) return null;
   const { role_name, role_kind } = session.view_as;
 
@@ -190,6 +225,7 @@ function ViewAsBanner() {
 
   return (
     <div
+      ref={bannerRef}
       role="status"
       data-testid="view-as-banner"
       className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-warn-border bg-warn-bg px-4 py-2 text-body-sm text-warn-text md:px-6"

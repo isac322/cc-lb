@@ -123,7 +123,55 @@ pub(super) async fn authorize(
     };
     let is_break_glass = identity.kind == AdminActorKind::BreakGlass;
     let view_as = if let Some(role_id) = requested_view_as {
-        if !is_break_glass && !CATALOG.includes(&view.permissions, ROLES_READ) {
+        let storage = layer
+            .admin
+            .storage
+            .as_deref()
+            .ok_or(ApiError::StorageUnavailable)?;
+        let profile = layer.profile.as_deref().ok_or(ApiError::InvalidProfile)?;
+        // Resolve caller actor/grants and target role from one consistent snapshot
+        // so concurrent policy writes cannot combine grants from two epochs.
+        let snapshot = storage.rbac_snapshot().await?;
+        profile_fence(profile, &snapshot.settings)?;
+        let (snapshot_actor, caller_grants) = if is_break_glass {
+            (None, CATALOG.desired(false))
+        } else {
+            let actor = match enrolled_actor(&snapshot, identity) {
+                Some(actor) => {
+                    if let Err(error) = verify_actor(actor, identity) {
+                        let api_err = ApiError::from(error);
+                        record_policy_decision(
+                            &layer.admin,
+                            identity,
+                            "authz_denied",
+                            method,
+                            path,
+                            decision.audit_permission(),
+                            api_err.status(),
+                        );
+                        return Err(api_err);
+                    }
+                    actor
+                }
+                None => {
+                    record_policy_decision(
+                        &layer.admin,
+                        identity,
+                        "authz_denied",
+                        method,
+                        path,
+                        Some(ROLES_READ),
+                        StatusCode::FORBIDDEN,
+                    );
+                    return Err(ApiError::from(forbidden()));
+                }
+            };
+            (
+                Some(actor.clone()),
+                CATALOG.grants(adopted_permissions(&snapshot, &actor.id)),
+            )
+        };
+        if !is_break_glass && !caller_grants.contains(ROLES_READ) {
             identity.view_as_role = Some(role_id);
             record_policy_decision(
                 &layer.admin,
@@ -136,26 +184,15 @@ pub(super) async fn authorize(
             );
             return Err(ApiError::from(forbidden()));
         }
-        let storage = layer
-            .admin
-            .storage
-            .as_deref()
-            .ok_or(ApiError::StorageUnavailable)?;
-        let profile = layer.profile.as_deref().ok_or(ApiError::InvalidProfile)?;
-        let snapshot = storage.rbac_snapshot().await?;
-        profile_fence(profile, &snapshot.settings)?;
         let Some(target_role) = snapshot.roles.iter().find(|role| role.id == role_id) else {
             return Err(ApiError::from(reject(
                 "rbac_not_found",
                 "The requested view-as role does not exist.",
             )));
         };
-        let caller_grants = if is_break_glass {
-            CATALOG.desired(false)
-        } else {
-            CATALOG.grants(view.permissions.iter().map(String::as_str))
-        };
         let role_grants = CATALOG.grants(target_role.permissions.iter().map(String::as_str));
+        view.actor = snapshot_actor;
+        view.settings = snapshot.settings;
         view.permissions = caller_grants
             .intersection(&role_grants)
             .map(|permission| (*permission).to_owned())
