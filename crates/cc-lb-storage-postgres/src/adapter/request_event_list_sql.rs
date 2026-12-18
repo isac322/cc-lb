@@ -330,6 +330,45 @@ pub(super) fn push_harness_filters(
     }
 }
 
+enum ProviderProbe {
+    Routed(uuid::Uuid),
+    Unrouted(RequestEventKind),
+    UnroutedForPrincipal(Vec<&'static str>),
+}
+
+fn provider_probes<'a>(
+    ids: &'a [uuid::Uuid],
+    filters: &'a RequestEventStreamFilters,
+) -> impl Iterator<Item = ProviderProbe> + 'a {
+    let routed = ids
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| !ids[..*i].contains(id))
+        .map(|(_, id)| ProviderProbe::Routed(*id));
+    let kinds = filters
+        .provider_unrouted_event_kinds
+        .as_deref()
+        .unwrap_or_default();
+    // Principal-scoped reads already have a selective ordered index.
+    let principal = (filters.principal_id.is_some() && !kinds.is_empty()).then(|| {
+        ProviderProbe::UnroutedForPrincipal(kinds.iter().map(|kind| kind.as_str()).collect())
+    });
+    let unrouted = kinds
+        .iter()
+        .enumerate()
+        .filter(move |(i, kind)| {
+            filters.principal_id.is_none()
+                && !kinds[..*i].contains(kind)
+                && filters.event_kinds.as_ref().is_none_or(|requested| {
+                    // The provider matches the raw kind. Renewals override it
+                    // only for the effective-kind filter in push_list_filters.
+                    requested.contains(kind) || requested.contains(&RequestEventKind::Renewal)
+                })
+        })
+        .map(|(_, kind)| ProviderProbe::Unrouted(*kind));
+    routed.chain(principal).chain(unrouted)
+}
+
 /// Builds the list statement behind `prefix` (empty for execution,
 /// `EXPLAIN …` for plan inspection), so plan tests see the exact production
 /// SQL. `None` means the page is empty without querying.
@@ -356,11 +395,6 @@ pub(super) fn list_request_events_query(
     let mut builder =
         QueryBuilder::<Postgres>::new(format!("{prefix}{LIST_REQUEST_EVENTS_SELECT}"));
     let provider_scope = query.filters.provider_upstream_ids.as_deref();
-    let unrouted_kinds = query
-        .filters
-        .provider_unrouted_event_kinds
-        .as_deref()
-        .unwrap_or_default();
     if let Some(upstream_id) = query.filters.upstream_id {
         // Explicit upstream selection intersects the provider scope and can't
         // match the unrouted arm.
@@ -372,7 +406,8 @@ pub(super) fn list_request_events_query(
         builder.push(" AND r.upstream_id = ").push_bind(upstream_id);
     } else if let Some(ids) = provider_scope.filter(|ids| ids.len() <= MAX_ORDERED_MERGE_UPSTREAMS)
     {
-        if ids.is_empty() && unrouted_kinds.is_empty() {
+        let mut branches = provider_probes(ids, &query.filters).peekable();
+        if branches.peek().is_none() {
             return Ok(None);
         }
 
@@ -380,15 +415,8 @@ pub(super) fn list_request_events_query(
         // candidates. All arms share the same predicates and exclusive cursor.
         // An ID can occur more than once in the filter but not in the page.
         builder.push("FROM (");
-        let mut branches = ids
-            .iter()
-            .enumerate()
-            .filter(|(i, id)| !ids.iter().take(*i).any(|seen| seen == *id))
-            .map(|(_, id)| Some(*id))
-            .chain((!unrouted_kinds.is_empty()).then_some(None))
-            .peekable();
         let mut shared_filters = None;
-        while let Some(upstream_id) = branches.next() {
+        while let Some(probe) = branches.next() {
             if let Some(filters) = &shared_filters {
                 builder.push(" UNION ALL (SELECT r.* FROM request_events_v1 r WHERE r.ts >= ");
                 builder.push(filters);
@@ -401,20 +429,24 @@ pub(super) fn list_request_events_query(
                     shared_filters = Some(builder.sql().as_str().split_at(start).1.to_owned());
                 }
             }
-            if let Some(upstream_id) = upstream_id {
-                builder
-                    .push(" AND r.upstream_id = ")
-                    .push_bind(upstream_id)
-                    .push(LIST_ORDER);
-            } else {
-                let kinds: Vec<_> = unrouted_kinds.iter().map(|kind| kind.as_str()).collect();
-                builder
-                    .push(" AND r.upstream_id IS NULL AND r.event_kind = ANY(")
-                    .push_bind(kinds)
-                    // Keep the leading index key in the ordering for IS NULL.
-                    .push(
-                        ") ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ",
-                    );
+            match probe {
+                ProviderProbe::Routed(id) => {
+                    builder
+                        .push(" AND r.upstream_id = ")
+                        .push_bind(id)
+                        .push(LIST_ORDER);
+                }
+                ProviderProbe::Unrouted(kind) => {
+                    builder
+                        .push(" AND r.upstream_id IS NULL AND r.event_kind = ")
+                        .push_bind(kind.as_str())
+                        .push(LIST_ORDER);
+                }
+                ProviderProbe::UnroutedForPrincipal(kinds) => {
+                    builder.push(" AND r.upstream_id IS NULL AND r.event_kind = ANY(")
+                        .push_bind(kinds)
+                        .push(") ORDER BY r.upstream_id, r.list_ts_ms DESC, r.list_event_key DESC LIMIT ");
+                }
             }
             builder.push_bind(limit).push(")");
         }

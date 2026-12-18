@@ -145,9 +145,10 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
     sqlx::query(
         "INSERT INTO request_events_v1 \
          (ts, event_id, list_ts_ms, list_event_key, upstream_id, list_status, source_kind, event_kind) \
-         SELECT to_timestamp($1::bigint / 1000.0), item.id, $1, item.id, item.upstream_id, 503, 'proxy', 'messages' \
-         FROM (VALUES ('z-tied', md5('1')::uuid), ('a-tied', NULL), ('', md5('2')::uuid)) \
-              AS item(id, upstream_id)",
+         SELECT to_timestamp($1::bigint / 1000.0), item.id, $1, item.id, item.upstream_id, 503, 'proxy', item.kind \
+         FROM (VALUES ('z-tied', md5('1')::uuid, 'messages'), ('b-tied', NULL, 'models'), \
+                      ('a-tied', NULL, 'messages'), ('', md5('2')::uuid, 'messages')) \
+              AS item(id, upstream_id, kind)",
     )
     .bind(i64::try_from(tie_ms)?)
     .execute(pool)
@@ -165,8 +166,12 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
         limit: 50,
         filters: RequestEventStreamFilters {
             provider_upstream_ids: Some(scoped_ids.clone()),
-            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
-            event_kinds: Some(vec![RequestEventKind::Messages]),
+            provider_unrouted_event_kinds: Some(vec![
+                RequestEventKind::Messages,
+                RequestEventKind::Models,
+                RequestEventKind::Messages,
+            ]),
+            event_kinds: Some(vec![RequestEventKind::Messages, RequestEventKind::Models]),
             errors_only: true,
             ..Default::default()
         },
@@ -177,7 +182,7 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
     let expected = sqlx::query_scalar::<_, String>(
         "SELECT event_id FROM request_events_v1 \
          WHERE (upstream_id = ANY($1) OR upstream_id IS NULL) \
-           AND source_kind = 'proxy' AND event_kind = 'messages' AND list_status >= 400 \
+           AND source_kind = 'proxy' AND event_kind IN ('messages', 'models') AND list_status >= 400 \
          ORDER BY list_ts_ms DESC, list_event_key DESC",
     )
     .bind(&scoped_ids)
@@ -199,7 +204,12 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
         actual == expected,
         "cursor walk must match the global order"
     );
-    ensure!(expected.starts_with(&["z-tied".into(), "a-tied".into(), String::new()]));
+    ensure!(expected.starts_with(&[
+        "z-tied".into(),
+        "b-tied".into(),
+        "a-tied".into(),
+        String::new()
+    ]));
 
     query.until_ts_ms = Some(tie_ms);
     query.until_event_id = Some("a-tied".into());
@@ -217,7 +227,7 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
         plan_text.contains("Merge Append")
             && plan_text.contains("request_events_v1_upstream_list_order_idx")
             && plan_text.contains("ROW(list_ts_ms, list_event_key)")
-            && plan_text.contains("(upstream_id IS NULL)"),
+            && plan_text.contains("request_events_v1_unrouted_kind_order_idx"),
         "routed and unrouted cursor probes must constrain the list order index: {plan}"
     );
 
@@ -254,6 +264,49 @@ async fn check_provider_scope(pool: &PgPool) -> Result<()> {
     ensure!(unrouted.iter().all(|row| row.upstream_id.is_none()));
     query.filters.provider_unrouted_event_kinds = None;
     ensure!(storage.list_request_events(&query).await?.is_empty());
+
+    // The provider permits the *stored* kind. A renewal can have a
+    // different effective kind, even when the stored kind is not requested.
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (ts, event_id, list_ts_ms, list_event_key, principal_id, source_kind, event_kind, list_status) \
+         SELECT to_timestamp(1700000001), id, 1700000001000, id, 'owner', src, kind, 200 \
+         FROM (VALUES ('renew', 'renewal', 'messages'), ('deny', 'renewal', 'models'), \
+                      ('plain', 'proxy', 'messages'), ('legacy', 'proxy', NULL)) AS t(id, src, kind)",
+    )
+    .execute(pool)
+    .await?;
+    query.until_ts_ms = None;
+    query.until_event_id = None;
+    query.source_kind = None;
+    query.filters.errors_only = false;
+    query.filters.provider_unrouted_event_kinds = Some(vec![RequestEventKind::Messages]);
+    query.filters.event_kinds = Some(vec![RequestEventKind::Renewal]);
+    let renewal = storage.list_request_events(&query).await?;
+    ensure!(renewal.len() == 1 && renewal[0].event_id.as_deref() == Some("renew"));
+    query.source_kind = Some("all".into());
+    ensure!(storage.list_request_events(&query).await? == renewal);
+    query.source_kind = Some("renewal".into());
+    query.filters.event_kinds = Some(vec![RequestEventKind::Messages]);
+    ensure!(storage.list_request_events(&query).await?.is_empty());
+    query.source_kind = None;
+    query.filters.event_kinds = Some(vec![RequestEventKind::Renewal]);
+    query.filters.principal_id = Some("owner".into());
+    ensure!(storage.list_request_events(&query).await? == renewal);
+    query.filters.event_kinds = None;
+    let implicit = storage.list_request_events(&query).await?;
+    ensure!(implicit.len() == 1 && implicit[0].event_id.as_deref() == Some("plain"));
+    query.filters.principal_id = None;
+    query.filters.event_kinds = Some(vec![RequestEventKind::Models]);
+    ensure!(storage.list_request_events(&query).await?.is_empty());
+    query.filters.provider_upstream_ids = Some(vec![second_id]);
+    query.filters.event_kinds = Some(vec![RequestEventKind::Models, RequestEventKind::Messages]);
+    let mixed = storage.list_request_events(&query).await?;
+    ensure!(mixed.iter().any(|row| row.upstream_id.is_some()));
+    ensure!(mixed.iter().any(|row| row.upstream_id.is_none()));
+    ensure!(mixed.iter().all(|row| {
+        row.upstream_id.is_some() || row.event_kind == Some(RequestEventKind::Messages)
+    }));
     Ok(())
 }
 

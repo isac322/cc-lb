@@ -497,6 +497,7 @@ async fn assert_materialized_schema(pool: &PgPool) -> Result<()> {
         "request_events_v1_list_order_idx",
         "request_events_v1_principal_list_order_idx",
         "request_events_v1_upstream_list_order_idx",
+        "request_events_v1_unrouted_kind_order_idx",
         "request_events_v1_thread_list_order_idx",
         "request_events_v1_upstream_id_idx",
         // Kept by the P1-2 gate (Outcome B): the planner chooses it for
