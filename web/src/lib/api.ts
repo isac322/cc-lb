@@ -1288,12 +1288,14 @@ export interface UpstreamKeyUsageResponse extends DashboardUsageResponse {
   provider?: ApiKeyProvider | null;
   provider_report_state?: ProviderReportState | null;
   project_id?: string | null;
+  report_hint?: string;
   /**
    * `api_key`: everything the key did, including traffic outside cc-lb.
    * `workspace`: the key could not be matched (`key_id_unresolved`), so the
    * figures are the whole workspace's.
+   * `service_account`: all usage by the Anthropic WIF service account.
    */
-  attribution: 'api_key' | 'workspace';
+  attribution: 'api_key' | 'workspace' | 'service_account';
   /**
    * The workspace a `workspace` attribution sums: the figures' own subject,
    * which a just-saved workspace edit does not change. `null` for `api_key`.
@@ -1378,7 +1380,8 @@ export interface KeyUsageProvenance {
    * queued and the figures are still cc-lb's estimate.
    */
   pending_first_report: boolean;
-  attribution: 'api_key' | 'workspace';
+  attribution: 'api_key' | 'workspace' | 'service_account';
+  report_hint?: string;
   /**
    * Name (or id) of the workspace a `workspace` attribution sums, from the
    * response's own subject: the access name only when it is that workspace.
@@ -1434,6 +1437,7 @@ export function keyUsageProvenance(
       access?.usage_report === 'ok' &&
       (provider === undefined || provider === 'anthropic'),
     attribution: usage.attribution,
+    ...(usage.report_hint ? { report_hint: usage.report_hint } : {}),
     workspace: attributedWorkspace(usage, access),
     verified: access ? access.verified : true,
     key_class: access?.key_class ?? 'unknown',
@@ -1762,6 +1766,20 @@ export type OAuthReconnectProjection = z.infer<
   typeof OAuthReconnectProjectionSchema
 >;
 
+const WifPrincipalIdentitySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  organization_role: z.string().optional(),
+});
+
+const WifPrincipalSchema = z.object({
+  scopes: z.array(z.string()),
+  service_account: WifPrincipalIdentitySchema.optional(),
+  organization: WifPrincipalIdentitySchema.optional(),
+  workspace: WifPrincipalIdentitySchema.optional(),
+  checked_at_unix_secs: z.number(),
+});
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -1776,6 +1794,7 @@ export const UpstreamSchema = z.object({
   workspace_id: z.string().nullable().optional(),
 
   wif_config: WifConfigSchema.nullable().optional(),
+  wif_principal: WifPrincipalSchema.optional(),
 
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),

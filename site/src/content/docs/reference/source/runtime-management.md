@@ -838,6 +838,10 @@ The inference probe sends `GET /v1/models`, then `POST /v1/messages/count_tokens
 
 The org Admin API probes (workspace list, usage report, and per-key attribution) run only for an `org_scoped` key whose `base_url` is exactly `https://api.anthropic.com`: same scheme, host, and port, a root path, and no userinfo, query, or fragment. Any other host reports these capabilities as `not_applicable` with `non_anthropic_base_url`, and usage stays estimated. Probes never follow redirects, have bounded time and body size, and scrub the key from every stored or returned provider message.
 
+Anthropic WIF upstreams on the default Anthropic origin use the scoped bearer token for Admin API reporting when the exchanged token grants `org:admin`. Reports cover the configured service account across workspaces, including traffic outside cc-lb. The wire attribution is `service_account`; `source` and list-price estimates follow the same rules as stored keys. Without `org:admin`, cc-lb uses local estimates and includes a `report_hint` explaining how to enable reporting. Other WIF providers continue to use local estimates.
+
+The upstream response's optional `wif_principal` records the granted scopes, check time, and any service account, organization, and workspace metadata obtained from Anthropic. The service account and organization are returned only to callers with `upstreams:read_account`. Re-check refreshes this snapshot; the scheduler can also populate it for split admin deployments. Changing the federation binding or switching credentials clears the snapshot.
+
 The response's `remediation[].code`, the nested failure `error.code`, and `/usage` `fix.code` use one vocabulary:
 
 | Code | Status | Meaning | Fix |

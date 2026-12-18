@@ -10,7 +10,8 @@ import {
   DetailSection,
 } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
-import { Button, StatusBadge } from '../ui/primitives';
+import { Badge, Button, StatusBadge } from '../ui/primitives';
+import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
 import { EndpointRow } from './EndpointRow';
 
 function legacySubjectSummary(wif: WifConfig): {
@@ -128,6 +129,7 @@ export function WifDetailSection({
     : null;
   const legacyStage1 = wif ? legacySubjectSummary(wif) : null;
   const stage2 = wif ? exchangeSummary(wif) : null;
+  const principal = upstream.wif_principal;
   const recheck = useRecheckApiKey();
 
   const handleRecheck = async () => {
@@ -243,6 +245,54 @@ export function WifDetailSection({
             '—'
           )}
         </DetailFact>
+        {principal ? (
+          <>
+            <DetailFact label="Granted scope">
+              <span className="flex flex-wrap items-center gap-1">
+                {principal.scopes.length
+                  ? principal.scopes.map((scope) => (
+                      <Badge key={scope} tone="mono">
+                        {scope}
+                      </Badge>
+                    ))
+                  : 'None'}
+                {!principal.scopes.includes('org:admin') &&
+                isAnthropicBaseUrl(upstream.base_url ?? '') ? (
+                  <HelpIcon
+                    tone="help"
+                    label="Usage reporting requires org:admin"
+                    text="Grant org:admin on the Anthropic federation rule, then run Re-check."
+                  />
+                ) : null}
+              </span>
+            </DetailFact>
+            {principal.service_account ? (
+              <DetailFact label="Service account">
+                <span className="break-words">
+                  {principal.service_account.name}
+                  {principal.service_account.organization_role
+                    ? ` · ${principal.service_account.organization_role}`
+                    : null}
+                </span>
+              </DetailFact>
+            ) : null}
+            {principal.organization ? (
+              <DetailFact label="Organization">
+                <span className="break-words">
+                  {principal.organization.name}
+                </span>
+              </DetailFact>
+            ) : null}
+            {principal.workspace ? (
+              <DetailFact label="Workspace">
+                <span className="break-words">{principal.workspace.name}</span>{' '}
+                <span className="font-mono text-data break-all">
+                  {principal.workspace.id}
+                </span>
+              </DetailFact>
+            ) : null}
+          </>
+        ) : null}
         <DetailFact label="Token audience">
           {stage2 ? (
             <span className="font-mono text-data break-all">

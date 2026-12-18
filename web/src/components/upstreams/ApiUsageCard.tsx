@@ -297,14 +297,16 @@ export function ApiUsageCard({
       ? `${stale ? 'Last reported' : 'Reported'} figures for ${provenance?.project_id ? `project ${provenance.project_id}` : 'the provider reporting scope'}.${costNote}`
       : `Proxy estimates cover cc-lb traffic only, not organization totals.${costNote}`
     : reported
-      ? stale
-        ? `Showing the last reported figures — ${provenance?.attribution === 'workspace' ? `all usage in ${provenance.workspace ?? 'the workspace'}` : "all of this key's usage"}.${costNote}`
-        : provenance?.attribution === 'workspace'
-          ? `All usage in ${provenance.workspace ?? 'the workspace'} — Anthropic can't attribute it to this key.${costNote}`
-          : `All of this key's usage, including traffic outside cc-lb.${costNote}`
+      ? provenance?.attribution === 'service_account'
+        ? `${stale ? 'Last reported' : 'Reported'} usage for this service account, including traffic outside cc-lb.${costNote}`
+        : stale
+          ? `Showing the last reported figures — ${provenance?.attribution === 'workspace' ? `all usage in ${provenance.workspace ?? 'the workspace'}` : "all of this key's usage"}.${costNote}`
+          : provenance?.attribution === 'workspace'
+            ? `All usage in ${provenance.workspace ?? 'the workspace'} — Anthropic can't attribute it to this key.${costNote}`
+            : `All of this key's usage, including traffic outside cc-lb.${costNote}`
       : provenance?.fix === 'non_anthropic_base_url'
         ? `Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only.${costNote}`
-        : costNote.trim() || null;
+        : (provenance?.report_hint ?? (costNote.trim() || null));
 
   const legacySummaryText =
     nativeProvider || reportState
