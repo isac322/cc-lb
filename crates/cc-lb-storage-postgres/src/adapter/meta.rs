@@ -82,28 +82,131 @@ pub(super) async fn lock_meta_value(conn: &mut sqlx::PgConnection, key: &str) ->
     Ok(())
 }
 
+// Keep 0198's published checksum, but build its index outside a transaction on
+// upgrades. SQLx's session lock is reentrant, so the same connection can run
+// both migration ranges without another replica entering between them.
+async fn migrate(conn: &mut sqlx::PgConnection) -> StorageResult<()> {
+    let fatal = |error: sqlx::migrate::MigrateError| StorageError::Fatal {
+        message: error.to_string(),
+    };
+    MIGRATOR
+        .run_direct(Some(197), conn, false)
+        .await
+        .map_err(fatal)?;
+    let applied: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM _sqlx_migrations WHERE version = 198 AND success)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    if applied {
+        // Older releases used IF NOT EXISTS, which can accept an invalid
+        // index left by an interrupted manual build.
+        MIGRATOR
+            .run_direct(Some(198), conn, false)
+            .await
+            .map_err(fatal)?;
+    }
+    ensure_unrouted_index(conn).await?;
+    tracing::info!("migration 0198: verified valid unrouted event index");
+    if !applied {
+        // The preceding run validated and applied everything before 0198.
+        // Replaying even CREATE INDEX IF NOT EXISTS would request ShareLock.
+        MIGRATOR
+            .run_direct(Some(198), conn, true)
+            .await
+            .map_err(fatal)?;
+    }
+    MIGRATOR.run_direct(None, conn, false).await.map_err(fatal)
+}
+
+async fn unrouted_index_valid(conn: &mut sqlx::PgConnection) -> StorageResult<Option<bool>> {
+    let state: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT pg_get_indexdef(i.indexrelid) = format(
+             'CREATE INDEX request_events_v1_unrouted_kind_order_idx ON %I.request_events_v1 USING btree (event_kind, list_ts_ms DESC, list_event_key DESC) WHERE (upstream_id IS NULL)',
+             current_schema()),
+             i.indisvalid AND i.indisready AND i.indislive
+         FROM pg_index i
+         WHERE i.indexrelid = to_regclass(format('%I.request_events_v1_unrouted_kind_order_idx', current_schema()))",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    match state {
+        None => Ok(None),
+        Some((true, valid)) => Ok(Some(valid)),
+        Some((false, _)) => Err(StorageError::Fatal {
+            message: "migration 0198: unexpected definition for request_events_v1_unrouted_kind_order_idx".into(),
+        }),
+    }
+}
+
+async fn ensure_unrouted_index(conn: &mut sqlx::PgConnection) -> StorageResult<()> {
+    let state = unrouted_index_valid(conn).await?;
+    if state == Some(true) {
+        return Ok(());
+    }
+    // Only the online build on this disposable session needs more than
+    // the pool's request timeout.
+    sqlx::query("SET statement_timeout = 0")
+        .execute(&mut *conn)
+        .await
+        .map_err(map_sqlx_error)?;
+    if state == Some(false) {
+        // An interrupted concurrent build leaves its name occupied.
+        sqlx::query("DROP INDEX CONCURRENTLY request_events_v1_unrouted_kind_order_idx")
+            .execute(&mut *conn)
+            .await
+            .map_err(map_sqlx_error)?;
+    }
+    tracing::info!("migration 0198: building unrouted event index concurrently");
+    sqlx::query(
+        "CREATE INDEX CONCURRENTLY request_events_v1_unrouted_kind_order_idx
+         ON request_events_v1 (event_kind, list_ts_ms DESC, list_event_key DESC)
+         WHERE upstream_id IS NULL",
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(map_sqlx_error)?;
+    if unrouted_index_valid(conn).await? != Some(true) {
+        return Err(StorageError::Fatal {
+            message: "migration 0198: unrouted event index did not become valid".into(),
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl MetaStore for PostgresStorage {
     async fn initialize(&self) -> StorageResult<()> {
-        let mut tx = self.listener_pool.begin().await.map_err(map_sqlx_error)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-
+        use sqlx::Connection;
+        let mut conn = self.listener_pool.acquire().await.map_err(map_sqlx_error)?;
+        // Cancellation must not return a locked session to the pool.
+        conn.close_on_drop();
         let (schema_name, database_name): (String, String) =
             sqlx::query_as("SELECT current_schema(), current_database()")
-                .fetch_one(&mut *tx)
+                .fetch_one(&mut *conn)
                 .await
                 .map_err(map_sqlx_error)?;
 
+        // A blocking SELECT pg_advisory_lock holds a snapshot that the
+        // concurrent index builder must wait for. Release it between probes.
+        let lock_id = sqlx_migration_lock_id(&database_name);
+        let mut probe = tokio::time::interval(std::time::Duration::from_millis(250));
+        probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            probe.tick().await;
+            if sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(lock_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(map_sqlx_error)?
+            {
+                break;
+            }
+        }
         if schema_name != "public" {
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(sqlx_migration_lock_id(&database_name))
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-
+            let mut tx = conn.begin().await.map_err(map_sqlx_error)?;
             let (existing_tables,): (i64,) = sqlx::query_as(
                 "SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema()",
             )
@@ -119,18 +222,14 @@ impl MetaStore for PostgresStorage {
                         message: error.to_string(),
                     })?;
                 tx.commit().await.map_err(map_sqlx_error)?;
+                drop(conn);
                 return finish_overview_error_attribution(self).await;
             }
+            tx.rollback().await.map_err(map_sqlx_error)?;
         }
 
-        tx.rollback().await.map_err(map_sqlx_error)?;
-
-        MIGRATOR
-            .run(&self.listener_pool)
-            .await
-            .map_err(|error| StorageError::Fatal {
-                message: error.to_string(),
-            })?;
+        migrate(&mut conn).await?;
+        drop(conn);
 
         sqlx::query(
             "INSERT INTO meta (key, value) VALUES ('backend_kind', $1)              ON CONFLICT (key) DO NOTHING",
