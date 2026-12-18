@@ -220,6 +220,10 @@ async fn federation_exchange_rule_specificity() {
             .send()
             .await
             .expect("exchange request");
+        let after_exchange_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs();
         assert_eq!(
             resp.status(),
             if ttl.is_some() { 200 } else { 403 },
@@ -227,7 +231,27 @@ async fn federation_exchange_rule_specificity() {
         );
         let body: Value = resp.json().await.expect("exchange response");
         if let Some(ttl) = ttl {
-            assert_eq!(body["expires_in"], ttl);
+            // The matched rule's TTL is exact in the JWT (`exp - iat`);
+            // `expires_in` is `exp - response_now`, so a wall-clock second
+            // boundary between signing and responding lowers it by the elapsed
+            // seconds (same bound as
+            // `federated_token_exchange_explicit_jit_security_and_rotation_e2e`).
+            let jwt = body["access_token"].as_str().expect("access token");
+            let claims: Value = serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(jwt.split('.').nth(1).expect("jwt payload segment"))
+                    .expect("decode jwt payload"),
+            )
+            .expect("parse jwt claims");
+            let iat = claims["iat"].as_u64().expect("jwt iat");
+            let exp = claims["exp"].as_u64().expect("jwt exp");
+            assert_eq!(exp - iat, ttl, "{subject}: {aud}");
+            let expires_in = body["expires_in"].as_u64().expect("expires_in u64");
+            let min_expires_in = exp.saturating_sub(after_exchange_now);
+            assert!(
+                (min_expires_in..=ttl).contains(&expires_in),
+                "{subject}: {aud}: expires_in ({expires_in}) outside [{min_expires_in}, {ttl}]"
+            );
         } else {
             assert_eq!(body["error"], "access_denied");
             if let Some(previous) = &denied_body {
