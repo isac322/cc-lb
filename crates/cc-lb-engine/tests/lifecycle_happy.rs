@@ -2095,6 +2095,26 @@ impl LimitCostEstimator for CatalogLimitCostEstimator {
             )
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_body_bounded_cache_for_context(
+                model,
+                max_input,
+                max_output,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
 }
 
 fn priced_catalog() -> Arc<PriceCatalog> {
@@ -2773,42 +2793,58 @@ async fn local_limit_retryability_permanent_failures_preserve_declaration_order(
     }
 }
 
+async fn assert_responses_cost_boundary(body: String, boundary_micros: i64) {
+    for (cap_micros, expected_status, expected_calls) in [
+        (boundary_micros - 1, StatusCode::TOO_MANY_REQUESTS, 0),
+        (boundary_micros, StatusCode::OK, 1),
+    ] {
+        let state = TestState::default();
+        let lifecycle =
+            usd_limited_lifecycle(StorageUpstreamKind::OpenaiApiKey, cap_micros, &state);
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from(body.clone()))
+            .expect("OpenAI request builds");
+        let response = handle(&lifecycle, request).await;
+        let (status, _headers, _body) = collect_body(response).await;
+        assert_eq!(status, expected_status, "{body}, cap {cap_micros}");
+        assert_eq!(
+            state.upstream_calls.load(Ordering::Relaxed),
+            expected_calls,
+            "{body}, cap {cap_micros}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opaque_cache_reference_reserves_the_worst_case_cliff_bound() {
+    // A `container` reference adds provider-held content the body cannot bound:
+    // 1,048,576 total tokens at the above-200k $10/M rate => 10,485,760 micros.
+    assert_responses_cost_boundary(
+        r#"{"model":"gpt-limit-test","container":"cntr_opaque","input":"hi"}"#.to_owned(),
+        10_485_760,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn request_level_cache_hints_reserve_the_body_estimate_not_the_opaque_worst_case() {
     // A request-level hint caches a prefix of this request's own input, so the
-    // cached prompt never exceeds the body. The 4,000-token floor at the
-    // highest of the $1/M input and absent cache rates reserves 4,000 micros.
-    // Treating the hint as an opaque reference reserved 1,048,576 tokens at the
-    // above-200k $10/M rate (10,485,760 micros) for this two-byte input.
+    // cached prompt never exceeds the body. API-key writes may settle at the
+    // 12-hour rate (2.5x the $1/M input): the 4,000-token floor reserves
+    // 10,000 micros instead of the 10,485,760-micro opaque bound.
     for hint in [
         r#""prompt_cache_key":"cache-ns-1""#,
         r#""prompt_cache_retention":"24h""#,
-        r#""prompt_cache_options":{"mode":"explicit","ttl":"30m"}"#,
+        r#""prompt_cache_options":{"mode":"explicit","ttl":"12h"}"#,
     ] {
-        for (cap_micros, expected_status, expected_calls) in [
-            (3_999, StatusCode::TOO_MANY_REQUESTS, 0),
-            (4_000, StatusCode::OK, 1),
-        ] {
-            let state = TestState::default();
-            let lifecycle =
-                usd_limited_lifecycle(StorageUpstreamKind::OpenaiApiKey, cap_micros, &state);
-            let request = http::Request::builder()
-                .method("POST")
-                .uri("/v1/responses")
-                .header("x-api-key", managed_api_key())
-                .body(Bytes::from(format!(
-                    r#"{{"model":"gpt-limit-test",{hint},"input":"hi"}}"#
-                )))
-                .expect("OpenAI request builds");
-            let response = handle(&lifecycle, request).await;
-            let (status, _headers, _body) = collect_body(response).await;
-            assert_eq!(status, expected_status, "{hint}, cap {cap_micros}");
-            assert_eq!(
-                state.upstream_calls.load(Ordering::Relaxed),
-                expected_calls,
-                "{hint}, cap {cap_micros}"
-            );
-        }
+        assert_responses_cost_boundary(
+            format!(r#"{{"model":"gpt-limit-test",{hint},"input":"hi"}}"#),
+            10_000,
+        )
+        .await;
     }
 }
 
@@ -3217,7 +3253,7 @@ async fn admission_automatic_and_explicit_local_markers_share_request_floor_once
 async fn admission_local_plus_opaque_marker_preserves_local_precedence() {
     let body = serde_json::json!({
         "model":PRICED_RAW_CLAUDE_ALIAS, "max_tokens":1,
-        "prompt_cache_key":"opaque-context",
+        "previous_response_id":"resp_opaque",
         "system":[{"type":"text","text":"p".repeat(16_000),"cache_control":{"type":"ephemeral","ttl":"5m"}}],
         "messages":[{"role":"user","content":[{"type":"text","text":"t".repeat(40_000)}]}]
     });

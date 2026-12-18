@@ -829,6 +829,30 @@ pub trait LimitCostEstimator: Send + Sync {
         )
     }
 
+    /// Prices a request-level prompt-cache hint whose cached prefix is part of
+    /// the request's own body. Implementations without a catalog keep the
+    /// opaque worst-case bound.
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            max_input,
+            max_output,
+            0,
+            true,
+            use_image_rates,
+            service_tier,
+            pricing_context,
+        )
+    }
+
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
     fn estimate_xai_image_generation(
         &self,
