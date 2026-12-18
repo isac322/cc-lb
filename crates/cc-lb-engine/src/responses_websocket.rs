@@ -446,6 +446,7 @@ pub(crate) struct PreparedWebSocketTurn {
     pub has_explicit_affinity: bool,
     pub owner_failover_fallback: Option<WsOwnerFailoverFallback>,
     pub reconciled_body: Option<(Arc<Value>, Bytes)>,
+    pub input_tokens_estimate: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -541,6 +542,7 @@ struct ResponseOwner {
     echo_metadata: Option<Value>,
     terminal_delivery: TerminalDelivery,
     evicted_for_continuation: bool,
+    input_tokens_estimate: Option<i64>,
 }
 
 fn sent_service_tier_bytes(tier: Option<&str>) -> usize {
@@ -943,6 +945,7 @@ struct Turn {
     attempted: bool,
     attempt_num: u32,
     charged_bytes: usize,
+    body_charged_bytes: usize,
     usage: Option<UsageCounts>,
     usage_complete: bool,
     incomplete_reason: Option<Option<String>>,
@@ -1005,6 +1008,8 @@ impl Turn {
         self.finish_write(used);
         self.release_bytes(used, self.frame.len());
         self.frame = Bytes::new();
+        let body_released = std::mem::take(&mut self.body_charged_bytes);
+        self.release_bytes(used, body_released);
         if let Some(deferred) = self.deferred_unestablished.take()
             && deferred.currently_stripped
         {
@@ -1800,6 +1805,7 @@ impl ResponsesWebSocketGateway {
         }
         let charge = frame
             .len()
+            .saturating_add(json_owned_bytes(&body))
             .saturating_add(std::mem::size_of::<Turn>())
             .saturating_add(lane.as_ref().map_or(0, String::len))
             .saturating_add(previous.as_ref().map_or(0, String::len))
@@ -1923,7 +1929,7 @@ impl ResponsesWebSocketGateway {
                 false,
             ),
             WsUnknownReasoningPlan::DeferredUnestablished { unknown_keys } => {
-                let original_bytes = frame.len();
+                let original_bytes = frame.len().saturating_add(json_owned_bytes(&body));
                 (
                     body.clone(),
                     frame.clone(),
@@ -1974,8 +1980,10 @@ impl ResponsesWebSocketGateway {
             .get("service_tier")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let body_charged_bytes = json_owned_bytes(&body);
         let actual_charge = frame
             .len()
+            .saturating_add(body_charged_bytes)
             .saturating_add(std::mem::size_of::<Turn>())
             .saturating_add(lane.as_ref().map_or(0, String::len))
             .saturating_add(previous.as_ref().map_or(0, String::len))
@@ -2047,6 +2055,7 @@ impl ResponsesWebSocketGateway {
                 sent: false,
                 controls: VecDeque::new(),
                 charged_bytes: charge,
+                body_charged_bytes,
                 usage: None,
                 usage_complete: false,
                 incomplete_reason: None,
@@ -2231,7 +2240,7 @@ impl ResponsesWebSocketGateway {
         self.check_admission(&lane, charge)?;
         let prepared = self
             .lifecycle
-            .prepare_websocket_turn_with_surface(
+            .prepare_websocket_turn_with_input_floor(
                 &auth,
                 WebSocketIngress {
                     headers: &self.headers,
@@ -2243,6 +2252,7 @@ impl ResponsesWebSocketGateway {
                 observer,
                 request_id,
                 self.codex_backend,
+                owner.input_tokens_estimate,
             )
             .await
             .map_err(|error| error.with_stream(lane.clone()))?;
@@ -2304,6 +2314,7 @@ impl ResponsesWebSocketGateway {
                 sent: false,
                 controls: VecDeque::new(),
                 charged_bytes: charge,
+                body_charged_bytes: 0,
                 usage: None,
                 usage_complete: false,
                 incomplete_reason: None,
@@ -2460,7 +2471,9 @@ impl ResponsesWebSocketGateway {
                     let next_tier_bytes = sent_service_tier_bytes(next_tier.as_deref());
                     let stripped_body = Arc::new(stripped);
                     let stripped_frame = Bytes::from(bytes);
-                    let stripped_bytes = stripped_frame.len();
+                    let stripped_bytes = stripped_frame
+                        .len()
+                        .saturating_add(json_owned_bytes(&stripped_body));
                     let old_plugin_and_tier = turn
                         .shaped_frame_bytes()
                         .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
@@ -2501,6 +2514,7 @@ impl ResponsesWebSocketGateway {
                     .charged_bytes
                     .saturating_sub(released_charge)
                     .saturating_add(added_charge);
+                turn.body_charged_bytes = json_owned_bytes(&stripped_body);
                 turn.body = stripped_body;
                 turn.frame = stripped_frame;
                 turn.sent_service_tier = next_tier;
@@ -2574,6 +2588,7 @@ impl ResponsesWebSocketGateway {
             turn.plugin_request = None;
             if let Some(deferred) = turn.deferred_unestablished.as_mut() {
                 deferred.stripped_extra_bytes = 0;
+                turn.body_charged_bytes = json_owned_bytes(&deferred.original_body);
                 turn.body = Arc::clone(&deferred.original_body);
                 turn.frame = deferred.original_frame.clone();
                 deferred.currently_stripped = false;
@@ -4790,13 +4805,16 @@ impl ResponsesWebSocketGateway {
                     .get("service_tier")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let new_body_bytes = json_owned_bytes(&stripped_body);
                 let old_dynamic = turn
                     .frame
                     .len()
+                    .saturating_add(turn.body_charged_bytes)
                     .saturating_add(turn.shaped_frame_bytes())
                     .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
                 let new_dynamic = stripped_frame
                     .len()
+                    .saturating_add(new_body_bytes)
                     .saturating_add(sent_service_tier_bytes(next_tier.as_deref()));
                 if new_dynamic
                     <= self
@@ -4814,6 +4832,7 @@ impl ResponsesWebSocketGateway {
                         .charged_bytes
                         .saturating_sub(released)
                         .saturating_add(new_dynamic);
+                    turn.body_charged_bytes = new_body_bytes;
                     let original_body = std::mem::replace(&mut turn.body, stripped_body);
                     turn.frame = stripped_frame.clone();
                     turn.plugin_request = None;
@@ -5075,6 +5094,7 @@ impl ResponsesWebSocketGateway {
                     let oauth_transport = turn.prepared.oauth_transport;
                     let oauth_compat = turn.prepared.oauth_compat;
                     let echo_metadata = turn.echo_metadata.clone();
+                    let input_tokens_estimate = turn.prepared.input_tokens_estimate;
                     let previous = turn.previous_response_id.take();
                     self.collect_owner(previous.as_deref());
                     self.bind_owner(
@@ -5091,6 +5111,7 @@ impl ResponsesWebSocketGateway {
                             echo_metadata,
                             terminal_delivery: TerminalDelivery::None,
                             evicted_for_continuation: false,
+                            input_tokens_estimate,
                         },
                         &lane,
                     )?;
@@ -6315,8 +6336,12 @@ impl ResponsesWebSocketGateway {
                 .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
             let mut charge = sent_service_tier_bytes(tier);
             if !preserve {
-                released = released.saturating_add(turn.frame.len());
-                charge = charge.saturating_add(frame.len());
+                released = released
+                    .saturating_add(turn.frame.len())
+                    .saturating_add(turn.body_charged_bytes);
+                charge = charge
+                    .saturating_add(frame.len())
+                    .saturating_add(json_owned_bytes(body));
             }
             if let Some(deferred) = turn.deferred_unestablished.as_ref()
                 && deferred.currently_stripped
@@ -6384,6 +6409,7 @@ impl ResponsesWebSocketGateway {
             .saturating_add(new_dynamic);
         turn.deferred_unestablished = None;
         if let Some((stripped, frame)) = rewrite {
+            turn.body_charged_bytes = json_owned_bytes(&stripped);
             turn.body = Arc::new(stripped);
             turn.frame = frame;
             if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
@@ -6744,6 +6770,7 @@ impl ResponsesWebSocketGateway {
             }
         }
         if !error.is_local_admission_rejection()
+            && !error.is_local_proxy_budget()
             && error.code != "authentication_error"
             && let Some(suppressed) = self.turns.get_mut(&turn_id).and_then(|turn| {
                 Self::clear_suppressed_failover_error_on_turn(&mut self.used_bytes, turn)
@@ -7391,6 +7418,7 @@ fn compact_owner_body(body: &Value) -> Arc<Value> {
             "prompt_cache_key",
             "safety_identifier",
             "user",
+            "session_id",
         ] {
             if let Some(Value::String(s)) = obj.get(key)
                 && s.len() <= 512
@@ -7418,12 +7446,42 @@ fn compact_owner_body(body: &Value) -> Arc<Value> {
             reasoning.insert("effort".to_owned(), Value::String(effort.to_owned()));
             map.insert("reasoning".to_owned(), Value::Object(reasoning));
         }
-        for key in ["metadata", "client_metadata"] {
-            if let Some(val) = obj.get(key)
-                && val.is_object()
-                && json_owned_bytes(val) <= MAX_COMPACT_METADATA_BYTES
-            {
-                map.insert(key.to_owned(), val.clone());
+        if let Some(val) = obj.get("metadata")
+            && let Some(meta_obj) = val.as_object()
+        {
+            if json_owned_bytes(val) <= MAX_COMPACT_METADATA_BYTES {
+                map.insert("metadata".to_owned(), val.clone());
+            } else {
+                let mut compact_meta = serde_json::Map::new();
+                for (k, max_len) in [("user_id", 1024), ("session_id", 512), ("sessionId", 512)] {
+                    if let Some(Value::String(s)) = meta_obj.get(k)
+                        && s.len() <= max_len
+                    {
+                        compact_meta.insert(k.to_owned(), Value::String(s.clone()));
+                    }
+                }
+                if !compact_meta.is_empty() {
+                    map.insert("metadata".to_owned(), Value::Object(compact_meta));
+                }
+            }
+        }
+        if let Some(val) = obj.get("client_metadata")
+            && let Some(cm_obj) = val.as_object()
+        {
+            if json_owned_bytes(val) <= MAX_COMPACT_METADATA_BYTES {
+                map.insert("client_metadata".to_owned(), val.clone());
+            } else {
+                let mut compact_cm = serde_json::Map::new();
+                for k in ["session_id", "session-id"] {
+                    if let Some(Value::String(s)) = cm_obj.get(k)
+                        && s.len() <= 512
+                    {
+                        compact_cm.insert(k.to_owned(), Value::String(s.clone()));
+                    }
+                }
+                if !compact_cm.is_empty() {
+                    map.insert("client_metadata".to_owned(), Value::Object(compact_cm));
+                }
             }
         }
     }
@@ -16065,6 +16123,7 @@ pub(crate) mod tests {
                 .frame
                 .is_empty()
         );
+        let body_charged = gw.turns[&id].body_charged_bytes;
         let created = Bytes::from_static(
             br#"{"type":"response.created","response":{"id":"resp_charge","status":"in_progress","store":false}}"#,
         );
@@ -16073,10 +16132,11 @@ pub(crate) mod tests {
         let owner = &gw.owners["resp_charge"];
         let turn = &gw.turns[&id];
         assert!(turn.frame.is_empty());
+        assert_eq!(turn.body_charged_bytes, 0);
         assert!(Arc::ptr_eq(&owner.body, &turn.body));
         assert_eq!(
             gw.used_bytes,
-            before - frame.len() + owner_metadata_bytes("resp_charge", owner)
+            before - frame.len() - body_charged + owner_metadata_bytes("resp_charge", owner)
         );
         let retained = lane_bytes(&None) + owner_bytes("resp_charge", owner);
         let complete = Bytes::from_static(
@@ -16518,6 +16578,7 @@ pub(crate) mod tests {
         let turn = &gw.turns[&d.turn_id];
         assert!(turn.owner_failover_fallback.is_some());
         let expected_turn_charge = turn.frame.len()
+            + json_owned_bytes(&turn.body)
             + std::mem::size_of::<Turn>()
             + turn.auth.principal_id().len()
             + turn.auth.key_id().len()
@@ -20352,7 +20413,8 @@ pub(crate) mod tests {
         );
         let pool = WsRelayPoolSnapshot::default();
         let initial = &gw.turns[&dispatch.turn_id];
-        let pre_usage_charged = initial.charged_bytes - initial.frame.len();
+        let pre_usage_charged =
+            initial.charged_bytes - initial.frame.len() - json_owned_bytes(&initial.body);
         gw.provider_message_with_pool_and_opcode(1, &in_progress, false, &pool)
             .await
             .unwrap();
@@ -22658,6 +22720,7 @@ pub(crate) mod tests {
                         has_explicit_affinity: false,
                         owner_failover_fallback: None,
                         reconciled_body: None,
+input_tokens_estimate: None,
                     },
                     body: Arc::new(serde_json::json!({})),
                     frame: Bytes::new(),
@@ -22675,6 +22738,7 @@ pub(crate) mod tests {
                     attempted: true,
                     attempt_num: 1,
                     charged_bytes: 0,
+body_charged_bytes: 0,
                     usage: None,
                     usage_complete: false,
                     incomplete_reason: None,
@@ -24628,12 +24692,12 @@ pub(crate) mod tests {
         quota_cache.set_state(upstream_a, 0.05, "allowed");
         let max_frame = 256 * 1024;
         let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, max_frame, 8)
-            .with_session_byte_cap(max_frame * 2)
+            .with_session_byte_cap(max_frame * 4)
             .with_codex_backend(true);
 
-        // Build a ~200 KiB JSON request with many nested items so `json_owned_bytes`
-        // alone exceeds `max_frame` (> 300 KiB), mirroring the real 7.9 MiB Codex replay.
-        let items: Vec<Value> = (0..1800)
+        // Build a ~160 KiB JSON request with many nested items so `json_owned_bytes`
+        // alone exceeds `max_frame` (> 500 KiB), mirroring the real 7.9 MiB Codex replay.
+        let items: Vec<Value> = (0..1200)
             .map(|idx| {
                 serde_json::json!({
                     "type": "message",
@@ -24856,5 +24920,50 @@ pub(crate) mod tests {
             !gw.session_rate_limited_upstreams.contains(&upstream_a),
             "capacity overload must NOT poison session_rate_limited_upstreams"
         );
+    }
+
+    #[test]
+    fn compact_owner_body_preserves_xai_hermes_and_oversized_metadata_identities() {
+        let xai_str = serde_json::json!({
+            "model": "grok-4.7",
+            "conversation": "conv_xai_123",
+            "input": "x".repeat(100_000),
+        });
+        let compact = compact_owner_body(&xai_str);
+        assert_eq!(compact["conversation"], "conv_xai_123");
+        assert!(compact.get("input").is_none());
+
+        let xai_obj = serde_json::json!({
+            "model": "grok-4.7",
+            "conversation": {"id": "conv_obj_456", "extra": "ignored"},
+            "input": "x".repeat(100_000),
+        });
+        let compact = compact_owner_body(&xai_obj);
+        assert_eq!(compact["conversation"]["id"], "conv_obj_456");
+
+        let hermes = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "session_id": "hermes_sess_789",
+            "tags": ["product=hermes-agent", "conversation=hermes_conv_1", "noise=ignored"],
+            "metadata": {
+                "user_id": "user_session_abc",
+                "blob": "z".repeat(10_000),
+            },
+            "client_metadata": {
+                "session_id": "cm_sess_1",
+                "blob": "w".repeat(10_000),
+            },
+            "input": "x".repeat(100_000),
+        });
+        let compact = compact_owner_body(&hermes);
+        assert_eq!(compact["session_id"], "hermes_sess_789");
+        assert_eq!(
+            compact["tags"],
+            serde_json::json!(["product=hermes-agent", "conversation=hermes_conv_1"])
+        );
+        assert_eq!(compact["metadata"]["user_id"], "user_session_abc");
+        assert!(compact["metadata"].get("blob").is_none());
+        assert_eq!(compact["client_metadata"]["session_id"], "cm_sess_1");
+        assert!(compact["client_metadata"].get("blob").is_none());
     }
 }

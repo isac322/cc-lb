@@ -83,7 +83,7 @@ pub(super) async fn responses_websocket_handler(
         state.body_caps.messages,
         slots,
     )
-    .with_session_byte_cap(state.body_caps.messages.saturating_mul(2))
+    .with_session_byte_cap(state.body_caps.messages.saturating_mul(4))
     .with_provider(provider_scope.as_ref().map(|scope| scope.0.0))
     .with_codex_backend(codex_backend.is_some())
     .with_downstream_query(uri.query().and_then(|query| {
