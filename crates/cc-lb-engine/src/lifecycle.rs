@@ -34,6 +34,7 @@ use self::cache::{
     fetch_prompt_cache_warm_entries_for_bundles, fetch_provider_native_cache_scores,
     prompt_cache_token_scope, publish_provider_cache_observation,
     request_cache_metadata_from_value_with_analysis_for_capability,
+    request_cache_metadata_from_value_with_routing_analysis,
 };
 use self::identity::{
     OpenaiSessionHintCache, is_openai_prewarm_request, request_identity_metadata,
@@ -197,8 +198,8 @@ use crate::model_resolution::{cache_threshold_tokens, canonical_model_id};
 use crate::prompt_cache_simulator::cacheable_breakpoint_prefix_keys;
 use crate::prompt_cache_simulator::{
     PromptCacheAnalysisExecutor, PromptCacheAnalysisOutput, PromptCacheAnalysisTimings,
-    PromptCachePolicy, V3_TOKEN_ESTIMATE_SOURCE, V3PromptCacheAnalysis, V3PromptCacheBlockSource,
-    analyze_v3_prompt_cache,
+    PromptCachePolicy, RoutingPromptCacheAnalysisOutput, V3_TOKEN_ESTIMATE_SOURCE,
+    V3PromptCacheBlockSource, analyze_v3_prompt_cache,
 };
 use crate::provider_cache;
 use crate::provider_capability::{
@@ -5140,16 +5141,7 @@ impl Lifecycle {
             // breakpoints only. OpenAI Responses and Gemini bodies get neutral
             // cache metadata and are forwarded unchanged.
             Some(_) if request_capability != ProviderCapability::AnthropicMessages => {
-                Some(PromptCacheAnalysisOutput {
-                    analysis: V3PromptCacheAnalysis {
-                        blocks: Vec::new(),
-                        breakpoints: Vec::new(),
-                        literal_breakpoints: Vec::new(),
-                    },
-                    cacheable_breakpoint_prefix_keys: Vec::new(),
-                    literal_cacheable_breakpoint_prefix_keys: Vec::new(),
-                    timings: PromptCacheAnalysisTimings::default(),
-                })
+                Some(RoutingPromptCacheAnalysisOutput::default())
             }
             Some(value) => {
                 let canonical_model = value
@@ -5161,7 +5153,7 @@ impl Lifecycle {
                 let token_threshold = Some(cache_threshold_tokens(&canonical_model));
                 let output = self
                     .prompt_cache_analysis_executor
-                    .analyze(
+                    .analyze_for_routing(
                         value,
                         canonical_model,
                         prompt_cache_token_scope,
@@ -5174,7 +5166,7 @@ impl Lifecycle {
             }
             None => None,
         };
-        let mut cache_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+        let mut cache_metadata = request_cache_metadata_from_value_with_routing_analysis(
             &ctx.downstream_headers,
             body_view.value(),
             prompt_cache_analysis,
