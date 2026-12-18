@@ -1035,7 +1035,9 @@ struct DispatchFixture {
     latest_version_reads: Arc<AtomicUsize>,
     /// Held so the quota sink stays open: dropping the receiver closes the
     /// channel and every successful poll's enqueue would fail.
-    _quota_rx: tokio::sync::mpsc::Receiver<cc_lb_storage_api::SubscriptionQuotaSample>,
+    _quota_rx: tokio::sync::mpsc::Receiver<
+        cc_lb_engine::subscription_quota_events::QueuedSubscriptionQuota,
+    >,
 }
 
 impl DispatchFixture {

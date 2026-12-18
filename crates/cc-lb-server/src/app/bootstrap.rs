@@ -770,6 +770,7 @@ pub(super) async fn build_runtime_with_storage_core(
         );
     let subscription_quota_cache = Arc::new(SubscriptionQuotaCache::new());
     let subscription_quota_writer_cancel = CancellationToken::new();
+    let writer_cache = Arc::clone(&subscription_quota_cache);
     let subscription_quota_writer_task = start_subscription_quota_writer(
         storage.clone(),
         subscription_quota_receiver,
@@ -778,6 +779,14 @@ pub(super) async fn build_runtime_with_storage_core(
             flush_max_ms: config.subscription_quota.writer_flush_ms,
         },
         subscription_quota_writer_cancel.clone(),
+        move |upstream_id, generation, records| {
+            let cache = Arc::clone(&writer_cache);
+            async move {
+                cache
+                    .publish_oauth(upstream_id, generation, None, &records)
+                    .await;
+            }
+        },
     );
     let subscription_metadata_hook = Some(cc_lb_control::start_subscription_metadata_hook(
         Arc::new(ServerMetadataRefreshEnqueue {

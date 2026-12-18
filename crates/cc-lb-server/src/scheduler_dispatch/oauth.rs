@@ -2472,7 +2472,9 @@ mod xai_unit_tests {
         aead: Arc<AeadService>,
         dispatch: SchedulerDispatch,
         refresh_calls: Arc<std::sync::atomic::AtomicUsize>,
-        _quota_rx: tokio::sync::mpsc::Receiver<SubscriptionQuotaSample>,
+        _quota_rx: tokio::sync::mpsc::Receiver<
+            cc_lb_engine::subscription_quota_events::QueuedSubscriptionQuota,
+        >,
     }
 
     impl XaiFixture {

@@ -360,6 +360,15 @@ async fn quota_poll_rejects_rotated_generation_and_deleted_upstream() -> Result<
                 .record_subscription_quota_poll(std::slice::from_ref(&replacement), &fence)
                 .await?
         );
+        assert!(
+            !storage
+                .record_oauth_subscription_quota(
+                    fence.upstream_id,
+                    fence.oauth_token_generation,
+                    std::slice::from_ref(&replacement),
+                )
+                .await?
+        );
         assert_poll_rows(&storage, &original).await?;
         let current = SubscriptionQuotaPollFence {
             oauth_token_generation: rotated.oauth_token_generation,
@@ -367,7 +376,11 @@ async fn quota_poll_rejects_rotated_generation_and_deleted_upstream() -> Result<
         };
         assert!(
             storage
-                .record_subscription_quota_poll(std::slice::from_ref(&replacement), &current)
+                .record_oauth_subscription_quota(
+                    current.upstream_id,
+                    current.oauth_token_generation,
+                    std::slice::from_ref(&replacement),
+                )
                 .await?
         );
         sqlx::query("UPDATE upstream_spec_v1 SET deleted_at = NOW() WHERE id = $1")

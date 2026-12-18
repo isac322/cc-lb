@@ -212,17 +212,26 @@ impl SchedulerDispatch {
 
     pub(super) fn record_warmup_observations(
         &self,
-        upstream_id: uuid::Uuid,
+        upstream: &UpstreamRecord,
         observations: Vec<UnifiedQuotaObservation>,
     ) -> SchedulerResult<()> {
         let observed_at_unix_millis = now_unix_millis(&*self.clock);
         let mut first_enqueue_error: Option<SchedulerError> = None;
         for observation in observations {
             let record =
-                unified_observation_to_sample(upstream_id, observation, observed_at_unix_millis);
-            self.subscription_quota_cache
-                .upsert_observation(upstream_id, &record);
-            if let Err(error) = self.subscription_quota_sink.enqueue(record)
+                unified_observation_to_sample(upstream.id, observation, observed_at_unix_millis);
+            let enqueued = if matches!(
+                upstream.kind,
+                UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+            ) {
+                self.subscription_quota_sink
+                    .enqueue_oauth(record, upstream.oauth_token_generation)
+            } else {
+                self.subscription_quota_cache
+                    .upsert_observation(upstream.id, &record);
+                self.subscription_quota_sink.enqueue(record)
+            };
+            if let Err(error) = enqueued
                 && first_enqueue_error.is_none()
             {
                 first_enqueue_error = Some(SchedulerError::Job(error.to_string()));

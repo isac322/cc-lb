@@ -1007,12 +1007,22 @@ async fn collect_live_pool_quota_snapshots(
                 .copied()
                 .unwrap_or(PRO_CAPACITY_RATIO)
         });
-        let cached = view.subscription_quota_cache.snapshot_for_upstream_kind(
-            upstream.id,
-            domain_upstream_kind(upstream.kind),
-            now,
-            max_staleness_secs,
-        );
+        // OpenAI and Gemini observations are committed before publication.
+        // The current pool must not revive data from a replica's old account
+        // while its routing view is still rebinding.
+        let cached = if matches!(
+            upstream.kind,
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        ) {
+            Vec::new()
+        } else {
+            view.subscription_quota_cache.snapshot_for_upstream_kind(
+                upstream.id,
+                domain_upstream_kind(upstream.kind),
+                now,
+                max_staleness_secs,
+            )
+        };
         for ((snapshot, timing), missing_utilization) in snapshots
             .iter_mut()
             .zip(&mut timings)
