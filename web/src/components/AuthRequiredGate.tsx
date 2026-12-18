@@ -29,6 +29,7 @@ import { queryClient } from '../lib/queryClient';
 import {
   clearViewAsRoleId,
   getViewAsRoleId,
+  notifyViewAsRoleChanged,
   setViewAsRoleId,
 } from '../lib/viewAsRole';
 import { BrandMark } from './layout/Sidebar';
@@ -150,6 +151,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
               !nextEventDetail
             ) {
               queryClient.removeQueries({ queryKey: ['request-event-detail'] });
+              notifyViewAsRoleChanged();
             }
           }
           previousOAuthScope.current = scope;

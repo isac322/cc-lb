@@ -525,12 +525,6 @@ export function useLiveEventStream(
       resetFailureBookkeeping();
 
       if (pauseReason === 'disabled') {
-        eventsMapRef.current.clear();
-        finalizedIdsRef.current.clear();
-        tombstonesRef.current.clear();
-        lastCursorRef.current = null;
-        resumeNeedsBackfillRef.current = false;
-        setVersion((t) => t + 1);
         updateStatus('idle');
         setError(null);
       } else if (pauseReason === 'offline') {
