@@ -46,6 +46,18 @@ pub(crate) fn admin_audit_entry(
         kind,
         email,
     } = actor;
+    let payload = match (
+        event.payload,
+        event.identity.and_then(|id| id.view_as_role.as_deref()),
+    ) {
+        (Some(Value::Object(mut map)), Some(role_id)) => {
+            map.insert("view_as_role".to_owned(), Value::String(role_id.to_owned()));
+            Some(Value::Object(map))
+        }
+        (None, Some(role_id)) => Some(json!({ "view_as_role": role_id })),
+        (Some(other), Some(role_id)) => Some(json!({ "detail": other, "view_as_role": role_id })),
+        (payload, None) => payload,
+    };
 
     AuditEntry {
         ts,
@@ -64,7 +76,7 @@ pub(crate) fn admin_audit_entry(
         actor_subject: Some(subject),
         actor_kind: Some(kind),
         actor_email: email,
-        payload: event.payload,
+        payload,
         ..Default::default()
     }
 }

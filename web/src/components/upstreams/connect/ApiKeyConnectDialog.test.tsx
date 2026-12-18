@@ -2759,3 +2759,155 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   expect(createdBodies[0]?.skip_preflight).toBe(true);
   cleanup();
 });
+
+test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves quota_project_id, keeps single primary CTA, and submits with locked revision', async () => {
+  const preflightBodies: Array<Record<string, unknown>> = [];
+  const putRequests: Array<{
+    headers: Headers;
+    body: Record<string, unknown>;
+  }> = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            kinds: [],
+            wif_runtime: {
+              enabled: true,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'gke-runbear-local-metadata',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  allowed_providers: [],
+                  compatible_providers: ['vertex', 'gemini'],
+                  fixed_audience: null,
+                  issuer_reachability: 'public',
+                  target_summary: 'default service account',
+                  supports_google_direct: true,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
+        preflightBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            verdict: 'ok',
+            detail: 'All 3 WIF verification stages succeeded',
+            checked_at: 1700000000,
+            stages: {
+              stage1: { status: 'passed', detail: 'Stage 1 ok', summary: null },
+              stage2: { status: 'passed', detail: 'Stage 2 ok', summary: null },
+              stage3: { status: 'passed', detail: 'Stage 3 ok', summary: null },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (
+        url.endsWith('/admin/v1/upstreams/u-vertex-1/wif-credential') &&
+        init?.method === 'PUT'
+      ) {
+        putRequests.push({ headers: new Headers(init.headers), body });
+        return new Response(
+          JSON.stringify(
+            upstream({
+              id: 'u-vertex-1',
+              name: 'runbear0001@gmail.com · Vertex',
+              kind: 'vertex_credential',
+              credential_mode: 'wif',
+              spec_revision: 4,
+              vertex: {
+                project_id: 'project-9860b797-ff6a-42bc-bcc',
+                location: 'global',
+                api_version: 'v1beta1',
+                express: false,
+                credential_type: null,
+                quota_project_id: 'project-9860b797-ff6a-42bc-bcc',
+              },
+              wif_config: body.wif_config as Upstream['wif_config'],
+            }),
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const onClose = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const baseUpstream = upstream({
+    id: 'u-vertex-1',
+    name: 'runbear0001@gmail.com · Vertex',
+    kind: 'vertex_credential',
+    credential_mode: 'stored_secret',
+    spec_revision: 3,
+    vertex: {
+      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      location: 'global',
+      api_version: 'v1beta1',
+      express: false,
+      credential_type: 'service_account',
+      quota_project_id: 'existing-billing-qp',
+    },
+  });
+
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{ mode: 'wif-replace', upstream: baseUpstream }}
+        onClose={onClose}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  const quotaInput = (await within(dialog).findByLabelText(
+    'Quota project ID',
+  )) as HTMLInputElement;
+  expect(quotaInput.value).toBe('existing-billing-qp');
+
+  const verifyBtn = within(dialog).getByTestId('wif-verify-btn');
+  const submitBtn = within(dialog).getByTestId('wif-connect-submit');
+  // DESIGN.md: Switch to WIF keeps Verify exchange as secondary so Save/Switch remains the sole primary button.
+  expect(verifyBtn.className).not.toContain('bg-accent');
+  expect(submitBtn.className).toContain('bg-accent');
+
+  fireEvent.change(quotaInput, {
+    target: { value: 'project-9860b797-ff6a-42bc-bcc' },
+  });
+  fireEvent.click(verifyBtn);
+  await within(dialog).findByTestId('wif-preflight-stages');
+
+  expect(preflightBodies[0]).toMatchObject({
+    kind: 'vertex_credential',
+    project_id: 'project-9860b797-ff6a-42bc-bcc',
+    location: 'global',
+    express: false,
+    api_version: 'v1beta1',
+  });
+  expect(preflightBodies[0]?.vertex).toBeUndefined();
+
+  fireEvent.click(submitBtn);
+  await vi.waitFor(() => {
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+  expect(putRequests[0]?.headers.get('if-match')).toBe('W/"3"');
+  expect(putRequests[0]?.body.skip_preflight).toBe(false);
+  cleanup();
+});

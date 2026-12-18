@@ -63,6 +63,7 @@ pub(crate) enum ApiError {
     StorageUnavailable,
     InvalidProfile,
     InvalidIfMatch,
+    InvalidViewAsRole,
     MissingCommittedTarget,
     Storage(StorageError),
     Policy(RbacRejection),
@@ -86,7 +87,7 @@ impl ApiError {
             Self::StorageUnavailable
             | Self::InvalidProfile
             | Self::Storage(StorageError::Unavailable { .. }) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::InvalidIfMatch => StatusCode::BAD_REQUEST,
+            Self::InvalidIfMatch | Self::InvalidViewAsRole => StatusCode::BAD_REQUEST,
             Self::Storage(StorageError::Conflict { .. }) => StatusCode::CONFLICT,
             Self::Storage(_) | Self::MissingCommittedTarget => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Policy(error) => match error.code.as_str() {
@@ -110,6 +111,10 @@ impl IntoResponse for ApiError {
             Self::StorageUnavailable => json!({"error": "storage_unavailable"}),
             Self::InvalidProfile => json!({"error": "rbac_profile_unavailable"}),
             Self::InvalidIfMatch => json!({"error": "invalid_if_match"}),
+            Self::InvalidViewAsRole => json!({
+                "error": "invalid_view_as_role",
+                "message": "Invalid X-CC-LB-View-As-Role header."
+            }),
             Self::MissingCommittedTarget => {
                 tracing::error!("committed RBAC snapshot is missing its target");
                 json!({"error": "rbac_policy_error"})

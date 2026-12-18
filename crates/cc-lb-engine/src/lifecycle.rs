@@ -615,6 +615,7 @@ fn try_http_failover<'v, 'a>(
 
 pub(crate) struct ResizedWebSocketDeferredLimit {
     pub(crate) cache_context: Option<PromptCacheObservationContext>,
+    pub(crate) input_tokens_estimate: Option<i64>,
 }
 
 impl Lifecycle {
@@ -1510,6 +1511,7 @@ impl Lifecycle {
     ///
     /// `codex_backend` selects the raw Codex backend surface; public
     /// Responses turns retain the compatibility transformations.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn prepare_websocket_turn_with_surface(
         &self,
         auth: &crate::Authenticated,
@@ -1520,8 +1522,33 @@ impl Lifecycle {
         request_id: &str,
         codex_backend: bool,
     ) -> Result<PreparedWebSocketTurn, WebSocketError> {
+        self.prepare_websocket_turn_with_input_floor(
+            auth,
+            ingress,
+            body,
+            owner,
+            observer,
+            request_id,
+            codex_backend,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_websocket_turn_with_input_floor(
+        &self,
+        auth: &crate::Authenticated,
+        ingress: WebSocketIngress<'_>,
+        body: Arc<Value>,
+        owner: WebSocketTurnOwner,
+        observer: Option<LifecycleContext>,
+        request_id: &str,
+        codex_backend: bool,
+        input_tokens_floor: Option<i64>,
+    ) -> Result<PreparedWebSocketTurn, WebSocketError> {
         let empty_rate_limited = HashSet::new();
-        self.prepare_websocket_turn_with_surface_and_session(
+        self.prepare_websocket_turn_inner(
             auth,
             ingress,
             body,
@@ -1533,6 +1560,7 @@ impl Lifecycle {
             false,
             false,
             &empty_rate_limited,
+            input_tokens_floor,
         )
         .await
     }
@@ -1554,6 +1582,39 @@ impl Lifecycle {
         session_unpinned: bool,
         other_turns_active: bool,
         session_rate_limited_upstreams: &HashSet<Uuid>,
+    ) -> Result<PreparedWebSocketTurn, WebSocketError> {
+        self.prepare_websocket_turn_inner(
+            auth,
+            ingress,
+            body,
+            owner,
+            observer,
+            request_id,
+            codex_backend,
+            capability,
+            session_unpinned,
+            other_turns_active,
+            session_rate_limited_upstreams,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_websocket_turn_inner(
+        &self,
+        auth: &crate::Authenticated,
+        ingress: WebSocketIngress<'_>,
+        body: Arc<Value>,
+        owner: WebSocketTurnOwner,
+        observer: Option<LifecycleContext>,
+        request_id: &str,
+        codex_backend: bool,
+        capability: ProviderCapability,
+        session_unpinned: bool,
+        other_turns_active: bool,
+        session_rate_limited_upstreams: &HashSet<Uuid>,
+        input_tokens_floor: Option<i64>,
     ) -> Result<PreparedWebSocketTurn, WebSocketError> {
         let path = if capability == ProviderCapability::XaiResponses {
             "/xai/v1/responses"
@@ -1798,7 +1859,7 @@ impl Lifecycle {
                 unknown_reasoning_plan,
                 WsUnknownReasoningPlan::DeferredUnestablished { .. }
             );
-            let (reservation, limit_subject) = if is_deferred_unestablished {
+            let (reservation, limit_subject, input_tokens_estimate) = if is_deferred_unestablished {
                 let baseline_body = strip_openai_reasoning_encrypted_items(&body, None)
                     .map(Arc::new)
                     .unwrap_or_else(|| Arc::clone(&effective_body));
@@ -1812,6 +1873,7 @@ impl Lifecycle {
                     &baseline_body,
                     &routed.cache_bundle.cache_breakpoints,
                     observer.as_ref(),
+                    input_tokens_floor,
                 )
                 .await?
             } else {
@@ -1825,6 +1887,7 @@ impl Lifecycle {
                     &effective_body,
                     &routed.cache_bundle.cache_breakpoints,
                     observer.as_ref(),
+                    input_tokens_floor,
                 )
                 .await?
             };
@@ -1882,6 +1945,7 @@ impl Lifecycle {
                 has_explicit_affinity,
                 owner_failover_fallback,
                 reconciled_body,
+                input_tokens_estimate,
             })
         }
         .instrument(span.clone())
@@ -2629,7 +2693,15 @@ impl Lifecycle {
         effective_body: &Arc<Value>,
         cache_breakpoints: &[CacheBreakpoint],
         observer: Option<&LifecycleContext>,
-    ) -> Result<(Option<LimitReservation>, Option<AuthLimitSubject>), WebSocketError> {
+        input_tokens_floor: Option<i64>,
+    ) -> Result<
+        (
+            Option<LimitReservation>,
+            Option<AuthLimitSubject>,
+            Option<i64>,
+        ),
+        WebSocketError,
+    > {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
@@ -2650,12 +2722,16 @@ impl Lifecycle {
                 pricing_context,
                 None,
                 || {
-                    body_view.limit_request(
+                    let mut req = body_view.limit_request(
                         &ctx.canonical_model_id,
                         Some(capability),
                         cache_breakpoints,
                         true,
-                    )
+                    );
+                    if let Some(floor) = input_tokens_floor {
+                        req.input_tokens_estimate = req.input_tokens_estimate.max(floor);
+                    }
+                    req
                 },
             )
             .await
@@ -2672,6 +2748,10 @@ impl Lifecycle {
             .as_ref()
             .map(|reservation| reservation.id().to_owned())
             .unwrap_or_default();
+        let input_tokens_estimate = active_limit
+            .as_ref()
+            .map(|limit| limit.request.input_tokens_estimate)
+            .or(input_tokens_floor);
         if let Some(observer) = observer {
             if let Some(engine) = self.limit_engine.as_ref()
                 && !reservation_id.is_empty()
@@ -2690,7 +2770,7 @@ impl Lifecycle {
             });
         }
         let limit_subject = active_limit.map(|limit| limit.subject);
-        Ok((reservation, limit_subject))
+        Ok((reservation, limit_subject, input_tokens_estimate))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2740,7 +2820,10 @@ impl Lifecycle {
             self.limit_subject_provider.as_ref(),
             reservation_id,
         ) else {
-            return Ok(ResizedWebSocketDeferredLimit { cache_context });
+            return Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                input_tokens_estimate: None,
+            });
         };
         let subject = match deferred.limit_subject.as_ref() {
             Some(bound) => {
@@ -2789,7 +2872,10 @@ impl Lifecycle {
             max_input_estimate,
             cost_estimate,
         ) {
-            Ok(true) => Ok(ResizedWebSocketDeferredLimit { cache_context }),
+            Ok(true) => Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                input_tokens_estimate: Some(limit_request.input_tokens_estimate),
+            }),
             Ok(false) => Err(WebSocketError::new(
                 503,
                 "reservation_expired",

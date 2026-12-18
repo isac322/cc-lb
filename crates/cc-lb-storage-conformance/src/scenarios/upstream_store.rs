@@ -2090,14 +2090,41 @@ scenario!(
         ensure!(migrated.credential_mode == cc_lb_domain::CredentialMode::Wif);
         ensure!(migrated.api_key_ciphertext.is_none());
         ensure!(migrated.vertex_credential_type.is_none());
+        ensure!(migrated.vertex == initial.vertex);
+        ensure!(migrated.vertex_quota_project_id.as_deref() == Some("billing-1"));
         ensure!(migrated.revision == initial.revision + 1);
         ensure!(migrated.owner_epoch == initial.owner_epoch + 1);
         ensure!(migrated.wif_config.is_some());
 
-        let reverted = store
-            .update(
+        let cleared_quota = store
+            .set_wif_credential_with_destination(
                 migrated.id,
                 migrated.revision,
+                cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::GcpMetadata {
+                        service_account: None,
+                        audience: String::new(),
+                    },
+                    cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        service_account: Some("default".to_owned()),
+                        quota_project_id: None,
+                        scopes: vec![],
+                    },
+                ),
+                Some(Some(url::Url::parse("https://aiplatform.googleapis.com")?)),
+            )
+            .await?;
+        ensure!(cleared_quota.vertex == initial.vertex);
+        ensure!(cleared_quota.vertex_quota_project_id.is_none());
+        ensure!(
+            cleared_quota.base_url.as_ref().map(|u| u.as_str())
+                == Some("https://aiplatform.googleapis.com/")
+        );
+
+        let reverted = store
+            .update(
+                cleared_quota.id,
+                cleared_quota.revision,
                 UpstreamUpdate {
                     api_key_ciphertext: Some(vec![1, 2, 3]),
                     vertex_credential_type: Some(Some(
@@ -2116,8 +2143,8 @@ scenario!(
                 == Some(cc_lb_domain::VertexCredentialType::ServiceAccount)
         );
         ensure!(reverted.vertex_quota_project_id.is_none());
-        ensure!(reverted.revision == migrated.revision + 1);
-        ensure!(reverted.owner_epoch == migrated.owner_epoch + 1);
+        ensure!(reverted.revision == cleared_quota.revision + 1);
+        ensure!(reverted.owner_epoch == cleared_quota.owner_epoch + 1);
 
         let gemini = store
             .create_wif(cc_lb_storage_api::UpstreamWifCreate {

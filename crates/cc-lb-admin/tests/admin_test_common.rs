@@ -142,6 +142,7 @@ impl cc_lb_admin::auth::AdminAuthProvider for TestStaticTokenProvider {
             display_name: Some("Test admin token".to_owned()),
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         })
     }
 }

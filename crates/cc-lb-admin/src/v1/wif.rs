@@ -11,8 +11,10 @@ use cc_lb_config::{
     UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WifTargetProvider,
 };
 use cc_lb_control::AuditPayload;
-use cc_lb_control::anthropic_api_key::{PreflightOutcome, PreflightVerdict};
-use cc_lb_domain::{CredentialMode, Provider, UpstreamKind, WifConfig, WifExchangeConfig};
+use cc_lb_control::anthropic_api_key::{PreflightOutcome, PreflightVerdict, WireInference};
+use cc_lb_domain::{
+    CredentialMode, Provider, UpstreamKind, VertexApiVersion, WifConfig, WifExchangeConfig,
+};
 use cc_lb_provider_spi::ProviderWifDescriptor;
 use cc_lb_providers::builtin_provider_registry;
 use cc_lb_storage_api::{
@@ -30,7 +32,9 @@ use url::Url;
 use uuid::Uuid;
 
 use super::add_dynamic_rebind_headers;
-use super::api_key::preflight::{no_store, probe_wif_minted_outcome};
+use super::api_key::preflight::{
+    no_store, probe_wif_minted_outcome, validate_wif_workspace_id, vertex_config,
+};
 use super::post_commit::{complete_after_commit, rebuild_after_audit_failure};
 use super::upstreams::{
     UpstreamError, api_key_details_after_commit, audit_upstream_action, destination_update,
@@ -321,6 +325,8 @@ pub(super) async fn validate_and_preflight_wif(
     kind: UpstreamKind,
     wif_config: &WifConfig,
     base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
     skip_preflight: bool,
 ) -> Result<(), UpstreamError> {
     if !kind.supports_wif() {
@@ -350,7 +356,7 @@ pub(super) async fn validate_and_preflight_wif(
     )
     .map_err(map_runtime_error)?;
     if !skip_preflight {
-        run_wif_live_preflight(state, kind, wif_config).await?;
+        run_wif_live_preflight(state, kind, wif_config, base_url, workspace_id, vertex).await?;
     }
     Ok(())
 }
@@ -405,7 +411,7 @@ pub(super) async fn inspect_wif_stage1(
     let body = match body {
         Ok(Json(req)) => req,
         Err(rejection) => {
-            return no_store(super::upstreams::credential_body_error(
+            return no_store(super::upstreams::json_body_error(
                 rejection,
                 "invalid_wif_inspect_request",
             ));
@@ -530,7 +536,13 @@ pub(super) struct WifCandidatePreflightRequest {
     #[serde(default)]
     workspace_id: Option<String>,
     #[serde(default)]
-    vertex: Option<VertexUpstreamConfig>,
+    project_id: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    #[serde(default)]
+    express: Option<bool>,
+    #[serde(default)]
+    api_version: Option<VertexApiVersion>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -539,6 +551,7 @@ enum StageCheckStatus {
     Passed,
     Failed,
     Skipped,
+    Unverified,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -571,7 +584,7 @@ pub(super) async fn wif_candidate_preflight(
     let body = match body {
         Ok(Json(req)) => req,
         Err(rejection) => {
-            return no_store(super::upstreams::credential_body_error(
+            return no_store(super::upstreams::json_body_error(
                 rejection,
                 "invalid_wif_preflight_request",
             ));
@@ -594,6 +607,37 @@ async fn execute_wif_candidate_preflight(
             ),
         });
     }
+    body.wif_config
+        .validate_for_kind(body.kind)
+        .map_err(|error| UpstreamError::InvalidInput {
+            field: "wif_config".to_owned(),
+            reason: error.to_string(),
+        })?;
+    let workspace_id = validate_wif_workspace_id(body.kind, body.workspace_id.as_deref())?;
+    let has_vertex_fields = body.project_id.is_some()
+        || body.location.is_some()
+        || body.express.is_some()
+        || body.api_version.is_some();
+    let vertex = if body.kind == UpstreamKind::VertexCredential {
+        if has_vertex_fields {
+            Some(vertex_config(
+                body.kind,
+                body.project_id.as_deref(),
+                body.location.as_deref(),
+                body.express,
+                body.api_version,
+            )?)
+        } else {
+            None
+        }
+    } else if has_vertex_fields {
+        return Err(UpstreamError::InvalidInput {
+            field: "vertex".to_owned(),
+            reason: "Vertex fields are supported only for Vertex upstreams".to_owned(),
+        });
+    } else {
+        None
+    };
     let parsed_base_url = parse_optional_create_base_url(body.kind, body.base_url.as_deref())?;
     validate_wif_base_url_for_state(state, body.kind, parsed_base_url.as_ref())?;
     resolve_wif_config(body.kind, &body.wif_config, &state.config.upstream_wif)
@@ -729,7 +773,7 @@ async fn execute_wif_candidate_preflight(
     };
 
     // Stage 3: verify upstream inference endpoint accepts the minted bearer credential
-    let outcome = if body.kind == UpstreamKind::VertexCredential && body.vertex.is_none() {
+    let outcome = if body.kind == UpstreamKind::VertexCredential && vertex.is_none() {
         None
     } else {
         Some(
@@ -739,8 +783,8 @@ async fn execute_wif_candidate_preflight(
                 minted.secret.as_str(),
                 minted.quota_project.as_deref(),
                 parsed_base_url.as_ref(),
-                body.workspace_id.as_deref(),
-                body.vertex.as_ref(),
+                workspace_id,
+                vertex.as_ref(),
             )
             .await?,
         )
@@ -780,15 +824,31 @@ fn stage3_preflight_outcome(
                     .to_owned(),
             )
         }
-        Some(outcome) if outcome.wire.verdict == PreflightVerdict::Ok => (
-            WifPreflightStageResult {
-                status: StageCheckStatus::Passed,
-                detail: "Upstream inference probe accepted minted bearer credential".to_owned(),
-                summary: None,
-            },
-            "ok",
-            "All 3 WIF verification stages succeeded".to_owned(),
-        ),
+        Some(outcome) if outcome.wire.verdict == PreflightVerdict::Ok => {
+            if outcome.wire.capabilities.inference == WireInference::Unverified {
+                (
+                    WifPreflightStageResult {
+                        status: StageCheckStatus::Unverified,
+                        detail: "Auth was not rejected, but the inference probe could not confirm the target or model (unverified)"
+                            .to_owned(),
+                        summary: outcome.access.last_error,
+                    },
+                    "ok",
+                    "Stage 1 & Stage 2 verified (Stage 3 unverified)".to_owned(),
+                )
+            } else {
+                (
+                    WifPreflightStageResult {
+                        status: StageCheckStatus::Passed,
+                        detail: "Upstream inference probe accepted minted bearer credential"
+                            .to_owned(),
+                        summary: None,
+                    },
+                    "ok",
+                    "All 3 WIF verification stages succeeded".to_owned(),
+                )
+            }
+        }
         Some(outcome) => {
             let msg = outcome
                 .access
@@ -856,8 +916,45 @@ pub(super) async fn run_wif_live_preflight(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
 ) -> Result<(), UpstreamError> {
-    let _minted = mint_wif_for_preflight(state, kind, wif_config).await?;
+    let minted = mint_wif_for_preflight(state, kind, wif_config).await?;
+    verify_wif_stage3(state, kind, &minted, base_url, workspace_id, vertex).await
+}
+
+async fn verify_wif_stage3(
+    state: &AdminState,
+    kind: UpstreamKind,
+    minted: &cc_lb_wif::MintedCredential,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+) -> Result<(), UpstreamError> {
+    if kind == UpstreamKind::VertexCredential && vertex.is_none() {
+        return Ok(());
+    }
+    let outcome = probe_wif_minted_outcome(
+        state,
+        kind,
+        minted.secret.as_str(),
+        minted.quota_project.as_deref(),
+        base_url,
+        workspace_id,
+        vertex,
+    )
+    .await?;
+    if outcome.wire.verdict != PreflightVerdict::Ok {
+        let detail = outcome
+            .access
+            .last_error
+            .unwrap_or_else(|| format!("Upstream probe ended with {:?}", outcome.wire.verdict));
+        return Err(UpstreamError::BadRequest {
+            error: "wif_preflight_failed",
+            detail,
+        });
+    }
     Ok(())
 }
 
@@ -883,6 +980,8 @@ pub(super) async fn create_wif_upstream(
         params.kind,
         &params.wif_config,
         base_url.as_ref(),
+        params.workspace_id.as_deref(),
+        params.vertex.as_ref(),
         params.skip_preflight,
     )
     .await?;
@@ -993,7 +1092,7 @@ pub(super) async fn put_upstream_wif_credential(
             install_upstream_wif_credential(state, &id, &headers, identity, body).await
         }
         Err(rejection) => {
-            return no_store(super::upstreams::credential_body_error(
+            return no_store(super::upstreams::json_body_error(
                 rejection,
                 "invalid_wif_credential_request",
             ));
@@ -1021,6 +1120,8 @@ async fn install_upstream_wif_credential(
         current.kind,
         &body.wif_config,
         effective_base_url,
+        current.workspace_id.as_deref(),
+        current.vertex.as_ref(),
         body.skip_preflight,
     )
     .await?;
@@ -1050,7 +1151,16 @@ async fn install_upstream_wif_credential(
             Err(error) => return Err(error.into()),
         };
 
-        let mut fields_changed = vec!["credential_mode", "wif_config"];
+        let mut fields_changed = vec!["wif_config"];
+        if updated.credential_mode != current.credential_mode {
+            fields_changed.push("credential_mode");
+        }
+        if updated.vertex_credential_type != current.vertex_credential_type {
+            fields_changed.push("vertex_credential_type");
+        }
+        if updated.vertex_quota_project_id != current.vertex_quota_project_id {
+            fields_changed.push("vertex_quota_project_id");
+        }
         if updated.base_url != current.base_url {
             fields_changed.push("base_url");
         }
@@ -1100,6 +1210,18 @@ async fn install_upstream_wif_credential(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    use axum::{
+        Router,
+        extract::State as AxumState,
+        http::{HeaderMap, StatusCode},
+        routing::any,
+    };
+    use cc_lb_domain::{VertexTarget, VertexUpstreamConfig};
+    use cc_lb_wif::MintedCredential;
+    use secrecy::zeroize::Zeroizing;
+
     use super::*;
 
     #[test]
@@ -1108,5 +1230,147 @@ mod tests {
         assert_eq!(stage3.status, StageCheckStatus::Skipped);
         assert_eq!(verdict, "ok");
         assert!(detail.contains("Stage 3 Vertex probe skipped"));
+    }
+
+    #[tokio::test]
+    async fn verify_wif_stage3_probes_vertex_with_quota_project_and_enforces_status() {
+        #[derive(Clone)]
+        struct ProbeMock {
+            status: Arc<AtomicU16>,
+            last_quota: Arc<std::sync::Mutex<Option<String>>>,
+        }
+
+        async fn handler(
+            AxumState(mock): AxumState<ProbeMock>,
+            headers: HeaderMap,
+        ) -> (StatusCode, &'static str) {
+            let quota = headers
+                .get("x-goog-user-project")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            *mock.last_quota.lock().unwrap() = quota;
+            let code = StatusCode::from_u16(mock.status.load(Ordering::Relaxed)).unwrap();
+            match code {
+                StatusCode::OK => (code, r#"{"totalTokens":2}"#),
+                StatusCode::NOT_FOUND => (code, r#"{"error":{"status":"NOT_FOUND"}}"#),
+                _ => (code, r#"{"error":{"status":"PERMISSION_DENIED"}}"#),
+            }
+        }
+
+        let status = Arc::new(AtomicU16::new(200));
+        let last_quota = Arc::new(std::sync::Mutex::new(None));
+        let mock = ProbeMock {
+            status: Arc::clone(&status),
+            last_quota: Arc::clone(&last_quota),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/{*path}", any(handler))
+                    .with_state(mock),
+            )
+            .await
+            .unwrap();
+        });
+
+        let state = crate::routes::tests::test_state_without_storage();
+        let base_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let vertex = VertexUpstreamConfig {
+            target: VertexTarget::Regional {
+                project_id: "project-9860b797-ff6a-42bc-bcc".into(),
+                location: "global".into(),
+            },
+            api_version: VertexApiVersion::V1Beta1,
+        };
+        let minted = MintedCredential {
+            secret: Zeroizing::new("ya29.stage1".to_owned()),
+            expires_at_unix: 1_900_000_000,
+            quota_project: Some("project-9860b797-ff6a-42bc-bcc".to_owned()),
+            anthropic_grant: None,
+        };
+
+        verify_wif_stage3(
+            &state,
+            UpstreamKind::VertexCredential,
+            &minted,
+            Some(&base_url),
+            None,
+            Some(&vertex),
+        )
+        .await
+        .expect("200 OK must pass stage 3");
+        assert_eq!(
+            last_quota.lock().unwrap().as_deref(),
+            Some("project-9860b797-ff6a-42bc-bcc")
+        );
+        let ok_outcome = probe_wif_minted_outcome(
+            &state,
+            UpstreamKind::VertexCredential,
+            minted.secret.as_str(),
+            minted.quota_project.as_deref(),
+            Some(&base_url),
+            None,
+            Some(&vertex),
+        )
+        .await
+        .expect("200 probe outcome");
+        let (ok_stage3, ok_verdict, ok_detail) = stage3_preflight_outcome(Some(ok_outcome));
+        assert_eq!(ok_stage3.status, StageCheckStatus::Passed);
+        assert_eq!(ok_verdict, "ok");
+        assert_eq!(ok_detail, "All 3 WIF verification stages succeeded");
+
+        status.store(403, Ordering::Relaxed);
+        let err = verify_wif_stage3(
+            &state,
+            UpstreamKind::VertexCredential,
+            &minted,
+            Some(&base_url),
+            None,
+            Some(&vertex),
+        )
+        .await
+        .expect_err("403 must fail stage 3 preflight");
+        assert!(matches!(
+            err,
+            UpstreamError::BadRequest {
+                error: "wif_preflight_failed",
+                ..
+            }
+        ));
+        let denied_outcome = probe_wif_minted_outcome(
+            &state,
+            UpstreamKind::VertexCredential,
+            minted.secret.as_str(),
+            minted.quota_project.as_deref(),
+            Some(&base_url),
+            None,
+            Some(&vertex),
+        )
+        .await
+        .expect("403 probe outcome");
+        let (denied_stage3, denied_verdict, _) = stage3_preflight_outcome(Some(denied_outcome));
+        assert_eq!(denied_stage3.status, StageCheckStatus::Failed);
+        assert_eq!(denied_verdict, "failed");
+
+        status.store(404, Ordering::Relaxed);
+        let outcome = probe_wif_minted_outcome(
+            &state,
+            UpstreamKind::VertexCredential,
+            minted.secret.as_str(),
+            minted.quota_project.as_deref(),
+            Some(&base_url),
+            None,
+            Some(&vertex),
+        )
+        .await
+        .expect("404 probe outcome");
+        let (stage3, verdict, _) = stage3_preflight_outcome(Some(outcome));
+        assert_eq!(stage3.status, StageCheckStatus::Unverified);
+        assert_eq!(verdict, "ok");
+
+        server.abort();
     }
 }

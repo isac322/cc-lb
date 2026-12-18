@@ -51,6 +51,7 @@ impl AdminAuthProvider for StaticTokenProvider {
             display_name: Some("Shared admin token".to_owned()),
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         })
     }
 }

@@ -2,6 +2,7 @@
 import * as z from 'zod';
 import { clearAdminToken, getAdminToken } from './auth';
 import type { ProviderFamily } from './providers';
+import { clearViewAsRoleId, getViewAsRoleId } from './viewAsRole';
 
 export const AdminAuthModeSchema = z.enum(['static_token', 'external']);
 export type AdminAuthMode = z.infer<typeof AdminAuthModeSchema>;
@@ -16,6 +17,7 @@ export type AuthRequiredEventDetail = {
 };
 
 export const AUTH_REQUIRED_EVENT = 'cclb:auth-required';
+export const VIEW_AS_ROLE_HEADER = 'X-CC-LB-View-As-Role';
 
 export function normalizeAdminApiBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -55,6 +57,7 @@ function notifyAuthRequired(
   hadToken: boolean,
 ): void {
   clearAdminToken();
+  clearViewAsRoleId();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent<AuthRequiredEventDetail>(AUTH_REQUIRED_EVENT, {
@@ -117,6 +120,14 @@ export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   return parsed.success ? parsed.data.auth_mode : null;
 }
 
+export const ViewAsRoleSchema = z.object({
+  role_id: z.string(),
+  role_name: z.string(),
+  role_kind: z.enum(['builtin', 'custom']),
+});
+
+export type ViewAsRole = z.infer<typeof ViewAsRoleSchema>;
+
 export const AuthSessionSchema = z.object({
   authority: z.string(),
   subject: z.string(),
@@ -132,6 +143,7 @@ export const AuthSessionSchema = z.object({
   actor_id: z.string().nullable(),
   actor_etag: z.number().int().nonnegative().nullable(),
   settings_etag: z.number().int().nonnegative(),
+  view_as: ViewAsRoleSchema.nullable().optional(),
 });
 
 export type AuthSession = z.infer<typeof AuthSessionSchema>;
@@ -169,6 +181,10 @@ export async function fetchWithAuth(
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+  const viewAsRoleId = getViewAsRoleId();
+  if (viewAsRoleId && !headers.has(VIEW_AS_ROLE_HEADER)) {
+    headers.set(VIEW_AS_ROLE_HEADER, viewAsRoleId);
+  }
 
   const controller = new AbortController();
   const externalSignal = requestOptions.signal;
@@ -191,7 +207,18 @@ export async function fetchWithAuth(
     if (!res.ok) {
       let body: unknown = null;
       let code: string | null = null;
-      let message = res.statusText;
+      const nonEmptyText = (v: unknown): string | null => {
+        if (
+          typeof v !== 'string' &&
+          typeof v !== 'number' &&
+          typeof v !== 'boolean'
+        ) {
+          return null;
+        }
+        const trimmed = String(v).trim();
+        return trimmed.length > 0 ? trimmed : null;
+      };
+      let message = '';
       try {
         body = await res.json();
         if (body && typeof body === 'object') {
@@ -204,23 +231,21 @@ export async function fetchWithAuth(
               ? (b.error as Record<string, unknown>)
               : null;
           const src = nested ?? b;
-          if ('code' in src) {
-            code = String(src.code);
-          } else if ('error' in src) {
-            code = String(src.error);
-          }
-
-          if ('message' in src) {
-            message = String(src.message);
-          } else if ('detail' in src) {
-            message = String(src.detail);
-          } else if ('reason' in src) {
-            // Flat `invalid_input` names the offending field and why.
-            message = String(src.reason);
-          }
+          code = nonEmptyText(src.code) ?? nonEmptyText(src.error);
+          message =
+            nonEmptyText(src.message) ??
+            nonEmptyText(src.detail) ??
+            nonEmptyText(src.reason) ??
+            '';
         }
       } catch {
         // ignore json parse error
+      }
+      if (!message) {
+        message =
+          code ??
+          nonEmptyText(res.statusText) ??
+          `Request failed (${res.status})`;
       }
       if (res.status === 401) {
         code = 'unauthorized';
@@ -1665,7 +1690,7 @@ export type WifStage1InspectResponse = z.infer<
 >;
 
 export const WifPreflightStageResultSchema = z.object({
-  status: z.enum(['passed', 'failed', 'skipped']),
+  status: z.enum(['passed', 'failed', 'skipped', 'unverified']),
   detail: z.string(),
   summary: z.string().nullable().optional(),
 });
@@ -1708,12 +1733,10 @@ export async function preflightWifCandidate(body: {
   wif_config: WifConfig;
   base_url?: string | null;
   workspace_id?: string | null;
-  vertex?: {
-    project_id?: string;
-    location?: string;
-    express?: boolean;
-    api_version?: string;
-  } | null;
+  project_id?: string;
+  location?: string;
+  express?: boolean;
+  api_version?: string;
 }): Promise<WifCandidatePreflightResponse> {
   const raw = await postJson<unknown, typeof body>(
     '/admin/v1/upstreams/wif/preflight',

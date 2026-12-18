@@ -147,6 +147,14 @@ export function WifDetailSection({
     }
   };
 
+  const quotaProject =
+    wif?.exchange.kind === 'google_sts' ||
+    wif?.exchange.kind === 'google_direct_metadata'
+      ? (wif.exchange.quota_project_id ??
+        upstream.vertex?.quota_project_id ??
+        null)
+      : (upstream.vertex?.quota_project_id ?? null);
+
   return (
     <DetailSection
       span="full"
@@ -322,7 +330,18 @@ export function WifDetailSection({
                 {upstream.vertex.location ?? '—'}
               </span>
             </DetailFact>
+            <DetailFact label="Quota project">
+              {quotaProject ? (
+                <span className="font-mono text-data">{quotaProject}</span>
+              ) : (
+                '—'
+              )}
+            </DetailFact>
           </>
+        ) : quotaProject ? (
+          <DetailFact label="Quota project">
+            <span className="font-mono text-data">{quotaProject}</span>
+          </DetailFact>
         ) : null}
         <DetailFact label="Last error">{applyError ?? '—'}</DetailFact>
       </DetailFacts>

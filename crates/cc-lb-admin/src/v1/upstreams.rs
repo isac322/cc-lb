@@ -2752,7 +2752,7 @@ async fn put_upstream_destination(
 ) -> Response {
     let result = match body {
         Ok(Json(body)) => update_upstream_destination(state, &id, &headers, identity, body).await,
-        Err(rejection) => return credential_body_error(rejection, "invalid_destination_request"),
+        Err(rejection) => return json_body_error(rejection, "invalid_destination_request"),
     };
     no_store(result.into_response())
 }
@@ -3131,12 +3131,35 @@ async fn put_upstream_oauth_credential(
     no_store(result.into_response())
 }
 
+fn safe_json_rejection_detail(rejection: &JsonRejection) -> &'static str {
+    match rejection {
+        JsonRejection::JsonDataError(_) => "Request body does not match the expected JSON schema",
+        JsonRejection::JsonSyntaxError(_) => "Malformed JSON request body",
+        JsonRejection::MissingJsonContentType(_) => "Expected Content-Type: application/json",
+        JsonRejection::BytesRejection(_) => "Failed to read request body",
+        _ => "Invalid JSON request body",
+    }
+}
+
+/// JSON rejection response for secret-bearing credential endpoints. Never emits
+/// `rejection.body_text()` so malformed scalar values cannot echo credentials.
 pub(super) fn credential_body_error(rejection: JsonRejection, error: &'static str) -> Response {
     let status = match rejection.status() {
         StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
         other => other,
     };
-    no_store((status, Json(json!({"error": error}))).into_response())
+    let detail = safe_json_rejection_detail(&rejection);
+    no_store((status, Json(json!({"error": error, "detail": detail}))).into_response())
+}
+
+/// JSON rejection response for non-secret admin endpoints, surfacing Axum's diagnostic detail.
+pub(super) fn json_body_error(rejection: JsonRejection, error: &'static str) -> Response {
+    let status = match rejection.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        other => other,
+    };
+    let detail = rejection.body_text();
+    no_store((status, Json(json!({"error": error, "detail": detail}))).into_response())
 }
 
 async fn install_upstream_oauth_credential(
@@ -5432,6 +5455,7 @@ mod tests {
             display_name: None,
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         }
     }
 

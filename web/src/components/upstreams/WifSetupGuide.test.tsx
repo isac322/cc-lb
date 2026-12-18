@@ -327,4 +327,73 @@ describe('WifSetupGuide & WifPreflightStages', () => {
     ).toBeTruthy();
     expect(screen.getByText('SKIP')).toBeTruthy();
   });
+
+  test('renders unverified Stage 3 summary header with warn-text badge and honors targetProvider override', async () => {
+    render(
+      <WifPreflightStages
+        verdict="ok"
+        detail="Stage 1 & Stage 2 verified (Stage 3 unverified)"
+        stages={{
+          stage1: {
+            status: 'passed',
+            detail: 'Acquired Stage 1 proof',
+            summary: null,
+          },
+          stage2: {
+            status: 'passed',
+            detail: 'Federated upstream token minted',
+            summary: null,
+          },
+          stage3: {
+            status: 'unverified',
+            detail: 'Stage 3 probe returned 404',
+            summary: 'HTTP 404',
+          },
+        }}
+      />,
+    );
+    expect(
+      screen.getByText('Stage 1 & Stage 2 verified (Stage 3 unverified)'),
+    ).toBeTruthy();
+    const unverifiedBadge = screen.getByText('UNVERIFIED');
+    expect(unverifiedBadge.className).toContain('text-warn-text');
+
+    const inspectSpy = vi.spyOn(api, 'inspectWifStage1').mockResolvedValueOnce({
+      identity_id: 'gke-main',
+      provider: 'gemini',
+      exchange_kind: 'google_sts',
+      compatible: true,
+      incompatibility_reason: null,
+      recommended_alternative: null,
+      console_url:
+        'https://console.cloud.google.com/iam-admin/workload-identity-pools',
+      console_label: 'Open Google Cloud Console',
+      probe_ok: true,
+      probe_error: null,
+      issuer_reachability: 'public',
+      claims: null,
+      default_audience: '//iam.googleapis.com/projects/123',
+      requires_custom_audience: false,
+      warnings: [],
+      registration_steps: [],
+    });
+    render(
+      <WifSetupGuide
+        identityId="gke-main"
+        provider="gemini"
+        targetProvider="gemini"
+        exchangeKind="google_sts"
+      />,
+    );
+    await waitFor(() => {
+      expect(inspectSpy).toHaveBeenCalledWith(
+        {
+          identity_id: 'gke-main',
+          provider: 'gemini',
+          exchange_kind: 'google_sts',
+        },
+        expect.anything(),
+      );
+    });
+  });
 });

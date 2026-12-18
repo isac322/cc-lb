@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::{
     AdminState,
-    auth::{AdminActorKind, AdminAuthMode, AdminIdentity},
+    auth::{AdminActorKind, AdminAuthMode, AdminIdentity, ViewAsRole},
     rbac::{catalog::CATALOG, routes::ProtectedRouter},
 };
 
@@ -36,14 +36,17 @@ struct AuthSessionResponse {
     actor_id: Option<String>,
     actor_etag: Option<u64>,
     settings_etag: u64,
+    view_as: Option<ViewAsRole>,
 }
 
 async fn auth_session(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
     Extension(view): Extension<Arc<RbacRequestView>>,
+    view_as: Option<Extension<ViewAsRole>>,
 ) -> impl IntoResponse {
-    let permissions = if identity.kind == AdminActorKind::BreakGlass {
+    let view_as = view_as.map(|Extension(role)| role);
+    let permissions = if identity.kind == AdminActorKind::BreakGlass && view_as.is_none() {
         CATALOG.desired(false)
     } else {
         CATALOG.grants(view.permissions.iter().map(String::as_str))
@@ -65,6 +68,7 @@ async fn auth_session(
             actor_id: view.actor.as_ref().map(|actor| actor.id.clone()),
             actor_etag: view.actor.as_ref().map(|actor| actor.etag),
             settings_etag: view.settings.etag,
+            view_as,
         }),
     )
 }

@@ -212,16 +212,17 @@ export function ApiUsageCard({
     return val.toLocaleString();
   };
 
+  const effectiveProvider = provenance?.provider ?? provider;
   const nativeProvider =
-    provenance?.provider === 'openai' || provenance?.provider === 'gemini';
+    effectiveProvider === 'openai' || effectiveProvider === 'gemini';
   const providerLabel =
-    provenance?.provider === 'openai'
+    effectiveProvider === 'openai'
       ? 'OpenAI'
-      : provenance?.provider === 'gemini'
+      : effectiveProvider === 'gemini'
         ? 'Gemini'
-        : provenance?.provider === 'xai'
+        : effectiveProvider === 'xai'
           ? 'xAI (Grok)'
-          : provenance?.provider === 'anthropic' ||
+          : effectiveProvider === 'anthropic' ||
               provenance?.provider_report_state === undefined
             ? 'Anthropic'
             : 'the provider';
@@ -392,7 +393,7 @@ export function ApiUsageCard({
                 {month ? 'Usage not refreshed' : 'Usage unavailable'}
               </p>
             ) : null}
-            {provenance?.provider === 'gemini' && !vertexBillingHref ? (
+            {effectiveProvider === 'gemini' && !vertexBillingHref ? (
               <a
                 className={QUIET_LINK_CLASS}
                 href="https://aistudio.google.com/docs/billing#monitor-usage"

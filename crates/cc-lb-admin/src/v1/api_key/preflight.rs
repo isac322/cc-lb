@@ -627,6 +627,28 @@ async fn vertex_probe(
     .unwrap_or_else(|error| error)
 }
 
+pub(crate) fn validate_wif_workspace_id(
+    kind: UpstreamKind,
+    workspace_id: Option<&str>,
+) -> Result<Option<&str>, UpstreamError> {
+    let trimmed = workspace_id.map(str::trim).filter(|id| !id.is_empty());
+    if kind != UpstreamKind::AnthropicApiKey && trimmed.is_some() {
+        return Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "workspace_id is supported only for Anthropic upstreams".to_owned(),
+        });
+    }
+    if let Some(id) = trimmed
+        && !validate_workspace_id(id)
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "invalid Anthropic workspace_id".to_owned(),
+        });
+    }
+    Ok(trimmed)
+}
+
 pub(crate) async fn wif_provider_preflight(
     state: &AdminState,
     kind: UpstreamKind,
@@ -659,20 +681,7 @@ pub(crate) async fn wif_provider_preflight(
         };
     }
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
-    if kind != UpstreamKind::AnthropicApiKey && workspace_id.is_some() {
-        return Err(UpstreamError::InvalidInput {
-            field: "workspace_id".to_owned(),
-            reason: "workspace_id is supported only for Anthropic upstreams".to_owned(),
-        });
-    }
-    if let Some(id) = workspace_id
-        && !validate_workspace_id(id)
-    {
-        return Err(UpstreamError::InvalidInput {
-            field: "workspace_id".to_owned(),
-            reason: "invalid Anthropic workspace_id".to_owned(),
-        });
-    }
+    let workspace_id = validate_wif_workspace_id(kind, workspace_id)?;
     let now = now_unix_secs(state);
     let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config).await {
         Ok(minted) => minted,

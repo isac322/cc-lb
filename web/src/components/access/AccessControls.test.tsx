@@ -496,4 +496,45 @@ test('only a human manager can advance one step and only break-glass can downgra
     to: 'shadow',
     etag: 3,
   });
+
+  // Break-glass viewing as a role cannot advance or downgrade mode.
+  rerender(
+    <AccessMode
+      {...props}
+      mode="shadow"
+      sessionKind="break_glass"
+      isViewingAs
+    />,
+  );
+  expect(screen.queryByRole('button', { name: 'Move to enforce' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Downgrade/ })).toBeNull();
+});
+
+test('offers View as action per role and shows Viewing badge for active role', async () => {
+  const user = userEvent.setup();
+  const onViewAs = vi.fn();
+  const { rerender } = render(
+    <AccessRolesList
+      roles={[viewer, admin, developer]}
+      starred={new Set(['upstream_credentials:update'])}
+      activeViewAsRoleId={null}
+      onViewAs={onViewAs}
+    />,
+  );
+  await user.click(screen.getByRole('button', { name: 'View as Developer' }));
+  expect(onViewAs).toHaveBeenCalledWith(developer.id);
+
+  rerender(
+    <AccessRolesList
+      roles={[viewer, admin, developer]}
+      starred={new Set(['upstream_credentials:update'])}
+      activeViewAsRoleId={developer.id}
+      onViewAs={onViewAs}
+    />,
+  );
+  expect(screen.getByText('Viewing')).toBeDefined();
+  expect(
+    screen.queryByRole('button', { name: 'View as Developer' }),
+  ).toBeNull();
+  expect(screen.getByRole('button', { name: 'View as Viewer' })).toBeDefined();
 });

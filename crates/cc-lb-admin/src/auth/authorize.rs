@@ -2,9 +2,10 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{MatchedPath, Request},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
-use cc_lb_storage_api::RbacRequestView;
+use cc_lb_storage_api::{RbacMode, RbacRequestView, RbacRoleKind};
+use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -14,18 +15,42 @@ use crate::{
     audit::{AdminAuditEvent, admin_audit_entry},
     rbac::{
         AdmissionProfile,
-        catalog::{CATALOG, MANAGER},
+        catalog::{CATALOG, MANAGER, ROLES_READ},
         http::ApiError,
         planner::enroll,
         policy::{
-            WriteContext, adopted_permissions, enrolled_actor, forbidden, profile_fence,
+            WriteContext, adopted_permissions, enrolled_actor, forbidden, profile_fence, reject,
             verify_actor,
         },
         routes::{GrantedProjection, RouteRule, rule},
     },
 };
 
+pub(crate) const VIEW_AS_ROLE_HEADER: &str = "x-cc-lb-view-as-role";
+
 const POLICY_AUDIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct ViewAsRole {
+    pub role_id: String,
+    pub role_name: String,
+    pub role_kind: RbacRoleKind,
+}
+
+fn parse_view_as_header(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(VIEW_AS_ROLE_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::InvalidViewAsRole);
+    }
+    let raw = first.to_str().map_err(|_| ApiError::InvalidViewAsRole)?;
+    if raw.is_empty() || raw.trim() != raw {
+        return Err(ApiError::InvalidViewAsRole);
+    }
+    Ok(Some(raw.to_owned()))
+}
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +85,7 @@ pub(crate) struct WriteAdmission {
 
 pub(super) async fn authorize(
     layer: &AuthLayerState,
-    identity: &AdminIdentity,
+    identity: &mut AdminIdentity,
     request: &mut Request,
 ) -> Result<(), ApiError> {
     let matched_path = request.extensions().get::<MatchedPath>().cloned();
@@ -79,8 +104,9 @@ pub(super) async fn authorize(
         );
         return Err(ApiError::from(forbidden()));
     };
+    let requested_view_as = parse_view_as_header(request.headers())?;
     let result = request_view(layer, identity, path).await;
-    let view = match result {
+    let mut view = match result {
         Ok(view) => view,
         Err(error) => {
             record_policy_decision(
@@ -96,27 +122,118 @@ pub(super) async fn authorize(
         }
     };
     let is_break_glass = identity.kind == AdminActorKind::BreakGlass;
-    let has = |permission| is_break_glass || CATALOG.includes(&view.permissions, permission);
-    let denied = match decision {
-        RouteRule::Session => None,
-        RouteRule::Ordinary(permission) | RouteRule::WithProjection { permission, .. } => {
-            match view.settings.mode {
-                cc_lb_storage_api::RbacMode::Off => None,
-                cc_lb_storage_api::RbacMode::Shadow => {
-                    if !has(permission) {
+    let view_as = if let Some(role_id) = requested_view_as {
+        let storage = layer
+            .admin
+            .storage
+            .as_deref()
+            .ok_or(ApiError::StorageUnavailable)?;
+        let profile = layer.profile.as_deref().ok_or(ApiError::InvalidProfile)?;
+        // Resolve caller actor/grants and target role from one consistent snapshot
+        // so concurrent policy writes cannot combine grants from two epochs.
+        let snapshot = storage.rbac_snapshot().await?;
+        profile_fence(profile, &snapshot.settings)?;
+        let (snapshot_actor, caller_grants) = if is_break_glass {
+            (None, CATALOG.desired(false))
+        } else {
+            let actor = match enrolled_actor(&snapshot, identity) {
+                Some(actor) => {
+                    if let Err(error) = verify_actor(actor, identity) {
+                        let api_err = ApiError::from(error);
                         record_policy_decision(
                             &layer.admin,
                             identity,
-                            "shadow_would_deny",
+                            "authz_denied",
                             method,
                             path,
-                            Some(permission),
-                            StatusCode::OK,
+                            decision.audit_permission(),
+                            api_err.status(),
                         );
+                        return Err(api_err);
                     }
-                    None
+                    actor
                 }
-                cc_lb_storage_api::RbacMode::Enforce => (!has(permission)).then_some(permission),
+                None => {
+                    record_policy_decision(
+                        &layer.admin,
+                        identity,
+                        "authz_denied",
+                        method,
+                        path,
+                        Some(ROLES_READ),
+                        StatusCode::FORBIDDEN,
+                    );
+                    return Err(ApiError::from(forbidden()));
+                }
+            };
+            (
+                Some(actor.clone()),
+                CATALOG.grants(adopted_permissions(&snapshot, &actor.id)),
+            )
+        };
+        if !is_break_glass && !caller_grants.contains(ROLES_READ) {
+            identity.view_as_role = Some(role_id);
+            record_policy_decision(
+                &layer.admin,
+                identity,
+                "authz_denied",
+                method,
+                path,
+                Some(ROLES_READ),
+                StatusCode::FORBIDDEN,
+            );
+            return Err(ApiError::from(forbidden()));
+        }
+        let Some(target_role) = snapshot.roles.iter().find(|role| role.id == role_id) else {
+            return Err(ApiError::from(reject(
+                "rbac_not_found",
+                "The requested view-as role does not exist.",
+            )));
+        };
+        let role_grants = CATALOG.grants(target_role.permissions.iter().map(String::as_str));
+        view.actor = snapshot_actor;
+        view.settings = snapshot.settings;
+        view.permissions = caller_grants
+            .intersection(&role_grants)
+            .map(|permission| (*permission).to_owned())
+            .collect();
+        identity.view_as_role = Some(target_role.id.clone());
+        Some(ViewAsRole {
+            role_id: target_role.id.clone(),
+            role_name: target_role.name.clone(),
+            role_kind: target_role.kind,
+        })
+    } else {
+        None
+    };
+
+    let effective_break_glass = is_break_glass && view_as.is_none();
+    let enforce_ordinary = view.settings.mode == RbacMode::Enforce || view_as.is_some();
+    let has = |permission| effective_break_glass || CATALOG.includes(&view.permissions, permission);
+    let denied = match decision {
+        RouteRule::Session => None,
+        RouteRule::Ordinary(permission) | RouteRule::WithProjection { permission, .. } => {
+            if enforce_ordinary {
+                (!has(permission)).then_some(permission)
+            } else {
+                match view.settings.mode {
+                    RbacMode::Off => None,
+                    RbacMode::Shadow => {
+                        if !has(permission) {
+                            record_policy_decision(
+                                &layer.admin,
+                                identity,
+                                "shadow_would_deny",
+                                method,
+                                path,
+                                Some(permission),
+                                StatusCode::OK,
+                            );
+                        }
+                        None
+                    }
+                    RbacMode::Enforce => unreachable!("handled by enforce_ordinary"),
+                }
             }
         }
         RouteRule::Management(permissions) => permissions
@@ -124,7 +241,7 @@ pub(super) async fn authorize(
             .copied()
             .find(|permission| !has(permission)),
         RouteRule::ModeTransition => {
-            if !is_break_glass && identity.kind != AdminActorKind::Human {
+            if !effective_break_glass && identity.kind != AdminActorKind::Human {
                 Some(MANAGER[0])
             } else {
                 MANAGER.into_iter().find(|permission| !has(permission))
@@ -143,6 +260,9 @@ pub(super) async fn authorize(
         );
         return Err(ApiError::from(forbidden()));
     }
+    if let Some(view_as) = view_as {
+        request.extensions_mut().insert(view_as);
+    }
     match decision {
         RouteRule::Session => {
             request.extensions_mut().insert(Arc::new(view));
@@ -155,7 +275,7 @@ pub(super) async fn authorize(
             });
         }
         RouteRule::WithProjection { projection, .. } => {
-            if view.settings.mode != cc_lb_storage_api::RbacMode::Enforce || has(projection) {
+            if !enforce_ordinary || has(projection) {
                 request
                     .extensions_mut()
                     .insert(GrantedProjection(projection));
