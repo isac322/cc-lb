@@ -832,7 +832,7 @@ export function WifConfigForm({
               aria-label="Identity provider ID"
               className={INPUT_CLASS}
               value={draft.openaiIdentityProviderId}
-              placeholder="wip_..."
+              placeholder="idp_..."
               spellCheck={false}
               disabled={busy}
               onChange={(e) => set('openaiIdentityProviderId', e.target.value)}
@@ -843,7 +843,7 @@ export function WifConfigForm({
               aria-label="Service account ID"
               className={INPUT_CLASS}
               value={draft.openaiServiceAccountId}
-              placeholder="svc_..."
+              placeholder="sa_..."
               spellCheck={false}
               disabled={busy}
               onChange={(e) => set('openaiServiceAccountId', e.target.value)}

@@ -1105,6 +1105,37 @@ async fn two_stage_identities_catalog_inspect_and_preflight_preserve_security_in
         true
     );
 
+    let inspect_priv_gcp = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({
+            "identity_id": "k8s-private",
+            "provider": "vertex",
+            "exchange_kind": "google_sts"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_priv_gcp.status, StatusCode::OK, "{}", inspect_priv_gcp.body);
+    assert!(inspect_priv_gcp.body.to_string().contains("JWK file (JSON)"));
+
+    let inspect_oai_k8s = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams/wif/inspect-stage1",
+        Some(json!({
+            "identity_id": "k8s-private",
+            "provider": "openai"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(inspect_oai_k8s.status, StatusCode::OK, "{}", inspect_oai_k8s.body);
+    let oai_dump = inspect_oai_k8s.body.to_string();
+    assert!(oai_dump.contains("idp_..."));
+    assert!(!oai_dump.contains("wip_"));
+
     let inspect_aws_ant = send(
         &app,
         "POST",

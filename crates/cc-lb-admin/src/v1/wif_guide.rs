@@ -627,20 +627,33 @@ fn anthropic_steps(
             let sub = claims
                 .and_then(|c| c.oid.as_deref().or(c.sub.as_deref()))
                 .unwrap_or("<MANAGED_IDENTITY_OBJECT_ID_GUID>");
-            let entra_aud = claims
+            let is_v2 = effective_issuer.is_some_and(|iss| {
+                iss.contains("login.microsoftonline.com") || iss.contains("/v2.0")
+            });
+            let observed_aud = claims
                 .and_then(|c| c.aud.first().map(String::as_str))
-                .or(identity.fixed_audience.as_deref())
-                .unwrap_or("api://<AZURE_APP_ID>");
+                .or(identity.fixed_audience.as_deref());
+            let entra_aud = observed_aud.unwrap_or(if is_v2 {
+                "<AZURE_APP_ID>"
+            } else {
+                "api://<AZURE_APP_ID>"
+            });
+            let app_id_uri = observed_aud.unwrap_or("api://<AZURE_APP_ID>");
             vec![
                 WifRegistrationStep {
                     title: "Step 0 · Microsoft Entra App Registration".to_owned(),
-                    action: "In Azure Entra ID, ensure your App Registration defines an Application ID URI (`api://<APP_ID>`) and uses v2.0 tokens (`requestedAccessTokenVersion: 2`).".to_owned(),
+                    action: if is_v2 {
+                        "In Microsoft Entra ID, set an Application ID URI (`api://<APP_ID>`) and set `requestedAccessTokenVersion: 2` in the app manifest for v2.0 tokens."
+                    } else {
+                        "In Microsoft Entra ID, set an Application ID URI (`api://<APP_ID>`). Managed Identity tokens use v1.0 (`sts.windows.net`) by default unless `requestedAccessTokenVersion: 2` is set."
+                    }
+                    .to_owned(),
                     fields: vec![
                         copy_field("Directory (tenant) ID", tenant),
-                        copy_field("Entra Application ID URI / Resource", entra_aud),
+                        copy_field("Application ID URI / IMDS resource", app_id_uri),
                     ],
                     note: Some(
-                        "Entra forbids unverified `https://api.anthropic.com` App ID URIs — enter the same `api://<APP_ID>` in Step 2 Expected audience on cc-lb."
+                        "Anthropic rules validate the App ID GUID for v2.0 tokens (`<APP_ID>`) or `api://<APP_ID>` for v1.0 tokens; enter the exact JWT `aud` claim in Step 2 Expected audience on cc-lb."
                             .to_owned(),
                     ),
                     cli_label: None,
@@ -649,19 +662,37 @@ fn anthropic_steps(
                 },
                 WifRegistrationStep {
                     title: "Step 1 · Connect workload (Microsoft Entra)".to_owned(),
-                    action: "Click Connect workload → Microsoft Entra and enter your tenant & expected audience:".to_owned(),
+                    action: "Click Connect workload → Microsoft Entra, enter Directory (tenant) ID, select Token issuer, then configure Audience on Step 2:".to_owned(),
                     fields: vec![
-                        copy_field(
-                            "Token issuer URL",
-                            effective_issuer.unwrap_or(
-                                "https://login.microsoftonline.com/<AZURE_TENANT_ID>/v2.0",
-                            ),
+                        plain_field(
+                            "Token issuer",
+                            if is_v2 {
+                                "v2.0 (login.microsoftonline.com)"
+                            } else {
+                                "v1 (sts.windows.net)"
+                            },
+                            None,
                         ),
-                        copy_field("Expected audience", entra_aud),
+                        copy_field(
+                            "Issuer URL",
+                            effective_issuer.unwrap_or(if is_v2 {
+                                "https://login.microsoftonline.com/<AZURE_TENANT_ID>/v2.0"
+                            } else {
+                                "https://sts.windows.net/<AZURE_TENANT_ID>/"
+                            }),
+                        ),
+                        copy_field(
+                            if is_v2 {
+                                "Audience (App ID GUID)"
+                            } else {
+                                "Audience (api://<APP_ID>)"
+                            },
+                            entra_aud,
+                        ),
                         copy_field("Subject / Managed Identity Object ID", sub),
                     ],
                     note: Some(
-                        "Match the exact 36-char GUID (`sub` / `oid`) and `azp`/`appid` — never a partial GUID prefix."
+                        "Match the exact 36-char GUID (`sub` / `oid`) — never a partial GUID prefix."
                             .to_owned(),
                     ),
                     cli_label: None,
@@ -763,8 +794,8 @@ fn openai_steps(
     let (provider_step, sub_val, sub_note) = match identity.kind {
         UpstreamWifIdentityKind::GcpMetadata => (
             WifRegistrationStep {
-                title: "Step 1 · Create Workload Identity Provider".to_owned(),
-                action: "Click Create Workload Identity Provider (OIDC) with Google's public issuer:".to_owned(),
+                title: "Step 1 · Create workload identity provider".to_owned(),
+                action: "Click Create identity provider (Provider type: OIDC) with Google's public issuer:".to_owned(),
                 fields: vec![
                     copy_field("OIDC Issuer URL", "https://accounts.google.com"),
                     copy_field("Audience", aud),
@@ -784,11 +815,11 @@ fn openai_steps(
             let is_private = reachability == IssuerReachability::Private;
             (
                 WifRegistrationStep {
-                    title: "Step 1 · Create Workload Identity Provider".to_owned(),
+                    title: "Step 1 · Create workload identity provider".to_owned(),
                     action: if is_private {
-                        "Click Create Workload Identity Provider, enter the issuer, and toggle on Use uploaded JWKS for token verification:"
+                        "Click Create identity provider (Provider type: OIDC), expand Advanced, and check Use uploaded JWKS for token verification:"
                     } else {
-                        "Click Create Workload Identity Provider (OIDC) and enter your cluster issuer:"
+                        "Click Create identity provider (Provider type: OIDC) and enter your cluster issuer:"
                     }
                     .to_owned(),
                     fields: vec![
@@ -799,7 +830,7 @@ fn openai_steps(
                         copy_field("Audience", aud),
                     ],
                     note: is_private.then(|| {
-                        "Private cluster: paste the output of `kubectl get --raw /openid/v1/jwks` into the `JWKS JSON` box."
+                        "Private cluster: paste the output of `kubectl get --raw /openid/v1/jwks` into `JWKS JSON` (note: mutually exclusive with Custom OIDC discovery URL)."
                             .to_owned()
                     }),
                     cli_label: Some("Fetch OIDC issuer & JWKS JSON".to_owned()),
@@ -817,8 +848,8 @@ fn openai_steps(
             let is_private = reachability == IssuerReachability::Private;
             (
                 WifRegistrationStep {
-                    title: "Step 1 · Create Workload Identity Provider".to_owned(),
-                    action: "Click Create Workload Identity Provider matching your token's `iss` and fixed `aud`:".to_owned(),
+                    title: "Step 1 · Create workload identity provider".to_owned(),
+                    action: "Click Create identity provider (Provider type: OIDC) matching your token's `iss` and fixed `aud`:".to_owned(),
                     fields: vec![
                         copy_field(
                             "OIDC Issuer URL",
@@ -827,7 +858,7 @@ fn openai_steps(
                         copy_field("Audience", aud),
                     ],
                     note: is_private.then(|| {
-                        "If your issuer isn't publicly reachable, enable `Use uploaded JWKS for token verification`."
+                        "If your issuer isn't publicly reachable, open Advanced and enable `Use uploaded JWKS for token verification` → `JWKS JSON`."
                             .to_owned()
                     }),
                     cli_label: None,
@@ -848,8 +879,8 @@ fn openai_steps(
                 .unwrap_or("api://<AZURE_APP_ID>");
             (
                 WifRegistrationStep {
-                    title: "Step 1 · Create Workload Identity Provider (Azure Entra ID)".to_owned(),
-                    action: "Ensure Entra App Registration sets `api://<APP_ID>`, then register Entra in OpenAI:".to_owned(),
+                    title: "Step 1 · Create workload identity provider (Azure Entra ID)".to_owned(),
+                    action: "Ensure Entra App Registration sets `api://<APP_ID>`, then click Create identity provider (Provider type: OIDC):".to_owned(),
                     fields: vec![
                         copy_field(
                             "OIDC Issuer URL",
@@ -879,8 +910,8 @@ fn openai_steps(
             let is_private = reachability != IssuerReachability::Public;
             (
                 WifRegistrationStep {
-                    title: "Step 1 · Create Workload Identity Provider (SPIFFE)".to_owned(),
-                    action: "Register your SPIRE `jwt_issuer` in OpenAI (with uploaded JWKS if private):".to_owned(),
+                    title: "Step 1 · Create workload identity provider (SPIFFE)".to_owned(),
+                    action: "Click Create identity provider (Provider type: OIDC) with your SPIRE `jwt_issuer` (use Advanced → Use uploaded JWKS for token verification if private):".to_owned(),
                     fields: vec![
                         copy_field(
                             "OIDC Issuer URL",
@@ -892,7 +923,7 @@ fn openai_steps(
                         "OpenAI requires JWT-SVIDs with `iss`, `iat`, `sub`, `aud`, `exp`, and header `kid`."
                             .to_owned(),
                     ),
-                    cli_label: Some("Fetch SPIRE JWKS bundle".to_owned()),
+                    cli_label: Some("Fetch SPIRE JWKS JSON".to_owned()),
                     cli_command: Some("spire-server bundle show -format spiffe".to_owned()),
                     cli_expanded_by_default: is_private,
                 },
@@ -911,13 +942,13 @@ fn openai_steps(
         provider_step,
         WifRegistrationStep {
             title: "Step 2 · Create mapping & copy IDs → Next".to_owned(),
-            action: "Open the provider → click Create mapping, bind your Project + Service Account, then copy IDs back into cc-lb:".to_owned(),
+            action: "Open the provider → click Create mapping, choose Project & Service account (or Create a new service account in this project), then copy IDs back into cc-lb:".to_owned(),
             fields: vec![
                 plain_field("Key", "sub", None),
                 copy_field("Value", sub_val),
                 plain_field(
                     "Bring back to cc-lb",
-                    "Workload Identity Provider ID (`wip_...`) & Service Account ID (`svc_...`)",
+                    "Provider ID (`idp_...`) from Workload Identity Provider table & Service Account ID from Project settings → Service accounts",
                     None,
                 ),
             ],
@@ -942,10 +973,10 @@ fn google_sts_steps(
         UpstreamWifIdentityKind::AwsSts => vec![
             WifRegistrationStep {
                 title: "Step 1 · Add AWS provider to Workload Identity Pool".to_owned(),
-                action: "Select or create a Pool → Add provider → Select `AWS` (NOT OpenID Connect):".to_owned(),
+                action: "Create pool (or Add provider to pool) → Select a provider: `AWS`:".to_owned(),
                 fields: vec![
                     copy_field("AWS account ID", "<AWS_12_DIGIT_ACCOUNT_ID>"),
-                    plain_field("Default attribute mapping", "google.subject=assertion.arn", Some("Keep default AWS role mappings")),
+                    plain_field("Google 1 (attribute mapping)", "google.subject = assertion.arn", Some("Keep AWS 2 (`attribute.aws_role`) default mapping")),
                 ],
                 note: None,
                 cli_label: Some("Or run gcloud CLI (create Pool + AWS provider)".to_owned()),
@@ -957,7 +988,7 @@ fn google_sts_steps(
             },
             WifRegistrationStep {
                 title: "Step 2 · Grant IAM role & copy provider path → Next".to_owned(),
-                action: "Grant `roles/aiplatform.user` (Direct Resource Access) or `roles/iam.workloadIdentityUser` (SA Impersonation), then copy the resource name:".to_owned(),
+                action: "Grant access using federated identities (Recommended) for `roles/aiplatform.user`, or use Service account impersonation, then copy the provider resource:".to_owned(),
                 fields: vec![copy_field(
                     "Provider resource template",
                     "//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/providers/<PROVIDER_ID>",
@@ -984,15 +1015,15 @@ fn google_sts_steps(
             vec![
                 WifRegistrationStep {
                     title: "Step 1 · Add Entra OIDC provider with Allowed audiences".to_owned(),
-                    action: "Add provider → Select `OpenID Connect (OIDC)` and configure custom Allowed audiences matching Entra's App ID URI:".to_owned(),
+                    action: "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)`, choose `Allowed audiences`, and configure mappings:".to_owned(),
                     fields: vec![
                         copy_field("Issuer (URL)", issuer_val),
                         copy_field_hint(
-                            "Allowed audiences",
+                            "Audiences → Audience 1",
                             entra_aud,
                             "Must also be entered in Step 2 Expected audience on cc-lb",
                         ),
-                        plain_field("Attribute mapping", "google.subject=assertion.sub", None),
+                        plain_field("Configure provider attributes (Google 1 / OIDC 1)", "google.subject = assertion.sub", None),
                     ],
                     note: Some(
                         "Entra IMDS tokens carry `aud = api://<APP_ID>`. cc-lb still sends `//iam.googleapis.com/...` to sts.googleapis.com while verifying the IMDS token against Expected audience."
@@ -1027,9 +1058,14 @@ fn google_sts_steps(
                     "<SPIRE_JWT_ISSUER_HTTPS_URL>"
                 },
             );
+            let export_cmd = if identity.kind == UpstreamWifIdentityKind::K8sTokenRequest {
+                "kubectl get --raw /openid/v1/jwks > cluster-jwks.json"
+            } else {
+                "spire-server bundle show -format spiffe > cluster-jwks.json"
+            };
             let cli_cmd = if is_private {
                 format!(
-                    "# 1. Export cluster/SPIRE JWKS locally, then register with --jwk-json-path (not available in GCP Console UI):\nkubectl get --raw /openid/v1/jwks > cluster-jwks.json\ngcloud iam workload-identity-pools providers create-oidc \"<PROVIDER_ID>\" \\\n  --project=\"<PROJECT_ID>\" --location=\"global\" \\\n  --workload-identity-pool=\"<POOL_ID>\" \\\n  --issuer-uri=\"{issuer_val}\" \\\n  --jwk-json-path=\"cluster-jwks.json\" \\\n  --attribute-mapping=\"google.subject=assertion.sub\""
+                    "# 1. Export cluster/SPIRE JWKS JSON (upload via Console `JWK file (JSON)` → Browse, max 80kB, or pass --jwk-json-path):\n{export_cmd}\ngcloud iam workload-identity-pools providers create-oidc \"<PROVIDER_ID>\" \\\n  --project=\"<PROJECT_ID>\" --location=\"global\" \\\n  --workload-identity-pool=\"<POOL_ID>\" \\\n  --issuer-uri=\"{issuer_val}\" \\\n  --jwk-json-path=\"cluster-jwks.json\" \\\n  --attribute-mapping=\"google.subject=assertion.sub\""
                 )
             } else {
                 format!(
@@ -1039,28 +1075,44 @@ fn google_sts_steps(
             vec![
                 WifRegistrationStep {
                     title: if is_private {
-                        "Step 1 · Create OIDC provider via gcloud CLI (--jwk-json-path)"
+                        "Step 1 · Add OIDC provider & upload JWK file (JSON)"
                     } else {
                         "Step 1 · Add OpenID Connect (OIDC) provider"
                     }
                     .to_owned(),
                     action: if is_private {
-                        "GCP Console UI only supports public OIDC discovery. Use the `gcloud` CLI below to upload your static JWK JSON:"
+                        "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)`, upload your static JWKS under `JWK file (JSON)` → Browse (max 80kB), or run the gcloud CLI:"
                     } else {
-                        "In your Pool → Add provider → OpenID Connect (OIDC) with Default audience:"
+                        "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)` with `Default audience`:"
                     }
                     .to_owned(),
-                    fields: vec![
-                        copy_field("Issuer (URL)", issuer_val),
-                        plain_field("Audiences", "Default audience (//iam.googleapis.com/...)", None),
-                        plain_field("Attribute mapping", "google.subject=assertion.sub", None),
-                    ],
+                    fields: {
+                        let mut f = vec![copy_field("Issuer (URL)", issuer_val)];
+                        if is_private {
+                            f.push(plain_field(
+                                "JWK file (JSON)",
+                                "Browse & upload exported JWKS JSON (max 80kB)",
+                                None,
+                            ));
+                        }
+                        f.push(plain_field(
+                            "Audiences",
+                            "Default audience (//iam.googleapis.com/...)",
+                            None,
+                        ));
+                        f.push(plain_field(
+                            "Configure provider attributes (Google 1 / OIDC 1)",
+                            "google.subject = assertion.sub",
+                            None,
+                        ));
+                        f
+                    },
                     note: is_private.then(|| {
-                        "Re-run `gcloud iam workload-identity-pools providers update-oidc --jwk-json-path=...` when keys rotate."
+                        "Re-upload in Console (`JWK file (JSON)`) or re-run `gcloud iam workload-identity-pools providers update-oidc --jwk-json-path=...` when keys rotate."
                             .to_owned()
                     }),
                     cli_label: Some(if is_private {
-                        "Required gcloud CLI (--jwk-json-path upload)"
+                        "Export JWKS JSON & optional gcloud CLI (--jwk-json-path)"
                     } else {
                         "Or run gcloud CLI (create OIDC provider)"
                     }
@@ -1084,13 +1136,13 @@ fn google_sts_steps(
                 .unwrap_or("<TOKEN_SUB_CLAIM>");
             let fixed_aud_note = identity.fixed_audience.as_deref().map(|a| {
                 format!(
-                    "Fixed `aud = {a}`: set GCP provider `Allowed audiences` to `{a}` and enter the same `{a}` in Step 2 Expected audience."
+                    "Fixed `aud = {a}`: select `Allowed audiences` → `Audience 1 = {a}` and enter the same `{a}` in Step 2 Expected audience."
                 )
             });
             vec![
                 WifRegistrationStep {
                     title: "Step 1 · Add OpenID Connect (OIDC) provider".to_owned(),
-                    action: "In your Pool → Add provider → OpenID Connect (OIDC):".to_owned(),
+                    action: "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)` (upload `JWK file (JSON)` if the issuer isn't public):".to_owned(),
                     fields: vec![
                         copy_field("Issuer (URL)", issuer_val),
                         plain_field(
@@ -1101,7 +1153,7 @@ fn google_sts_steps(
                                 .unwrap_or("Default audience (//iam.googleapis.com/...)"),
                             None,
                         ),
-                        plain_field("Attribute mapping", "google.subject=assertion.sub", None),
+                        plain_field("Configure provider attributes (Google 1 / OIDC 1)", "google.subject = assertion.sub", None),
                     ],
                     note: fixed_aud_note,
                     cli_label: Some("Or run gcloud CLI (create OIDC provider)".to_owned()),
@@ -1118,12 +1170,12 @@ fn google_sts_steps(
 
 fn google_sts_grant_step(subject: &str) -> WifRegistrationStep {
     WifRegistrationStep {
-        title: "Step 2 · Grant IAM role & copy provider resource → Next".to_owned(),
-        action: "Grant `roles/aiplatform.user` directly to the federated principal (leave Service account empty on Step 2), or impersonate a GSA:"
+        title: "Step 2 · Grant access & copy provider resource → Next".to_owned(),
+        action: "On the Pool → `Grant access` → choose `Grant access using federated identities (Recommended)` with `roles/aiplatform.user` (or `Grant access using service account impersonation`):"
             .to_owned(),
         fields: vec![
             copy_field(
-                "Subject value",
+                "IAM principal (Pool Subject attribute value)",
                 subject,
             ),
             copy_field(
@@ -1132,7 +1184,7 @@ fn google_sts_grant_step(subject: &str) -> WifRegistrationStep {
             ),
         ],
         note: None,
-        cli_label: Some("Or run gcloud CLI (Direct Resource Access IAM binding)".to_owned()),
+        cli_label: Some("Or run gcloud CLI (Direct federated identity IAM binding)".to_owned()),
         cli_command: Some(format!(
             "gcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"roles/aiplatform.user\" \\\n  --member=\"principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/subject/{subject}\""
         )),
@@ -1320,15 +1372,56 @@ mod tests {
             IssuerReachability::Private,
         );
         assert!(gcp_priv.registration_steps[0].cli_expanded_by_default);
-        assert!(
-            gcp_priv.registration_steps[0]
-                .cli_command
-                .as_deref()
-                .unwrap()
-                .contains("--jwk-json-path")
-        );
+        let gcp_priv_json = serde_json::to_string(&gcp_priv).unwrap();
+        assert!(gcp_priv_json.contains("JWK file (JSON)"));
+        assert!(gcp_priv_json.contains("--jwk-json-path"));
+        assert!(!gcp_priv_json.contains("not available in GCP Console UI"));
 
+        // Anthropic Entra v2.0 (login.microsoftonline.com) uses bare <AZURE_APP_ID>, whereas v1 uses api://<AZURE_APP_ID>.
         let azure = id_for(UpstreamWifIdentityKind::AzureImds, false);
+        let ant_entra_v2 = build_inspect_response(
+            &azure,
+            WifTargetProvider::Anthropic,
+            "anthropic_rfc7523",
+            true,
+            None,
+            None,
+            IssuerReachability::Public,
+        );
+        let ant_v2_json = serde_json::to_string(&ant_entra_v2).unwrap();
+        assert!(ant_v2_json.contains("v2.0 (login.microsoftonline.com)"));
+        assert!(ant_v2_json.contains("\"<AZURE_APP_ID>\""));
+
+        let mut azure_v1 = azure.clone();
+        azure_v1.issuer_url = Some("https://sts.windows.net/tenant-1/".to_owned());
+        let ant_entra_v1 = build_inspect_response(
+            &azure_v1,
+            WifTargetProvider::Anthropic,
+            "anthropic_rfc7523",
+            true,
+            None,
+            None,
+            IssuerReachability::Public,
+        );
+        let ant_v1_json = serde_json::to_string(&ant_entra_v1).unwrap();
+        assert!(ant_v1_json.contains("v1 (sts.windows.net)"));
+        assert!(ant_v1_json.contains("\"api://<AZURE_APP_ID>\""));
+
+        // OpenAI steps reflect live Console labels (idp_..., Create identity provider, Create mapping) and never wip_.
+        let oai_azure = build_inspect_response(
+            &azure,
+            WifTargetProvider::Openai,
+            "openai_rfc8693",
+            true,
+            None,
+            None,
+            IssuerReachability::Public,
+        );
+        let oai_json = serde_json::to_string(&oai_azure).unwrap();
+        assert!(oai_json.contains("idp_..."));
+        assert!(oai_json.contains("Create identity provider"));
+        assert!(!oai_json.contains("wip_"));
+
         let azure_sts = build_inspect_response(
             &azure,
             WifTargetProvider::Vertex,
@@ -1343,7 +1436,7 @@ mod tests {
             azure_sts.registration_steps[0]
                 .fields
                 .iter()
-                .any(|f| f.label.contains("Allowed audiences"))
+                .any(|f| f.label.contains("Audiences → Audience 1"))
         );
     }
 }

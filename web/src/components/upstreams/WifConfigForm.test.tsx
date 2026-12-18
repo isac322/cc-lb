@@ -180,7 +180,11 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     }
 
     render(<Harness kind="openai_api_key" />);
-    expect(screen.getByLabelText('Identity provider ID')).toBeTruthy();
+    const providerInput = screen.getByLabelText(
+      'Identity provider ID',
+    ) as HTMLInputElement;
+    expect(providerInput).toBeTruthy();
+    expect(providerInput.placeholder).toBe('idp_...');
     expect(screen.getByLabelText('Service account ID')).toBeTruthy();
     expect(screen.getByLabelText('Subject token type')).toBeTruthy();
   });
