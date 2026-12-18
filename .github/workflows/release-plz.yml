@@ -72,7 +72,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
       - uses: ./.github/actions/setup-rust-cache
 
@@ -82,7 +82,7 @@ jobs:
 
       - name: Run release-plz release
         id: release-plz
-        uses: MarcoIeni/release-plz-action@v0.5.147
+        uses: MarcoIeni/release-plz-action@v0.5.149
         with:
           command: release
           # Later musl builds hit the pest stack guard: release-plz/release-plz#3299.
@@ -114,12 +114,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
       - uses: ./.github/actions/setup-rust-cache
 
       - name: Run release-plz release-pr
-        uses: MarcoIeni/release-plz-action@v0.5.147
+        uses: MarcoIeni/release-plz-action@v0.5.149
         with:
           command: release-pr
           # Keep version generation on the same working engine as publication.

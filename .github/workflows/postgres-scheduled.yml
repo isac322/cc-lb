@@ -44,7 +44,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
       - uses: ./.github/actions/setup-rust-cache
         with:
@@ -94,7 +94,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
       - uses: ./.github/actions/setup-rust-cache
         with:
@@ -103,7 +103,7 @@ jobs:
       - name: Install sqlx-cli
         uses: taiki-e/install-action@v2
         with:
-          tool: sqlx-cli@0.9.0
+          tool: sqlx-cli@0.9.1
       - name: Export cargo-installed tools
         run: echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
       - name: Verify sqlx-cli

@@ -1,5 +1,5 @@
 name: Setup Web tooling and dependencies
-description: Restore/install Bun 1.4.4, restore Bun install cache, and run frozen-lockfile install.
+description: Restore/install Bun 1.4.5, restore Bun install cache, and run frozen-lockfile install.
 
 inputs:
   working-directory:
@@ -16,14 +16,14 @@ runs:
         set -euo pipefail
         git config --global --add safe.directory "$GITHUB_WORKSPACE" || true
 
-    - name: Cache Bun 1.4.4 binary
+    - name: Cache Bun 1.4.5 binary
       id: bun-bin-cache
       uses: actions/cache@v6
       with:
         path: ~/.local/bin
-        key: bun-bin-v1-${{ runner.os }}-${{ runner.arch }}-1.4.4
+        key: bun-bin-v1-${{ runner.os }}-${{ runner.arch }}-1.4.5
 
-    - name: Install Bun 1.4.4 on cache miss
+    - name: Install Bun 1.4.5 on cache miss
       shell: bash
       run: |
         set -euo pipefail
@@ -46,8 +46,8 @@ runs:
         import io, os, stat, sys, tarfile, urllib.error, urllib.request, zipfile
         asset, dest = sys.argv[1], sys.argv[2]
         pkg = asset.removesuffix(".zip")
-        gh_url = f"https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/{asset}"
-        npm_url = f"https://registry.npmjs.org/@oven/{pkg}/-/{pkg}-1.4.4.tgz"
+        gh_url = f"https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/{asset}"
+        npm_url = f"https://registry.npmjs.org/@oven/{pkg}/-/{pkg}-1.4.5.tgz"
         target = os.path.join(dest, "bun")
         try:
             req = urllib.request.Request(gh_url, headers={"User-Agent": "cc-lb-ci"})

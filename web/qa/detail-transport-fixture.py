@@ -29,7 +29,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
-SQLITE_CONTAINER_IMAGE = "oven/bun:1.4.4-alpine"
+SQLITE_CONTAINER_IMAGE = "oven/bun:1.4.5-alpine"
 SQLITE_CONTAINER_WORKDIR = "/var/lib/cc-lb"
 SQLITE_HELPER_PATH = "/opt/detail-transport-sqlite.ts"
 _SQLITE_CONTAINER_COUNTER = 0

@@ -102,9 +102,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         if: steps.target.outputs.version_changed == 'true' && steps.target.outputs.operation != 'resume'
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
-      # release-plz 0.3.172 supports git-only releases, but its release command
+      # release-plz supports git-only releases, but (as of 0.3.172) its release command
       # still filters out manifest-private packages before applying that mode.
       - name: Expose private server package to release-plz
         if: steps.target.outputs.version_changed == 'true' && steps.target.outputs.operation != 'resume'
@@ -122,11 +122,11 @@ jobs:
       - name: Run release-plz server release
         id: release-plz
         if: steps.target.outputs.version_changed == 'true' && steps.target.outputs.operation != 'resume'
-        uses: MarcoIeni/release-plz-action@v0.5.147
+        uses: MarcoIeni/release-plz-action@v0.5.149
         with:
           command: release
           config: release-plz-server.toml
-          version: 0.3.172
+          version: 0.5.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

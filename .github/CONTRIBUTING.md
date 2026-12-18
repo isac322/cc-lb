@@ -6,8 +6,8 @@ To run cc-lb rather than change it, follow the [documentation site](https://cc-l
 
 ## Development setup
 
-- Use Rust 1.99.1 from `rust-toolchain.toml`.
-- Install Bun 1.4.4 or newer; the workspace build compiles the admin SPA.
+- Use Rust 1.100.1 from `rust-toolchain.toml`.
+- Install Bun 1.4.5 or newer; the workspace build compiles the admin SPA.
 - Install the Wasm fixture target:
 
   ```bash

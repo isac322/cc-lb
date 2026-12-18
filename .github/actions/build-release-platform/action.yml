@@ -62,7 +62,7 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Download prebuilt Admin SPA dist
-      uses: actions/download-artifact@v7
+      uses: actions/download-artifact@v8
       with:
         name: admin-spa-dist
         path: web/dist

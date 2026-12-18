@@ -102,7 +102,7 @@ jobs:
           mv "$RUNNER_TEMP/docker-mounts.tar" "$ctx/docker-mounts.tar"
           cat > "$ctx/Dockerfile" <<EOF
           # syntax=docker/dockerfile:1
-          FROM alpine:3.24 AS inject
+          FROM alpine:3.25 AS inject
           COPY docker-mounts.tar /docker-mounts.tar
           RUN --mount=type=cache,id=cargo-home,sharing=shared,target=/cargo-home \
               --mount=type=cache,id=bun-linux-${HOST_ARCH},target=/bun \
@@ -164,7 +164,7 @@ jobs:
           mkdir -p "$ctx"
           cat > "$ctx/Dockerfile" <<EOF
           # syntax=docker/dockerfile:1
-          FROM alpine:3.24 AS extract
+          FROM alpine:3.25 AS extract
           RUN --mount=type=cache,id=cargo-home,sharing=shared,target=/cargo-home \
               --mount=type=cache,id=bun-linux-${HOST_ARCH},target=/bun \
               --mount=type=cache,id=sccache,sharing=shared,target=/sccache \
