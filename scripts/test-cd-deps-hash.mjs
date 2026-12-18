@@ -87,7 +87,7 @@ function makeFixtureRepo() {
     path.join(root, 'Dockerfile'),
     [
       'FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx',
-      'FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine AS admin-spa',
+      'FROM --platform=$BUILDPLATFORM oven/bun:1.4.5-alpine AS admin-spa',
       'FROM --platform=$BUILDPLATFORM rust:1.99.1-alpine AS builder',
       '',
     ].join('\n'),

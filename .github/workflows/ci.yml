@@ -109,7 +109,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          prefix="target-ws-v4-${RUNNER_OS}-${RUNNER_ARCH}-cov-1.99.1-${LOCK_HASH}-"
+          prefix="target-ws-v4-${RUNNER_OS}-${RUNNER_ARCH}-cov-1.100.1-${LOCK_HASH}-"
           if ! caches=$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/caches?key=${prefix}&per_page=100" 2>/dev/null); then
             echo "::warning::gh api actions/caches lookup failed; falling back to cov_cache_hit=false"
             echo "hit=false" >> "$GITHUB_OUTPUT"
@@ -204,7 +204,7 @@ jobs:
         run: node --test tests/real-client/provider-e2e/client-harness/*.test.mjs tests/real-client/provider-e2e/codex169/*.test.mjs tests/real-client/provider-e2e/agy159/*.test.mjs
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
       - name: Cache Go build cache
         uses: actions/cache@v6
@@ -242,11 +242,11 @@ jobs:
 
       - uses: azure/setup-helm@v5
         with:
-          version: v4.3.1
+          version: v4.3.3
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.99.1
+          toolchain: 1.100.1
 
       - name: Inspect release target
         id: release
@@ -260,7 +260,7 @@ jobs:
             "$version" "$(git rev-parse HEAD)" "$(git log -1 --format=%ct)" "$rust_version" "$deps_hash" \
             >> "$GITHUB_OUTPUT"
 
-      # release-plz 0.3.172 supports git-only releases, but its release command
+      # release-plz supports git-only releases, but (as of 0.3.172) its release command
       # still filters out manifest-private packages before applying that mode.
       - name: Expose private server package to release-plz
         run: |
@@ -276,11 +276,11 @@ jobs:
 
 
       - name: Install and dry-run release-plz server release
-        uses: MarcoIeni/release-plz-action@v0.5.147
+        uses: MarcoIeni/release-plz-action@v0.5.149
         with:
           command: release
           config: release-plz-server.toml
-          version: 0.3.172
+          version: 0.5.0
           dry_run: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -452,9 +452,9 @@ jobs:
         with:
           lookup-only: true
           path: target/llvm-cov-target/debug
-          key: target-ws-v4-${{ runner.os }}-${{ runner.arch }}-cov-1.99.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tools/workspace-hack/Cargo.toml') }}-exact
+          key: target-ws-v4-${{ runner.os }}-${{ runner.arch }}-cov-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tools/workspace-hack/Cargo.toml') }}-exact
           restore-keys: |
-            target-ws-v4-${{ runner.os }}-${{ runner.arch }}-cov-1.99.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tools/workspace-hack/Cargo.toml') }}-
+            target-ws-v4-${{ runner.os }}-${{ runner.arch }}-cov-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'tools/workspace-hack/Cargo.toml') }}-
       - name: Decide whether coverage seed is required
         id: decide
         run: |
@@ -522,7 +522,7 @@ jobs:
       - name: Install promtool
         uses: ./.github/actions/setup-promtool
         with:
-          version: 3.15.0
+          version: 3.17.0
       - name: Check alert rule syntax
         run: promtool check rules deploy/alerts/*.yml
       - name: Validate Grafana dashboards
@@ -749,7 +749,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.local/llvm-cov-bins
-          key: llvm-cov-bins-v1-${{ runner.os }}-${{ runner.arch }}-1.99.1
+          key: llvm-cov-bins-v1-${{ runner.os }}-${{ runner.arch }}-1.100.1
       - name: Verify lightweight LLVM coverage binaries
         id: llvm-check
         run: |
@@ -810,7 +810,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ~/.local/llvm-cov-bins
-          key: llvm-cov-bins-v1-${{ runner.os }}-${{ runner.arch }}-1.99.1
+          key: llvm-cov-bins-v1-${{ runner.os }}-${{ runner.arch }}-1.100.1
       - name: Export LLVM coverage tool paths
         run: |
           set -euo pipefail

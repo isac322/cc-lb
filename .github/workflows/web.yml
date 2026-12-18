@@ -128,8 +128,8 @@ jobs:
     # Keep this version aligned with playwright in bun.lock. Browsers, fonts,
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --ipc=host
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -148,7 +148,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Verify Playwright image version
         run: |
-          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.64.1", "Update the Playwright container image with bun.lock");'
+          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
       - name: Build static web bundle
         run: bun run --shell=bun build
       - name: Verify and capture Codex credit views
@@ -233,8 +233,8 @@ jobs:
     # Keep this version aligned with playwright in bun.lock. Browsers, fonts,
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --ipc=host
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -250,7 +250,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Verify Playwright image version
         run: |
-          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.64.1", "Update the Playwright container image with bun.lock");'
+          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
       - name: Build static web bundle
         run: bun run --shell=bun build
       - name: Verify and capture provider pool and settled quota views
@@ -314,8 +314,8 @@ jobs:
     # Keep this version aligned with playwright in bun.lock. Browsers, fonts,
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --ipc=host
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -331,7 +331,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Verify Playwright image version
         run: |
-          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.64.1", "Update the Playwright container image with bun.lock");'
+          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
       - name: Build static web bundle
         run: bun run --shell=bun build
       - name: Verify and capture pricing completeness views
@@ -368,8 +368,8 @@ jobs:
     # Keep this version aligned with playwright in bun.lock. Browsers, fonts,
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble
-      options: --ipc=host
+      image: mcr.microsoft.com/playwright:v1.66.1-noble
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -385,7 +385,7 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Verify Playwright image version
         run: |
-          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.64.1", "Update the Playwright container image with bun.lock");'
+          bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
       - name: Capture matching base-branch pricing views
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

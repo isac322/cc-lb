@@ -50,10 +50,7 @@ export interface AccountIdentity {
   projectId: string | null;
 }
 export type IdentityVerdict =
-  | 'same'
-  | 'different'
-  | 'unknown'
-  | 'first_connect';
+  'same' | 'different' | 'unknown' | 'first_connect';
 
 export interface ConnectOutcome {
   provider: OAuthProvider;

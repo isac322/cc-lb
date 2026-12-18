@@ -89,9 +89,7 @@ const unixSecondsSearchParam = z.preprocess((value) => {
 
 const ALL_EVENT_KINDS = 'all';
 type EffectiveEventKind =
-  | RequestEventKind
-  | typeof ALL_EVENT_KINDS
-  | 'generation';
+  RequestEventKind | typeof ALL_EVENT_KINDS | 'generation';
 /** The kind Logs lists when the URL names none: model traffic, `/v1/messages`. */
 const DEFAULT_EVENT_KIND = 'generation' as const;
 

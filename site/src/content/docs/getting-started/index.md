@@ -24,8 +24,8 @@ cc-lb does not translate between providers or act as a universal multi-provider 
 
 ### Prerequisites
 
-- A Linux host with Git, [rustup](https://rustup.rs/), and Bun 1.4.4 or newer.
-- Rust 1.99.1 from the repository's `rust-toolchain.toml`.
+- A Linux host with Git, [rustup](https://rustup.rs/), and Bun 1.4.5 or newer.
+- Rust 1.100.1 from the repository's `rust-toolchain.toml`.
 - The `wasm32-unknown-unknown` Rust target for bundled Wasmtime fixtures.
 - `openssl` for generating local secrets.
 

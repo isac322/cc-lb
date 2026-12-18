@@ -5,9 +5,7 @@
 
 /** Config surface that can resolve the failure, when there is one. */
 export type ErrorCodeTarget =
-  | 'principal-router'
-  | 'principal-limits'
-  | 'upstream';
+  'principal-router' | 'principal-limits' | 'upstream';
 
 /** DOM ids of the principal detail cards the explanations link to. */
 export const PRINCIPAL_ROUTER_ANCHOR = 'principal-router';

@@ -29,7 +29,7 @@
 FROM --platform=$BUILDPLATFORM tonistiigi/xx:1.10.0 AS xx
 
 # ---- Architecture-independent cc-lb-admin dashboard SPA build ----
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine AS admin-spa
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.5-alpine AS admin-spa
 SHELL ["/bin/ash", "-exuo", "pipefail", "-c"]
 
 ARG BUILDOS
@@ -58,7 +58,7 @@ RUN if [ "${SKIP_SPA}" != "1" ]; then \
     fi
 
 # ---- Shared Rust cross-compilation base (no admin SPA assets) ----
-FROM --platform=$BUILDPLATFORM rust:1.99.1-alpine AS builder-base
+FROM --platform=$BUILDPLATFORM rust:1.100.1-alpine AS builder-base
 SHELL ["/bin/ash", "-exuo", "pipefail", "-c"]
 
 # clang/lld: xx uses clang as the cross linker driver for every target
@@ -305,7 +305,7 @@ RUN --mount=type=cache,id=cargo-home,sharing=shared,target=/cargo-home \
     /usr/local/bin/docker-cargo-build.sh cc-lb-admin-server cc-lb-admin spa
 
 # ---- CI smoke: run the static binary on BuildKit without a local Docker daemon ----
-FROM alpine:3.24 AS smoke
+FROM alpine:3.25 AS smoke
 ARG EXPECTED_VERSION=
 COPY --link --from=builder /out/cc-lb /usr/local/bin/cc-lb
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
@@ -315,13 +315,13 @@ RUN /usr/local/bin/cc-lb --version && \
     fi
 
 # ---- Seed nonroot-owned runtime data directory (for fresh Docker volumes) ----
-FROM --platform=$BUILDPLATFORM alpine:3.24 AS runtime-dirs
+FROM --platform=$BUILDPLATFORM alpine:3.25 AS runtime-dirs
 RUN mkdir -p /rootfs/var/lib/cc-lb && \
     chown 65532:65532 /rootfs/var/lib/cc-lb && \
     chmod 0700 /rootfs/var/lib/cc-lb
 
 # ---- Shared distroless nonroot runtime image ----
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:25ac8f0c3b2334a9eb05452266bd4697864a8c8ef0ef71e5e6480d7f92868329 AS distroless-runtime
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS distroless-runtime
 COPY --link --from=runtime-dirs /rootfs/var/lib /var/lib
 USER 65532:65532
 

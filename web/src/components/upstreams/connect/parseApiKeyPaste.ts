@@ -6,9 +6,7 @@
 
 /** The §5 remediation codes the prefix alone decides. */
 export type ApiKeyPrefixGate =
-  | 'key_admin'
-  | 'key_enterprise_scoped'
-  | 'key_oat';
+  'key_admin' | 'key_enterprise_scoped' | 'key_oat';
 
 export type ParsedApiKey =
   | { kind: 'empty' }

@@ -55,7 +55,7 @@ hyper-util = { workspace = true, features = ["http1", "http2", "server-auto", "s
 rustls.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tower = { workspace = true, features = ["util"] }
