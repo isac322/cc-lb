@@ -7426,6 +7426,38 @@ fn compact_owner_body(body: &Value) -> Arc<Value> {
                 map.insert(key.to_owned(), Value::String(s.clone()));
             }
         }
+        if let Some(conv) = obj.get("conversation") {
+            match conv {
+                Value::String(s) if s.len() <= 512 => {
+                    map.insert("conversation".to_owned(), Value::String(s.clone()));
+                }
+                Value::Object(conv_obj) => {
+                    if let Some(Value::String(id)) = conv_obj.get("id")
+                        && id.len() <= 512
+                    {
+                        let mut compact_conv = serde_json::Map::new();
+                        compact_conv.insert("id".to_owned(), Value::String(id.clone()));
+                        map.insert("conversation".to_owned(), Value::Object(compact_conv));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(Value::Array(tags)) = obj.get("tags")
+            && tags
+                .iter()
+                .any(|t| t.as_str() == Some("product=hermes-agent"))
+        {
+            let mut compact_tags = vec![Value::String("product=hermes-agent".to_owned())];
+            if let Some(conv_tag) = tags
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|t| t.starts_with("conversation=") && t.len() <= "conversation=".len() + 512)
+            {
+                compact_tags.push(Value::String(conv_tag.to_owned()));
+            }
+            map.insert("tags".to_owned(), Value::Array(compact_tags));
+        }
         for key in ["store", "generate"] {
             if let Some(Value::Bool(b)) = obj.get(key) {
                 map.insert(key.to_owned(), Value::Bool(*b));
@@ -7784,6 +7816,7 @@ pub(crate) mod tests {
                     has_explicit_affinity: false,
                     owner_failover_fallback: None,
                     reconciled_body: None,
+                    input_tokens_estimate: None,
                 },
                 body: Arc::new(serde_json::json!({})),
                 frame: Bytes::new(),
@@ -7801,6 +7834,7 @@ pub(crate) mod tests {
                 attempted: true,
                 attempt_num: 1,
                 charged_bytes: 0,
+                body_charged_bytes: 0,
                 usage: None,
                 usage_complete: false,
                 incomplete_reason: None,
@@ -8768,6 +8802,7 @@ pub(crate) mod tests {
                         has_explicit_affinity: false,
                         owner_failover_fallback: None,
                         reconciled_body: None,
+                        input_tokens_estimate: None,
                     },
                     body: Arc::new(serde_json::json!({})),
                     frame: Bytes::new(),
@@ -8785,6 +8820,7 @@ pub(crate) mod tests {
                     attempted: true,
                     attempt_num: 1,
                     charged_bytes: 0,
+                    body_charged_bytes: 0,
                     usage: Some(usage),
                     usage_complete,
                     incomplete_reason: None,
@@ -9904,6 +9940,7 @@ pub(crate) mod tests {
                 has_explicit_affinity: false,
                 owner_failover_fallback: None,
                 reconciled_body: None,
+                input_tokens_estimate: None,
             },
             body: Arc::new(serde_json::json!({})),
             frame: Bytes::new(),
@@ -9921,6 +9958,7 @@ pub(crate) mod tests {
             attempted: sent,
             attempt_num: u32::from(sent),
             charged_bytes: 0,
+            body_charged_bytes: 0,
             usage: None,
             usage_complete: false,
             incomplete_reason: None,
@@ -20167,6 +20205,7 @@ pub(crate) mod tests {
                 echo_metadata: None,
                 terminal_delivery: TerminalDelivery::ResponseTerminalDelivered,
                 evicted_for_continuation: false,
+                input_tokens_estimate: None,
             },
         );
         gw.connections.insert(1, upstream_id);
@@ -22377,6 +22416,7 @@ pub(crate) mod tests {
                 has_explicit_affinity: false,
                 owner_failover_fallback: None,
                 reconciled_body: None,
+                input_tokens_estimate: None,
             },
             body: Arc::new(serde_json::json!({})),
             frame: Bytes::new(),
@@ -22394,6 +22434,7 @@ pub(crate) mod tests {
             attempted: false,
             attempt_num: 1,
             charged_bytes: 0,
+            body_charged_bytes: 0,
             usage: None,
             usage_complete: false,
             incomplete_reason: None,

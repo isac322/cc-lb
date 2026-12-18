@@ -2692,7 +2692,15 @@ impl Lifecycle {
         effective_body: &Arc<Value>,
         cache_breakpoints: &[CacheBreakpoint],
         observer: Option<&LifecycleContext>,
-    ) -> Result<(Option<LimitReservation>, Option<AuthLimitSubject>), WebSocketError> {
+        input_tokens_floor: Option<i64>,
+    ) -> Result<
+        (
+            Option<LimitReservation>,
+            Option<AuthLimitSubject>,
+            Option<i64>,
+        ),
+        WebSocketError,
+    > {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
