@@ -4020,6 +4020,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
   const isInitialLoading =
     !hasError &&
     !allDenied &&
+    !partiallyDenied &&
     ((identitiesQuery.isLoading && identitiesQuery.data === undefined) ||
       (rulesQuery.isLoading && rulesQuery.data === undefined));
 
@@ -4068,7 +4069,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
             label="Federation info"
             text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
           />
-          {!isInitialLoading && !hasError ? (
+          {!isInitialLoading && !hasError && !allDenied && !partiallyDenied ? (
             <Badge tone="neutral">
               {targetRules.length} {targetRules.length === 1 ? 'rule' : 'rules'}{' '}
               · {identities.length}{' '}
