@@ -269,6 +269,13 @@ including `store:false` turns. cc-lb records reasoning from `response.output_ite
 and later response snapshots before forwarding those events. Existing SHA-256 affinity
 rows keep their storage format.
 
+A durable `previous_response_id` (on HTTP, or on a WebSocket turn whose id the live connection
+does not own) must itself resolve to an upstream that owns it for the authenticated principal.
+Other matched state in the same request, such as a `conversation` or reasoning
+`encrypted_content`, never authorizes the continuation or binds the unknown id to the caller:
+the request returns `409` before dispatch (`400 previous_response_not_found` on an OAuth-only
+or Codex-backend WebSocket, so Codex resends its context).
+
 A live `previous_response_id` does not override another upstream's reasoning ownership:
 conflicting owners return `400 upstream_affinity_unavailable`; unknown, unavailable, or
 epoch-mismatched owners return `409` (while affinity storage or persistence failures return `503`),

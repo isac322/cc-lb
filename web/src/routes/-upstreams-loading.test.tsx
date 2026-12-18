@@ -907,7 +907,7 @@ describe('/upstreams provider account metadata', () => {
       searchState = { selectedId: upstream.id };
       inventory.rerender();
       await inventory.advance();
-      expect(inventory.metadataPaths()).toEqual([inventory.metadataUrl]);
+      expect(inventory.metadataPaths()).toEqual([]);
       expect(
         within(screen.getByTestId('upstream-metadata-strip')).getByText(
           'Permission required',

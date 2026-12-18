@@ -242,7 +242,7 @@ use crate::upstream_affinity::{
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
     is_openai_unknown_reasoning_only, openai_encrypted_state_digests_by_last_occurrence,
     openai_reasoning_owner_failover_mode, path_affinity_key, realtime_call_affinity_key,
-    request_observes_response_affinity, required_xai_previous_response_key,
+    request_observes_response_affinity, required_previous_response_key,
     strip_openai_reasoning_encrypted_items,
 };
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
@@ -3022,7 +3022,7 @@ impl Lifecycle {
             None
         };
         let mut reconciled_body: Option<(Arc<Value>, Bytes)> = None;
-        let required_key = required_xai_previous_response_key(capability, Some(body), &keys);
+        let required_key = required_previous_response_key(capability, Some(body), &keys);
         let mut affinity = match self
             .resolve_request_affinities_detailed(&keys, required_key, view)
             .await
@@ -5407,7 +5407,7 @@ impl Lifecycle {
         let resolved_affinity_outcome = match self
             .resolve_request_affinities_detailed(
                 &request_affinity_keys,
-                required_xai_previous_response_key(
+                required_previous_response_key(
                     request_capability,
                     body_view.value(),
                     &request_affinity_keys,

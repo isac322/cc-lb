@@ -696,7 +696,7 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
             cache_creation_1h_input_tokens: 0,
             cache_read_input_tokens: 0,
             output_tokens: 7,
-            list_cost_micros: 0,
+            list_cost_micros: 5,
         }],
     };
     let revision = switched.body["spec_revision"].as_u64().unwrap();
@@ -715,6 +715,8 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     assert_eq!(reported.status, StatusCode::OK, "{}", reported.body);
     assert_eq!(reported.body["source"], "real");
     assert_eq!(reported.body["attribution"], "service_account");
+    assert_eq!(reported.body["month"]["tokens"], 20);
+    assert_eq!(reported.body["month"]["cost_usd_micros"], 5);
     assert_eq!(reported.body["provider_report_state"], "reported");
     assert!(reported.body["attribution_workspace_id"].is_null());
     assert!(
