@@ -553,14 +553,20 @@ mod tests {
 
         let replacement = record(SubscriptionQuotaSampleKind::Sample, 1_990, Some(0.2));
         assert!(
-            cache.publish_oauth(upstream_id, 2, None, std::slice::from_ref(&replacement)).await
+            cache
+                .publish_oauth(upstream_id, 2, None, std::slice::from_ref(&replacement))
+                .await
         );
         assert_eq!(meter().utilization, Some(0.2));
 
         // A routine refresh advances the generation but leaves the durable
         // reading in place, so the next rebuild must still show it.
         let mut generations = cache.oauth_generations.lock().await;
-        cache.install_rebind(&mut generations, [(upstream_id, 3)].into_iter(), &[replacement]);
+        cache.install_rebind(
+            &mut generations,
+            [(upstream_id, 3)].into_iter(),
+            &[replacement],
+        );
         assert_eq!(meter().utilization, Some(0.2));
     }
 

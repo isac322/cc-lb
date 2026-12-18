@@ -3976,10 +3976,8 @@ impl ResponsesWebSocketGateway {
                         upstream_ttfb_ms: turn.metrics.upstream_ttfb_ms,
                         observed_at_unix_millis: None,
                         protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
-                        oauth_token_generation: self
-                            .connection_credentials
-                            .get(&connection_id)
-                            .and_then(|credential| credential.oauth_token_generation),
+                        // This synthetic 101 carries no quota headers.
+                        oauth_token_generation: None,
                     });
                 }
                 if let Some(first_delta_ms) = outcome.first_content_delta_ms {
