@@ -13,17 +13,24 @@ import { ApiError } from './api';
 import { useOrdinaryPermission } from './authSession';
 import { type PolledDataResult, usePolledData } from './usePolledData';
 
+let preflightPermissionDenied: ApiError | null = null;
+
 /**
  * Synthetic 403 returned synchronously when the authenticated session lacks an
- * ordinary read permission. Prevents doomed GET requests (no audit_log noise)
- * and prevents skeleton -> PermissionState flashes on initial render.
+ * ordinary read permission. Lazy-initialized so tests that mock `./api` without
+ * `ApiError` can still import `queries.ts` transitively.
  */
-export const PREFLIGHT_PERMISSION_DENIED = new ApiError(
-  403,
-  'forbidden',
-  null,
-  'Permission required',
-);
+export function getPreflightPermissionDenied(): ApiError {
+  if (preflightPermissionDenied === null) {
+    preflightPermissionDenied = new ApiError(
+      403,
+      'forbidden',
+      null,
+      'Permission required',
+    );
+  }
+  return preflightPermissionDenied;
+}
 
 export function deniedQueryResult<TData, TError>(
   query: UseQueryResult<TData, TError>,
@@ -31,7 +38,7 @@ export function deniedQueryResult<TData, TError>(
   const denied = {
     ...query,
     data: undefined,
-    error: PREFLIGHT_PERMISSION_DENIED as unknown as TError,
+    error: getPreflightPermissionDenied() as unknown as TError,
     status: 'error',
     fetchStatus: 'idle',
     isPending: false,
@@ -108,7 +115,7 @@ export function deniedInfiniteQueryResult<TData, TError>(
   const denied = {
     ...query,
     data: undefined,
-    error: PREFLIGHT_PERMISSION_DENIED as unknown as TError,
+    error: getPreflightPermissionDenied() as unknown as TError,
     status: 'error',
     fetchStatus: 'idle',
     isPending: false,
