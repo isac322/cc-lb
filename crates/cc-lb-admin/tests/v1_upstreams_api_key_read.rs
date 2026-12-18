@@ -18,9 +18,9 @@ use cc_lb_control::DynamicView;
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability,
     ApiKeyResolution, ApiKeyType, ApiKeyUsagePollOutcome, ApiKeyWorkspace, ApiKeyWorkspaceMode,
-    ApiUsageAttribution, RemediationCode, RequestEvent, RequestEventStore, UpstreamApiKeyStore,
-    UpstreamApiUsageBucketWrite, UpstreamCreate, UpstreamKind, UpstreamStore,
-    UsageRollupResolution, UsageRollupStore,
+    ApiUsageAttribution, Provider, ProviderProjectSource, ProviderReportState, RemediationCode,
+    RequestEvent, RequestEventStore, UpstreamApiKeyStore, UpstreamApiUsageBucketWrite,
+    UpstreamCreate, UpstreamKind, UpstreamStore, UsageRollupResolution, UsageRollupStore,
 };
 use fake_anthropic::{FakeApiKey, FakeWorkspace, IDENTITY_LINKED_MESSAGE, KeyPolicy, Script};
 use http_body_util::BodyExt;
@@ -1403,9 +1403,10 @@ async fn usg_07_demoted_after_reports_serves_the_stale_snapshot() {
     assert_eq!(body["source"], "real");
     assert_eq!(body["stale"], true);
     assert_eq!(body["fix"], json!({"code": "usage_poll_failed"}));
-    // The last snapshot stays readable: the card dates it from the buckets.
+    // The last successful snapshot includes both daily and hourly buckets.
     assert_eq!(series_input_tokens(&body), 30);
-    assert_eq!(body["month"]["tokens"], 30);
+    assert_eq!(body["month"]["tokens"], 60);
+    assert_eq!(body["month"]["cost_usd_micros"], 6);
 }
 
 // R2-2: a transient outage is stale without a fix code.
@@ -1485,16 +1486,129 @@ async fn usg_09_month_block_is_the_calendar_month_for_any_range() {
     }
 }
 
-async fn usg_10_month_boundaries_follow_utc() {
+#[tokio::test]
+async fn reported_month_includes_hourly_only_usage() {
     let h = spawn_api_key_harness().await;
     let id = reported_org(
         &h,
         "org",
         Some("apikey_01"),
+        vec![key_bucket(3_600, NOW - HOUR, "m", 13, 17)],
+    )
+    .await;
+
+    let body = usage(&h, id, "range=24h&step=hour").await.body;
+    assert_eq!(body["attribution"], "api_key");
+    assert_eq!(body["month"]["tokens"], 13);
+    assert_eq!(body["month"]["cost_usd_micros"], 17);
+}
+
+#[tokio::test]
+async fn reported_month_uses_daily_and_hourly_workspace_buckets_without_overlap() {
+    let h = spawn_api_key_harness().await;
+    let today = NOW / DAY * DAY;
+    let workspace_bucket = |width, start, tokens, cost| {
+        bucket(
+            ApiUsageAttribution::Workspace,
+            "wrkspc_P",
+            width,
+            start,
+            "m",
+            tokens,
+            cost,
+        )
+    };
+    let id = reported_org(
+        &h,
+        "org",
+        None,
         vec![
-            key_bucket(86_400, JAN_1_2027 - DAY, "claude-sonnet-4-5", 31, 1),
-            key_bucket(86_400, JAN_1_2027, "claude-sonnet-4-5", 1, 1),
+            workspace_bucket(86_400, today - DAY, 20, 23),
+            workspace_bucket(3_600, today - HOUR, 90, 91),
+            workspace_bucket(86_400, today, 80, 81),
+            workspace_bucket(3_600, today, 7, 11),
         ],
+    )
+    .await;
+
+    let body = usage(&h, id, "range=24h&step=hour").await.body;
+    assert_eq!(body["attribution"], "workspace");
+    assert_eq!(body["month"]["tokens"], 27);
+    assert_eq!(body["month"]["cost_usd_micros"], 34);
+}
+
+#[tokio::test]
+async fn reported_month_keeps_yesterdays_hours_until_the_next_poll() {
+    let h = spawn_api_key_harness().await;
+    let midnight = NOW / DAY * DAY + DAY;
+    let last_success = midnight - 120;
+    let id = seeded_org(&h, "org", Some("apikey_01"), ApiKeyOrgCapability::Ok).await;
+    h.seed_usage_buckets(
+        id,
+        ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: last_success,
+            last_success_at_unix_secs: Some(last_success),
+            ..poll_success(vec![
+                key_bucket(86_400, midnight - 2 * DAY, "m", 5, 7),
+                key_bucket(3_600, midnight - 2 * HOUR, "m", 13, 17),
+            ])
+        },
+    )
+    .await;
+
+    h.clock.set_unix_secs(midnight + 180);
+    let before = usage(&h, id, "range=24h&step=hour").await.body;
+    assert_eq!(before["month"]["tokens"], 18);
+    assert_eq!(before["month"]["cost_usd_micros"], 24);
+
+    let later_day = midnight + 2 * DAY;
+    h.clock.set_unix_secs(later_day);
+    h.seed_usage_buckets(
+        id,
+        ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: later_day,
+            ..poll_failure(0, None, 2)
+        },
+    )
+    .await;
+    let stale = usage(&h, id, "range=24h&step=hour").await.body;
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["month"], before["month"]);
+
+    let next_success = later_day + HOUR + 180;
+    h.clock.set_unix_secs(next_success);
+    h.seed_usage_buckets(
+        id,
+        ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: next_success,
+            last_success_at_unix_secs: Some(next_success),
+            ..poll_success(vec![
+                key_bucket(86_400, midnight - DAY, "m", 19, 29),
+                key_bucket(3_600, later_day, "m", 2, 3),
+            ])
+        },
+    )
+    .await;
+    let after = usage(&h, id, "range=24h&step=hour").await.body;
+    assert_eq!(after["month"]["tokens"], 26);
+    assert_eq!(after["month"]["cost_usd_micros"], 39);
+}
+
+#[tokio::test]
+async fn reported_month_clamps_a_previous_month_poll_to_the_utc_month_start() {
+    let h = spawn_api_key_harness().await;
+    let id = seeded_org(&h, "org", Some("apikey_01"), ApiKeyOrgCapability::Ok).await;
+    let last_success = JAN_1_2027 - 120;
+    h.seed_usage_buckets(
+        id,
+        ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: last_success,
+            last_success_at_unix_secs: Some(last_success),
+            ..poll_success(vec![
+                key_bucket(86_400, JAN_1_2027 - 2 * DAY, "m", 31, 37),
+                key_bucket(3_600, JAN_1_2027 - 2 * HOUR, "m", 5, 7),
+            ])
+        },
     )
     .await;
 
@@ -1502,13 +1616,77 @@ async fn usg_10_month_boundaries_follow_utc() {
     let december = usage(&h, id, "range=24h&step=hour").await.body;
     assert_eq!(december["month"]["start_unix_secs"], DEC_1);
     assert_eq!(december["month"]["end_unix_secs"], JAN_1_2027);
-    assert_eq!(december["month"]["tokens"], 31);
+    assert_eq!(december["month"]["tokens"], 36);
+    assert_eq!(december["month"]["cost_usd_micros"], 44);
 
-    h.clock.set_unix_secs(JAN_1_2027);
+    h.clock.set_unix_secs(JAN_1_2027 + 180);
     let january = usage(&h, id, "range=24h&step=hour").await.body;
     assert_eq!(january["month"]["start_unix_secs"], JAN_1_2027);
     assert_eq!(january["month"]["end_unix_secs"], FEB_1_2027);
+    assert_eq!(january["month"]["tokens"], 0);
+    assert_eq!(january["month"]["cost_usd_micros"], 0);
+
+    let january_success = JAN_1_2027 + HOUR + 180;
+    h.clock.set_unix_secs(january_success);
+    h.seed_usage_buckets(
+        id,
+        ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: january_success,
+            last_success_at_unix_secs: Some(january_success),
+            ..poll_success(vec![key_bucket(3_600, JAN_1_2027, "m", 1, 2)])
+        },
+    )
+    .await;
+    let january = usage(&h, id, "range=24h&step=hour").await.body;
     assert_eq!(january["month"]["tokens"], 1);
+    assert_eq!(january["month"]["cost_usd_micros"], 2);
+}
+
+#[tokio::test]
+async fn reported_month_preserves_openai_daily_usage_and_project_cost() {
+    let h = spawn_api_key_harness().await;
+    let upstream = h
+        .seed_api_key_upstream("openai", "sk-openai-test", UpstreamKind::OpenaiApiKey)
+        .await;
+    let project = "proj_test";
+    h.seed_details(
+        upstream.id,
+        ApiKeyAccessWrite {
+            provider: Some(Provider::Openai),
+            project_id: Some(project.to_owned()),
+            project_source: Some(ProviderProjectSource::Configured),
+            provider_report_state: Some(ProviderReportState::Reported),
+            ..org_access(None, ApiKeyOrgCapability::Ok, NOW - 60)
+        },
+    )
+    .await;
+    let today = NOW / DAY * DAY;
+    let project_bucket = |width, model, tokens, cost| {
+        bucket(
+            ApiUsageAttribution::Workspace,
+            project,
+            width,
+            today,
+            model,
+            tokens,
+            cost,
+        )
+    };
+    h.seed_usage_buckets(
+        upstream.id,
+        poll_success(vec![
+            project_bucket(86_400, "gpt-test", 41, 0),
+            project_bucket(86_400, "openai_cost", 0, 37),
+            project_bucket(3_600, "gpt-test", 7, 0),
+        ]),
+    )
+    .await;
+
+    let body = usage(&h, upstream.id, "range=24h&step=hour").await.body;
+    assert_eq!(body["source"], "real");
+    assert_eq!(body["attribution_workspace_id"], project);
+    assert_eq!(body["month"]["tokens"], 41);
+    assert_eq!(body["month"]["cost_usd_micros"], 37);
 }
 
 async fn usg_11_month_tokens_sum_the_current_key_only() {
@@ -2380,7 +2558,6 @@ async fn v1_upstreams_api_key_read_suite_part_3() {
     usg_07_transient_failures_are_stale_without_a_fix().await;
     usg_08_estimated_series_excludes_other_upstreams().await;
     usg_09_month_block_is_the_calendar_month_for_any_range().await;
-    usg_10_month_boundaries_follow_utc().await;
     usg_11_month_tokens_sum_the_current_key_only().await;
     usg_12_estimated_month_starts_at_the_retention_cut().await;
     usg_14_invalid_parameters_are_flat_400s().await;
