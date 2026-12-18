@@ -31,6 +31,7 @@ import {
   PRINCIPAL_ROUTER_ANCHOR,
 } from '../../lib/requestErrorCodes';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { HarnessLogo } from './HarnessLogo';
 import { ProviderLogo } from './ProviderLogo';
 import { Badge, cx, Hint, Skeleton, Spinner } from './primitives';
 import { RelativeTime } from './RelativeTime';
@@ -269,7 +270,10 @@ export function RequestEventIdentity({
               label="Harness"
               value={
                 <span className="flex min-w-0 flex-wrap justify-end gap-x-1.5 break-all">
-                  <span>{harness ? harnessLabel(harness) : DASH}</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    {harness && <HarnessLogo harness={harness} />}
+                    {harness ? harnessLabel(harness) : DASH}
+                  </span>
                   {identity.version ? <span>{identity.version}</span> : null}
                 </span>
               }

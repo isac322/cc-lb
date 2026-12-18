@@ -191,7 +191,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 - **Tables & `RequestEventsTable`**:
   - Sticky `panel` header (36px sentence-case `text-faint`), `40px`/`32px` rows, zero-padding card wrapper with 16px outer cell inset. Never render `<SkeletonRow />` (`<tr>`) outside `<table><tbody>`.
   - Clickable table rows (`Audit`, `PluginCatalog`) use `tabIndex={0}`, `focus-visible` outline, Enter/Space activation guarded by `if (e.target !== e.currentTarget) return;`, and omit redundant trailing `>` chevrons or `Inspect` text buttons (keep icon actions in compact `w-12` cell).
-  - `RequestEventsTable` columns: Timestamp, Principal, Upstream, Session, Kind, Model, Status, Latency, Tokens (`TokenCell` aligned `in → out   N% hit`), Cost (`MetricCell` + `StackedBar xs` + hover/Space breakdown popover). Always keep Session and Kind columns. Logs adds a Harness column from `69.75rem` of table container width; narrower tables and cards stack the harness and version with Session. Status shows the numeric HTTP code or outcome `IconButton`. Model trims leading `claude-` (11ch minimum + whole badges or drop).
+  - `RequestEventsTable` columns: Timestamp, Principal, Upstream, Session, Kind, Model, Status, Latency, Tokens (`TokenCell` aligned `in → out   N% hit`), Cost (`MetricCell` + `StackedBar xs` + hover/Space breakdown popover). Always keep Session and Kind columns. Status shows the numeric HTTP code or outcome `IconButton`. Model trims leading `claude-` (11ch minimum + whole badges or drop).
 - **`EntityList` & `DetailPane`** (`Upstreams`, `Principals`):
   - `h-shell` 360/400px list pane + scrolling detail pane (mobile splits list vs detail with back button; auto-selects row 1 on desktop).
   - Search/filter/sort toolbar mounts only from **8 items** (`ENTITY_LIST_TOOLBAR_MIN_ITEMS`); `q`/`filter`/`sort` sync to URL search params omitting defaults; non-match shows clear-filters empty state.
@@ -258,9 +258,9 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - Mapping rule forms use discrete entries for `groups_any` and `audiences_any` (labeled `groups any` and `audiences any`). Audience help explains the issuer allowlist, and the rule summary shows configured audiences without repeating the unrestricted default.
 
 - **`/logs` (`src/routes/logs.tsx`)**:
-  - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips. `Errors only` suppresses its duplicate chip. `Endpoint kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
-  - Harness shows reported name/version; distinguish unknown, ambiguous, and unrecorded. Kind prefers observed then policy. Session prefers logical ID and role, then raw thread, then API session. The drawer shows evidence sources and copyable IDs; suppress duplicate legacy `Observed session`.
-  - Logical filters match exact `principal_id` + `harness` + `harness_session_id`; changing the scope clears the session. Raw uses exact `thread_id` (legacy `?session=`). Harness, request kind, and missing identity apply to history, histogram, and live tail, independently of endpoint kind.
+  - Hidden `PageHeader`; 32px toolbar, debounced model search, removable chips. `Errors only` suppresses its duplicate chip. `Kind` defaults to generation; `event_kind=all` sends `source_kind=all`.
+  - Rows show the original request kind. Session shows the logical ID, then raw thread, then API session. Color logical sessions by principal, harness, and logical ID. The Session filter matches the exact raw thread via `?session=`.
+  - Harness filters history, histogram, and live tail. Show the local mark before each harness name in the selector and drawer. Keep version, role, observed kind, evidence sources, and copyable IDs in the drawer.
 
 - **`/audit` (`src/routes/audit.tsx`)**:
   - `sr-only` `PageHeader title="Audit"`, 1-row 32px toolbar with `Custom range` toggle expanding `From`/`To` on row 2, `RelativeTime compact` + `Hint`, no 7th chevron column, keyboard-accessible rows opening `AuditEntryDrawer`. Container-responsive column narrowing and edge-to-edge phone cards.

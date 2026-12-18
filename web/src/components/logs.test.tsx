@@ -616,12 +616,12 @@ describe('LogsPage', () => {
     expect(filtersButton.textContent).toContain('2');
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove raw thread filter' }),
+      screen.getByRole('button', { name: 'Remove session filter' }),
     );
     await waitFor(() => {
       expect(router.state.location.search.session).toBeUndefined();
       expect(
-        screen.queryByRole('button', { name: 'Remove raw thread filter' }),
+        screen.queryByRole('button', { name: 'Remove session filter' }),
       ).toBeNull();
     });
     expect(router.state.location.search.status).toBe('4xx');

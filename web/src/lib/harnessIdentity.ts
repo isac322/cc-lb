@@ -10,13 +10,7 @@ export const HARNESS_LABELS = {
   senpi: 'Senpi',
 } as const;
 
-export const MISSING_IDENTITY_LABELS = {
-  harness: 'No identified harness',
-  session: 'No session ID',
-  kind: 'No known request kind',
-} as const;
-
-export type MissingIdentity = keyof typeof MISSING_IDENTITY_LABELS;
+export type MissingIdentity = 'harness' | 'session' | 'kind';
 
 export function harnessLabel(harness: string): string {
   return Object.hasOwn(HARNESS_LABELS, harness)
@@ -73,12 +67,7 @@ export function logicalSessionScope(
 
 export function displayedSession(event: RequestEventWithPhase) {
   const identity = event.harness_identity;
-  if (identity?.session_id) {
-    return { id: identity.session_id, role: identity.session_role ?? null };
-  }
-  if (event.thread_id) return { id: event.thread_id, role: 'raw thread' };
-  if (identity?.api_session_id) {
-    return { id: identity.api_session_id, role: 'API session' };
-  }
-  return null;
+  return (
+    identity?.session_id || event.thread_id || identity?.api_session_id || null
+  );
 }
