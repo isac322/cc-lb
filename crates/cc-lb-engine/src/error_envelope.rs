@@ -26,7 +26,11 @@ pub(crate) struct ClassifiedProviderError {
 pub(crate) fn is_overload_error_identifier(value: &str) -> bool {
     matches!(
         normalize_error_identifier(value).as_str(),
-        "server_is_overloaded" | "service_unavailable_error" | "overloaded_error" | "unavailable"
+        "server_is_overloaded"
+            | "service_unavailable_error"
+            | "overloaded_error"
+            | "unavailable"
+            | "turn_rate_limit_exceeded"
     )
 }
 
@@ -452,5 +456,35 @@ mod tests {
                 error_message: Some("bad request"),
             })
         );
+    }
+
+    #[test]
+    fn turn_rate_limit_exceeded_classifies_as_capacity_overload() {
+        let statusless = json!({
+            "type": "error",
+            "error": {
+                "type": "turn_rate_limit_exceeded",
+                "code": "turn_rate_limit_exceeded",
+                "message": "Codex is at capacity, please try again later"
+            }
+        });
+        let classified = classify_provider_error(&statusless, 502, Some(0));
+        assert_eq!(classified.status, 503);
+        assert!(classified.is_overload);
+        assert_eq!(
+            classified.native_code.as_deref(),
+            Some("turn_rate_limit_exceeded")
+        );
+
+        let with_429 = json!({
+            "type": "error",
+            "status": 429,
+            "error": {
+                "type": "turn_rate_limit_exceeded",
+                "message": "Codex is at capacity, please try again later"
+            }
+        });
+        let classified_429 = classify_provider_error(&with_429, 502, Some(0));
+        assert!(classified_429.is_overload);
     }
 }
