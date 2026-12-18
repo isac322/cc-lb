@@ -27,6 +27,7 @@ struct ProviderState {
     usage: Mutex<Value>,
     usage_status: AtomicU16,
     broken_usage_body: Mutex<Option<BrokenUsageBody>>,
+    inventory_authorization: Mutex<&'static str>,
     inventory_status: AtomicU16,
     delay_next_inventory: AtomicBool,
     delay_next_usage: AtomicBool,
@@ -58,6 +59,7 @@ impl Provider {
             usage: Mutex::new(usage(kind, percent)),
             usage_status: AtomicU16::new(200),
             broken_usage_body: Mutex::new(None),
+            inventory_authorization: Mutex::new("Bearer synthetic-display-token"),
             inventory_status: AtomicU16::new(200),
             delay_next_inventory: AtomicBool::new(false),
             delay_next_usage: AtomicBool::new(false),
@@ -105,11 +107,11 @@ impl Provider {
                         .into_response();
                 }
                 if inventory {
-                    state.inventory_calls.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(request.headers()["chatgpt-account-id"], "synthetic-workspace");
                     assert_eq!(request.headers()["originator"], "codex_cli_rs");
                     assert_eq!(request.headers()["user-agent"], "codex-cli");
-                    assert_eq!(request.headers()["authorization"], "Bearer synthetic-display-token");
+                    assert_eq!(request.headers()["authorization"], *state.inventory_authorization.lock().unwrap());
+                    state.inventory_calls.fetch_add(1, Ordering::SeqCst);
                     status = state.inventory_status.load(Ordering::SeqCst);
                     body = json!({"credits": [{
                         "id": "opaque-credit", "reset_type": "codex_rate_limits", "status": "available",
@@ -1560,6 +1562,71 @@ async fn oauth_usage_poll_backs_off_after_429_and_resumes_after_interval_window(
     let cursor = read_cursor().await.expect("cursor updated");
     assert_eq!(cursor.last_status, Some(200));
     assert_eq!(cursor.last_observed_at_unix_secs, Some(1_700_000_120));
+}
+
+#[tokio::test]
+async fn replacement_usage_poll_does_not_inherit_previous_accounts_backoff() {
+    use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
+    use cc_lb_scheduler::worker::CronJob;
+
+    let fixture = DispatchFixture::new().await;
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 25).await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    provider.state.usage_status.store(429, Ordering::SeqCst);
+    fixture
+        .dispatch
+        .dispatch_singleton(CronJob::OAuthUsagePoll(OAuthUsagePollCronJob::new(
+            1_700_000_000,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 1);
+
+    let mut bundle =
+        crate::scheduler_dispatch::http::decrypt_bundle(&upstream, fixture.aead.as_ref()).unwrap();
+    bundle.access_token = "replacement-test-token".to_owned();
+    let tokens =
+        EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, upstream.id.as_bytes())
+            .unwrap();
+    UpstreamStore::update(
+        fixture.storage.as_ref(),
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                tokens,
+                never_refresh: true,
+            }),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .unwrap();
+    provider.state.usage_status.store(200, Ordering::SeqCst);
+    *provider.state.inventory_authorization.lock().unwrap() = "Bearer replacement-test-token";
+    let previous_inventory_calls = provider.state.inventory_calls.load(Ordering::SeqCst);
+
+    let mut first_poll = OAuthUsagePollCronJob::new(1_700_000_000);
+    first_poll.upstream_id = Some(upstream.id);
+    fixture
+        .dispatch
+        .dispatch_singleton(CronJob::OAuthUsagePoll(first_poll))
+        .await
+        .unwrap();
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        provider.state.inventory_calls.load(Ordering::SeqCst),
+        previous_inventory_calls + 1
+    );
+    assert!(
+        fixture
+            .storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| record.utilization == Some(0.25))
+    );
 }
 
 #[tokio::test]

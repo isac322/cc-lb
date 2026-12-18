@@ -116,6 +116,7 @@ pub(super) fn publish_renewal_lifecycle(
         sign_ms: None,
         upstream_ttfb_ms: None,
         observed_at_unix_millis: None,
+        oauth_token_generation: None,
         protocol: None,
     });
     if input.usage.funding.is_some() {

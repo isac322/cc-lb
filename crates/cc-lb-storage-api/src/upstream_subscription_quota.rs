@@ -477,6 +477,11 @@ pub struct SubscriptionQuotaProviderLotQuery {
     pub upstream_ids: Vec<Uuid>,
     pub windows: Vec<SubscriptionQuotaWindow>,
     pub sources: Vec<SubscriptionQuotaSource>,
+    /// Current readings allowed to contribute checkpoint lots, if restricted.
+    /// Apply this before merging sources so a source with no current row
+    /// cannot supply quota from a previous OAuth credential.
+    pub current_sources:
+        Option<std::collections::HashSet<(Uuid, SubscriptionQuotaWindow, SubscriptionQuotaSource)>>,
     pub since_unix_millis: u64,
     pub until_unix_millis: u64,
     pub source_merge: SubscriptionQuotaSourceMerge,
@@ -534,6 +539,24 @@ pub trait UpstreamSubscriptionQuotaStore: Send + Sync {
         records: &[SubscriptionQuotaSample],
         fence: &SubscriptionQuotaPollFence,
     ) -> StorageResult<bool>;
+
+    /// Records OAuth quota observations from either source only while the
+    /// upstream is live and its OAuth generation still equals
+    /// `oauth_token_generation`. Every record must belong to `upstream_id`.
+    /// Returns false without writing latest rows or checkpoints when the
+    /// generation has changed, so a late observation made with a replaced
+    /// credential cannot republish the previous account's quota.
+    async fn record_oauth_subscription_quota(
+        &self,
+        _upstream_id: Uuid,
+        _oauth_token_generation: u64,
+        _records: &[SubscriptionQuotaSample],
+    ) -> StorageResult<bool> {
+        Err(crate::StorageError::Fatal {
+            message: "record_oauth_subscription_quota requires an atomic storage implementation"
+                .to_owned(),
+        })
+    }
 
     /// Returns the latest sidecar row for each `(upstream_id, window, source)`
     /// intersected with the given upstream IDs. Empty input returns empty.

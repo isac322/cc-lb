@@ -550,6 +550,9 @@ pub struct RealtimeWebSocketSession {
     pub(crate) proxy_setup_ms: Option<u64>,
     pub(crate) setup_timings: cc_lb_lifecycle::RequestSetupTimings,
     pub(crate) sign_ms: Option<u64>,
+    /// Stored OAuth generation of the credential that signed the handshake
+    /// (or its single re-sign); `openai_oauth` only.
+    pub(crate) oauth_token_generation: Option<u64>,
     pub(crate) connection_timings: RealtimeConnectionTimings,
     pub(crate) connected_at: Option<Instant>,
     pub(crate) first_frame_observed: bool,
@@ -614,6 +617,7 @@ impl RealtimeWebSocketSession {
                 )
             })?;
         self.sign_ms = Some(sign_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        self.oauth_token_generation = signed.oauth_token_generation();
         let mut signed_headers = signed.headers().clone();
         crate::strip_hop_by_hop(&mut signed_headers);
         if ctx.add_alpha_header {
@@ -715,6 +719,7 @@ impl RealtimeWebSocketSession {
                 upstream_ttfb_ms: None,
                 observed_at_unix_millis: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                oauth_token_generation: self.oauth_token_generation,
             });
         }
     }
@@ -1574,6 +1579,7 @@ mod tests {
                     proxy_setup_ms: None,
                     setup_timings: Default::default(),
                     sign_ms: None,
+                    oauth_token_generation: None,
                     connection_timings: Default::default(),
                     connected_at: None,
                     first_frame_observed: false,
@@ -2112,6 +2118,7 @@ mod tests {
             proxy_setup_ms: Some(2),
             setup_timings: Default::default(),
             sign_ms: Some(3),
+            oauth_token_generation: None,
             connection_timings: Default::default(),
             connected_at: None,
             first_frame_observed: false,

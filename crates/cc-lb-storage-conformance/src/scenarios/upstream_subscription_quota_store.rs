@@ -1,13 +1,15 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_domain::{CreditSource, SubscriptionQuotaCredits};
 use cc_lb_storage_api::{
-    SubscriptionQuotaCheckpointRangeQuery, SubscriptionQuotaCheckpointRecord,
-    SubscriptionQuotaProviderLotQuery, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
-    SubscriptionQuotaSlimCheckpoint, SubscriptionQuotaSource, SubscriptionQuotaSourceMerge,
-    SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaAggregateStore,
-    UpstreamSubscriptionQuotaStore,
+    OAuthTokensCreate, SubscriptionQuotaCheckpointRangeQuery, SubscriptionQuotaCheckpointRecord,
+    SubscriptionQuotaPollFence, SubscriptionQuotaProviderLotQuery, SubscriptionQuotaSample,
+    SubscriptionQuotaSampleKind, SubscriptionQuotaSlimCheckpoint, SubscriptionQuotaSource,
+    SubscriptionQuotaSourceMerge, SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamCreate,
+    UpstreamKind, UpstreamStore, UpstreamSubscriptionQuotaAggregateStore,
+    UpstreamSubscriptionQuotaStore, UpstreamUpdate,
 };
 use uuid::Uuid;
 
@@ -47,6 +49,163 @@ macro_rules! scenario {
             with_conformance_fixture(backend, $body).await
         }
     };
+}
+
+pub async fn oauth_import_clears_previous_account_quota<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+    B::Storage: UpstreamStore + UpstreamSubscriptionQuotaStore,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let mut failures = Vec::new();
+        for (kind, window, source) in [
+            (
+                UpstreamKind::OpenaiOauth,
+                SubscriptionQuotaWindow::FiveHour,
+                SubscriptionQuotaSource::Header,
+            ),
+            (
+                UpstreamKind::GeminiOauth,
+                SubscriptionQuotaWindow::GeminiFiveHour,
+                SubscriptionQuotaSource::Api,
+            ),
+        ] {
+            let result = oauth_import_case(storage.as_ref(), kind, window, source).await;
+            if let Err(error) = result {
+                failures.push(format!("{kind:?}: {error:#}"));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
+        Ok(())
+    })
+    .await
+}
+
+async fn oauth_import_case(
+    storage: &(impl UpstreamStore + UpstreamSubscriptionQuotaStore + 'static),
+    kind: UpstreamKind,
+    window: SubscriptionQuotaWindow,
+    source: SubscriptionQuotaSource,
+) -> Result<()> {
+    let id = Uuid::new_v4();
+    let tokens = |byte| EncryptedOAuthTokens::from_ciphertext(vec![byte; 8]);
+    let upstream = storage
+        .create(UpstreamCreate {
+            id,
+            name: kind.as_str().to_owned(),
+            kind,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: Some(OAuthTokensCreate {
+                tokens: tokens(1),
+                never_refresh: false,
+            }),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        })
+        .await?;
+    let old = SubscriptionQuotaSample {
+        window,
+        ..observation(id, 100, 1, source, 1.0)
+    };
+    storage
+        .record_subscription_quota_samples(std::slice::from_ref(&old))
+        .await?;
+    let refreshed = storage
+        .complete_refresh(id, Uuid::new_v4(), tokens(2))
+        .await?;
+    ensure!(refreshed.oauth_token_generation > upstream.oauth_token_generation);
+    ensure!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[id])
+            .await?
+            == [old.clone()],
+        "{kind:?}: same-account refresh must retain the current observation"
+    );
+
+    let replaced = storage
+        .update(
+            id,
+            refreshed.revision,
+            UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: tokens(3),
+                    never_refresh: false,
+                }),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await?;
+    let fresh = SubscriptionQuotaSample {
+        window,
+        ..observation(id, 95, 2, source, 0.2)
+    };
+    let fence = SubscriptionQuotaPollFence {
+        upstream_id: id,
+        oauth_token_generation: refreshed.oauth_token_generation,
+        epoch_key: format!("quota-test:{id}"),
+        epoch_value: None,
+    };
+    let accepted = match source {
+        SubscriptionQuotaSource::Header => {
+            storage
+                .record_subscription_quota_fenced_headers(std::slice::from_ref(&fresh), &fence)
+                .await?
+        }
+        SubscriptionQuotaSource::Api => {
+            storage
+                .record_subscription_quota_poll(std::slice::from_ref(&fresh), &fence)
+                .await?
+        }
+    };
+    ensure!(
+        !accepted,
+        "{kind:?}: old-generation quota sample was accepted"
+    );
+    ensure!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[id])
+            .await?
+            .is_empty(),
+        "{kind:?}: the previous account still has a current observation"
+    );
+    ensure!(
+        checkpoint_rows(storage, &[id]).await? == [checkpoint(&old)],
+        "{kind:?}: replacement must preserve history"
+    );
+    let fence = SubscriptionQuotaPollFence {
+        oauth_token_generation: replaced.oauth_token_generation,
+        ..fence
+    };
+    let accepted = match source {
+        SubscriptionQuotaSource::Header => {
+            storage
+                .record_subscription_quota_fenced_headers(std::slice::from_ref(&fresh), &fence)
+                .await?
+        }
+        SubscriptionQuotaSource::Api => {
+            storage
+                .record_subscription_quota_poll(std::slice::from_ref(&fresh), &fence)
+                .await?
+        }
+    };
+    ensure!(
+        accepted,
+        "{kind:?}: new-generation quota sample was rejected"
+    );
+    ensure!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[id])
+            .await?
+            == [fresh],
+        "only the replacement account's observation should be current"
+    );
+    Ok(())
 }
 
 scenario!(append_then_list_latest_roundtrip, |storage| async move {
@@ -976,6 +1135,7 @@ scenario!(
         ] {
             let lots = storage
                 .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
+                    current_sources: None,
                     upstream_ids: vec![upstream],
                     windows: vec![SubscriptionQuotaWindow::FiveHour],
                     sources: vec![
@@ -1032,6 +1192,7 @@ scenario!(
 
         let lots = storage
             .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
+                current_sources: None,
                 upstream_ids: vec![upstream],
                 windows: vec![SubscriptionQuotaWindow::FiveHour],
                 sources: vec![SubscriptionQuotaSource::Header],

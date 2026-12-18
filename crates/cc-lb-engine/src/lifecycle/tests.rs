@@ -3146,6 +3146,89 @@ fn sse_without_message_start_falls_back_to_dispatch() {
 }
 
 #[test]
+fn direct_quota_ingestion_routes_oauth_generation_to_sink_without_cache_upsert() {
+    #[derive(Default)]
+    struct CountingQuotaCache {
+        upserts: AtomicUsize,
+    }
+
+    impl cc_lb_control::SubscriptionQuotaCacheLike for CountingQuotaCache {
+        fn upsert_observation(&self, _record: &cc_lb_storage_api::SubscriptionQuotaSample) {
+            self.upserts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn snapshot_for_upstream(
+            &self,
+            _upstream_id: Uuid,
+            _now_unix_millis: u64,
+            _max_staleness_secs: u64,
+        ) -> Vec<cc_lb_domain::SubscriptionQuotaCandidateSnapshot> {
+            Vec::new()
+        }
+    }
+
+    let cache = Arc::new(CountingQuotaCache::default());
+    let (sink, mut queued) = crate::subscription_quota_events::SubscriptionQuotaSink::new();
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(TestSignerFactory))
+        .principal_view(failure_principal_view(
+            "principal-test",
+            (
+                None,
+                cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+            ),
+        ))
+        .build();
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        failure_authn(),
+        Arc::new(DynamicViewHolder::new(view)),
+        Arc::new(QueueDispatch::new(Vec::new())),
+        LifecycleConfig::default(),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000)),
+    )
+    .with_subscription_quota_cache(cache.clone())
+    .with_subscription_quota_sink(sink);
+    let upstream_id = Uuid::from_u128(1_449);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-codex-primary-used-percent"),
+        HeaderValue::from_static("40"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-codex-primary-window-minutes"),
+        HeaderValue::from_static("300"),
+    );
+    let observed_at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+
+    // A 429 handshake signed with generation 7 must reach only the fenced
+    // durable path, tagged with that exact generation.
+    lifecycle.ingest_subscription_quota_headers(&headers, upstream_id, observed_at, Some(7));
+    let tagged = queued.try_recv().expect("tagged sample queued");
+    assert_eq!(tagged.oauth_token_generation, Some(7));
+    assert_eq!(tagged.sample.upstream_id, upstream_id);
+    assert!(queued.try_recv().is_err(), "one codex meter, one sample");
+    assert_eq!(cache.upserts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Untracked credentials keep the previous immediate-cache behavior.
+    lifecycle.ingest_subscription_quota_headers(&headers, upstream_id, observed_at, None);
+    let untagged = queued.try_recv().expect("untagged sample queued");
+    assert_eq!(untagged.oauth_token_generation, None);
+    assert_eq!(cache.upserts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let observations = cc_lb_quota::parse_openai_codex_quota_headers(&headers);
+    lifecycle.ingest_subscription_quota_observations(
+        &observations,
+        upstream_id,
+        observed_at,
+        Some(8),
+    );
+    let observed = queued.try_recv().expect("tagged observation queued");
+    assert_eq!(observed.oauth_token_generation, Some(8));
+    assert_eq!(cache.upserts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
 fn build_subscription_quota_samples_from_headers() {
     let upstream_id = Uuid::new_v4();
     let mut headers = HeaderMap::new();

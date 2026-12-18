@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -16,7 +17,7 @@ use cc_lb_domain::SubscriptionQuotaDataState;
 use cc_lb_storage_api::SubscriptionQuotaStatus;
 use cc_lb_storage_api::{
     StorageResult, SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
-    SubscriptionQuotaWindow,
+    SubscriptionQuotaWindow, UpstreamKind, UpstreamRecord,
 };
 use parking_lot::RwLock;
 use uuid::Uuid;
@@ -117,9 +118,15 @@ enum EqualObservedAt<'a> {
     ReplaceIfUnchangedSince(&'a SlotVersions),
 }
 
+type CachedWindows = HashMap<Uuid, HashMap<SubscriptionQuotaWindow, WindowSlots>>;
+
 #[derive(Debug)]
 pub struct SubscriptionQuotaCache {
-    inner: Arc<RwLock<HashMap<Uuid, HashMap<SubscriptionQuotaWindow, WindowSlots>>>>,
+    inner: RwLock<CachedWindows>,
+    // Only off-path hydration and generation-fenced publication take this lock.
+    // Keep the durable read and its installation together so an overlapping
+    // rebind cannot let an older read undo the cleared account.
+    oauth_generations: tokio::sync::Mutex<HashMap<Uuid, u64>>,
     poll_sequence: AtomicU64,
     published_polls: parking_lot::Mutex<HashMap<Uuid, u64>>,
     poll_publisher: Uuid,
@@ -128,7 +135,8 @@ pub struct SubscriptionQuotaCache {
 impl Default for SubscriptionQuotaCache {
     fn default() -> Self {
         Self {
-            inner: Arc::default(),
+            inner: RwLock::default(),
+            oauth_generations: tokio::sync::Mutex::default(),
             poll_sequence: AtomicU64::new(0),
             published_polls: parking_lot::Mutex::default(),
             poll_publisher: Uuid::new_v4(),
@@ -174,11 +182,83 @@ impl SubscriptionQuotaCache {
         true
     }
 
+    pub(crate) async fn publish_oauth(
+        &self,
+        upstream_id: Uuid,
+        generation: u64,
+        sequence: Option<u64>,
+        records: &[SubscriptionQuotaSample],
+    ) -> bool {
+        let mut generations = self.oauth_generations.lock().await;
+        let active = *generations.entry(upstream_id).or_insert(generation);
+        if generation < active {
+            return false;
+        }
+        // A normal refresh can advance the token generation without changing
+        // the quota owner. Only a rebind replaces the cached observation set.
+        if let Some(sequence) = sequence {
+            self.publish_poll(upstream_id, sequence, records)
+        } else {
+            let mut cached = self.inner.write();
+            for record in records {
+                Self::install(&mut cached, upstream_id, record, EqualObservedAt::Replace);
+            }
+            true
+        }
+    }
+
+    pub(crate) async fn hydrate_after_rebind(
+        &self,
+        stores: &Stores,
+        upstream_ids: &[Uuid],
+        upstreams: &[UpstreamRecord],
+    ) -> StorageResult<()> {
+        let mut generations = self.oauth_generations.lock().await;
+        let records = self.read_latest(stores, upstream_ids).await?;
+        self.install_rebind(
+            &mut generations,
+            upstreams.iter().filter_map(|upstream| {
+                matches!(
+                    upstream.kind,
+                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+                )
+                .then_some((upstream.id, upstream.oauth_token_generation))
+            }),
+            &records,
+        );
+        Ok(())
+    }
+
+    fn install_rebind(
+        &self,
+        generations: &mut HashMap<Uuid, u64>,
+        bindings: impl Iterator<Item = (Uuid, u64)>,
+        records: &[SubscriptionQuotaSample],
+    ) {
+        let mut cached = self.inner.write();
+        for (id, generation) in bindings {
+            let active = generations.entry(id).or_default();
+            if *active < generation {
+                *active = generation;
+                cached.remove(&id);
+            }
+        }
+        for record in records {
+            Self::install(
+                &mut cached,
+                record.upstream_id,
+                record,
+                EqualObservedAt::Replace,
+            );
+        }
+    }
+
     pub async fn hydrate_from_store(
         &self,
         stores: &Stores,
         upstream_ids: &[Uuid],
     ) -> StorageResult<()> {
+        let _oauth = self.oauth_generations.lock().await;
         let records = self.read_latest(stores, upstream_ids).await?;
         for record in records {
             self.upsert_with_tie_policy(record.upstream_id, &record, EqualObservedAt::Replace);
@@ -198,6 +278,7 @@ impl SubscriptionQuotaCache {
         stores: &Stores,
         upstream_ids: &[Uuid],
     ) -> StorageResult<()> {
+        let _oauth = self.oauth_generations.lock().await;
         let versions = self.slot_versions(upstream_ids);
         let records = self.read_latest(stores, upstream_ids).await?;
         for record in records {
@@ -249,9 +330,17 @@ impl SubscriptionQuotaCache {
         record: &SubscriptionQuotaSample,
         tie: EqualObservedAt<'_>,
     ) {
+        Self::install(&mut self.inner.write(), upstream_id, record, tie);
+    }
+
+    fn install(
+        cached: &mut CachedWindows,
+        upstream_id: Uuid,
+        record: &SubscriptionQuotaSample,
+        tie: EqualObservedAt<'_>,
+    ) {
         let mut snapshot = MergedQuotaSnapshot::from_record(record);
-        let mut guard = self.inner.write();
-        let slots = guard
+        let slots = cached
             .entry(upstream_id)
             .or_default()
             .entry(record.window)
@@ -408,6 +497,78 @@ mod tests {
     use cc_lb_control::subscription_quota_snapshots::merge_sources;
 
     use super::*;
+
+    #[tokio::test]
+    async fn oauth_rebind_rejects_a_late_cache_publication_from_the_previous_generation() {
+        let cache = SubscriptionQuotaCache::new();
+        let upstream_id = Uuid::nil();
+        let old = record(SubscriptionQuotaSampleKind::Sample, 2_000, Some(1.0));
+        assert!(
+            cache
+                .publish_oauth(upstream_id, 1, None, std::slice::from_ref(&old))
+                .await
+        );
+        let meter = || {
+            cache
+                .snapshot_for_upstream(upstream_id, 2_000, 60)
+                .into_iter()
+                .find(|snapshot| snapshot.window == "7d")
+                .unwrap()
+        };
+        let candidate = |quota| cc_lb_domain::UpstreamCandidate {
+            upstream_id,
+            name: "codex".to_owned(),
+            kind: cc_lb_domain::UpstreamKind::OpenaiOauth,
+            subscription_quotas: vec![quota],
+            observed_at_unix_secs: 2,
+            cache_score: None,
+            base_url: None,
+            plan_capacity_ratio: None,
+            organization_type: None,
+            rate_limit_tier: None,
+            seat_tier: None,
+        };
+        use cc_lb_routing_eval::builtin_filters::subscription_preference::subscription_hard_blocked;
+        assert_eq!(meter().utilization, Some(1.0));
+        assert!(subscription_hard_blocked(
+            "gpt-5.4",
+            &candidate(meter()),
+            2_000
+        ));
+
+        // The old publication already committed when the account changed. By
+        // the time its writer publishes to memory, the rebind has completed.
+        {
+            let mut generations = cache.oauth_generations.lock().await;
+            cache.install_rebind(&mut generations, [(upstream_id, 2)].into_iter(), &[]);
+        }
+        assert!(!cache.publish_oauth(upstream_id, 1, None, &[old]).await);
+        assert_eq!(meter().state, SubscriptionQuotaDataState::Unobserved);
+        assert_eq!(meter().utilization, None);
+        assert!(!subscription_hard_blocked(
+            "gpt-5.4",
+            &candidate(meter()),
+            2_000
+        ));
+
+        let replacement = record(SubscriptionQuotaSampleKind::Sample, 1_990, Some(0.2));
+        assert!(
+            cache
+                .publish_oauth(upstream_id, 2, None, std::slice::from_ref(&replacement))
+                .await
+        );
+        assert_eq!(meter().utilization, Some(0.2));
+
+        // A routine refresh advances the generation but leaves the durable
+        // reading in place, so the next rebuild must still show it.
+        let mut generations = cache.oauth_generations.lock().await;
+        cache.install_rebind(
+            &mut generations,
+            [(upstream_id, 3)].into_iter(),
+            &[replacement],
+        );
+        assert_eq!(meter().utilization, Some(0.2));
+    }
 
     fn snapshot(
         source: MergedSource,
@@ -827,6 +988,7 @@ mod tests {
                 sign_ms: None,
                 upstream_ttfb_ms: None,
                 observed_at_unix_millis: Some(2_000),
+                oauth_token_generation: None,
                 protocol: None,
             })
             .await

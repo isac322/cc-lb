@@ -26,6 +26,46 @@ fn request_started_roundtrip() {
 }
 
 #[test]
+fn upstream_response_started_round_trips_oauth_generation_and_accepts_legacy_payloads() {
+    let event = LifecycleEvent::UpstreamResponseStarted {
+        event_id: sample_event_id(),
+        status: 429,
+        headers: HeaderSnapshot::default(),
+        bulkhead_wait_ms: None,
+        dns_ms: None,
+        connect_ms: None,
+        connection_reused: None,
+        shape_ms: None,
+        sign_ms: None,
+        upstream_ttfb_ms: None,
+        observed_at_unix_millis: Some(1_730_000_000_000),
+        protocol: None,
+        oauth_token_generation: Some(42),
+    };
+    let mut json = serde_json::to_value(&event).expect("serialize");
+    let restored: LifecycleEvent = serde_json::from_value(json.clone()).expect("deserialize");
+    assert_eq!(event, restored);
+
+    // Events written before provenance existed carry no generation; they must
+    // decode as unknown provenance rather than fail or default to zero.
+    let payload = json
+        .as_object_mut()
+        .expect("internally tagged event object");
+    assert_eq!(
+        payload.remove("oauth_token_generation"),
+        Some(serde_json::json!(42))
+    );
+    let legacy: LifecycleEvent = serde_json::from_value(json).expect("deserialize legacy");
+    assert!(matches!(
+        legacy,
+        LifecycleEvent::UpstreamResponseStarted {
+            oauth_token_generation: None,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn request_terminated_preserves_nested_io_timings() {
     let event = LifecycleEvent::RequestTerminated {
         event_id: sample_event_id(),
@@ -232,6 +272,7 @@ fn kind_labels_cover_every_variant() {
             upstream_ttfb_ms: None,
             observed_at_unix_millis: None,
             protocol: None,
+            oauth_token_generation: None,
         }
         .kind(),
         LifecycleEvent::RequestLogUpstreamErrorObserved {

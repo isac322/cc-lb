@@ -425,11 +425,11 @@ async fn gemini_poll_fallback_matrix() {
                 .unwrap()
                 .fallback_observed_at_unix_millis
         );
-        let mut published = Vec::new();
-        while let Ok(record) = fixture._quota_rx.try_recv() {
-            published.push(record);
-        }
+        let published = cc_lb_storage_api::UpstreamSubscriptionQuotaStore::list_latest_subscription_quota_for_upstreams(
+            fixture.storage.as_ref(), &[upstream.id],
+        ).await.unwrap();
         assert_eq!(published.len(), 4);
+        assert!(fixture._quota_rx.try_recv().is_err());
 
         // Failed metadata persistence is best effort, not a failed usage poll.
         *provider.state.summary.lock().unwrap() = json!({"groups":[]});
@@ -514,6 +514,80 @@ async fn gemini_poll_fallback_matrix() {
             Some(before_raw)
         );
     }
+}
+
+#[tokio::test]
+async fn gemini_quota_publication_rechecks_generation_after_validation() {
+    let provider = Provider::new().await;
+    let mut fixture = DispatchFixture::new().await;
+    let profile = GeminiOAuthProfile::GeminiCli;
+    let origin = provider_metadata::create_provider(
+        &fixture,
+        UpstreamKind::GeminiOauth,
+        provider.base.clone(),
+        profile,
+    )
+    .await;
+    let (mut samples, _) = seed(&fixture, origin.id, profile).await;
+    assert!(!samples.is_empty());
+    let fence = fixture
+        .dispatch
+        .capture_usage_poll_fence(&origin)
+        .await
+        .unwrap();
+    fixture
+        .dispatch
+        .validate_usage_poll_fence(&origin, &fence)
+        .await
+        .unwrap();
+    let cache = &fixture.dispatch.subscription_quota_cache;
+    let delayed = cache.begin_poll();
+
+    let mut bundle =
+        crate::scheduler_dispatch::http::decrypt_bundle(&origin, fixture.aead.as_ref()).unwrap();
+    bundle.project_id = Some("replacement-project".to_owned());
+    let tokens =
+        EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, origin.id.as_bytes())
+            .unwrap();
+    let replacement = UpstreamStore::update(
+        fixture.storage.as_ref(),
+        origin.id,
+        origin.revision,
+        UpstreamUpdate {
+            oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                tokens,
+                never_refresh: true,
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        fixture
+            .dispatch
+            .publish_usage_poll(&origin, &fence, delayed, &samples)
+            .await
+            .is_err()
+    );
+    assert!(latest(&fixture, origin.id).await.is_empty());
+    assert!(fixture._quota_rx.try_recv().is_err());
+
+    for sample in &mut samples {
+        sample.sample_id = Uuid::new_v4();
+    }
+    let new_fence = fixture
+        .dispatch
+        .capture_usage_poll_fence(&replacement)
+        .await
+        .unwrap();
+    fixture
+        .dispatch
+        .publish_usage_poll(&replacement, &new_fence, cache.begin_poll(), &samples)
+        .await
+        .unwrap();
+    assert_eq!(latest(&fixture, origin.id).await.len(), samples.len());
 }
 
 #[tokio::test]

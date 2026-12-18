@@ -94,9 +94,14 @@ impl SubscriptionQuotaIngestionPort for ServerSubscriptionQuotaIngestionPort {
         headers: &axum::http::HeaderMap,
         upstream_id: uuid::Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     ) {
-        self.lifecycle
-            .ingest_subscription_quota_headers(headers, upstream_id, observed_at);
+        self.lifecycle.ingest_subscription_quota_headers(
+            headers,
+            upstream_id,
+            observed_at,
+            oauth_token_generation,
+        );
     }
 
     fn ingest_subscription_quota_observations(
@@ -104,11 +109,13 @@ impl SubscriptionQuotaIngestionPort for ServerSubscriptionQuotaIngestionPort {
         observations: &[cc_lb_quota::UnifiedQuotaObservation],
         upstream_id: uuid::Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     ) {
         self.lifecycle.ingest_subscription_quota_observations(
             observations,
             upstream_id,
             observed_at,
+            oauth_token_generation,
         );
     }
 }

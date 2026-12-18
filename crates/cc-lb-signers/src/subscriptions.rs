@@ -109,9 +109,18 @@ pub struct OpenaiSubscriptionSigner {
     expires_at_unix_secs: Option<u64>,
     never_refresh: bool,
     clock: ClockHandle,
+    oauth_token_generation: Option<u64>,
 }
 
 impl OpenaiSubscriptionSigner {
+    /// Attaches the stored OAuth token generation of this signer's credential
+    /// to every request it signs.
+    #[must_use]
+    pub fn with_oauth_token_generation(mut self, generation: u64) -> Self {
+        self.oauth_token_generation = Some(generation);
+        self
+    }
+
     /// Builds a signer for an access-only credential.
     pub fn new(
         access_token: &str,
@@ -164,6 +173,7 @@ impl OpenaiSubscriptionSigner {
             expires_at_unix_secs,
             never_refresh,
             clock,
+            oauth_token_generation: None,
         })
     }
 }
@@ -200,7 +210,11 @@ impl Signer for OpenaiSubscriptionSigner {
                 headers.remove("ChatGPT-Account-ID");
             }
         }
-        Ok(SignedRequest::from_shaped(shaped, capability))
+        let signed = SignedRequest::from_shaped(shaped, capability);
+        Ok(match self.oauth_token_generation {
+            Some(generation) => signed.with_oauth_token_generation(generation),
+            None => signed,
+        })
     }
 
     async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {

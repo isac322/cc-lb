@@ -47,6 +47,11 @@ fn provider_lots_from_checkpoints(
     let mut groups =
         BTreeMap::<(Uuid, SubscriptionQuotaWindow), Vec<SubscriptionQuotaSlimCheckpoint>>::new();
     for checkpoint in checkpoints {
+        if query.current_sources.as_ref().is_some_and(|sources| {
+            !sources.contains(&(checkpoint.upstream_id, checkpoint.window, checkpoint.source))
+        }) {
+            continue;
+        }
         groups
             .entry((checkpoint.upstream_id, checkpoint.window))
             .or_default()

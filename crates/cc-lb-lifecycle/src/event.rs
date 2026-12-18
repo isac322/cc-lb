@@ -208,6 +208,11 @@ pub enum LifecycleEvent {
         observed_at_unix_millis: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
+        /// Stored OAuth token generation of the credential that signed this
+        /// attempt (HTTP request or WebSocket handshake). Set only for
+        /// `openai_oauth` upstreams; `None` means no provenance is known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_token_generation: Option<u64>,
     },
     /// Provider quota frame handed to off-path consumers without parsing or
     /// copying its bytes. A missing matched response remains account-only.
@@ -217,6 +222,11 @@ pub enum LifecycleEvent {
         observed_at_unix_millis: u64,
         frame: bytes::Bytes,
         matched_response_id: Option<String>,
+        /// Stored OAuth token generation of the credential that signed the
+        /// WebSocket connection carrying this frame. Set only for
+        /// `openai_oauth` upstreams.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_token_generation: Option<u64>,
     },
     /// Off-path estimate from an own-response meter. Ambiguous WebSocket turns
     /// invalidate earlier estimates and remain unknown.

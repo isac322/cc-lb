@@ -520,6 +520,7 @@ impl Lifecycle {
                     shaped,
                 );
             };
+            let oauth_token_generation = signed.oauth_token_generation();
             if let Some(observer) = observer.as_ref() {
                 let info = route_info_for_routed(&routed, model);
                 observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
@@ -683,6 +684,7 @@ impl Lifecycle {
                     ..Default::default()
                 },
                 sign_ms: Some(sign_ms),
+                oauth_token_generation,
                 connection_timings: Default::default(),
                 connected_at: None,
                 first_frame_observed: false,

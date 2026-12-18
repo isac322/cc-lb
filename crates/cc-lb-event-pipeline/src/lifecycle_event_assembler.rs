@@ -2570,6 +2570,7 @@ mod tests {
             status: 200,
             headers,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             bulkhead_wait_ms: None,
             dns_ms: None,
             connect_ms: None,
@@ -2720,6 +2721,7 @@ mod tests {
                 status: 200,
                 headers,
                 observed_at_unix_millis: None,
+                oauth_token_generation: None,
                 bulkhead_wait_ms: None,
                 dns_ms: None,
                 connect_ms: None,
@@ -4690,6 +4692,7 @@ mod tests {
             sign_ms: None,
             upstream_ttfb_ms: Some(20),
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         })
         .await
@@ -5948,6 +5951,7 @@ mod tests {
             sign_ms: Some(5),
             upstream_ttfb_ms: Some(6),
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         })
         .await
@@ -7788,6 +7792,7 @@ mod tests {
                     sign_ms: None,
                     upstream_ttfb_ms: None,
                     observed_at_unix_millis: None,
+                    oauth_token_generation: None,
                     protocol,
                 },
             )
@@ -8215,6 +8220,7 @@ mod tests {
                         sign_ms: None,
                         upstream_ttfb_ms: None,
                         observed_at_unix_millis: None,
+                        oauth_token_generation: None,
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                     LifecycleEvent::UpstreamResponseStarted {
@@ -8229,6 +8235,7 @@ mod tests {
                         sign_ms: None,
                         upstream_ttfb_ms: None,
                         observed_at_unix_millis: None,
+                        oauth_token_generation: None,
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                     usage_event(&id_trunc_credits),
@@ -8293,6 +8300,7 @@ mod tests {
                         sign_ms: None,
                         upstream_ttfb_ms: None,
                         observed_at_unix_millis: None,
+                        oauth_token_generation: None,
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                     usage_event(&id_trunc_none),

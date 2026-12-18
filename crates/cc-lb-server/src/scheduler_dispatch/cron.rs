@@ -369,9 +369,19 @@ impl SchedulerDispatch {
         const OAUTH_USAGE_POLL_CONCURRENCY: usize = 8;
         use futures_util::StreamExt as _;
 
+        let traceparent = job.traceparent.as_deref();
+        if let Some(upstream_id) = job.upstream_id {
+            self.poll_and_record_oauth_usage(
+                upstream_id,
+                traceparent,
+                0,
+                &OAuthUsagePollBatch::default(),
+            )
+            .await?;
+            return Ok(JobOutcome::Done);
+        }
         let mut upstream_ids = self.list_oauth_usage_poll_upstream_ids().await?;
         let total = upstream_ids.len();
-        let traceparent = job.traceparent.as_deref();
         let poll_interval_secs = self
             .config
             .scheduler
@@ -438,7 +448,8 @@ impl SchedulerDispatch {
         throttle_backoff_secs: u64,
         batch: &OAuthUsagePollBatch,
     ) -> SchedulerResult<OAuthUsagePollOutcomeLabel> {
-        if let Some(cursor) = self.read_oauth_usage_cursor(upstream_id).await
+        if throttle_backoff_secs > 0
+            && let Some(cursor) = self.read_oauth_usage_cursor(upstream_id).await
             && cursor.last_status == Some(429)
             && let Some(last_observed_at_unix_secs) = cursor.last_observed_at_unix_secs
             && unix_secs(self.clock.now()).saturating_sub(last_observed_at_unix_secs)

@@ -8,7 +8,13 @@ pub const DEFAULT_SUBSCRIPTION_QUOTA_CHANNEL_CAPACITY: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct SubscriptionQuotaSink {
-    tx: Arc<Sender<SubscriptionQuotaSample>>,
+    tx: Arc<Sender<QueuedSubscriptionQuota>>,
+}
+
+#[derive(Debug)]
+pub struct QueuedSubscriptionQuota {
+    pub sample: SubscriptionQuotaSample,
+    pub oauth_token_generation: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -20,11 +26,11 @@ pub enum SubscriptionQuotaEnqueueError {
 }
 
 impl SubscriptionQuotaSink {
-    pub fn new() -> (Self, Receiver<SubscriptionQuotaSample>) {
+    pub fn new() -> (Self, Receiver<QueuedSubscriptionQuota>) {
         Self::with_capacity(DEFAULT_SUBSCRIPTION_QUOTA_CHANNEL_CAPACITY)
     }
 
-    pub fn with_capacity(capacity: usize) -> (Self, Receiver<SubscriptionQuotaSample>) {
+    pub fn with_capacity(capacity: usize) -> (Self, Receiver<QueuedSubscriptionQuota>) {
         let bounded_capacity = capacity.max(1);
         let (tx, rx) = mpsc::channel(bounded_capacity);
         (Self { tx: Arc::new(tx) }, rx)
@@ -34,7 +40,26 @@ impl SubscriptionQuotaSink {
         &self,
         record: SubscriptionQuotaSample,
     ) -> Result<(), SubscriptionQuotaEnqueueError> {
-        match self.tx.try_send(record) {
+        self.enqueue_entry(record, None)
+    }
+
+    pub fn enqueue_oauth(
+        &self,
+        record: SubscriptionQuotaSample,
+        generation: u64,
+    ) -> Result<(), SubscriptionQuotaEnqueueError> {
+        self.enqueue_entry(record, Some(generation))
+    }
+
+    fn enqueue_entry(
+        &self,
+        sample: SubscriptionQuotaSample,
+        oauth_token_generation: Option<u64>,
+    ) -> Result<(), SubscriptionQuotaEnqueueError> {
+        match self.tx.try_send(QueuedSubscriptionQuota {
+            sample,
+            oauth_token_generation,
+        }) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 metrics::counter!("subscription_quota_full").increment(1);

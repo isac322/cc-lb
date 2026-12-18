@@ -193,8 +193,8 @@ async fn pool_quota_snapshot_tick_records_provider_freshness_and_cache_recovery(
             }
         );
     }
-    // The cache sees a successful unchanged poll before the async writer does.
-    // It must restore freshness without borrowing the durable timestamp.
+    // OpenAI and Gemini pool snapshots use committed readings. A cache-only
+    // observation cannot revive quota while a credential change is rebinding.
     fixture.clock.advance_secs(1);
     for sample in &mut samples {
         sample.observed_at_unix_millis = (initial_secs + 1_802) * 1_000;
@@ -203,6 +203,28 @@ async fn pool_quota_snapshot_tick_records_provider_freshness_and_cache_recovery(
             .subscription_quota_cache
             .upsert_observation(sample.upstream_id, sample);
     }
+    fixture
+        .dispatch
+        .dispatch_singleton(tick(initial_secs + 1_802))
+        .await
+        .unwrap();
+    for (provider, window) in [
+        (Provider::Openai, SubscriptionQuotaWindow::FiveHour),
+        (Provider::Gemini, SubscriptionQuotaWindow::GeminiFiveHour),
+    ] {
+        let latest = fixture
+            .storage
+            .list_latest_pool_quota_snapshot_summaries(provider, &[window])
+            .await
+            .unwrap();
+        assert_eq!(latest[0].utilization, None);
+        assert_eq!(latest[0].stale_upstreams, 1);
+    }
+    fixture
+        .storage
+        .record_subscription_quota_samples(&samples)
+        .await
+        .unwrap();
     fixture
         .dispatch
         .dispatch_singleton(tick(initial_secs + 1_802))
@@ -241,11 +263,12 @@ async fn pool_quota_snapshot_tick_records_provider_freshness_and_cache_recovery(
             sample.observed_at_unix_millis = (initial_secs + offset) * 1_000;
             sample.sample_kind = kind;
             sample.utilization = None;
-            fixture
-                .dispatch
-                .subscription_quota_cache
-                .upsert_observation(sample.upstream_id, sample);
         }
+        fixture
+            .storage
+            .record_subscription_quota_samples(&samples)
+            .await
+            .unwrap();
         fixture
             .dispatch
             .dispatch_singleton(tick(initial_secs + offset))
@@ -1035,7 +1058,9 @@ struct DispatchFixture {
     latest_version_reads: Arc<AtomicUsize>,
     /// Held so the quota sink stays open: dropping the receiver closes the
     /// channel and every successful poll's enqueue would fail.
-    _quota_rx: tokio::sync::mpsc::Receiver<cc_lb_storage_api::SubscriptionQuotaSample>,
+    _quota_rx: tokio::sync::mpsc::Receiver<
+        cc_lb_engine::subscription_quota_events::QueuedSubscriptionQuota,
+    >,
 }
 
 impl DispatchFixture {

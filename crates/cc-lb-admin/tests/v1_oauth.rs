@@ -1967,6 +1967,50 @@ async fn oauth_import_installs_and_replaces_supported_bundles() {
         );
 
         let first = fixture.storage.get_by_id(id).await.unwrap().unwrap();
+        let quota_window = match kind {
+            UpstreamKind::OpenaiOauth => Some(("openai", "5h")),
+            UpstreamKind::GeminiOauth => Some(("gemini", "gemini_5h")),
+            _ => None,
+        };
+        let latest_path = format!("/admin/v1/subscription-quotas/latest?upstream_ids={id}");
+        if let Some((provider, window)) = quota_window {
+            use cc_lb_storage_api::{
+                SubscriptionQuotaSource, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore,
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+            headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+            headers.insert(
+                "x-codex-primary-reset-at",
+                (TEST_NOW_UNIX_SECS + 3600).to_string().parse().unwrap(),
+            );
+            let mut samples = cc_lb_quota::build_subscription_quota_samples(
+                &headers,
+                id,
+                (TEST_NOW_UNIX_SECS - 60) * 1_000,
+            );
+            if provider == "gemini" {
+                samples[0].window = SubscriptionQuotaWindow::GeminiFiveHour;
+                samples[0].source = SubscriptionQuotaSource::Api;
+            }
+            assert!(
+                fixture
+                    .storage
+                    .record_oauth_subscription_quota(id, first.oauth_token_generation, &samples,)
+                    .await
+                    .unwrap()
+            );
+            let (status, quota) = fixture.get_json(&latest_path).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                quota["upstreams"][0]["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|sample| { sample["window"] == window && sample["utilization"] == 1.0 }),
+                "{quota}"
+            );
+        }
         let mut replacement = json!({
             "oauth_token_bundle": {
                 "access_token": "fixture-access-replacement",
@@ -2018,6 +2062,83 @@ async fn oauth_import_installs_and_replaces_supported_bundles() {
             project_id.map(|_| "replacement-project")
         );
         assert!(after.oauth_never_refresh);
+        if let Some((provider, window)) = quota_window {
+            let (status, quota) = fixture.get_json(&latest_path).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                quota["upstreams"][0]["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|sample| {
+                        sample["window"] != window || sample["utilization"].is_null()
+                    }),
+                "{quota}"
+            );
+            let (status, pool) = fixture.get_json(&format!(
+                "/admin/v1/subscription-quotas/pool-history?provider={provider}&windows={window}&series_projection=overview&relative_range_secs=3600&window_quantum_secs=60",
+            )).await;
+            assert_eq!(status, StatusCode::OK, "{pool}");
+            let current = &pool["windows"][0]["current"];
+            assert_eq!(current["eligible_upstreams"], 1, "{pool}");
+            assert_eq!(current["missing_observation_upstreams"], 1, "{pool}");
+            assert_eq!(current["contributing_upstreams"], 0, "{pool}");
+            let aggregate_path = format!(
+                "/admin/v1/subscription-quotas/aggregate?provider={provider}&windows={window}",
+            );
+            let (status, aggregate) = fixture.get_json(&aggregate_path).await;
+            assert_eq!(status, StatusCode::OK, "{aggregate}");
+            assert!(
+                aggregate["windows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|window| { window["contributing_upstreams"] == 0 }),
+                "{aggregate}"
+            );
+
+            use cc_lb_storage_api::{
+                SubscriptionQuotaSource, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore,
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+            headers.insert("x-codex-primary-used-percent", "25".parse().unwrap());
+            headers.insert(
+                "x-codex-primary-reset-at",
+                (TEST_NOW_UNIX_SECS + 3600).to_string().parse().unwrap(),
+            );
+            let mut samples = cc_lb_quota::build_subscription_quota_samples(
+                &headers,
+                id,
+                TEST_NOW_UNIX_SECS * 1_000,
+            );
+            if provider == "gemini" {
+                samples[0].window = SubscriptionQuotaWindow::GeminiFiveHour;
+                samples[0].source = SubscriptionQuotaSource::Api;
+            }
+            assert!(
+                fixture
+                    .storage
+                    .record_oauth_subscription_quota(id, after.oauth_token_generation, &samples,)
+                    .await
+                    .unwrap()
+            );
+
+            let (status, aggregate) = fixture.get_json(&aggregate_path).await;
+            assert_eq!(status, StatusCode::OK, "{aggregate}");
+            assert_eq!(
+                aggregate["windows"][0]["contributing_upstreams"], 1,
+                "{aggregate}"
+            );
+            assert!(
+                aggregate["windows"][0]["provider_lots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|lot| lot["utilization"] == 0.25),
+                "{aggregate}"
+            );
+        }
 
         let audits: Vec<_> = fixture
             .storage

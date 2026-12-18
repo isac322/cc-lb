@@ -122,8 +122,8 @@ impl SourceSnapshots {
 
 /// Builds merged candidate snapshots across every canonical quota window from
 /// durable [`SubscriptionQuotaSample`] records for one upstream.
-pub fn candidate_snapshots_from_samples(
-    samples: &[SubscriptionQuotaSample],
+pub fn candidate_snapshots_from_samples<'a>(
+    samples: impl IntoIterator<Item = &'a SubscriptionQuotaSample>,
     now_unix_millis: u64,
     max_staleness_secs: u64,
 ) -> Vec<SubscriptionQuotaCandidateSnapshot> {

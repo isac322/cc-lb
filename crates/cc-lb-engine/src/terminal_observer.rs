@@ -3444,6 +3444,7 @@ mod tests {
                 upstream_ttfb_ms: None,
                 observed_at_unix_millis: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+                oauth_token_generation: None,
             }
         };
 
@@ -3623,6 +3624,7 @@ mod tests {
             upstream_ttfb_ms: None,
             observed_at_unix_millis: None,
             protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+            oauth_token_generation: None,
         };
 
         let bus = Arc::new(InMemoryBus::new());

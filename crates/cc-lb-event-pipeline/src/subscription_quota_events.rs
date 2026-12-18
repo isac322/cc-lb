@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,8 +8,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub use cc_lb_engine::subscription_quota_events::{
-    DEFAULT_SUBSCRIPTION_QUOTA_CHANNEL_CAPACITY, SubscriptionQuotaEnqueueError,
-    SubscriptionQuotaSink,
+    DEFAULT_SUBSCRIPTION_QUOTA_CHANNEL_CAPACITY, QueuedSubscriptionQuota,
+    SubscriptionQuotaEnqueueError, SubscriptionQuotaSink,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,22 +27,24 @@ impl Default for SubscriptionQuotaWriterConfig {
     }
 }
 
-pub fn start_subscription_quota_writer(
+pub fn start_subscription_quota_writer<Fut: Future<Output = ()> + Send + 'static>(
     storage: Arc<dyn Storage>,
-    receiver: Receiver<SubscriptionQuotaSample>,
+    receiver: Receiver<QueuedSubscriptionQuota>,
     config: SubscriptionQuotaWriterConfig,
     cancel: CancellationToken,
+    publish_oauth: impl Fn(uuid::Uuid, u64, Vec<SubscriptionQuotaSample>) -> Fut + Send + Sync + 'static,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_subscription_quota_writer(storage, receiver, config, cancel).await;
+        run_subscription_quota_writer(storage, receiver, config, cancel, publish_oauth).await;
     })
 }
 
-async fn run_subscription_quota_writer(
+async fn run_subscription_quota_writer<Fut: Future<Output = ()>>(
     storage: Arc<dyn Storage>,
-    mut receiver: Receiver<SubscriptionQuotaSample>,
+    mut receiver: Receiver<QueuedSubscriptionQuota>,
     config: SubscriptionQuotaWriterConfig,
     cancel: CancellationToken,
+    publish_oauth: impl Fn(uuid::Uuid, u64, Vec<SubscriptionQuotaSample>) -> Fut,
 ) {
     let config = normalize_config(config);
     loop {
@@ -49,7 +52,7 @@ async fn run_subscription_quota_writer(
             _ = cancel.cancelled() => {
                 let mut batch = Vec::new();
                 drain_remaining(&mut receiver, &mut batch);
-                flush_batch(&storage, batch).await;
+                flush_batch(&storage, batch, &publish_oauth).await;
                 return;
             }
             record = receiver.recv() => record,
@@ -69,20 +72,20 @@ async fn run_subscription_quota_writer(
             tokio::select! {
                 _ = cancel.cancelled() => {
                     drain_remaining(&mut receiver, &mut batch);
-                    flush_batch(&storage, batch).await;
+                    flush_batch(&storage, batch, &publish_oauth).await;
                     return;
                 }
                 _ = &mut flush_sleep => break,
                 count = receiver.recv_many(&mut batch, remaining) => {
                     if count == 0 {
-                        flush_batch(&storage, batch).await;
+                        flush_batch(&storage, batch, &publish_oauth).await;
                         return;
                     }
                 }
             }
         }
 
-        flush_batch(&storage, batch).await;
+        flush_batch(&storage, batch, &publish_oauth).await;
     }
 }
 
@@ -94,22 +97,53 @@ fn normalize_config(config: SubscriptionQuotaWriterConfig) -> SubscriptionQuotaW
 }
 
 fn drain_remaining(
-    receiver: &mut Receiver<SubscriptionQuotaSample>,
-    batch: &mut Vec<SubscriptionQuotaSample>,
+    receiver: &mut Receiver<QueuedSubscriptionQuota>,
+    batch: &mut Vec<QueuedSubscriptionQuota>,
 ) {
     while let Ok(record) = receiver.try_recv() {
         batch.push(record);
     }
 }
 
-async fn flush_batch(storage: &Arc<dyn Storage>, batch: Vec<SubscriptionQuotaSample>) {
+async fn flush_batch<Fut: Future<Output = ()>>(
+    storage: &Arc<dyn Storage>,
+    batch: Vec<QueuedSubscriptionQuota>,
+    publish_oauth: &impl Fn(uuid::Uuid, u64, Vec<SubscriptionQuotaSample>) -> Fut,
+) {
     if batch.is_empty() {
         return;
     }
 
     metrics::histogram!("subscription_quota_writer_batch_size").record(batch.len() as f64);
-    if let Err(error) = storage.record_subscription_quota_samples(&batch).await {
+    let mut unfenced = Vec::new();
+    let mut fenced = HashMap::<_, Vec<_>>::new();
+    for entry in batch {
+        if let Some(generation) = entry.oauth_token_generation {
+            fenced
+                .entry((entry.sample.upstream_id, generation))
+                .or_default()
+                .push(entry.sample);
+        } else {
+            unfenced.push(entry.sample);
+        }
+    }
+    if !unfenced.is_empty()
+        && let Err(error) = storage.record_subscription_quota_samples(&unfenced).await
+    {
         metrics::counter!("subscription_quota_writer_error").increment(1);
-        tracing::warn!(error = %error, batch_size = batch.len(), "subscription quota batch persistence failed");
+        tracing::warn!(error = %error, batch_size = unfenced.len(), "subscription quota batch persistence failed");
+    }
+    for ((upstream_id, generation), records) in fenced {
+        match storage
+            .record_oauth_subscription_quota(upstream_id, generation, &records)
+            .await
+        {
+            Ok(true) => publish_oauth(upstream_id, generation, records).await,
+            Ok(false) => {}
+            Err(error) => {
+                metrics::counter!("subscription_quota_writer_error").increment(1);
+                tracing::warn!(%error, %upstream_id, "OAuth subscription quota persistence failed");
+            }
+        }
     }
 }

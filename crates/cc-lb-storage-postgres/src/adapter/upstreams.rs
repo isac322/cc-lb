@@ -19,6 +19,7 @@ use super::upstream_api_key::{
     api_key_access_project_changed_in_tx, reset_api_key_poll_state_in_tx,
     write_api_key_access_in_tx,
 };
+use super::upstream_subscription_quota::reset_current_oauth_quota_in_tx;
 use crate::{
     adapter::{
         PostgresStorage, conflict, datetime_to_unix_secs, i64_to_u64, u64_to_i64,
@@ -113,7 +114,17 @@ impl UpstreamStore for PostgresStorage {
         tokens: EncryptedOAuthTokens,
         never_refresh: bool,
     ) -> StorageResult<UpstreamRecord> {
-        update_split_oauth_token(self, id, tokens, never_refresh, expected_revision).await
+        update_split_oauth_token(self, id, tokens, never_refresh, expected_revision, false).await
+    }
+
+    async fn store_oauth_tokens_and_reset_quota(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        tokens: EncryptedOAuthTokens,
+        never_refresh: bool,
+    ) -> StorageResult<UpstreamRecord> {
+        update_split_oauth_token(self, id, tokens, never_refresh, expected_revision, true).await
     }
 
     async fn complete_refresh(
@@ -636,6 +647,9 @@ async fn update_split(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        // An explicit bundle import may change the account, so OpenAI and
+        // Gemini current readings no longer describe this credential.
+        reset_current_oauth_quota_in_tx(&mut tx, id).await?;
         changed = true;
     }
     if let Some(generation) = oauth_token_generation {
@@ -874,6 +888,7 @@ async fn update_split_oauth_token(
     tokens: EncryptedOAuthTokens,
     never_refresh: bool,
     expected_revision: u64,
+    reset_quota: bool,
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
     ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
@@ -886,6 +901,9 @@ async fn update_split_oauth_token(
         },
     )
     .await?;
+    if reset_quota {
+        reset_current_oauth_quota_in_tx(&mut tx, id).await?;
+    }
     notify(&mut tx, id).await?;
     commit_with_record(tx, id).await
 }

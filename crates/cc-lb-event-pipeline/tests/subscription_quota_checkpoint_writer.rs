@@ -1,17 +1,142 @@
 use std::sync::Arc;
 
+use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_clock::SystemClock;
 use cc_lb_event_pipeline::{
     SubscriptionQuotaSink, SubscriptionQuotaWriterConfig, start_subscription_quota_writer,
 };
 use cc_lb_storage_api::{
-    Storage, SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
-    SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore,
+    OAuthTokensCreate, Storage, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
+    SubscriptionQuotaSource, SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamCreate,
+    UpstreamKind, UpstreamStore, UpstreamSubscriptionQuotaStore, UpstreamUpdate,
 };
 use cc_lb_storage_sqlite::SqliteStorage;
 use sqlx::Row;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[tokio::test]
+async fn quota_writer_rejects_delayed_http_and_websocket_samples_after_import()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cc_lb_event_pipeline::spawn_lifecycle_subscription_quota_subscriber;
+    use cc_lb_lifecycle::LifecycleEvent;
+    use cc_lb_request_log::HeaderSnapshot;
+    use tokio::sync::mpsc;
+
+    let (_dir, storage) = new_storage().await?;
+    let id = upstream_id(12);
+    let credential = |byte| OAuthTokensCreate {
+        tokens: EncryptedOAuthTokens::from_ciphertext(vec![byte; 8]),
+        never_refresh: false,
+    };
+    let original = storage
+        .create(UpstreamCreate {
+            id,
+            name: "codex-credential-replacement".to_owned(),
+            kind: UpstreamKind::OpenaiOauth,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: Some(credential(1)),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: None,
+        })
+        .await?;
+    let replacement = storage
+        .update(
+            id,
+            original.revision,
+            UpstreamUpdate {
+                oauth_tokens: Some(credential(2)),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await?;
+    let (sink, quota_queue) = SubscriptionQuotaSink::with_capacity(8);
+    let writer = start_subscription_quota_writer(
+        storage.clone(),
+        quota_queue,
+        SubscriptionQuotaWriterConfig::default(),
+        CancellationToken::new(),
+        |_, _, _| async {},
+    );
+    let (event_tx, event_rx) = mpsc::channel(8);
+    let subscriber = spawn_lifecycle_subscription_quota_subscriber(event_rx, None, Some(sink));
+    let dispatch_id = "old-http-request".to_owned();
+    event_tx
+        .send(LifecycleEvent::UpstreamAttempt {
+            event_id: dispatch_id.clone(),
+            attempt_num: 1,
+            upstream_id: id,
+        })
+        .await?;
+    event_tx
+        .send(LifecycleEvent::UpstreamResponseStarted {
+            event_id: dispatch_id,
+            status: 200,
+            headers: HeaderSnapshot {
+                provider_headers: [
+                    ("x-codex-primary-used-percent".to_owned(), "100".to_owned()),
+                    (
+                        "x-codex-primary-window-minutes".to_owned(),
+                        "300".to_owned(),
+                    ),
+                ]
+                .into(),
+                ..HeaderSnapshot::default()
+            },
+            observed_at_unix_millis: Some(2_001),
+            oauth_token_generation: Some(original.oauth_token_generation),
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        })
+        .await?;
+    for (generation, at, frame) in [
+        (
+            original.oauth_token_generation,
+            2_002,
+            r#"{"type":"codex.rate_limits","primary":{"used_percent":100,"window_minutes":10080}}"#,
+        ),
+        (
+            replacement.oauth_token_generation,
+            2_000,
+            r#"{"type":"codex.rate_limits","primary":{"used_percent":20,"window_minutes":300}}"#,
+        ),
+    ] {
+        event_tx
+            .send(LifecycleEvent::UpstreamQuotaFrameObserved {
+                event_id: "codex-frame".to_owned(),
+                upstream_id: id,
+                observed_at_unix_millis: at,
+                oauth_token_generation: Some(generation),
+                frame: frame.into(),
+                matched_response_id: None,
+            })
+            .await?;
+    }
+    drop(event_tx);
+    subscriber.shutdown().await;
+    writer.await?;
+    let latest = storage
+        .list_latest_subscription_quota_for_upstreams(&[id])
+        .await?;
+    let [reading] = latest.as_slice() else {
+        panic!("expected only the new account's reading, got {latest:?}");
+    };
+    assert_eq!(reading.window, SubscriptionQuotaWindow::FiveHour);
+    assert_eq!(reading.utilization, Some(0.2));
+    Ok(())
+}
 
 #[tokio::test]
 async fn checkpoint_writer_latest_freshness() -> Result<(), Box<dyn std::error::Error>> {
@@ -117,6 +242,7 @@ async fn write_records<const N: usize>(
             flush_max_ms: 1,
         },
         CancellationToken::new(),
+        |_, _, _| async {},
     );
     for record in records {
         sink.enqueue(record)?;

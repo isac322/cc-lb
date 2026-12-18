@@ -84,6 +84,25 @@ impl UpstreamSubscriptionQuotaStore for SqliteStorage {
             .await
     }
 
+    async fn record_oauth_subscription_quota(
+        &self,
+        upstream_id: Uuid,
+        oauth_token_generation: u64,
+        records: &[SubscriptionQuotaSample],
+    ) -> StorageResult<bool> {
+        if records
+            .iter()
+            .any(|record| record.upstream_id != upstream_id)
+        {
+            return Err(StorageError::InvalidInput {
+                field: "subscription quota records".to_owned(),
+                reason: "records must belong to the fenced upstream".to_owned(),
+            });
+        }
+        record_samples_under_generation(self, upstream_id, oauth_token_generation, None, records)
+            .await
+    }
+
     async fn list_latest_subscription_quota_for_upstreams(
         &self,
         upstream_ids: &[Uuid],
@@ -180,7 +199,26 @@ async fn record_subscription_quota_with_fence(
             ),
         });
     }
-    let Ok(expected_generation) = i64::try_from(fence.oauth_token_generation) else {
+    record_samples_under_generation(
+        storage,
+        fence.upstream_id,
+        fence.oauth_token_generation,
+        Some((fence.epoch_key.as_str(), fence.epoch_value.as_deref())),
+        records,
+    )
+    .await
+}
+
+/// Writes `records` only while `upstream_id` is live with the expected OAuth
+/// generation and, when given, the expected reset epoch.
+async fn record_samples_under_generation(
+    storage: &SqliteStorage,
+    upstream_id: Uuid,
+    oauth_token_generation: u64,
+    epoch: Option<(&str, Option<&str>)>,
+    records: &[SubscriptionQuotaSample],
+) -> StorageResult<bool> {
+    let Ok(expected_generation) = i64::try_from(oauth_token_generation) else {
         return Ok(false);
     };
     // The write lock serializes both absent/present epoch CAS and credential
@@ -192,24 +230,47 @@ async fn record_subscription_quota_with_fence(
          WHERE spec.id = ? AND spec.deleted_at IS NULL \
            AND token.oauth_credentials_ciphertext IS NOT NULL",
     )
-    .bind(fence.upstream_id.to_string())
+    .bind(upstream_id.to_string())
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
     if generation != Some(expected_generation) {
         return Ok(false);
     }
-    let epoch: Option<String> = sqlx::query_scalar("SELECT value FROM meta_v1 WHERE key = ?")
-        .bind(&fence.epoch_key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-    if epoch != fence.epoch_value {
-        return Ok(false);
+    if let Some((epoch_key, expected_epoch)) = epoch {
+        let current: Option<String> = sqlx::query_scalar("SELECT value FROM meta_v1 WHERE key = ?")
+            .bind(epoch_key)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        if current.as_deref() != expected_epoch {
+            return Ok(false);
+        }
     }
     record_samples_in_tx(&mut tx, records, true).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(true)
+}
+
+/// Deletes the current quota readings of an OpenAI or Gemini OAuth upstream
+/// inside the caller's credential-replacement transaction. Checkpoint history
+/// is kept, and xAI keeps its own boundary handling.
+pub(crate) async fn reset_current_oauth_quota_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    upstream_id: Uuid,
+) -> StorageResult<()> {
+    let upstream_id = upstream_id.to_string();
+    sqlx::query(
+        "DELETE FROM upstream_subscription_quota_latest_v1
+         WHERE upstream_id = ?1
+           AND EXISTS (SELECT 1 FROM upstream_spec_v1
+                       WHERE id = ?1 AND kind IN ('openai_oauth','gemini_oauth'))",
+    )
+    .bind(upstream_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
 }
 
 async fn record_samples_in_tx(
@@ -316,6 +377,10 @@ async fn insert_checkpoint_if_changed(
 ) -> StorageResult<bool> {
     let credit_state = record.has_effective_credit_state();
     let mut prepared;
+    // Every checkpointed key also has a latest row, except after an OAuth
+    // quota reset deleted it. Checkpoints of a key without a latest row then
+    // describe the previous quota subject, so neither credit lookback nor
+    // semantic dedup may use them; the history itself stays intact.
     let (record, credit_change) = if credit_state {
         let current_rows = sqlx::query(
             "WITH keys(window,source) AS ( \
@@ -325,6 +390,8 @@ async fn insert_checkpoint_if_changed(
                 ON cp.rowid = (SELECT rowid FROM upstream_subscription_quota_checkpoints_v1 \
                   WHERE upstream_id=?1 AND window=keys.window AND source=keys.source \
                   ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1) \
+              WHERE EXISTS (SELECT 1 FROM upstream_subscription_quota_latest_v1 l \
+                WHERE l.upstream_id=?1 AND l.window=keys.window AND l.source=keys.source) \
             ) SELECT upstream_id,window,source,changed_at_unix_millis,sample_id, \
                 utilization,status,resets_at_unix_secs,sample_kind,credits_json \
               FROM anchors \
@@ -354,6 +421,8 @@ async fn insert_checkpoint_if_changed(
                       WHERE upstream_id=?1 AND window=keys.window AND source=keys.source \
                         AND changed_at_unix_millis <= ?2 \
                       ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1) \
+                  WHERE EXISTS (SELECT 1 FROM upstream_subscription_quota_latest_v1 l \
+                    WHERE l.upstream_id=?1 AND l.window=keys.window AND l.source=keys.source) \
                 ) SELECT upstream_id,window,source,changed_at_unix_millis,sample_id, \
                     utilization,status,resets_at_unix_secs,sample_kind,credits_json \
                   FROM anchors",
@@ -389,6 +458,8 @@ async fn insert_checkpoint_if_changed(
          ), CASE WHEN ?20 THEN changed_at_unix_millis END \
          FROM upstream_subscription_quota_checkpoints_v1 \
          WHERE upstream_id = ?16 AND window = ?17 AND source = ?18 \
+           AND EXISTS (SELECT 1 FROM upstream_subscription_quota_latest_v1 l \
+             WHERE l.upstream_id = ?16 AND l.window = ?17 AND l.source = ?18) \
          ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1",
     )
     .bind(&record.semantic_fingerprint.as_bytes()[..])
@@ -887,6 +958,11 @@ fn provider_lots_from_slim_checkpoints(
         BTreeMap<SubscriptionQuotaSource, Vec<SubscriptionQuotaSlimCheckpoint>>,
     >::new();
     for checkpoint in checkpoints {
+        if query.current_sources.as_ref().is_some_and(|sources| {
+            !sources.contains(&(checkpoint.upstream_id, checkpoint.window, checkpoint.source))
+        }) {
+            continue;
+        }
         groups
             .entry((checkpoint.upstream_id, checkpoint.window))
             .or_default()

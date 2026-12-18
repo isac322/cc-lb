@@ -65,6 +65,7 @@ pub trait SubscriptionQuotaIngestionPort: Send + Sync {
         headers: &HeaderMap,
         upstream_id: Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     );
 
     fn ingest_subscription_quota_observations(
@@ -72,6 +73,7 @@ pub trait SubscriptionQuotaIngestionPort: Send + Sync {
         observations: &[UnifiedQuotaObservation],
         upstream_id: Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     );
 }
 

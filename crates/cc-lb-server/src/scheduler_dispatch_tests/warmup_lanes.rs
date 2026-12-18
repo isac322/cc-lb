@@ -865,7 +865,7 @@ async fn run_manual_warmup_429_quota_exhausted_case(close_quota_sink: bool) -> u
     let mut queued = Vec::new();
     if let Some(ref mut rx) = quota_rx {
         while let Ok(sample) = rx.try_recv() {
-            queued.push(sample);
+            queued.push(sample.sample);
         }
     }
     queued

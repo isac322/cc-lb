@@ -1546,6 +1546,7 @@ mod tests {
             event_id: String::new(),
             upstream_id: uuid::Uuid::nil(),
             observed_at_unix_millis: 1,
+            oauth_token_generation: None,
             frame: bytes::Bytes::from_static(b"{}"),
             matched_response_id: None,
         });
@@ -1553,6 +1554,7 @@ mod tests {
             event_id: "evt-req-1".to_owned(),
             upstream_id: uuid::Uuid::nil(),
             observed_at_unix_millis: 2,
+            oauth_token_generation: None,
             frame: bytes::Bytes::from_static(b"{}"),
             matched_response_id: Some("resp_1".to_owned()),
         });

@@ -490,6 +490,10 @@ macro_rules! upstream_subscription_quota_sqlite_test {
 }
 
 upstream_subscription_quota_sqlite_test!(
+    oauth_import_clears_previous_account_quota_sqlite,
+    oauth_import_clears_previous_account_quota
+);
+upstream_subscription_quota_sqlite_test!(
     upstream_subscription_quota_append_then_list_latest_roundtrip_sqlite,
     append_then_list_latest_roundtrip
 );

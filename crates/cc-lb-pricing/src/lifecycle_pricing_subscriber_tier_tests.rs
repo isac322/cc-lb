@@ -514,6 +514,7 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             sign_ms: None,
             upstream_ttfb_ms: None,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         },
     );
@@ -548,6 +549,7 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             event_id: "evt".to_owned(),
             upstream_id: Uuid::nil(),
             observed_at_unix_millis: 1,
+            oauth_token_generation: None,
             frame: quota_frame.into(),
             matched_response_id: Some("resp_ws_1".to_owned()),
         },
@@ -786,6 +788,7 @@ fn openai_oauth_fanout_slices_carry_per_slice_funding_across_included_credits_ro
             status: 200,
             headers,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             bulkhead_wait_ms: None,
             dns_ms: None,
             connect_ms: None,
@@ -1003,6 +1006,7 @@ fn openai_oauth_symmetric_headerless_and_credits_2xx_ambiguity_and_singleton_sli
             status: 200,
             headers,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             bulkhead_wait_ms: None,
             dns_ms: None,
             connect_ms: None,
@@ -1338,6 +1342,7 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                     event_id: "evt".to_owned(),
                     upstream_id: Uuid::nil(),
                     observed_at_unix_millis: 1_700_000_000_000,
+                    oauth_token_generation: None,
                     matched_response_id: Some("resp_ws_1".to_owned()),
                     frame,
                 },
@@ -2037,6 +2042,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 sign_ms: None,
                 upstream_ttfb_ms: None,
                 observed_at_unix_millis: None,
+                oauth_token_generation: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Http),
             },
         );
@@ -2339,6 +2345,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                     sign_ms: None,
                     upstream_ttfb_ms: None,
                     observed_at_unix_millis: None,
+                    oauth_token_generation: None,
                     protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                 },
             );
@@ -2416,6 +2423,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 sign_ms: None,
                 upstream_ttfb_ms: None,
                 observed_at_unix_millis: None,
+                oauth_token_generation: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
             },
         );
