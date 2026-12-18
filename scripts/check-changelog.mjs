@@ -1,12 +1,14 @@
 #!/usr/bin/env bun
-// Fails a pull request that changes shipped code without updating the root
-// CHANGELOG.md. Reads changed paths from stdin, one per line:
+// Fails a pull request that changes shipped code without changing the
+// `## [Unreleased]` section of the root CHANGELOG.md.
 //
-//   git diff --name-only origin/master...HEAD | bun scripts/check-changelog.mjs
+//   bun scripts/check-changelog.mjs origin/master   # locally, against the base branch
+//   bun scripts/check-changelog.mjs HEAD^1          # CI, on the pull request merge commit
 //
 // Opt out with the `no-changelog` label when a change has no user-visible
 // effect (pure refactor, internal tooling). CI passes the labels as a JSON
 // array in PR_LABELS and the branch name in HEAD_REF.
+import { execFileSync } from 'node:child_process';
 
 export const OPT_OUT_LABEL = 'no-changelog';
 
@@ -37,8 +39,22 @@ export function isShipped(path) {
   return SHIPPED.some((re) => re.test(path)) && !NOT_SHIPPED.some((re) => re.test(path));
 }
 
-export function checkChangelog({ files, labels = [], headRef = '' }) {
-  if (files.includes('CHANGELOG.md')) return { ok: true, reason: 'CHANGELOG.md updated' };
+// The text between `## [Unreleased]` and the next `## ` heading.
+export function unreleasedSection(changelog) {
+  const match = changelog.match(/^## \[Unreleased\][^\n]*\n([\s\S]*?)(?=^## |(?![\s\S]))/m);
+  return match ? match[1].trim() : '';
+}
+
+export function checkChangelog({
+  files,
+  baseChangelog = '',
+  headChangelog = '',
+  labels = [],
+  headRef = '',
+}) {
+  if (unreleasedSection(baseChangelog) !== unreleasedSection(headChangelog)) {
+    return { ok: true, reason: 'Unreleased section updated' };
+  }
   if (labels.includes(OPT_OUT_LABEL)) return { ok: true, reason: `labelled ${OPT_OUT_LABEL}` };
   if (EXEMPT_HEAD_REFS.some((re) => re.test(headRef))) {
     return { ok: true, reason: `exempt branch ${headRef}` };
@@ -48,20 +64,34 @@ export function checkChangelog({ files, labels = [], headRef = '' }) {
   return { ok: false, shipped };
 }
 
+function git(...args) {
+  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 << 20 });
+}
+
+function showOrEmpty(rev, path) {
+  try {
+    return git('show', `${rev}:${path}`);
+  } catch {
+    return '';
+  }
+}
+
 if (import.meta.main) {
-  const files = (await Bun.stdin.text())
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const labels = JSON.parse(process.env.PR_LABELS || '[]');
-  const result = checkChangelog({ files, labels, headRef: process.env.HEAD_REF || '' });
+  const base = git('merge-base', process.argv[2] || 'origin/master', 'HEAD').trim();
+  const result = checkChangelog({
+    files: git('diff', '--name-only', base, 'HEAD').split('\n').filter(Boolean),
+    baseChangelog: showOrEmpty(base, 'CHANGELOG.md'),
+    headChangelog: showOrEmpty('HEAD', 'CHANGELOG.md'),
+    labels: JSON.parse(process.env.PR_LABELS || '[]'),
+    headRef: process.env.HEAD_REF || '',
+  });
   if (result.ok) {
     console.log(`changelog: ok (${result.reason})`);
   } else {
     console.error(
       [
-        'changelog: shipped code changed but CHANGELOG.md was not updated.',
-        `Add an entry under "## [Unreleased]" describing the user-visible change,`,
+        'changelog: shipped code changed but the Unreleased section of CHANGELOG.md did not.',
+        'Add an entry under "## [Unreleased]" describing the user-visible change,',
         `or add the "${OPT_OUT_LABEL}" label if nothing users or operators see changed.`,
         'Shipped files:',
         ...result.shipped.slice(0, 20).map((path) => `  ${path}`),

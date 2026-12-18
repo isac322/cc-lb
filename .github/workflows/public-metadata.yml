@@ -57,6 +57,6 @@ jobs:
         env:
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           HEAD_REF: ${{ github.head_ref }}
-        run: git diff --name-only HEAD^1 HEAD | bun scripts/check-changelog.mjs
+        run: bun scripts/check-changelog.mjs HEAD^1
       - name: Test CHANGELOG check
         run: bun test scripts/check-changelog.test.mjs
