@@ -8,7 +8,6 @@
 
 ## Checklist
 
-- [ ] `CHANGELOG.md` has an `Unreleased` entry for the user-visible change, or the PR has the `no-changelog` label.
 - [ ] Code, repository docs, documentation site, and registry or repository listings describe the same behavior.
 - [ ] Docs, site, and CI checks relevant to this change pass, and the commands are listed above.
 - [ ] Public claims match `positioning.yml` and the supported Anthropic, OpenAI, Gemini, and xAI API-key and OAuth scope, including native operation and credential limits.

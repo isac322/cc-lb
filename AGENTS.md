@@ -99,8 +99,6 @@ Code, repository documentation, the documentation site, and registry listings MU
 
 Use `positioning.yml` as the source of truth for public identity, category, description, topics, homepage, license, and public claims. Use the API schema, generated references, and release metadata as the source of truth for technical contracts and versions. Before merging a public-surface change, update every affected surface and run the repository's documentation, site, CI, and parity checks. The pull request template records the commands and results.
 
-Every pull request that changes shipped behavior adds an entry under `## [Unreleased]` in the root `CHANGELOG.md`, in the same pull request. Write it for operators and API clients, not as a work log; put breaking changes under `### Breaking` with what users must do. A fix to a feature that is still unreleased updates that feature's existing entry instead of adding a new one. Only a change with no user-visible effect skips the entry, and its pull request carries the `no-changelog` label. `bun scripts/check-changelog.mjs` enforces this in CI; run `git diff --name-only origin/master...HEAD | bun scripts/check-changelog.mjs` before opening the pull request.
-
 ## Admin web product and design docs
 
 The admin web has two canonical governing documents under `web/`: `web/PRODUCT.md` (`## Product Principles` and route inventory) and `web/DESIGN.md` (visual tokens, components, and `## Route Contracts`). Never duplicate these rules into `CLAUDE.md` (`@AGENTS.md` only) or other harness files.
