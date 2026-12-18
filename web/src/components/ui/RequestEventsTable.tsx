@@ -11,10 +11,6 @@ import {
 } from '../../lib/format';
 import {
   displayedSession,
-  effectiveObservedKind,
-  harnessDetectionLabel,
-  harnessLabel,
-  identifiedHarness,
   logicalSessionScope,
 } from '../../lib/harnessIdentity';
 import {
@@ -61,8 +57,7 @@ const RESERVED_ROW_REM = 2.5;
  *   session-and-cache-efficiency card (M4) on a seven-track grid
  *   (`auto / auto / auto / 1fr / auto / auto / auto`):
  *   line 1 holds the session chip, request kind, model, relative time and
- *   status (Logs stacks the harness and role with the session); line 2 holds
- *   the principal and/or upstream on the left and
+ *   status; line 2 holds the principal and/or upstream on the left and
  *   latency and cost on the right; line 3 spans the full card width with
  *   `in → out tokens`, `N% cache hit`, and the full-width token composition
  *   bar. Cells keep their DOM order and are only placed on the grid.
@@ -85,14 +80,11 @@ const RESERVED_ROW_REM = 2.5;
  *     - ≥ 57.5rem: full desktop 14px with 11.25rem `Tokens` ("hit" shown) and
  *       6.75rem `Cost` so split panes on `/principals` and `/upstreams` reach
  *       desktop mode.
- * - Logs gives Harness a separate 5.5rem column at 69.75rem. The other
- *   columns then divide the remaining width using the same desktop floor.
  */
 type ColumnKey =
   | 'time'
   | 'principal'
   | 'upstream'
-  | 'harness'
   | 'session'
   | 'kind'
   | 'model'
@@ -156,12 +148,6 @@ const COLUMNS = {
     cardBoth:
       '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-2 @max-[43.25rem]/events:col-span-3 @max-[43.25rem]/events:before:content-["→_"] @max-[43.25rem]/events:before:text-text-faint',
   },
-  harness: {
-    label: 'Harness',
-    rem: 0,
-    remDesktop: 0,
-    card: 'hidden @min-[69.75rem]/events:table-cell',
-  },
   session: {
     label: 'Session',
     rem: null,
@@ -222,7 +208,6 @@ const COLUMN_ORDER: readonly ColumnKey[] = [
   'time',
   'principal',
   'upstream',
-  'harness',
   'session',
   'kind',
   'model',
@@ -280,8 +265,7 @@ interface RequestEventsTableProps {
   emptyHeadingLevel?: 2 | 3 | 4;
   liveFlashIds?: Set<string>;
   showProviderLogo?: boolean;
-  /** Show harness identity beside Session in Logs. Narrow rows stack the two. */
-  showHarness?: boolean;
+  useLogicalSession?: boolean;
   /**
    * Model cells lead with the provider mark by default. Detail views can
    * suppress it when the surrounding upstream identity already supplies it.
@@ -409,9 +393,9 @@ interface RequestEventRowProps {
   upstreamName: string | null;
   provider: ProviderFamily | null;
   showProviderLogo: boolean;
-  showHarness: boolean;
   showPrincipal: boolean;
   showUpstream: boolean;
+  useLogicalSession: boolean;
   selected: boolean;
   flash: boolean;
   selectEvent: React.Dispatch<React.SetStateAction<string | null>>;
@@ -481,9 +465,9 @@ const RequestEventRow = memo(function RequestEventRow({
   upstreamName,
   provider,
   showProviderLogo,
-  showHarness,
   showPrincipal,
   showUpstream,
+  useLogicalSession,
   selected,
   flash,
   selectEvent,
@@ -509,21 +493,6 @@ const RequestEventRow = memo(function RequestEventRow({
   const compactMetricClass = bothEntities
     ? COMPACT_METRIC_10
     : COMPACT_METRIC_9;
-  const harness = showHarness ? identifiedHarness(event) : null;
-  const detection = event.harness_identity?.detection;
-  const harnessName = harness
-    ? harnessLabel(harness)
-    : harnessDetectionLabel(detection);
-  const version = harness ? event.harness_identity?.version : null;
-  const session = showHarness ? displayedSession(event) : null;
-  const scope = showHarness ? logicalSessionScope(event) : null;
-  const sessionId = showHarness
-    ? (session?.id ?? null)
-    : (event.thread_id ?? null);
-  const role = session?.role?.replaceAll('_', ' ');
-  const harnessNameAndVersion = version
-    ? `${harnessName} ${version}`
-    : harnessName;
 
   return (
     <TableRow
@@ -624,58 +593,26 @@ const RequestEventRow = memo(function RequestEventRow({
           {upstreamName ?? <EmptyValue label="No upstream" />}
         </TableCell>
       )}
-      {showHarness && (
-        <TableCell
-          className={cx(COLUMNS.harness.card, 'py-0!')}
-          title={harnessNameAndVersion}
-        >
-          <span
-            className={cx(
-              'block truncate text-caption',
-              !harness && 'text-text-faint',
-            )}
-          >
-            {harnessName}
-          </span>
-          {version ? (
-            <span className="block truncate text-caption text-text-faint">
-              {version}
-            </span>
-          ) : null}
-        </TableCell>
-      )}
       <TableCell
         className={cx(
           'overflow-hidden',
           CARD_CELL,
           compactCellClass,
           bothEntities && '@min-[43.25rem]/events:@max-[52rem]/events:px-0.5!',
-          showHarness && 'py-0!',
           COLUMNS.session.card,
         )}
       >
-        {showHarness && detection ? (
-          <span
-            className="block text-caption text-text-faint @min-[69.75rem]/events:hidden"
-            title={harnessNameAndVersion}
-          >
-            <span className="block truncate">{harnessName}</span>
-            {version ? <span className="block truncate">{version}</span> : null}
-          </span>
-        ) : null}
         <SessionChip
-          sessionId={sessionId}
-          colorKey={scope?.key}
+          sessionId={
+            useLogicalSession
+              ? displayedSession(event)
+              : (event.thread_id ?? null)
+          }
+          colorKey={
+            useLogicalSession ? logicalSessionScope(event)?.key : undefined
+          }
           compactVariant={bothEntities ? '10col' : '9col'}
         />
-        {role ? (
-          <span
-            className="block truncate text-caption text-text-faint"
-            title={role}
-          >
-            {role}
-          </span>
-        ) : null}
       </TableCell>
       <TableCell
         className={cx(
@@ -685,11 +622,7 @@ const RequestEventRow = memo(function RequestEventRow({
           COLUMNS.kind.card,
         )}
       >
-        <RequestKindBadge
-          requestKind={
-            showHarness ? effectiveObservedKind(event) : event.request_kind
-          }
-        />
+        <RequestKindBadge requestKind={event.request_kind} />
       </TableCell>
       <TableCell
         className={cx(
@@ -770,7 +703,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   emptyHeadingLevel,
   liveFlashIds,
   showProviderLogo = true,
-  showHarness = false,
+  useLogicalSession = false,
   columns,
   sentinelRef,
   loadingMore,
@@ -790,8 +723,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
   const visible = COLUMN_ORDER.filter(
     (k) =>
       (k !== 'principal' || showPrincipal) &&
-      (k !== 'upstream' || showUpstream) &&
-      (k !== 'harness' || showHarness),
+      (k !== 'upstream' || showUpstream),
   );
   const colCount = visible.length;
   const minColWidth = (column: Column): number =>
@@ -825,7 +757,6 @@ export const RequestEventsTable = memo(function RequestEventsTable({
         <Table
           className={cx(
             'table-fixed @min-[43.25rem]/events:min-w-(--events-min-w) @max-[43.25rem]/events:block',
-            showHarness && '@min-[69.75rem]/events:[--events-harness-w:5.5rem]',
             bothEntities
               ? '@min-[43.25rem]/events:@max-[52rem]/events:text-caption @min-[52rem]/events:@max-[64.25rem]/events:[--events-tokens-w:7.5rem] @min-[64.25rem]/events:[--events-tokens-w:11.25rem] @min-[52rem]/events:@max-[64.25rem]/events:[--events-cost-w:5.875rem] @min-[64.25rem]/events:[--events-cost-w:6.75rem]'
               : '@min-[57.5rem]/events:[--events-tokens-w:11.25rem] @min-[57.5rem]/events:[--events-cost-w:6.75rem]',
@@ -842,15 +773,6 @@ export const RequestEventsTable = memo(function RequestEventsTable({
             {visible.map((k) => {
               const column: Column = COLUMNS[k];
               if (column.rem == null) return <col key={k} />;
-              if (k === 'harness') {
-                return (
-                  <col
-                    key={k}
-                    className="hidden @min-[69.75rem]/events:table-column"
-                    style={{ width: 'var(--events-harness-w)' }}
-                  />
-                );
-              }
               const minRem = minColWidth(column);
               if (k === 'tokens') {
                 return (
@@ -871,13 +793,10 @@ export const RequestEventsTable = memo(function RequestEventsTable({
               const tabletShare = (column.remDesktop - minRem) / tabletSpanRem;
               const desktopShare =
                 totalGrow > 0 ? (column.grow ?? 0) / totalGrow : 0;
-              const availableWidth = '100cqw - var(--events-harness-w, 0rem)';
-              const tabletWidth = `clamp(0rem, ${availableWidth} - var(--events-min-w), var(--events-tablet-span))`;
-              const desktopWidth = `max(0rem, ${availableWidth} - var(--events-desktop-w))`;
               const width =
                 desktopShare > 0
-                  ? `calc(${minRem}rem + ${tabletWidth} * ${tabletShare} + ${desktopWidth} * ${desktopShare})`
-                  : `calc(${minRem}rem + ${tabletWidth} * ${tabletShare})`;
+                  ? `calc(${minRem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare} + max(0rem, 100cqw - var(--events-desktop-w)) * ${desktopShare})`
+                  : `calc(${minRem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare})`;
               return <col key={k} style={{ width }} />;
             })}
           </colgroup>
@@ -889,10 +808,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   <TableHeadCell
                     key={k}
                     numeric={column.numeric}
-                    className={cx(
-                      compactCellClass,
-                      k === 'harness' && column.card,
-                    )}
+                    className={compactCellClass}
                   >
                     {column.label}
                   </TableHeadCell>
@@ -912,12 +828,10 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   // In the card arrangement the placeholder is one line of the
                   // first three cells.
                   className="h-10 @max-[43.25rem]/events:flex @max-[43.25rem]/events:items-center @max-[43.25rem]/events:px-1"
-                  cellClassNames={visible.map((key, index) =>
-                    key === 'harness'
-                      ? COLUMNS.harness.card
-                      : index < 3
-                        ? '@max-[43.25rem]/events:flex-1'
-                        : '@max-[43.25rem]/events:hidden',
+                  cellClassNames={visible.map((_, index) =>
+                    index < 3
+                      ? '@max-[43.25rem]/events:flex-1'
+                      : '@max-[43.25rem]/events:hidden',
                   )}
                   skeletonClassNames={visible.map((k) => {
                     const column: Column = COLUMNS[k];
@@ -946,9 +860,9 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                       providerScope,
                     )}
                     showProviderLogo={showProviderLogo}
-                    showHarness={showHarness}
                     showPrincipal={showPrincipal}
                     showUpstream={showUpstream}
+                    useLogicalSession={useLogicalSession}
                     selected={selectedId === eventKey}
                     flash={liveFlashIds?.has(eventKey) ?? false}
                     selectEvent={setSelectedId}

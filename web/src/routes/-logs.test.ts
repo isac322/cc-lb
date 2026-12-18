@@ -19,17 +19,28 @@ describe('logsSearchSchema', () => {
     expect(parsed.until_unix_secs).toBe(1700003600);
   });
 
-  it('does not apply an unscoped logical session from a pasted URL', () => {
-    const parsed = logsSearchSchema.parse({
-      harness_session_id: 'same-id',
-      harness: 'codex',
-      thread_id: 'same-id',
-      missing_identity: 'typo',
-    });
-    expect(parsed.harness_session_id).toBeUndefined();
-    expect(parsed.thread_id).toBe('same-id');
-    expect(parsed.missing_identity).toBeUndefined();
+  it('keeps the harness and ignores retired identity controls in pasted URLs', () => {
+    expect(
+      logsSearchSchema.parse({
+        harness: 'codex',
+        harness_session_id: 'logical',
+        thread_id: 'raw',
+        request_kind: 'review',
+        missing_identity: 'session',
+      }),
+    ).toEqual({ harness: 'codex', session: 'raw' });
   });
+
+  it.each(['', 123])(
+    'ignores invalid harness values (%j) without losing the session',
+    (harness) => {
+      const filters = logsSearchSchema.parse({ harness, session: 'thread-a' });
+      expect(buildLiveFilters(filters)).toMatchObject({
+        thread_id: 'thread-a',
+      });
+      expect(buildHistoricalFilters(filters)).not.toHaveProperty('harness');
+    },
+  );
 
   it('handles missing optional params', () => {
     const parsed = logsSearchSchema.parse({});
@@ -177,25 +188,18 @@ describe('buildHistoricalFilters', () => {
     expect(buildLiveFilters(filters)).not.toHaveProperty('session');
   });
 
-  it('passes exact identity filters to history and the live stream', () => {
+  it('passes harness and the original session to history and the live stream', () => {
     const parsed = logsSearchSchema.parse({
       principal_id: 'p1',
       harness: 'opencode',
-      harness_session_id: 'Session.Foo',
-      session: 'obsolete-id',
-      thread_id: 'Raw.Foo',
-      request_kind: 'subagent',
-      missing_identity: 'harness',
+      session: 'Raw.Foo',
       event_kind: 'messages',
       since_unix_secs: 100,
     });
     const expected = {
       principal_id: 'p1',
       harness: 'opencode',
-      harness_session_id: 'Session.Foo',
       thread_id: 'Raw.Foo',
-      request_kind: 'subagent',
-      missing_identity: 'harness',
       event_kind: 'messages',
     };
     expect(buildHistoricalFilters(parsed)).toEqual({

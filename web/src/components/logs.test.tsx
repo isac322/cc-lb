@@ -499,7 +499,7 @@ describe('LogsPage', () => {
     );
   });
 
-  it('keeps raw and logical session namespaces separate across live and history', async () => {
+  it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
     const event = {
       ...mockEvents[0],
       request_id: 'history',
@@ -516,7 +516,7 @@ describe('LogsPage', () => {
     queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
       makeRecentPage(filters, pageParam, [event]),
     );
-    const { publishLiveEvent } = await renderLogs({
+    const { publishLiveEvent, router } = await renderLogs({
       principal_id: 'p1',
       harness: 'omp',
       harness_session_id: 'logical-session',
@@ -542,32 +542,41 @@ describe('LogsPage', () => {
     });
     publishLiveEvent({
       ...event,
-      request_id: 'wrong-logical-id',
+      request_id: 'different-logical-id',
+      ts_ms: 4_000,
       harness_identity: { ...event.harness_identity, session_id: 'raw-thread' },
     });
     publishLiveEvent({
       ...event,
       request_id: 'policy-only-kind',
+      ts_ms: 3_000,
       request_kind: 'subagent',
       harness_identity: { ...event.harness_identity, kind: 'review' },
     });
 
     await waitFor(() =>
-      expect(rowIds(screen.getByRole('table'))).toEqual([
-        'View request live',
+      expect(rowIds(screen.getByRole('table')).sort()).toEqual([
+        'View request different-logical-id',
         'View request history',
+        'View request live',
+        'View request policy-only-kind',
       ]),
     );
-    expect(queryMocks.fetchRecentEventsPage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        principal_id: 'p1',
-        harness: 'omp',
-        harness_session_id: 'logical-session',
-        thread_id: 'raw-thread',
-        request_kind: 'subagent',
-      }),
-      expect.anything(),
+    const filters = queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0];
+    expect(filters).toMatchObject({
+      principal_id: 'p1',
+      harness: 'omp',
+      thread_id: 'raw-thread',
+    });
+    expect(filters).not.toHaveProperty('harness_session_id');
+    expect(filters).not.toHaveProperty('request_kind');
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Remove session filter' }),
     );
+    await waitFor(() =>
+      expect(router.state.location.search.session).toBeUndefined(),
+    );
+    expect(router.state.location.search.thread_id).toBeUndefined();
   });
 
   it('counts ambiguous harnesses and legacy rows as missing without hiding known raw or API sessions', () => {
@@ -616,12 +625,12 @@ describe('LogsPage', () => {
     expect(filtersButton.textContent).toContain('2');
 
     fireEvent.click(
-      screen.getByRole('button', { name: 'Remove raw thread filter' }),
+      screen.getByRole('button', { name: 'Remove session filter' }),
     );
     await waitFor(() => {
       expect(router.state.location.search.session).toBeUndefined();
       expect(
-        screen.queryByRole('button', { name: 'Remove raw thread filter' }),
+        screen.queryByRole('button', { name: 'Remove session filter' }),
       ).toBeNull();
     });
     expect(router.state.location.search.status).toBe('4xx');

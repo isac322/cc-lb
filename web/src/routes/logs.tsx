@@ -20,6 +20,7 @@ import {
 } from 'react';
 import * as z from 'zod';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
+import { HarnessLogo } from '../components/ui/HarnessLogo';
 import { ConsoleFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
@@ -44,14 +45,7 @@ import {
   RequestEventKindSchema,
 } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
-import {
-  effectiveObservedKind,
-  HARNESS_LABELS,
-  harnessLabel,
-  type LogicalSessionScope,
-  logicalSessionScope,
-  MISSING_IDENTITY_LABELS,
-} from '../lib/harnessIdentity';
+import { HARNESS_LABELS, harnessLabel } from '../lib/harnessIdentity';
 import {
   GENERATION_REQUEST_EVENT_KINDS,
   LOG_STATUS_FILTER_VALUES,
@@ -65,7 +59,6 @@ import {
   usePrincipalNameMap,
   useUpstreams,
 } from '../lib/queries';
-import { KNOWN_REQUEST_KINDS } from '../lib/requestKind';
 import {
   BUCKET_LADDER_MS,
   bucketCountFor,
@@ -122,14 +115,11 @@ export const logsSearchSchema = z
     principal_id: z.string().optional(),
     upstream_id: z.string().optional(),
     session: z.string().optional(),
-    thread_id: z.string().min(1).optional().catch(undefined),
     harness: z.string().min(1).optional().catch(undefined),
-    harness_session_id: z.string().min(1).optional().catch(undefined),
-    request_kind: z.string().min(1).optional().catch(undefined),
-    missing_identity: z
-      .enum(['harness', 'session', 'kind'])
-      .optional()
-      .catch(undefined),
+    thread_id: z.string().min(1).optional().catch(undefined),
+    harness_session_id: z.undefined().catch(undefined).optional(),
+    request_kind: z.undefined().catch(undefined).optional(),
+    missing_identity: z.undefined().catch(undefined).optional(),
     model: z.string().optional(),
     status: z.enum(LOG_STATUS_FILTER_VALUES).optional(),
     // Absent/invalid kind means all generation endpoints, across providers.
@@ -147,12 +137,10 @@ export const logsSearchSchema = z
     until_unix_secs: unixSecondsSearchParam,
   })
   .transform((filters) => {
-    if (
-      filters.harness_session_id &&
-      !(filters.principal_id && filters.harness)
-    ) {
-      filters.harness_session_id = undefined;
-    }
+    // Normalize links from the previous raw-thread picker. The router
+    // merges validated search with the URL, including unrecognized keys.
+    filters.session ??= filters.thread_id;
+    filters.thread_id = undefined;
     if (
       filters.since_unix_secs != null &&
       filters.until_unix_secs != null &&
@@ -258,14 +246,7 @@ function LogsPage() {
   const canTail = useOrdinaryPermission()('request_events:get');
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
-  const rawThreadFilter = filters.thread_id ?? filters.session;
-  const logicalFilterKey = filters.harness_session_id
-    ? JSON.stringify([
-        filters.principal_id,
-        filters.harness,
-        filters.harness_session_id,
-      ])
-    : '';
+  const { session: sessionFilter } = filters;
   const upstreams = useUpstreams();
   const providerByUpstream = useMemo(
     () =>
@@ -297,11 +278,8 @@ function LogsPage() {
   const nextPaginationIdentity = JSON.stringify([
     filters.principal_id,
     filters.upstream_id,
-    rawThreadFilter,
+    filters.session,
     filters.harness,
-    filters.harness_session_id,
-    filters.request_kind,
-    filters.missing_identity,
     filters.model,
     filters.status,
     eventKindFilter,
@@ -392,20 +370,17 @@ function LogsPage() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterPanelId = useId();
 
-  const { rawThreads, logicalSessions, requestKinds } = useMemo(() => {
-    const rawThreads = new Set<string>();
-    const logicalSessions = new Map<string, LogicalSessionScope>();
-    const requestKinds = new Set(KNOWN_REQUEST_KINDS);
-    for (const row of rows) {
-      if (row.thread_id) rawThreads.add(row.thread_id);
-      const scope = logicalSessionScope(row);
-      if (scope && !logicalSessions.has(scope.key)) {
-        logicalSessions.set(scope.key, scope);
+  const sessionOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of rows) {
+      const id = r.thread_id;
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
       }
-      const kind = effectiveObservedKind(row);
-      if (kind) requestKinds.add(kind);
     }
-    return { rawThreads, logicalSessions, requestKinds };
+    return out;
   }, [rows]);
   const principalSelectOptions = useMemo<SelectOption[]>(
     () =>
@@ -425,83 +400,23 @@ function LogsPage() {
     [upstreams.data],
   );
 
-  const rawThreadSelectOptions = useMemo<SelectOption[]>(() => {
-    const options: SelectOption[] = [];
-    if (rawThreadFilter && !rawThreads.has(rawThreadFilter)) {
-      options.push({
-        value: rawThreadFilter,
-        label: <SessionChip sessionId={rawThreadFilter} />,
-        hint: 'Not in view',
+  const sessionSelectOptions = useMemo<SelectOption[]>(() => {
+    const list: SelectOption[] = [];
+    if (sessionFilter && !sessionOptions.includes(sessionFilter)) {
+      list.push({
+        value: sessionFilter,
+        label: <SessionChip sessionId={sessionFilter} />,
+        hint: 'not in view',
       });
     }
-    for (const id of rawThreads) {
-      options.push({ value: id, label: <SessionChip sessionId={id} /> });
+    for (const id of sessionOptions) {
+      list.push({
+        value: id,
+        label: <SessionChip sessionId={id} />,
+      });
     }
-    return options;
-  }, [rawThreads, rawThreadFilter]);
-
-  const logicalSessionOptions = useMemo<SelectOption[]>(() => {
-    const option = (
-      key: string,
-      principal: string,
-      harness: string,
-      id: string,
-    ): SelectOption => ({
-      value: key,
-      label: (
-        <span className="flex min-w-0 items-center gap-1.5">
-          <SessionChip sessionId={id} colorKey={key} />
-          <span className="truncate text-caption text-text-muted">
-            {principalNameMap.get(principal) ?? principal} ·{' '}
-            {harnessLabel(harness)}
-          </span>
-        </span>
-      ),
-    });
-    const options = Array.from(logicalSessions.values(), (scope) =>
-      option(
-        scope.key,
-        scope.principal_id,
-        scope.harness,
-        scope.harness_session_id,
-      ),
-    );
-    if (
-      logicalFilterKey &&
-      !logicalSessions.has(logicalFilterKey) &&
-      filters.principal_id &&
-      filters.harness &&
-      filters.harness_session_id
-    ) {
-      options.unshift(
-        option(
-          logicalFilterKey,
-          filters.principal_id,
-          filters.harness,
-          filters.harness_session_id,
-        ),
-      );
-    }
-    return options;
-  }, [
-    filters.harness,
-    filters.harness_session_id,
-    filters.principal_id,
-    logicalFilterKey,
-    logicalSessions,
-    principalNameMap,
-  ]);
-
-  const requestKindOptions = useMemo(() => {
-    const kinds = Array.from(requestKinds).sort();
-    if (filters.request_kind && !requestKinds.has(filters.request_kind)) {
-      kinds.unshift(filters.request_kind);
-    }
-    return kinds.map((kind) => ({
-      value: kind,
-      label: identityValueLabel(kind),
-    }));
-  }, [filters.request_kind, requestKinds]);
+    return list;
+  }, [sessionOptions, sessionFilter]);
 
   const statusSelectOptions = useMemo<SelectOption[]>(
     () => [
@@ -532,34 +447,7 @@ function LogsPage() {
 
   const setFilter = (key: keyof typeof filters, value: string) => {
     navigate({
-      search: (prev) => ({
-        ...prev,
-        ...(key === 'principal_id' || key === 'harness'
-          ? { harness_session_id: undefined }
-          : {}),
-        ...(key === 'thread_id' || key === 'session'
-          ? { thread_id: undefined, session: undefined }
-          : {}),
-        [key]: value || undefined,
-      }),
-      resetScroll: false,
-    });
-  };
-
-  const setLogicalSession = (key: string) => {
-    const scope = logicalSessions.get(key);
-    if (scope == null) {
-      if (!key) setFilter('harness_session_id', '');
-      return;
-    }
-    const { principal_id, harness, harness_session_id } = scope;
-    navigate({
-      search: (prev) => ({
-        ...prev,
-        principal_id,
-        harness,
-        harness_session_id,
-      }),
+      search: { ...filters, [key]: value || undefined },
       resetScroll: false,
     });
   };
@@ -579,11 +467,8 @@ function LogsPage() {
   const activeFilterCount = [
     filters.principal_id,
     filters.upstream_id,
-    rawThreadFilter,
+    filters.session,
     filters.harness,
-    filters.harness_session_id,
-    filters.request_kind,
-    filters.missing_identity,
     filters.model,
     filters.status,
     // The raw param: the default kind is not an applied filter, `all` is.
@@ -622,17 +507,6 @@ function LogsPage() {
           },
         ]
       : []),
-    ...(rawThreadFilter
-      ? [
-          {
-            key: filters.thread_id
-              ? ('thread_id' as const)
-              : ('session' as const),
-            label: 'Raw thread',
-            value: <SessionChip sessionId={rawThreadFilter} />,
-          },
-        ]
-      : []),
     ...(filters.harness
       ? [
           {
@@ -642,35 +516,12 @@ function LogsPage() {
           },
         ]
       : []),
-    ...(filters.harness_session_id
+    ...(sessionFilter
       ? [
           {
-            key: 'harness_session_id' as const,
-            label: 'Logical session',
-            value: (
-              <SessionChip
-                sessionId={filters.harness_session_id}
-                colorKey={logicalFilterKey}
-              />
-            ),
-          },
-        ]
-      : []),
-    ...(filters.request_kind
-      ? [
-          {
-            key: 'request_kind' as const,
-            label: 'Request kind',
-            value: identityValueLabel(filters.request_kind),
-          },
-        ]
-      : []),
-    ...(filters.missing_identity
-      ? [
-          {
-            key: 'missing_identity' as const,
-            label: 'Missing identity',
-            value: MISSING_IDENTITY_LABELS[filters.missing_identity],
+            key: 'session' as const,
+            label: 'Session',
+            value: <SessionChip sessionId={sessionFilter} />,
           },
         ]
       : []),
@@ -698,7 +549,7 @@ function LogsPage() {
       ? [
           {
             key: 'event_kind' as const,
-            label: 'Endpoint kind',
+            label: 'Kind',
             value:
               eventKindFilter === ALL_EVENT_KINDS
                 ? 'All kinds'
@@ -890,49 +741,19 @@ function LogsPage() {
             <Select
               size="sm"
               value={filters.harness ?? ''}
-              options={HARNESS_FILTER_OPTIONS}
+              options={HARNESS_OPTIONS}
               onChange={(v) => setFilter('harness', v)}
               allLabel="All harnesses"
               className={FILTER_CONTROL_WIDTH}
             />
           </Field>
-          <Field label="Logical session">
+          <Field label="Session">
             <Select
               size="sm"
-              value={logicalFilterKey}
-              options={logicalSessionOptions}
-              onChange={setLogicalSession}
-              allLabel="All logical sessions"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Raw thread">
-            <Select
-              size="sm"
-              value={rawThreadFilter ?? ''}
-              options={rawThreadSelectOptions}
-              onChange={(v) => setFilter('thread_id', v)}
-              allLabel="All raw threads"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Request kind">
-            <Select
-              size="sm"
-              value={filters.request_kind ?? ''}
-              options={requestKindOptions}
-              onChange={(v) => setFilter('request_kind', v)}
-              allLabel="All request kinds"
-              className={FILTER_CONTROL_WIDTH}
-            />
-          </Field>
-          <Field label="Missing identity">
-            <Select
-              size="sm"
-              value={filters.missing_identity ?? ''}
-              options={MISSING_IDENTITY_FILTER_OPTIONS}
-              onChange={(v) => setFilter('missing_identity', v)}
-              allLabel="Any identity"
+              value={sessionFilter ?? ''}
+              options={sessionSelectOptions}
+              onChange={(v) => setFilter('session', v)}
+              allLabel="All sessions"
               className={FILTER_CONTROL_WIDTH}
             />
           </Field>
@@ -958,7 +779,7 @@ function LogsPage() {
               className={FILTER_CONTROL_WIDTH}
             />
           </Field>
-          <Field label="Endpoint kind">
+          <Field label="Kind">
             <Select
               size="sm"
               value={eventKindFilter === ALL_EVENT_KINDS ? '' : eventKindFilter}
@@ -1015,12 +836,12 @@ function LogsPage() {
 
       <RequestEventsFeed
         feed={feed}
+        useLogicalSession
         onPageChange={() => resetRowsScroll(scrollContainerRef.current)}
         tableContainerRef={scrollContainerRef}
         onAnchorRange={focusAround}
         principalNameMap={principalNameMap}
         providerByUpstream={providerByUpstream}
-        showHarness
         reservedRowCount={LOGS_RESERVED_ROW_COUNT}
         emptyTitle={emptyCopy.title}
         emptyDescription={emptyCopy.description}
@@ -1032,28 +853,25 @@ function LogsPage() {
 }
 
 const FILTER_CONTROL_WIDTH = 'w-full md:w-40';
-const HARNESS_FILTER_OPTIONS = Object.entries(HARNESS_LABELS).map(
-  ([value, label]) => ({ value, label }),
-);
-const MISSING_IDENTITY_FILTER_OPTIONS = Object.entries(
-  MISSING_IDENTITY_LABELS,
-).map(([value, label]) => ({ value, label }));
 
-function identityValueLabel(value: string) {
-  const words = value.replaceAll('_', ' ');
-  return words.charAt(0).toUpperCase() + words.slice(1);
-}
+const HARNESS_OPTIONS: SelectOption[] = Object.entries(HARNESS_LABELS).map(
+  ([value, label]) => ({
+    value,
+    label: (
+      <span className="inline-flex items-center gap-2 align-middle">
+        <HarnessLogo harness={value} />
+        {label}
+      </span>
+    ),
+  }),
+);
 
 interface FilterChipSpec {
   key:
     | 'principal_id'
     | 'upstream_id'
     | 'session'
-    | 'thread_id'
     | 'harness'
-    | 'harness_session_id'
-    | 'request_kind'
-    | 'missing_identity'
     | 'model'
     | 'status'
     | 'event_kind';
