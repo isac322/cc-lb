@@ -681,7 +681,7 @@ function LinkWatch({
               <p className="max-w-sm text-body-sm text-text-muted">
                 Anthropic hasn&apos;t sent the first report yet. The card
                 switches to Reported on its own; if it still says Estimated
-                after 10 min, check Last error in the WIF section.
+                after 10 min, run Re-check in the WIF section to see why.
               </p>
             ) : phase === 'fetching' ? (
               <p className="text-body-sm text-text-muted">
