@@ -697,7 +697,8 @@ async fn ensure_pollable_spec_revision_in_tx(
 ) -> StorageResult<()> {
     let row: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1
-          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1 AND (credential_mode = 'stored_secret' OR kind = 'anthropic_api_key')",
+          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1
+            AND (credential_mode = 'stored_secret' OR (credential_mode = 'wif' AND kind = 'anthropic_api_key'))",
     )
     .bind(upstream_id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)

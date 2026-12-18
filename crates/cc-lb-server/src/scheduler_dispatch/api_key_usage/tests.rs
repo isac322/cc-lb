@@ -126,6 +126,7 @@ async fn wif_case(
     exchange_status: u16,
     base_url: Option<Url>,
     report_status: StatusCode,
+    partial_metadata_retry: bool,
 ) -> (
     Fixture,
     SchedulerDispatch,
@@ -146,7 +147,12 @@ async fn wif_case(
                 );
                 assert!(!headers.contains_key("x-api-key"));
                 assert_eq!(headers["anthropic-version"], "2023-06-01");
-                requests.lock().unwrap().push(uri.path().to_owned());
+                let seen_before = {
+                    let mut requests = requests.lock().unwrap();
+                    let seen_before = requests.iter().any(|path| path == uri.path());
+                    requests.push(uri.path().to_owned());
+                    seen_before
+                };
                 if uri.path() == USAGE_PATH {
                     let query = query_map(uri.query().unwrap());
                     assert_eq!(query["service_account_ids[]"], [WIF_ACCOUNT]);
@@ -161,6 +167,18 @@ async fn wif_case(
                         report_status,
                         [("retry-after", "600")],
                         axum::Json(usage_page(start, width, json!([tokens(Some(MODEL), 7, 9)]))),
+                    );
+                }
+                // The first poll misses the workspace; the second gets it but
+                // neither of the already-known identity endpoints responds.
+                if partial_metadata_retry
+                    && (seen_before
+                        != (uri.path() == "/v1/organizations/workspaces/wrkspc_TestUsage"))
+                {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "600")],
+                        axum::Json(json!({})),
                     );
                 }
                 let identity = match uri.path() {
@@ -229,8 +247,14 @@ async fn wif_case(
 
 #[tokio::test]
 async fn anthropic_wif_reports_tokens_by_service_account_and_reuses_exchange() {
-    let (h, dispatch, upstream, exchange, requests) =
-        wif_case("org:admin workspace:developer", 200, None, StatusCode::OK).await;
+    let (h, dispatch, upstream, exchange, requests) = wif_case(
+        "org:admin workspace:developer",
+        200,
+        None,
+        StatusCode::OK,
+        false,
+    )
+    .await;
     h.tick_with(&dispatch).await;
     let row = h.details(upstream.id).await;
     assert_eq!(row.usage_report_state, Some(ApiKeyOrgCapability::Ok));
@@ -273,9 +297,27 @@ async fn anthropic_wif_reports_tokens_by_service_account_and_reuses_exchange() {
 }
 
 #[tokio::test]
+async fn anthropic_wif_partial_metadata_retry_preserves_known_identity() {
+    let (h, dispatch, upstream, _, _) =
+        wif_case("org:admin", 200, None, StatusCode::OK, true).await;
+    h.tick_with(&dispatch).await;
+    let before = h.details(upstream.id).await.wif_principal.unwrap();
+    assert_eq!(before.service_account.as_ref().unwrap().name, "Usage tests");
+    assert_eq!(before.organization.as_ref().unwrap().name, "Example Org");
+    assert!(before.workspace.is_none());
+
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    let after = h.details(upstream.id).await.wif_principal.unwrap();
+    assert_eq!(after.service_account, before.service_account);
+    assert_eq!(after.organization, before.organization);
+    assert_eq!(after.workspace.unwrap().id, WIF_WORKSPACE);
+}
+
+#[tokio::test]
 async fn anthropic_wif_missing_org_scope_never_calls_admin_api() {
     let (h, dispatch, upstream, exchange, requests) =
-        wif_case("workspace:developer", 200, None, StatusCode::OK).await;
+        wif_case("workspace:developer", 200, None, StatusCode::OK, false).await;
     h.tick_with(&dispatch).await;
     h.advance(INTERVAL);
     h.tick_with(&dispatch).await;
@@ -314,7 +356,8 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
             Some(NOW + INTERVAL),
         ),
     ] {
-        let (h, dispatch, upstream, _, requests) = wif_case("org:admin", 200, None, status).await;
+        let (h, dispatch, upstream, _, requests) =
+            wif_case("org:admin", 200, None, status, false).await;
         h.tick_with(&dispatch).await;
         let row = h.details(upstream.id).await;
         assert_eq!(row.usage_report_state, state);
@@ -328,7 +371,7 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
     }
 
     let (h, dispatch, upstream, exchange, requests) =
-        wif_case("org:admin", 401, None, StatusCode::OK).await;
+        wif_case("org:admin", 401, None, StatusCode::OK, false).await;
     h.tick_with(&dispatch).await;
     let row = h.details(upstream.id).await;
     assert_eq!(row.usage_poll_failures, 1);
@@ -342,6 +385,7 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
         200,
         Some(Url::parse("https://custom.example/").unwrap()),
         StatusCode::OK,
+        false,
     )
     .await;
     h.tick_with(&dispatch).await;
@@ -355,7 +399,8 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
 
 #[tokio::test]
 async fn anthropic_wif_second_poller_loses_claim_and_config_edit_fences_completion() {
-    let (h, mut dispatch, upstream, _, _) = wif_case("org:admin", 200, None, StatusCode::OK).await;
+    let (h, mut dispatch, upstream, _, _) =
+        wif_case("org:admin", 200, None, StatusCode::OK, false).await;
     let (arrived_tx, mut arrived) = mpsc::channel(1);
     let (release, held) = oneshot::channel();
     dispatch.wif_usage_tokens = Arc::new(super::WifUsageTokens {
@@ -419,7 +464,8 @@ async fn anthropic_wif_second_poller_loses_claim_and_config_edit_fences_completi
 
 #[tokio::test]
 async fn anthropic_wif_usage_timeout_counts_one_failure() {
-    let (h, mut dispatch, upstream, _, _) = wif_case("org:admin", 200, None, StatusCode::OK).await;
+    let (h, mut dispatch, upstream, _, _) =
+        wif_case("org:admin", 200, None, StatusCode::OK, false).await;
     let (arrived_tx, mut arrived) = mpsc::channel(1);
     let (_release, held) = oneshot::channel();
     let origin = serve(
@@ -451,7 +497,7 @@ async fn anthropic_wif_usage_timeout_counts_one_failure() {
 #[tokio::test]
 async fn anthropic_wif_poll_mint_failure_leaves_serving_token_intact() {
     let (h, dispatch, upstream, reporting_exchange, _) =
-        wif_case("org:admin", 401, None, StatusCode::OK).await;
+        wif_case("org:admin", 401, None, StatusCode::OK, false).await;
     let serving_exchange = Arc::new(WifExchange {
         calls: Default::default(),
         status: 200,

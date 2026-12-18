@@ -730,7 +730,8 @@ async fn ensure_pollable_spec_revision_in_tx(
 ) -> StorageResult<()> {
     let row: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1 \
-         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled AND (credential_mode = 'stored_secret' OR kind = 'anthropic_api_key') \
+         WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL AND enabled \
+           AND (credential_mode = 'stored_secret' OR (credential_mode = 'wif' AND kind = 'anthropic_api_key')) \
          FOR SHARE",
     )
     .bind(upstream_id)

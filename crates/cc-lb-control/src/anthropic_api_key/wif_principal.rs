@@ -42,9 +42,15 @@ impl AnthropicOrgApi {
                     .filter(|identity| identity.id == id)
             },
         );
-        principal.service_account = service_account;
-        principal.organization = organization;
-        principal.workspace = workspace;
+        if let Some(service_account) = service_account {
+            principal.service_account = Some(service_account);
+        }
+        if let Some(organization) = organization {
+            principal.organization = Some(organization);
+        }
+        if let Some(workspace) = workspace {
+            principal.workspace = Some(workspace);
+        }
     }
 
     async fn wif_identity(

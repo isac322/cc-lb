@@ -586,16 +586,23 @@ impl SchedulerDispatch {
             )
             .await;
         let workspace = grant.workspace_id.as_deref().or(workspace_id.as_deref());
-        if details
-            .and_then(|row| row.wif_principal.as_ref())
-            .is_none_or(|old| {
-                old.scopes != principal.scopes
-                    || old.service_account.is_none()
-                    || old.organization.is_none()
-                    || (workspace.is_some() && old.workspace.is_none())
-            })
-        {
+        let previous = details.and_then(|row| row.wif_principal.as_ref());
+        let same_scopes = previous.filter(|old| old.scopes == principal.scopes);
+        if same_scopes.is_none_or(|old| {
+            old.service_account.is_none()
+                || old.organization.is_none()
+                || workspace.is_some_and(|id| old.workspace.as_ref().is_none_or(|w| w.id != id))
+        }) {
             if label == PollLabel::Success && self.claim_admits_call(upstream, window) {
+                if let Some(old) = same_scopes {
+                    principal.service_account.clone_from(&old.service_account);
+                    principal.organization.clone_from(&old.organization);
+                    principal.workspace = old
+                        .workspace
+                        .as_ref()
+                        .filter(|identity| workspace.is_none_or(|id| identity.id == id))
+                        .cloned();
+                }
                 self.anthropic_org_api
                     .refresh_wif_principal(
                         minted.secret.as_str(),
@@ -605,7 +612,7 @@ impl SchedulerDispatch {
                     )
                     .await;
                 outcome.wif_principal = Some(principal);
-            } else if details.and_then(|row| row.wif_principal.as_ref()).is_none() {
+            } else if same_scopes.is_none() {
                 outcome.wif_principal = Some(principal);
             }
         }
