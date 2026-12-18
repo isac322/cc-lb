@@ -749,9 +749,11 @@ async fn openai_subscription_signer_sets_bearer_optional_account_and_preserves_b
         None,
         Arc::new(cc_lb_clock::SystemClock),
     )
-    .expect("signer");
+    .expect("signer")
+    .with_oauth_token_generation(42);
     let signed = sign_request(&signer, shaped).await.expect("sign request");
 
+    assert_eq!(signed.oauth_token_generation(), Some(42));
     assert_eq!(signed.body(), &body);
     assert_eq!(
         signed.headers().get(AUTHORIZATION),
@@ -784,6 +786,7 @@ async fn openai_subscription_signer_sets_bearer_optional_account_and_preserves_b
     let signed = sign_request(&signer, shaped_request())
         .await
         .expect("sign request without account id");
+    assert_eq!(signed.oauth_token_generation(), None);
     assert_eq!(
         signed.headers().get(AUTHORIZATION),
         Some(&HeaderValue::from_static("Bearer openai-access-token"))

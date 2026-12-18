@@ -1753,10 +1753,14 @@ pub(crate) struct AttemptTimings {
     pub(super) shape_ms: Option<u64>,
     pub(super) sign_ms: Option<u64>,
     pub(super) upstream_ttfb_ms: Option<u64>,
+    /// Stored OAuth generation of the credential that signed the current
+    /// attempt; `Some` only when the signer attached one (`openai_oauth`).
+    pub(super) oauth_token_generation: Option<u64>,
 }
 
 impl AttemptTimings {
     pub(super) fn reset_attempt_stages(&mut self) {
+        self.oauth_token_generation = None;
         self.bulkhead_wait_ms = None;
         self.dns_ms = None;
         self.connect_ms = None;

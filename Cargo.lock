@@ -981,6 +981,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "cc-lb-aead",
  "cc-lb-clock",
  "cc-lb-control",
  "cc-lb-domain",

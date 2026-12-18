@@ -528,7 +528,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
         .token_registry
         .retain_live(&all_upstream_ids.iter().map(ToString::to_string).collect());
     subscription_quota_cache
-        .hydrate_from_store(stores, &all_upstream_ids)
+        .hydrate_after_rebind(stores, &all_upstream_ids, &upstreams)
         .await?;
     // Prompt-cache observations are read per request from the shared store
     // (`stores.prompt_cache_observations`); there is no pod-local warmth map
@@ -1996,6 +1996,10 @@ impl DbCompositeSignerFactory {
                                     store: upstream_store.clone(),
                                     upstream_id: record.id,
                                     oauth_token_generation: record.oauth_token_generation,
+                                    signed_generation: signed_generation_for(
+                                        record.kind,
+                                        record.oauth_token_generation,
+                                    ),
                                 }),
                             );
                         } else {
@@ -2506,8 +2510,11 @@ fn reconcile_existing_subscription_signer_state(
                 scopes: Vec::new(),
                 never_refresh: guard.never_refresh,
             };
+            // The preserved token keeps its own generation in the rebuilt signer.
+            let mut newer_record = record.clone();
+            newer_record.oauth_token_generation = guard.oauth_token_generation;
             guard.signer = build_subscription_signer_with_policy(
-                record,
+                &newer_record,
                 &newer_tokens,
                 clock.clone(),
                 Some(gemini_config),
@@ -2707,6 +2714,10 @@ impl SignerFactory for DbCompositeSignerFactory {
                         store: self.inner.upstream_store.clone(),
                         upstream_id: record.id,
                         oauth_token_generation: record.oauth_token_generation,
+                        signed_generation: signed_generation_for(
+                            record.kind,
+                            record.oauth_token_generation,
+                        ),
                     }))
                 } else {
                     Ok(signer)
@@ -2792,7 +2803,11 @@ fn build_subscription_signer_with_policy(
                     clock,
                 )?
             };
-            Ok(Arc::new(signer))
+            // `record` must describe the credential in `tokens`, so requests
+            // name the exact generation that signed them.
+            Ok(Arc::new(signer.with_oauth_token_generation(
+                record.oauth_token_generation,
+            )))
         }
         UpstreamKind::GeminiOauth => {
             let profile = match tokens.oauth_profile {
@@ -2894,6 +2909,19 @@ async fn persist_subscription_unauthorized(
     }
 }
 
+/// Generation provenance is attached only for `openai_oauth`; other kinds keep
+/// unknown provenance so their quota evidence stays on its existing path.
+fn signed_generation_for(kind: UpstreamKind, oauth_token_generation: u64) -> Option<u64> {
+    (kind == UpstreamKind::OpenaiOauth).then_some(oauth_token_generation)
+}
+
+fn stamp_signed_generation(signed: SignedRequest, generation: Option<u64>) -> SignedRequest {
+    match generation {
+        Some(generation) => signed.with_oauth_token_generation(generation),
+        None => signed,
+    }
+}
+
 /// Persists a terminal provider rejection for an access-only subscription
 /// credential without retrying or changing the provider signer behavior.
 struct PersistedAccessOnlySubscriptionSigner {
@@ -2901,6 +2929,7 @@ struct PersistedAccessOnlySubscriptionSigner {
     store: Arc<dyn UpstreamStore>,
     upstream_id: Uuid,
     oauth_token_generation: u64,
+    signed_generation: Option<u64>,
 }
 
 #[async_trait]
@@ -2910,7 +2939,10 @@ impl Signer for PersistedAccessOnlySubscriptionSigner {
         shaped: ShapedRequest,
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
-        self.signer.sign(shaped, capability).await
+        self.signer
+            .sign(shaped, capability)
+            .await
+            .map(|signed| stamp_signed_generation(signed, self.signed_generation))
     }
 
     async fn on_unauthorized(&self, _error: &UpstreamError) -> RetryDecision {
@@ -2938,6 +2970,8 @@ struct PersistedRefreshedSubscriptionSigner {
     store: Arc<dyn UpstreamStore>,
     upstream_id: Uuid,
     oauth_token_generation: Option<u64>,
+    /// Generation of the exact credential inside `signer` (`openai_oauth`).
+    signed_generation: Option<u64>,
 }
 
 #[async_trait]
@@ -2947,7 +2981,10 @@ impl Signer for PersistedRefreshedSubscriptionSigner {
         shaped: ShapedRequest,
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
-        self.signer.sign(shaped, capability).await
+        self.signer
+            .sign(shaped, capability)
+            .await
+            .map(|signed| stamp_signed_generation(signed, self.signed_generation))
     }
 
     async fn on_unauthorized(&self, _error: &UpstreamError) -> RetryDecision {
@@ -3090,7 +3127,9 @@ impl RefreshingSubscriptionSigner {
         tokens: &cc_lb_aead::OAuthTokenBundle,
         forced_refresh_generation: Option<u64>,
         oauth_token_generation: u64,
-    ) -> Result<Arc<dyn Signer>, SignerError> {
+    ) -> Result<(Arc<dyn Signer>, u64), SignerError> {
+        // Every return pairs the installed signer with the generation of the
+        // credential it holds, so callers can attribute evidence exactly.
         let mut state = self.state.write();
         let target_is_older = record.revision < state.spec_revision;
         let target_is_newer = record.revision > state.spec_revision
@@ -3101,7 +3140,7 @@ impl RefreshingSubscriptionSigner {
                 || (oauth_token_generation == state.oauth_token_generation
                     && tokens.access_token.as_str() == state.access_token.expose_secret()))
         {
-            return Ok(state.signer.clone());
+            return Ok((state.signer.clone(), state.oauth_token_generation));
         }
 
         if target_is_older {
@@ -3136,12 +3175,12 @@ impl RefreshingSubscriptionSigner {
             state.project_id = tokens.project_id.clone();
             state.account_id = tokens.account_id.clone();
             state.never_refresh = tokens.never_refresh;
-            return Ok(rebuilt);
+            return Ok((rebuilt, oauth_token_generation));
         }
 
         if token_is_older {
             if !target_is_newer {
-                return Ok(state.signer.clone());
+                return Ok((state.signer.clone(), state.oauth_token_generation));
             }
             // Newer target revision arrived with an older token generation: preserve newer token
             // material while rebuilding the signer against the newer target endpoint.
@@ -3156,8 +3195,11 @@ impl RefreshingSubscriptionSigner {
                 scopes: Vec::new(),
                 never_refresh: state.never_refresh,
             };
+            // The preserved token keeps its own generation in the rebuilt signer.
+            let mut newer_record = record.clone();
+            newer_record.oauth_token_generation = state.oauth_token_generation;
             let rebuilt = build_subscription_signer_with_policy(
-                record,
+                &newer_record,
                 &newer_tokens,
                 self.clock.clone(),
                 Some(&self.gemini_config),
@@ -3167,7 +3209,7 @@ impl RefreshingSubscriptionSigner {
             state.signer = rebuilt.clone();
             state.spec_revision = record.revision;
             state.base_url = record.base_url.clone();
-            return Ok(rebuilt);
+            return Ok((rebuilt, state.oauth_token_generation));
         }
 
         state.signer = signer.clone();
@@ -3192,7 +3234,7 @@ impl RefreshingSubscriptionSigner {
         state.project_id = tokens.project_id.clone();
         state.account_id = tokens.account_id.clone();
         state.never_refresh = tokens.never_refresh;
-        Ok(signer)
+        Ok((signer, oauth_token_generation))
     }
 
     fn set_attempted_access_token(&self, access_token: &str, generation: u64) {
@@ -3202,7 +3244,12 @@ impl RefreshingSubscriptionSigner {
         );
     }
 
-    async fn refresh(&self, force: bool) -> Result<(Arc<dyn Signer>, Option<u64>), SignerError> {
+    /// Returns the signer to use, the forced-refresh generation (if any), and
+    /// the stored generation of the credential the returned signer holds.
+    async fn refresh(
+        &self,
+        force: bool,
+    ) -> Result<(Arc<dyn Signer>, Option<u64>, u64), SignerError> {
         let lock = cc_lb_signer_anthropic_oauth::lock_for(
             &self.refresh_locks,
             "upstream",
@@ -3224,6 +3271,7 @@ impl RefreshingSubscriptionSigner {
                 state_matches_stored,
                 state_is_usable,
                 current_signer,
+                current_generation,
                 state_forced_generation,
                 state_target_matches,
             ) = {
@@ -3232,6 +3280,7 @@ impl RefreshingSubscriptionSigner {
                     tokens.access_token.as_str() == state.access_token.expose_secret(),
                     state.expires_at_unix_secs > unix_secs(self.clock.now()).saturating_add(30),
                     state.signer.clone(),
+                    state.oauth_token_generation,
                     state.forced_refresh_generation,
                     record.revision < state.spec_revision
                         || (record.revision == state.spec_revision
@@ -3246,7 +3295,7 @@ impl RefreshingSubscriptionSigner {
                     );
                     let forced = state_forced_generation
                         .filter(|generation| *generation == record.oauth_token_generation);
-                    return Ok((current_signer, forced));
+                    return Ok((current_signer, forced, current_generation));
                 }
                 let signer = build_subscription_signer_with_policy(
                     &record,
@@ -3260,16 +3309,14 @@ impl RefreshingSubscriptionSigner {
                     &tokens.access_token,
                     record.oauth_token_generation,
                 );
-                return Ok((
-                    self.update_state(
-                        signer,
-                        &record,
-                        &tokens,
-                        None,
-                        record.oauth_token_generation,
-                    )?,
+                let (signer, generation) = self.update_state(
+                    signer,
+                    &record,
+                    &tokens,
                     None,
-                ));
+                    record.oauth_token_generation,
+                )?;
+                return Ok((signer, None, generation));
             }
             if !force && state_is_usable {
                 if state_target_matches {
@@ -3277,7 +3324,7 @@ impl RefreshingSubscriptionSigner {
                         &tokens.access_token,
                         record.oauth_token_generation,
                     );
-                    return Ok((current_signer, None));
+                    return Ok((current_signer, None, current_generation));
                 }
                 let signer = build_subscription_signer_with_policy(
                     &record,
@@ -3291,16 +3338,14 @@ impl RefreshingSubscriptionSigner {
                     &tokens.access_token,
                     record.oauth_token_generation,
                 );
-                return Ok((
-                    self.update_state(
-                        signer,
-                        &record,
-                        &tokens,
-                        None,
-                        record.oauth_token_generation,
-                    )?,
+                let (signer, generation) = self.update_state(
+                    signer,
+                    &record,
+                    &tokens,
                     None,
-                ));
+                    record.oauth_token_generation,
+                )?;
+                return Ok((signer, None, generation));
             }
         }
         self.refresh_handle
@@ -3325,16 +3370,14 @@ impl RefreshingSubscriptionSigner {
         )?;
         let forced_generation = force.then_some(record.oauth_token_generation);
         self.set_attempted_access_token(&tokens.access_token, record.oauth_token_generation);
-        Ok((
-            self.update_state(
-                signer,
-                &record,
-                &tokens,
-                forced_generation,
-                record.oauth_token_generation,
-            )?,
+        let (signer, generation) = self.update_state(
+            signer,
+            &record,
+            &tokens,
             forced_generation,
-        ))
+            record.oauth_token_generation,
+        )?;
+        Ok((signer, forced_generation, generation))
     }
 }
 
@@ -3346,6 +3389,8 @@ impl Signer for RefreshingSubscriptionSigner {
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
         let retry_shape = shaped.clone();
+        // The signer and its generation come from one state snapshot, so the
+        // attached generation names the exact credential that signs.
         let (signer, attempted) = {
             let state = self.state.read();
             (
@@ -3353,12 +3398,18 @@ impl Signer for RefreshingSubscriptionSigner {
                 (state.access_token.clone(), state.oauth_token_generation),
             )
         };
+        let signed_generation = signed_generation_for(self.record.kind, attempted.1);
         *self.attempted_access_token.write() = attempted;
         match signer.sign(shaped, capability).await {
-            Ok(signed) => Ok(signed),
+            Ok(signed) => Ok(stamp_signed_generation(signed, signed_generation)),
             Err(SignerError::ExpiredToken { .. }) => {
-                let (refreshed, _) = self.refresh(false).await?;
-                refreshed.sign(retry_shape, capability).await
+                let (refreshed, _, generation) = self.refresh(false).await?;
+                refreshed.sign(retry_shape, capability).await.map(|signed| {
+                    stamp_signed_generation(
+                        signed,
+                        signed_generation_for(self.record.kind, generation),
+                    )
+                })
             }
             Err(error) => Err(error),
         }
@@ -3386,7 +3437,7 @@ impl Signer for RefreshingSubscriptionSigner {
             return RetryDecision::Fail;
         }
         match self.refresh(true).await {
-            Ok((signer, oauth_token_generation)) => RetryDecision::Refresh {
+            Ok((signer, oauth_token_generation, signed_generation)) => RetryDecision::Refresh {
                 new_signer: Arc::new(PersistedRefreshedSubscriptionSigner {
                     signer,
                     state: self.state.clone(),
@@ -3394,6 +3445,7 @@ impl Signer for RefreshingSubscriptionSigner {
                     upstream_id: self.record.id,
                     oauth_token_generation: oauth_token_generation
                         .or_else(|| xai.then(|| self.attempted_access_token.read().1)),
+                    signed_generation: signed_generation_for(self.record.kind, signed_generation),
                 }),
             },
             Err(_) => {
@@ -6766,6 +6818,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn openai_oauth_signed_requests_carry_the_generation_of_the_signing_credential() {
+        let (_dir, storage) = storage_fixture(47).await;
+        let aead = Arc::new(AeadService::from_master_key([19; 32]));
+        let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let record = oauth_record(
+            &storage,
+            &aead,
+            "provenance-openai",
+            UpstreamKind::OpenaiOauth,
+            expired_tokens(),
+            None,
+        )
+        .await;
+        let handle = Arc::new(DynamicRefreshHandle {
+            storage: storage.clone(),
+            aead: aead.clone(),
+            refreshed_access_token: "new-openai".to_owned(),
+            calls: AtomicUsize::new(0),
+            fail: false,
+            gate: None,
+        });
+        let signer = refreshing_factory(
+            record.clone(),
+            storage.clone(),
+            aead,
+            handle,
+            clock,
+            &cc_lb_config::Config::default(),
+        )
+        .build(&Upstream::OpenaiDirect { base_url: None })
+        .await
+        .expect("OpenAI signer");
+        let stored_generation = || async {
+            UpstreamStore::read_oauth_token_generation(storage.as_ref(), record.id)
+                .await
+                .expect("read generation")
+                .expect("live upstream")
+        };
+
+        // The expired credential is refreshed inside sign; the request carries
+        // the refreshed credential's generation, not the view's original one.
+        let refreshed = cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+            .await
+            .expect("refresh and sign");
+        let refreshed_generation = stored_generation().await;
+        assert!(refreshed_generation > record.oauth_token_generation);
+        assert_eq!(
+            refreshed.oauth_token_generation(),
+            Some(refreshed_generation)
+        );
+        let reused = cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+            .await
+            .expect("sign from installed state");
+        assert_eq!(reused.oauth_token_generation(), Some(refreshed_generation));
+
+        // A forced refresh after 401 hands back a signer whose requests name
+        // the newly stored credential.
+        let RetryDecision::Refresh { new_signer } = signer
+            .on_unauthorized(&UpstreamError::Unauthorized {
+                status: http::StatusCode::UNAUTHORIZED,
+                body: None,
+            })
+            .await
+        else {
+            panic!("401 must force a refresh");
+        };
+        let forced_generation = stored_generation().await;
+        assert!(forced_generation > refreshed_generation);
+        let retried = cc_lb_upstream::sign_request(new_signer.as_ref(), shaped_request())
+            .await
+            .expect("sign with forced refresh");
+        assert_eq!(retried.oauth_token_generation(), Some(forced_generation));
+    }
+
+    #[tokio::test]
     async fn dynamic_factory_refreshes_gemini_cli_and_antigravity_without_losing_shape() {
         for (index, profile) in [
             cc_lb_aead::GeminiOAuthProfile::GeminiCli,
@@ -7773,7 +7900,7 @@ mod tests {
                 record_v1.oauth_token_generation,
             )),
         };
-        let returned_signer = stale_refresh_handle
+        let (returned_signer, _) = stale_refresh_handle
             .update_state(
                 signer_v1,
                 &record_v1,

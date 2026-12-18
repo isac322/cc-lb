@@ -43,6 +43,7 @@ uuid.workspace = true
 [dev-dependencies]
 axum.workspace = true
 bytes.workspace = true
+cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-clock = { path = "../cc-lb-clock" }
 cc-lb-routing-eval = { workspace = true, features = ["test-utils"] }
 cc-lb-storage-postgres = { path = "../cc-lb-storage-postgres" }

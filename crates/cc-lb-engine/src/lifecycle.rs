@@ -218,9 +218,9 @@ use crate::response_transform::{
     unwrap_gemini_code_assist_body,
 };
 use crate::responses_websocket::{
-    DeferredWebSocketLimitContext, PreparedWebSocketTurn, WebSocketCandidate, WebSocketError,
-    WebSocketErrorOrigin, WebSocketIngress, WebSocketPluginRequest, WsOwnerFailoverFallback,
-    WsUnknownReasoningPlan,
+    DeferredWebSocketLimitContext, PreparedWebSocketTurn, SignedWebSocketHandshake,
+    WebSocketCandidate, WebSocketError, WebSocketErrorOrigin, WebSocketIngress,
+    WebSocketPluginRequest, WsOwnerFailoverFallback, WsUnknownReasoningPlan,
 };
 use crate::sse_error_frame::{
     ResponsesSseErrorContext, make_provider_error_frame, make_responses_failed_frame,
@@ -1350,12 +1350,15 @@ impl Lifecycle {
 
     /// Queue an already-received provider frame; this never reads a client body
     /// or dispatches upstream. Connection ownership is checked by the gateway.
+    /// `oauth_token_generation` is the generation the carrying connection was
+    /// signed with, never the serving view's current generation.
     pub(crate) fn observe_websocket_quota_frame(
         &self,
         upstream_id: Uuid,
         frame: bytes::Bytes,
         event_id: Option<&str>,
         matched_response_id: Option<&str>,
+        oauth_token_generation: Option<u64>,
     ) {
         if let Some(bus) = self.event_bus.as_ref() {
             bus.publish_lifecycle(
@@ -1370,6 +1373,7 @@ impl Lifecycle {
                         .unwrap_or(0),
                     frame,
                     matched_response_id: matched_response_id.map(str::to_owned),
+                    oauth_token_generation,
                 },
             );
         }
@@ -4553,7 +4557,7 @@ impl Lifecycle {
             ProviderCapability::OpenaiResponses,
         )
         .await
-        .map(|(url, headers, _, _, _, _)| (url, headers))
+        .map(|signed| (signed.url, signed.headers))
     }
 
     pub(crate) async fn sign_websocket_connection_with_signer(
@@ -4563,17 +4567,7 @@ impl Lifecycle {
         candidate: &WebSocketCandidate,
         query: Option<&str>,
         capability: ProviderCapability,
-    ) -> Result<
-        (
-            Url,
-            HeaderMap,
-            Arc<dyn Signer>,
-            f64,
-            u64,
-            cc_lb_upstream::ShapedRequest,
-        ),
-        WebSocketError,
-    > {
+    ) -> Result<SignedWebSocketHandshake, WebSocketError> {
         let view = self.dynamic_view.load();
         let record = view
             .upstreams_snapshot()
@@ -4677,7 +4671,15 @@ impl Lifecycle {
         })?;
         let mut headers = signed.headers().clone();
         strip_hop_by_hop(&mut headers);
-        Ok((url, headers, signer, prepare_signer_ms, sign_ms, shaped))
+        Ok(SignedWebSocketHandshake {
+            url,
+            headers,
+            signer,
+            prepare_signer_ms,
+            sign_ms,
+            shaped,
+            oauth_token_generation: signed.oauth_token_generation(),
+        })
     }
 
     /// Persist recognized state before the gateway exposes it to another connection.
@@ -10613,6 +10615,7 @@ impl Lifecycle {
                 sign_ms: attempt_timings.sign_ms,
                 upstream_ttfb_ms: attempt_timings.upstream_ttfb_ms,
                 protocol: Some(protocol),
+                oauth_token_generation: attempt_timings.oauth_token_generation,
             });
         }
         Ok(attempt_result)
@@ -10692,11 +10695,17 @@ impl Lifecycle {
 
     /// Admin fire-now warmup only. Main request path feeds
     /// `lifecycle_subscription_quota_subscriber` via UpstreamResponseStarted events.
+    ///
+    /// `oauth_token_generation` is the stored OAuth generation of the credential
+    /// that produced `headers` (`openai_oauth` only). Generation-tagged samples
+    /// go only to the durable sink, whose writer fences them against the
+    /// current credential; they never touch the in-memory cache directly.
     pub fn ingest_subscription_quota_headers(
         &self,
         headers: &HeaderMap,
         upstream_id: Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     ) {
         if self.subscription_quota_sink.is_none() && self.subscription_quota_cache.is_none() {
             return;
@@ -10705,21 +10714,18 @@ impl Lifecycle {
         for record in
             build_subscription_quota_samples(headers, upstream_id, observed_at_unix_millis)
         {
-            if let Some(cache) = &self.subscription_quota_cache {
-                cache.upsert_observation(&record);
-            }
-            if let Some(sink) = &self.subscription_quota_sink {
-                let _ = sink.enqueue(record);
-            }
+            self.publish_ingested_subscription_quota(record, oauth_token_generation);
         }
     }
 
     /// Admin-native warmup responses use their provider-specific quota parser.
+    /// `oauth_token_generation` follows [`Self::ingest_subscription_quota_headers`].
     pub fn ingest_subscription_quota_observations(
         &self,
         observations: &[cc_lb_quota::UnifiedQuotaObservation],
         upstream_id: Uuid,
         observed_at: SystemTime,
+        oauth_token_generation: Option<u64>,
     ) {
         if self.subscription_quota_sink.is_none() && self.subscription_quota_cache.is_none() {
             return;
@@ -10731,11 +10737,28 @@ impl Lifecycle {
                 observation.clone(),
                 observed_at_unix_millis,
             );
-            if let Some(cache) = &self.subscription_quota_cache {
-                cache.upsert_observation(&record);
+            self.publish_ingested_subscription_quota(record, oauth_token_generation);
+        }
+    }
+
+    fn publish_ingested_subscription_quota(
+        &self,
+        record: cc_lb_storage_api::SubscriptionQuotaSample,
+        oauth_token_generation: Option<u64>,
+    ) {
+        match oauth_token_generation {
+            Some(generation) => {
+                if let Some(sink) = &self.subscription_quota_sink {
+                    let _ = sink.enqueue_oauth(record, generation);
+                }
             }
-            if let Some(sink) = &self.subscription_quota_sink {
-                let _ = sink.enqueue(record);
+            None => {
+                if let Some(cache) = &self.subscription_quota_cache {
+                    cache.upsert_observation(&record);
+                }
+                if let Some(sink) = &self.subscription_quota_sink {
+                    let _ = sink.enqueue(record);
+                }
             }
         }
     }
@@ -11021,6 +11044,7 @@ impl Lifecycle {
             });
 
         let sign_start = Instant::now();
+        timings.oauth_token_generation = None;
         let signed = attempt_scope
             .sign(signer.as_ref(), shaped)
             .instrument(tracing::info_span!("proxy.sign"))
@@ -11040,6 +11064,7 @@ impl Lifecycle {
                 AttemptFailure::Sign(source)
             })?;
         timings.sign_ms = Some(duration_to_ms(sign_start.elapsed()));
+        timings.oauth_token_generation = signed.oauth_token_generation();
         if let Some(sign_ms) = timings.sign_ms {
             tracing::Span::current().record(
                 "cc_lb.upstream.sign_ms",

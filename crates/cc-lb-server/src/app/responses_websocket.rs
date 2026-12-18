@@ -998,6 +998,7 @@ struct ConnectedAttempt {
     lane: Option<String>,
     signer: Arc<dyn cc_lb_upstream::Signer>,
     credential_revision: Option<u64>,
+    oauth_token_generation: Option<u64>,
     prepare_signer_ms: f64,
     sign_ms: u64,
     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings,
@@ -1008,6 +1009,9 @@ enum ConnectAttemptError {
     Dial {
         error: WebSocketError,
         contacted_upstream: bool,
+        /// Generation that signed the handshake the provider answered;
+        /// `openai_oauth` only and never the serving view's current one.
+        oauth_token_generation: Option<u64>,
     },
 }
 
@@ -1707,6 +1711,7 @@ async fn advance_one_dispatch(
                             "WebSocket connection budget is full",
                         ),
                         contacted_upstream: false,
+                        oauth_token_generation: None,
                     }),
                 };
             }
@@ -1729,6 +1734,7 @@ async fn advance_one_dispatch(
                                     error.to_string(),
                                 ),
                                 contacted_upstream: false,
+                                oauth_token_generation: None,
                             }),
                         };
                     }
@@ -1743,6 +1749,7 @@ async fn advance_one_dispatch(
                                     "provider WebSocket connection timed out",
                                 ),
                                 contacted_upstream: false,
+                                oauth_token_generation: None,
                             }),
                         };
                     }
@@ -1789,6 +1796,7 @@ async fn advance_one_dispatch(
                         result: Err(ConnectAttemptError::Dial {
                             error: WebSocketError::new(502, "upstream_unavailable", error),
                             contacted_upstream: false,
+                            oauth_token_generation: None,
                         }),
                     };
                 }
@@ -1807,6 +1815,7 @@ async fn advance_one_dispatch(
                             "provider WebSocket connection timed out",
                         ),
                         contacted_upstream: false,
+                        oauth_token_generation: None,
                     }),
                 };
             }
@@ -1850,6 +1859,7 @@ async fn advance_one_dispatch(
                     lane,
                     signer: signed.signer,
                     credential_revision: signed.credential_revision,
+                    oauth_token_generation: signed.oauth_token_generation,
                     prepare_signer_ms: signed.prepare_signer_ms,
                     sign_ms: signed.sign_ms,
                     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
@@ -1862,6 +1872,7 @@ async fn advance_one_dispatch(
                 WsDialOutcome::Failed(error) => Err(ConnectAttemptError::Dial {
                     error,
                     contacted_upstream: true,
+                    oauth_token_generation: signed.oauth_token_generation,
                 }),
                 WsDialOutcome::UnauthorizedRetryable {
                     error,
@@ -1876,6 +1887,7 @@ async fn advance_one_dispatch(
                         Err(ConnectAttemptError::Dial {
                             error,
                             contacted_upstream: true,
+                            oauth_token_generation: signed.oauth_token_generation,
                         })
                     } else {
                         match signed.resign_after_unauthorized(error.status, None).await {
@@ -1913,6 +1925,8 @@ async fn advance_one_dispatch(
                                             signer: retry_signed.signer,
                                             credential_revision: retry_signed
                                                 .credential_revision,
+                                            oauth_token_generation: retry_signed
+                                                .oauth_token_generation,
                                             prepare_signer_ms: retry_signed.prepare_signer_ms,
                                             sign_ms: retry_signed.sign_ms,
                                             dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
@@ -1937,6 +1951,8 @@ async fn advance_one_dispatch(
                                             Err(ConnectAttemptError::Dial {
                                                 error: retry_error,
                                                 contacted_upstream: true,
+                                                oauth_token_generation: retry_signed
+                                                    .oauth_token_generation,
                                             })
                                         }
                                     },
@@ -1950,6 +1966,7 @@ async fn advance_one_dispatch(
                                                 req_error,
                                             ),
                                             contacted_upstream: false,
+                                            oauth_token_generation: None,
                                         })
                                     }
                                 }
@@ -1960,6 +1977,7 @@ async fn advance_one_dispatch(
                                 Err(ConnectAttemptError::Dial {
                                     error,
                                     contacted_upstream: true,
+                                    oauth_token_generation: signed.oauth_token_generation,
                                 })
                             }
                             Err(prepare_err) => {
@@ -2133,8 +2151,8 @@ async fn handle_connect_outcome(
                                 attempt.upstream_id,
                                 attempt.signer,
                                 attempt.credential_revision,
-                                attempt.prepare_signer_ms,
-                                attempt.sign_ms,
+                                attempt.oauth_token_generation,
+                                (attempt.prepare_signer_ms, attempt.sign_ms),
                             );
                             let (sink, stream) = attempt.upstream.split();
                             connections.insert(
@@ -2290,6 +2308,7 @@ async fn handle_connect_outcome(
         Err(ConnectAttemptError::Dial {
             error,
             contacted_upstream,
+            oauth_token_generation,
         }) => {
             if contacted_upstream && error.status == 429 {
                 let mut headers = http::HeaderMap::new();
@@ -2307,6 +2326,7 @@ async fn handle_connect_outcome(
                         &headers,
                         pending.active_upstream_id,
                         state.clock.now(),
+                        oauth_token_generation,
                     );
                 }
             } else if contacted_upstream && matches!(error.status, 503 | 529) {

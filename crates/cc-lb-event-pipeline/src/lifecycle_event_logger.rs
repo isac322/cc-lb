@@ -794,6 +794,7 @@ mod tests {
             sign_ms,
             upstream_ttfb_ms,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         }
     }
@@ -816,6 +817,7 @@ mod tests {
             sign_ms: None,
             upstream_ttfb_ms,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         }
     }

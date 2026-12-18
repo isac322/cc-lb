@@ -124,6 +124,11 @@ pub struct Signed<'reservation> {
 }
 
 impl Signed<'_> {
+    /// Stored OAuth token generation attached by the signer, if any.
+    pub(crate) fn oauth_token_generation(&self) -> Option<u64> {
+        self.signed_request.oauth_token_generation()
+    }
+
     pub(crate) fn url(&self) -> &Url {
         self.signed_request.url()
     }

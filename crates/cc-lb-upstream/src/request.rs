@@ -157,6 +157,7 @@ pub struct SignedRequest {
     headers: HeaderMap,
     body: Bytes,
     upstream_id: Option<uuid::Uuid>,
+    oauth_token_generation: Option<u64>,
     _seal: crate::private::Seal,
 }
 
@@ -169,6 +170,7 @@ impl SignedRequest {
             headers: shaped.headers,
             body: shaped.body,
             upstream_id: shaped.upstream_id,
+            oauth_token_generation: None,
             _seal: crate::private::Seal,
         }
     }
@@ -176,6 +178,20 @@ impl SignedRequest {
     /// Returns the optional stable upstream ID preserved from shaping.
     pub fn upstream_id(&self) -> Option<uuid::Uuid> {
         self.upstream_id
+    }
+
+    /// Stored OAuth token generation of the exact credential that signed this
+    /// request, when the signer tracks one.
+    pub fn oauth_token_generation(&self) -> Option<u64> {
+        self.oauth_token_generation
+    }
+
+    /// Records the stored OAuth token generation of the credential that
+    /// signed this request.
+    #[must_use]
+    pub fn with_oauth_token_generation(mut self, generation: u64) -> Self {
+        self.oauth_token_generation = Some(generation);
+        self
     }
 
     /// Returns the destination URL.
@@ -315,6 +331,11 @@ mod tests {
 
         // When
         let signed = SignedRequest::from_shaped(shaped, &mut capability);
+        assert_eq!(signed.oauth_token_generation(), None);
+        let signed = signed.with_oauth_token_generation(7);
+        assert_eq!(signed.oauth_token_generation(), Some(7));
+        let cloned = signed.clone();
+        assert_eq!(cloned.oauth_token_generation(), Some(7));
         let (url, method, headers, body) = signed.into_parts();
 
         // Then

@@ -925,8 +925,9 @@ fn suppressed_failover_retained_bytes(error: &WebSocketError, upstream_name: &st
 struct Turn {
     auth: Authenticated,
     prepared: PreparedWebSocketTurn,
-    /// Signer and captured credential revision per prepared upstream.
-    prepared_signers: HashMap<Uuid, (Arc<dyn Signer>, Option<u64>)>,
+    /// Signer, captured credential revision, and signing OAuth generation per
+    /// prepared upstream.
+    prepared_signers: HashMap<Uuid, (Arc<dyn Signer>, Option<u64>, Option<u64>)>,
     initial_selected_upstream_id: Option<Uuid>,
     candidate_oauth: HashMap<Uuid, bool>,
     body: Arc<Value>,
@@ -1049,6 +1050,18 @@ struct SignedWsResignContext {
     auth_strip_headers: Arc<[http::HeaderName]>,
 }
 
+/// Provider WebSocket handshake signed with the upstream's current credential.
+pub(crate) struct SignedWebSocketHandshake {
+    pub(crate) url: Url,
+    pub(crate) headers: HeaderMap,
+    pub(crate) signer: Arc<dyn Signer>,
+    pub(crate) prepare_signer_ms: f64,
+    pub(crate) sign_ms: u64,
+    pub(crate) shaped: cc_lb_upstream::ShapedRequest,
+    /// Generation attached by the signer to the handshake request.
+    pub(crate) oauth_token_generation: Option<u64>,
+}
+
 /// Signed WebSocket connection metadata produced off the relay loop.
 pub struct SignedWsConnection {
     pub url: Url,
@@ -1058,6 +1071,9 @@ pub struct SignedWsConnection {
     pub sign_ms: u64,
     /// Upstream revision captured before signing; fences API-key stops.
     pub credential_revision: Option<u64>,
+    /// Stored OAuth generation of the credential that signed this handshake
+    /// (`openai_oauth` only). Quota evidence from this connection carries it.
+    pub oauth_token_generation: Option<u64>,
     resign_ctx: Option<SignedWsResignContext>,
 }
 
@@ -1122,6 +1138,7 @@ impl SignedWsConnection {
             prepare_signer_ms: self.prepare_signer_ms,
             sign_ms,
             credential_revision: self.credential_revision,
+            oauth_token_generation: signed.oauth_token_generation(),
             resign_ctx: None,
         }))
     }
@@ -1325,7 +1342,15 @@ impl PreparedWsConnectJob {
             &self.provenance_headers,
             &extra_sets,
         );
-        let (url, mut headers, signer, prepare_signer_ms, sign_ms, shaped) = self
+        let SignedWebSocketHandshake {
+            url,
+            mut headers,
+            signer,
+            prepare_signer_ms,
+            sign_ms,
+            shaped,
+            oauth_token_generation,
+        } = self
             .lifecycle
             .sign_websocket_connection_with_signer(
                 &auth,
@@ -1347,6 +1372,7 @@ impl PreparedWsConnectJob {
             prepare_signer_ms,
             sign_ms,
             credential_revision,
+            oauth_token_generation,
             resign_ctx: Some(SignedWsResignContext {
                 lifecycle: Arc::clone(&self.lifecycle),
                 shaped,
@@ -1356,6 +1382,16 @@ impl PreparedWsConnectJob {
             }),
         })
     }
+}
+
+/// Credential provenance captured when a provider connection was signed
+/// (handshake or its single re-sign), never read back from the current view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConnectionCredential {
+    /// Upstream revision captured before signing; fences API-key stops.
+    revision: Option<u64>,
+    /// Stored OAuth generation of the signing credential (`openai_oauth`).
+    oauth_token_generation: Option<u64>,
 }
 
 /// A session owns no authenticated proof until a fresh client check succeeds.
@@ -1390,8 +1426,8 @@ pub struct ResponsesWebSocketGateway {
     session_rate_limited_upstreams: HashSet<Uuid>,
     session_overloaded_upstreams: HashSet<Uuid>,
     connection_signers: HashMap<u64, Arc<dyn Signer>>,
-    /// Credential revision each provider connection was signed with.
-    connection_credential_revisions: HashMap<u64, u64>,
+    /// Credential each provider connection was signed with.
+    connection_credentials: HashMap<u64, ConnectionCredential>,
     successors: HashMap<String, u64>,
     activity_heartbeat_interval_ms: u64,
 }
@@ -1432,7 +1468,7 @@ impl ResponsesWebSocketGateway {
             connections: HashMap::new(),
             connection_oauth: HashMap::new(),
             connection_signers: HashMap::new(),
-            connection_credential_revisions: HashMap::new(),
+            connection_credentials: HashMap::new(),
             successors: HashMap::new(),
             activity_heartbeat_interval_ms:
                 cc_lb_lifecycle::DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL
@@ -3029,14 +3065,16 @@ impl ResponsesWebSocketGateway {
         upstream_id: Uuid,
         signer: Arc<dyn Signer>,
         credential_revision: Option<u64>,
-        prepare_signer_ms: f64,
-        sign_ms: u64,
+        oauth_token_generation: Option<u64>,
+        (prepare_signer_ms, sign_ms): (f64, u64),
     ) {
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.metrics.setup_timings.prepare_signer_ms = Some(prepare_signer_ms);
             turn.metrics.sign_ms = Some(sign_ms);
-            turn.prepared_signers
-                .insert(upstream_id, (signer, credential_revision));
+            turn.prepared_signers.insert(
+                upstream_id,
+                (signer, credential_revision, oauth_token_generation),
+            );
         }
     }
 
@@ -3054,8 +3092,8 @@ impl ResponsesWebSocketGateway {
             upstream_id,
             signed.signer,
             signed.credential_revision,
-            signed.prepare_signer_ms,
-            signed.sign_ms,
+            signed.oauth_token_generation,
+            (signed.prepare_signer_ms, signed.sign_ms),
         );
         Ok((signed.url, signed.headers))
     }
@@ -3250,14 +3288,20 @@ impl ResponsesWebSocketGateway {
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.prepared.oauth_transport = is_oauth;
             turn.prepared.store = turn.prepared.explicit_store.unwrap_or(!is_oauth);
-            if let Some((signer, credential_revision)) = turn.prepared_signers.remove(&upstream_id)
+            if let Some((signer, credential_revision, oauth_token_generation)) =
+                turn.prepared_signers.remove(&upstream_id)
                 && let std::collections::hash_map::Entry::Vacant(entry) =
                     self.connection_signers.entry(connection_id)
             {
                 entry.insert(signer);
-                if let Some(revision) = credential_revision {
-                    self.connection_credential_revisions
-                        .insert(connection_id, revision);
+                if credential_revision.is_some() || oauth_token_generation.is_some() {
+                    self.connection_credentials.insert(
+                        connection_id,
+                        ConnectionCredential {
+                            revision: credential_revision,
+                            oauth_token_generation,
+                        },
+                    );
                 }
             }
             turn.connection_id = Some(connection_id);
@@ -3932,6 +3976,10 @@ impl ResponsesWebSocketGateway {
                         upstream_ttfb_ms: turn.metrics.upstream_ttfb_ms,
                         observed_at_unix_millis: None,
                         protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                        oauth_token_generation: self
+                            .connection_credentials
+                            .get(&connection_id)
+                            .and_then(|credential| credential.oauth_token_generation),
                     });
                 }
                 if let Some(first_delta_ms) = outcome.first_content_delta_ms {
@@ -4440,6 +4488,9 @@ impl ResponsesWebSocketGateway {
                             frame.clone(),
                             linked_event_id,
                             linked_response_id,
+                            self.connection_credentials
+                                .get(&connection_id)
+                                .and_then(|credential| credential.oauth_token_generation),
                         );
                     }
                     return Ok(WebSocketEventResult {
@@ -4906,9 +4957,10 @@ impl ResponsesWebSocketGateway {
                 // Explicit credential or billing evidence blocks the key even after
                 // output was delivered; only a replayable turn may fail over.
                 let api_key_stopped = self
-                    .connection_credential_revisions
+                    .connection_credentials
                     .get(&connection_id)
-                    .is_some_and(|&revision| {
+                    .and_then(|credential| credential.revision)
+                    .is_some_and(|revision| {
                         self.lifecycle.record_websocket_api_key_stop_value(
                             upstream_id,
                             revision,
@@ -6149,7 +6201,7 @@ impl ResponsesWebSocketGateway {
         self.connection_lanes.remove(&connection_id);
         self.connection_oauth.remove(&connection_id);
         self.connection_signers.remove(&connection_id);
-        self.connection_credential_revisions.remove(&connection_id);
+        self.connection_credentials.remove(&connection_id);
         self.retired_terminals
             .retain(|(conn, _, _)| *conn != connection_id);
         self.recent
@@ -6961,7 +7013,7 @@ impl ResponsesWebSocketGateway {
             result.errors.push(error);
         }
         self.connection_signers.remove(&connection_id);
-        self.connection_credential_revisions.remove(&connection_id);
+        self.connection_credentials.remove(&connection_id);
         let dead_owners: Vec<_> = self
             .owners
             .iter()
@@ -7070,7 +7122,7 @@ impl ResponsesWebSocketGateway {
         self.connections.clear();
         self.connection_oauth.clear();
         self.connection_signers.clear();
-        self.connection_credential_revisions.clear();
+        self.connection_credentials.clear();
         self.session_upstream = None;
         self.xai_connection = None;
         self.session_oauth = false;
@@ -8129,7 +8181,13 @@ pub(crate) mod tests {
             gateway.connection_lanes.insert(1, None);
             gateway.connections.insert(1, record.id);
             if let Some(revision) = connection_revision {
-                gateway.connection_credential_revisions.insert(1, revision);
+                gateway.connection_credentials.insert(
+                    1,
+                    ConnectionCredential {
+                        revision: Some(revision),
+                        oauth_token_generation: None,
+                    },
+                );
             }
             // A response.failed terminal names the already committed response.
             // A standalone error may arrive before any response identity.
@@ -8310,9 +8368,16 @@ pub(crate) mod tests {
             .get_mut(&1)
             .unwrap()
             .prepared_signers
-            .insert(Uuid::nil(), (signer.clone(), None));
+            .insert(Uuid::nil(), (signer.clone(), None, Some(5)));
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
+        assert_eq!(
+            gateway.connection_credentials.get(&1),
+            Some(&ConnectionCredential {
+                revision: None,
+                oauth_token_generation: Some(5),
+            })
+        );
         let rotated_signer: Arc<dyn Signer> = Arc::new(
             ProviderKeySigner::new(ProviderKeyKind::Openai, "rotated_custom_cred_abc123").unwrap(),
         );
@@ -8321,9 +8386,18 @@ pub(crate) mod tests {
             .get_mut(&1)
             .unwrap()
             .prepared_signers
-            .insert(Uuid::nil(), (rotated_signer, None));
+            .insert(Uuid::nil(), (rotated_signer, None, Some(6)));
         gateway.assign_connection(1, 1, Uuid::nil(), "assigned");
         assert!(Arc::ptr_eq(&gateway.connection_signers[&1], &signer));
+        // A later credential prepared for the same connection must not
+        // re-attribute evidence carried by the already signed socket.
+        assert_eq!(
+            gateway
+                .connection_credentials
+                .get(&1)
+                .and_then(|credential| credential.oauth_token_generation),
+            Some(5)
+        );
         assert!(gateway.turns[&1].prepared_signers.is_empty());
         let frame = Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -8366,9 +8440,18 @@ pub(crate) mod tests {
         assert!(gateway.connection_signers.contains_key(&1));
         gateway.connection_closed(1, "provider closed");
         assert!(gateway.connection_signers.is_empty());
+        assert!(gateway.connection_credentials.is_empty());
         gateway.connection_signers.insert(2, signer);
+        gateway.connection_credentials.insert(
+            2,
+            ConnectionCredential {
+                revision: None,
+                oauth_token_generation: Some(7),
+            },
+        );
         gateway.close();
         assert!(gateway.connection_signers.is_empty());
+        assert!(gateway.connection_credentials.is_empty());
     }
 
     #[tokio::test]
@@ -16779,7 +16862,13 @@ pub(crate) mod tests {
         assert_eq!(dispatch.candidates[0].upstream_id, owner);
         gw.connections.insert(1, owner);
         gw.assign_connection(dispatch.turn_id, 1, owner, "api-owner");
-        gw.connection_credential_revisions.insert(1, 1);
+        gw.connection_credentials.insert(
+            1,
+            ConnectionCredential {
+                revision: Some(1),
+                oauth_token_generation: None,
+            },
+        );
         gw.commit_send_attempt(dispatch.turn_id);
         gw.sent(dispatch.turn_id);
         let live = gw

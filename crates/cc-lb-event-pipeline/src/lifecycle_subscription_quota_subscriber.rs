@@ -184,6 +184,7 @@ fn handle_event(
         LifecycleEvent::UpstreamQuotaFrameObserved {
             upstream_id,
             observed_at_unix_millis,
+            oauth_token_generation,
             frame,
             ..
         } => {
@@ -194,7 +195,14 @@ fn handle_event(
             else {
                 return;
             };
-            apply_observations(cache, sink, upstream_id, &headers, observed_at_unix_millis);
+            apply_observations(
+                cache,
+                sink,
+                upstream_id,
+                &headers,
+                observed_at_unix_millis,
+                oauth_token_generation,
+            );
         }
         LifecycleEvent::UpstreamAttempt { upstream_id, .. } => {
             let partial = partials
@@ -207,6 +215,7 @@ fn handle_event(
             status,
             headers,
             observed_at_unix_millis,
+            oauth_token_generation,
             ..
         } => {
             let is_observable_status = (200..300).contains(&status) || status == 429;
@@ -240,6 +249,7 @@ fn handle_event(
                 &header_map,
                 observed_at_unix_millis
                     .unwrap_or_else(|| system_time_unix_millis(SystemTime::now())),
+                oauth_token_generation,
             );
         }
         LifecycleEvent::RequestTerminated { .. } => {
@@ -259,6 +269,7 @@ fn apply_observations(
     upstream_id: Uuid,
     headers: &HeaderMap,
     observed_at_unix_millis: u64,
+    oauth_token_generation: Option<u64>,
 ) {
     let records = build_subscription_quota_samples(headers, upstream_id, observed_at_unix_millis);
     if records.is_empty() {
@@ -271,11 +282,17 @@ fn apply_observations(
     }
 
     for record in records {
-        if let Some(cache) = cache {
-            cache.upsert_observation(&record);
-        }
-        if let Some(sink) = sink {
-            let _ = sink.enqueue(record);
+        if let Some(generation) = oauth_token_generation {
+            if let Some(sink) = sink {
+                let _ = sink.enqueue_oauth(record, generation);
+            }
+        } else {
+            if let Some(cache) = cache {
+                cache.upsert_observation(&record);
+            }
+            if let Some(sink) = sink {
+                let _ = sink.enqueue(record);
+            }
         }
     }
 
@@ -405,6 +422,7 @@ mod tests {
             sign_ms: None,
             upstream_ttfb_ms: None,
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         }
     }
@@ -479,7 +497,7 @@ mod tests {
         );
         drop(records);
 
-        let sink_record = sink_rx.try_recv().unwrap();
+        let sink_record = sink_rx.try_recv().unwrap().sample;
         assert_eq!(sink_record.upstream_id, upstream_id);
         assert_eq!(sink_record.window, SubscriptionQuotaWindow::FiveHour);
         assert!(sink_rx.try_recv().is_err());

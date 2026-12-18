@@ -282,6 +282,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             sign_ms: Some(profile.token_base() + 4),
             upstream_ttfb_ms: Some(profile.token_base() + 5),
             observed_at_unix_millis: None,
+            oauth_token_generation: None,
             protocol: None,
         },
         EventOp::Usage => LifecycleEvent::UsageObserved {
