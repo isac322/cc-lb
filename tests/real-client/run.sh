@@ -584,7 +584,7 @@ case "$client" in
         OPENCODE_DISABLE_MODELS_FETCH=1 \
         ANTHROPIC_API_KEY="$API_KEY" \
         ANTHROPIC_BASE_URL="http://127.0.0.1:$proxy_port/v1" \
-        ANTHROPIC_MODEL=claude-sonnet-4-5 \
+        ANTHROPIC_MODEL=claude-sonnet-4-6 \
         "$bin" serve --pure --print-logs --hostname 127.0.0.1 --port "$client_port"
     ) > "$TMP_DIR/opencode-server.log" 2>&1 &
     CLIENT_PID=$!
@@ -597,7 +597,7 @@ case "$client" in
     session_file="$TMP_DIR/opencode-session.json"
     if ! curl -fsS --max-time 30 \
       -H 'content-type: application/json' \
-      --data '{"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-5"}}' \
+      --data '{"agent":"build","model":{"providerID":"anthropic","id":"claude-sonnet-4-6"}}' \
       "http://127.0.0.1:$client_port/session" \
       -o "$session_file"; then
       printf '%s\n' '--- opencode server log ---' >&2
@@ -621,14 +621,14 @@ PY
 
     curl -fsS --max-time 90 \
       -H 'content-type: application/json' \
-      --data '{"model":{"providerID":"anthropic","modelID":"claude-sonnet-4-5"},"agent":"build","parts":[{"type":"text","text":"Use the task tool to ask a general subagent to reply CHILD, then reply HELLO."}]}' \
+      --data '{"model":{"providerID":"anthropic","modelID":"claude-sonnet-4-6"},"agent":"build","parts":[{"type":"text","text":"Use the task tool to ask a general subagent to reply CHILD, then reply HELLO."}]}' \
       "http://127.0.0.1:$client_port/session/$session_id/message" \
       -o "$stdout_file"
     code=$?
     if [ "$code" -eq 0 ]; then
       curl -fsS --max-time 30 \
         -H 'content-type: application/json' \
-        --data '{"providerID":"anthropic","modelID":"claude-sonnet-4-5","auto":false}' \
+        --data '{"providerID":"anthropic","modelID":"claude-sonnet-4-6","auto":false}' \
         "http://127.0.0.1:$client_port/session/$session_id/summarize" \
         >> "$stdout_file"
       code=$?
@@ -838,24 +838,20 @@ if upstream != "custom" and "look_at" in kinds:
     print(f"FAIL reason: image-capable Senpi mode unexpectedly sent a look_at request; rows={rows}", file=sys.stderr)
     sys.exit(1)
 session_rows = [row for row in rows if row[0] in {"main", "subagent"}]
-if upstream == "anthropic-direct":
-    if any(row[1] is not None or row[2] is not None for row in session_rows):
-        print(f"FAIL reason: baseUrl-only Senpi unexpectedly emitted session identity; rows={rows}", file=sys.stderr)
-        sys.exit(1)
-    if any(row[4] is None for row in session_rows):
-        print(f"FAIL reason: sessionless Senpi request lacked cache-prefix fallback; rows={rows}", file=sys.stderr)
-        sys.exit(1)
-else:
-    main_session_ids = {row[1] for row in rows if row[0] == "main" and row[1] is not None}
-    if main_session_ids != {"senpi-real-client-main"}:
-        print(f"FAIL reason: Senpi main session ID was not preserved; rows={rows}", file=sys.stderr)
-        sys.exit(1)
-    if any(row[0] == "subagent" and row[1] == "senpi-real-client-main" for row in rows):
-        print(f"FAIL reason: Senpi subagent reused the parent session ID; rows={rows}", file=sys.stderr)
-        sys.exit(1)
-    if any(row[2] != "x-session-affinity" for row in session_rows):
-        print(f"FAIL reason: Senpi session-bearing requests used an unexpected source; rows={rows}", file=sys.stderr)
-        sys.exit(1)
+# Senpi derives an opaque, install-salted affinity key from its session ID.
+# Without affinity headers it carries that key only in a Claude Code-style
+# metadata.user_id; with them it also sends x-session-affinity, which wins.
+expected_source = "metadata.user_id" if upstream == "anthropic-direct" else "x-session-affinity"
+if any(row[1] is None or row[2] != expected_source for row in session_rows):
+    print(f"FAIL reason: Senpi session-bearing requests lacked {expected_source} identity; rows={rows}", file=sys.stderr)
+    sys.exit(1)
+main_session_ids = {row[1] for row in rows if row[0] == "main"}
+if len(main_session_ids) != 1:
+    print(f"FAIL reason: Senpi main session identity was not stable; rows={rows}", file=sys.stderr)
+    sys.exit(1)
+if any(row[0] == "subagent" and row[1] in main_session_ids for row in rows):
+    print(f"FAIL reason: Senpi subagent reused the parent session identity; rows={rows}", file=sys.stderr)
+    sys.exit(1)
 look_at_identities = {(row[1], row[2]) for row in rows if row[0] == "look_at"}
 if upstream == "custom" and look_at_identities != {(None, None)}:
     print(f"FAIL reason: Senpi look_at unexpectedly carried session identity; rows={rows}", file=sys.stderr)
@@ -864,8 +860,7 @@ if any(row[3] is not None for row in rows):
     print(f"FAIL reason: Senpi requests invented client_app; rows={rows}", file=sys.stderr)
     sys.exit(1)
 
-identity = "cache-prefix fallback" if upstream == "anthropic-direct" else "x-session-affinity"
-print(f"PASS senpi request kinds: {', '.join(sorted(expected_kinds))}; identity={identity}")
+print(f"PASS senpi request kinds: {', '.join(sorted(expected_kinds))}; identity={expected_source}")
 PY
 fi
 

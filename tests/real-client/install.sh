@@ -157,7 +157,12 @@ import re
 from pathlib import Path
 
 root = Path(sys.argv[1]) / "node_modules" / "@code-yeongyu" / "senpi"
-preset_dir = root / "dist" / "core" / "extensions" / "builtin" / "prompt-preset"
+# Senpi ships either per-module files under dist/core or esbuild bundles under
+# dist/bundle (minified spacing), so scan every shipped JS file.
+sources = {
+    path.relative_to(root).as_posix(): path.read_text()
+    for path in sorted((root / "dist").rglob("*.js"))
+}
 allowed_main_prefixes = (
     "You are ${context.appName ?? APP_NAME},",
     "You are ${context.appName ?? APP_NAME} on ",
@@ -165,66 +170,54 @@ allowed_main_prefixes = (
 )
 builder_pattern = re.compile(r"function (build[A-Za-z0-9]+Core)\(")
 core_builders = []
-for path in sorted(preset_dir.glob("*.js")):
-    text = path.read_text()
-    for builder in builder_pattern.finditer(text):
-        return_prompt = re.search(r"\breturn\s+(?:\[\s*)?`([^`]*)", text[builder.end():builder.end() + 512], re.DOTALL)
+for name, text in sources.items():
+    builders = list(builder_pattern.finditer(text))
+    for index, builder in enumerate(builders):
+        end = builders[index + 1].start() if index + 1 < len(builders) else len(text)
+        body = text[builder.end():end]
+        return_prompt = re.search(r"\breturn\s*(?:\[\s*)?`([^`]*)", body, re.DOTALL)
         if return_prompt is None:
             print(
-                f"FAIL reason: senpi core prompt builder shape drifted in {path.name}: {builder.group(1)}",
+                f"FAIL reason: senpi core prompt builder shape drifted in {name}: {builder.group(1)}",
                 file=sys.stderr,
             )
             sys.exit(1)
-        prompt = return_prompt.group(1).lstrip()
+        prompt = re.sub(r"\s*\?\?\s*", " ?? ", return_prompt.group(1).lstrip())
         if not prompt.startswith(allowed_main_prefixes):
             print(
-                f"FAIL reason: senpi main prompt prefix drifted in {path.name}: {prompt[:80]!r}",
+                f"FAIL reason: senpi main prompt prefix drifted in {name}: {prompt[:80]!r}",
                 file=sys.stderr,
             )
             sys.exit(1)
-        core_builders.append(f"{path.name}:{builder.group(1)}")
+        core_builders.append(f"{name}:{builder.group(1)}")
 if not core_builders:
     print("FAIL reason: no senpi core prompt builders found", file=sys.stderr)
     sys.exit(1)
 
-expected = {
-    "dist/core/dynamic-prompt/identity.js": [
-        "You are ${appName}, a coding agent",
-    ],
-    "examples/extensions/subagent/index.ts": [
-        "args.push(`Task: ${task}`);",
-    ],
-    "dist/core/session-title-generator.js": [
-        "Generate a concise title for this coding-agent session.",
-    ],
-    "dist/core/compaction/utils.js": [
-        "You are a context summarization assistant.",
-    ],
-    "dist/core/extensions/builtin/look-at/prompts.js": [
-        "You analyze attached media for a downstream agent that cannot inspect the attachments directly.",
-    ],
-    "dist/core/extensions/builtin/btw/side-query.js": [
-        ":btw:",
-        "The user is asking a side question about the conversation so far, outside the main task.",
-        "Answer it directly and concisely from the context above.",
-        "Do not continue any task, do not modify anything, and do not treat this as new work.",
-    ],
-}
+example = root / "examples" / "extensions" / "subagent" / "index.ts"
+try:
+    example_text = example.read_text()
+except OSError as error:
+    print(f"FAIL reason: senpi marker source unavailable: {example}: {error}", file=sys.stderr)
+    sys.exit(1)
+if "args.push(`Task: ${task}`);" not in example_text:
+    print("FAIL reason: senpi subagent example no longer prefixes the delegated prompt with 'Task: '", file=sys.stderr)
+    sys.exit(1)
 
-for relative_path, markers in expected.items():
-    path = root / relative_path
-    try:
-        text = path.read_text()
-    except OSError as error:
-        print(f"FAIL reason: senpi marker source unavailable: {path}: {error}", file=sys.stderr)
+markers = [
+    "You are ${appName}, a coding agent",
+    "Generate a concise title for this coding-agent session.",
+    "You are a context summarization assistant.",
+    "You analyze attached media for a downstream agent that cannot inspect the attachments directly.",
+    ":btw:",
+    "The user is asking a side question about the conversation so far, outside the main task.",
+    "Answer it directly and concisely from the context above.",
+    "Do not continue any task, do not modify anything, and do not treat this as new work.",
+]
+for marker in markers:
+    if not any(marker in text for text in sources.values()):
+        print(f"FAIL reason: senpi request marker drifted: {marker!r}", file=sys.stderr)
         sys.exit(1)
-    for marker in markers:
-        if marker not in text:
-            print(
-                f"FAIL reason: senpi request marker drifted in {relative_path}: {marker!r}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
 
 print("PASS senpi request-family markers match pinned package")
 PY
@@ -233,7 +226,7 @@ PY
 if [ -z "${REAL_CLIENT_ONLY:-}" ] && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]; then
   install_client claude-code @anthropic-ai/claude-code 2.1.345 claude CLAUDE_CODE_BIN &
   pid_claude=$!
-  install_client opencode opencode-ai 1.19.5 opencode OPENCODE_BIN &
+  install_client opencode opencode-ai 1.19.6 opencode OPENCODE_BIN &
   pid_opencode=$!
   # Pin the published 1.10.0 package set explicitly so the tested pi binary and
   # its companion packages stay in lockstep.
@@ -242,7 +235,7 @@ if [ -z "${REAL_CLIENT_ONLY:-}" ] && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]
     @earendil-works/pi-agent-core@1.10.0 \
     @earendil-works/pi-tui@1.10.0 &
   pid_pi=$!
-  install_client senpi @code-yeongyu/senpi 2026.11.2-2 senpi SENPI_BIN &
+  install_client senpi @code-yeongyu/senpi 2026.12.18-9 senpi SENPI_BIN &
   pid_senpi=$!
 
   install_failed=0
@@ -270,14 +263,14 @@ if [ -z "${REAL_CLIENT_ONLY:-}" ] && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]
   fi
 else
   install_requested claude-code @anthropic-ai/claude-code 2.1.345 claude CLAUDE_CODE_BIN
-  install_requested opencode opencode-ai 1.19.5 opencode OPENCODE_BIN
+  install_requested opencode opencode-ai 1.19.6 opencode OPENCODE_BIN
   # Pin the published 1.10.0 package set explicitly so the tested pi binary and
   # its companion packages stay in lockstep.
   install_requested pi @earendil-works/pi-coding-agent 1.10.0 pi PI_BIN npm \
     @earendil-works/pi-ai@1.10.0 \
     @earendil-works/pi-agent-core@1.10.0 \
     @earendil-works/pi-tui@1.10.0
-  install_requested senpi @code-yeongyu/senpi 2026.11.2-2 senpi SENPI_BIN
+  install_requested senpi @code-yeongyu/senpi 2026.12.18-9 senpi SENPI_BIN
 fi
 if { [ -z "${REAL_CLIENT_ONLY:-}" ] || [ "$REAL_CLIENT_ONLY" = "senpi" ]; } && [ "${REAL_CLIENT_SKIP_INSTALL:-0}" != "1" ]; then
   verify_senpi_markers
