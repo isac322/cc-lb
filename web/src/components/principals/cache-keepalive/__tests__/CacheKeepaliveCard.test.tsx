@@ -282,9 +282,12 @@ describe('CacheKeepaliveCard', () => {
 
     renewingNow = screen.getByText('99');
     expect(renewingNow.className).toContain('flash-text-active');
-    expect(renewingNow.style.animation).toBe(
-      `flash-text ${cacheKeepaliveAnimationContract.metricFlash}`,
-    );
+    // Compare longhands: shorthand serialization order is engine-defined.
+    const [flashDuration, flashTiming] =
+      cacheKeepaliveAnimationContract.metricFlash.split(' ');
+    expect(renewingNow.style.animationName).toBe('flash-text');
+    expect(renewingNow.style.animationDuration).toBe(flashDuration);
+    expect(renewingNow.style.animationTimingFunction).toBe(flashTiming);
 
     const sessions = screen.getByText('2', {
       selector: '[data-testid="cache-keepalive-metric-value"]',

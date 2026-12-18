@@ -80,7 +80,7 @@ bun install --frozen-lockfile
 bun run --shell=bun build
 bun run --shell=bun lint
 bun run --shell=bun typecheck
-bunx --bun vitest run --passWithNoTests --maxWorkers=1 --no-file-parallelism
+bunx vitest run --passWithNoTests --maxWorkers=1 --no-file-parallelism
 ```
 
 CI requirements (per `.github/workflows/ci.yml`, `web.yml`):
@@ -322,7 +322,7 @@ The `cc-lb-storage-postgres` `prompt_cache_observation` adapter tests are marked
 - **Given**: an old-format config file containing removal-target settings such as `refresh_debounce_secs`.
 - **When**: run config load/validation; render the admin settings screen.
 - **Then**: the removed fields are absent from the schema, parser, and admin UI (the `prompt_cache_shadow.refresh_debounce_secs` entry in `configEditorModel.ts`). No no-op compatibility shim or warn-and-ignore option. An old config file containing removed keys is rejected on load per the `deny_unknown_fields` contract.
-- **Environment**: `cargo test -p cc-lb-server --test integration` (validate family) + `bunx --bun vitest run` + browser QA (QA-H4).
+- **Environment**: `cargo test -p cc-lb-server --test integration` (validate family) + `bunx vitest run` + browser QA (QA-H4).
 - **Evidence**: `/tmp/cc-lb-825-removed_nested_fields_and_aliases_are_rejected.log` — old config with removed nested fields/aliases rejected by `deny_unknown_fields`. `target/test-evidence/issue-825/browser/desktop_prompt_cache_shadow_*.png` — removed fields absent from the UI.
 
 ### F. Failure/saturation — prove cache subsystem errors do not fail requests
