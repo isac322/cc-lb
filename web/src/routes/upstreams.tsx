@@ -143,8 +143,10 @@ import {
   useUpstreamUsageData,
 } from '../components/upstreams/UpstreamUsageTable';
 import {
+  FinishUsageReportSetup,
   needsUsageReportScope,
   UsageReportLinkGuide,
+  UsageReportSetupProgress,
 } from '../components/upstreams/UsageReportLink';
 import {
   QuotaFreshnessCaption,
@@ -3151,10 +3153,20 @@ export function DetailView({
                     ? vertexBillingUrl(upstream.vertex?.project_id)
                     : undefined
                 }
-                onLinkReports={
-                  usageScopeMissing ? () => setUsageLinkOpen(true) : undefined
+                setupProgress={
+                  usageScopeMissing ? (
+                    <UsageReportSetupProgress upstream={upstream} />
+                  ) : undefined
                 }
-                linkReportsOpen={usageLinkOpen}
+                setupAction={
+                  usageScopeMissing ? (
+                    <FinishUsageReportSetup
+                      upstream={upstream}
+                      open={usageLinkOpen}
+                      onOpen={() => setUsageLinkOpen(true)}
+                    />
+                  ) : undefined
+                }
               />
             )
           ) : (

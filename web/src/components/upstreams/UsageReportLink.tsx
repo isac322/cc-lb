@@ -1,28 +1,41 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { Check, Copy, ExternalLink } from 'lucide-react';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Check,
+  Circle,
+  Copy,
+  Plus,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { KeyUsageProvenance, Upstream } from '../../lib/api';
 import { useRecheckApiKey } from '../../lib/queries';
-import { Button, cx, Hint, Modal, Spinner } from '../ui/primitives';
+import { Button, buttonClassName, cx, Drawer, Hint } from '../ui/primitives';
 import { copyText } from './connect/parts';
 
 /**
  * Anthropic WIF upstreams serve requests with any rule scope, but Anthropic's
  * own usage figures need `org:admin` on the federation rule. Until then the
- * usage card shows cc-lb's estimate and offers one small dialog in the
- * "verify in place" shape of DNS-verification screens: a short checklist of
- * what to change, copyable values, and a live check that ticks items off
- * while the dialog stays open.
+ * usage card shows cc-lb's estimate and presents the link as unfinished
+ * setup ("Setup 2 of 3", "Finish setup · 1 left"): an honest head start
+ * makes the last step feel worth finishing (endowed progress, Nunes & Drèze
+ * 2006; goal gradient, Kivetz et al. 2006). The guide is a side panel the
+ * operator keeps open beside Claude Console; its footer is the only live
+ * element (Sentry's waiting-for-first-event pattern) and checking stops the
+ * moment it closes.
  */
 
 export const USAGE_REPORT_SCOPE = 'org:admin';
 const CONSOLE_WORKLOAD_IDENTITY_URL =
   'https://platform.claude.com/keys/workload-identity';
-/** Re-check cadence while the dialog is open: brisk at first, then gentler. */
+const GUIDE_TITLE = 'Get Anthropic’s usage';
+/** Re-check cadence while the guide is open: brisk at first, then gentler. */
 const RECHECK_FAST_MS = 10_000;
 const RECHECK_SLOW_MS = 30_000;
 const RECHECK_FAST_FOR_MS = 5 * 60_000;
+/** Past this, a missing scope gets a "did you save?" hint. */
+const STILL_WAITING_MS = 2 * 60_000;
 /** Brisk usage refreshes after the scope lands, then the card's own cadence. */
 const REPORT_WAIT_MS = 90_000;
 const REPORT_REFRESH_MS = 4_000;
@@ -42,88 +55,125 @@ export function needsUsageReportScope(
   );
 }
 
-// ─── Header chip ─────────────────────────────────────────────────────────────
-
-/** Requests go out (solid); usage reports don't come back yet (dashed). */
-function LinkGlyph() {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 28 10"
-      className="h-2.5 w-7 shrink-0 overflow-visible"
-    >
-      <line
-        x1="3"
-        y1="5"
-        x2="14"
-        y2="5"
-        strokeWidth="1.5"
-        className="stroke-traffic-success"
-      />
-      <line
-        x1="14"
-        y1="5"
-        x2="25"
-        y2="5"
-        strokeWidth="1.5"
-        strokeDasharray="2 2"
-        className="stroke-border-strong"
-      />
-      <circle cx="3" cy="5" r="2.25" className="fill-traffic-success" />
-      <circle
-        cx="25"
-        cy="5"
-        r="2.25"
-        strokeWidth="1.25"
-        className="fill-bg-sub stroke-border-strong"
-      />
-    </svg>
-  );
+/** Setup steps from live facts only: requests, Admin role, rule scope. */
+export function usageReportSetup(upstream: Pick<Upstream, 'wif_principal'>) {
+  const principal = upstream.wif_principal;
+  const admin = principal?.service_account?.organization_role === 'admin';
+  const scope = (principal?.scopes ?? []).includes(USAGE_REPORT_SCOPE);
+  const steps = [
+    { done: true, label: 'Requests are served' },
+    { done: admin, label: 'Service account is Admin' },
+    {
+      done: scope,
+      label: 'Rule grants org:admin — needed for Anthropic’s usage',
+    },
+  ];
+  const done = steps.filter((s) => s.done).length;
+  return { steps, done, total: steps.length, left: steps.length - done };
 }
 
-export function UsageReportLinkChip({
-  onOpen,
-  guideOpen,
+// ─── Card header: progress pill + action ─────────────────────────────────────
+
+/** The attention cue plays once per page load, not on every re-render. */
+let pulsed = false;
+function pulseOnce(segment: HTMLSpanElement | null) {
+  if (segment && !pulsed) {
+    pulsed = true;
+    segment.dataset.pulse = '';
+  }
+}
+
+export function UsageReportSetupProgress({
+  upstream,
 }: {
-  onOpen: () => void;
-  /** The guide is up: drop the hint so it never floats over the dialog. */
-  guideOpen: boolean;
+  upstream: Pick<Upstream, 'wif_principal'>;
 }) {
+  const { steps, done, total } = usageReportSetup(upstream);
+  const firstOpen = steps.findIndex((s) => !s.done);
   return (
     <Hint
+      openOnActivate
       label={
-        guideOpen ? null : (
-          <span className="block max-w-64 whitespace-normal leading-5">
-            cc-lb&apos;s estimate. Add{' '}
-            <code className="font-mono">{USAGE_REPORT_SCOPE}</code> to see
-            Anthropic&apos;s figures.
-          </span>
-        )
+        <ul className="space-y-1 py-1">
+          {steps.map(({ done: complete, label }) => {
+            const Icon = complete ? Check : Circle;
+            return (
+              <li key={label} className="flex items-start gap-2">
+                <Icon
+                  aria-hidden="true"
+                  strokeWidth={1.75}
+                  className={cx(
+                    'mt-0.5 size-3 shrink-0',
+                    complete ? 'text-traffic-success-text' : 'text-accent-text',
+                  )}
+                />
+                <span>
+                  <span className="sr-only">
+                    {complete ? 'Done: ' : 'Left: '}
+                  </span>
+                  {label}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
       }
-      stopClickPropagation
     >
-      <button
-        type="button"
-        data-testid="usage-report-link-chip"
-        onClick={onOpen}
-        className={cx(
-          'inline-flex h-6 items-center gap-1.5 rounded-sm border border-dashed border-border-strong px-2',
-          'text-caption font-medium text-text-muted transition-colors',
-          'hover:border-accent hover:text-text',
-          'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-        )}
+      <span
+        tabIndex={0}
+        data-testid="usage-report-setup-progress"
+        className="inline-flex shrink-0 items-center rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:min-h-10"
       >
-        <LinkGlyph />
-        Estimated
-        <span className="text-accent-text">· Link</span>
-      </button>
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full bg-overlay-5 px-2 py-0.5 text-caption font-medium text-text">
+          <span aria-hidden="true" className="inline-flex shrink-0 gap-0.5">
+            {steps.map(({ done: complete, label }, i) => (
+              <span
+                key={label}
+                ref={i === firstOpen ? pulseOnce : undefined}
+                className={cx(
+                  'usage-setup-segment h-1.5 w-2.5 rounded-full',
+                  complete
+                    ? 'bg-traffic-success'
+                    : 'border border-dashed border-accent-text',
+                )}
+              />
+            ))}
+          </span>
+          Setup {done} of {total}
+        </span>
+      </span>
     </Hint>
   );
 }
 
-// ─── Dialog ──────────────────────────────────────────────────────────────────
+export function FinishUsageReportSetup({
+  upstream,
+  open,
+  onOpen,
+}: {
+  upstream: Pick<Upstream, 'wif_principal'>;
+  open: boolean;
+  onOpen: () => void;
+}) {
+  const { left } = usageReportSetup(upstream);
+  return (
+    <Button
+      size="sm"
+      data-testid="usage-report-finish-setup"
+      className="border-accent-text text-accent-text"
+      aria-haspopup="dialog"
+      aria-expanded={open}
+      onClick={onOpen}
+    >
+      Finish setup
+      <span className="rounded-full bg-accent-dim px-1.5 text-caption tabular-nums">
+        {left} left
+      </span>
+    </Button>
+  );
+}
 
-type ItemState = 'done' | 'todo' | 'checking' | 'idle';
+// ─── Live check ──────────────────────────────────────────────────────────────
 
 function CopyValue({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false);
@@ -160,86 +210,6 @@ function CopyValue({ value, label }: { value: string; label: string }) {
   );
 }
 
-function ItemMark({ state, index }: { state: ItemState; index: number }) {
-  if (state === 'done') {
-    return (
-      <svg
-        aria-hidden="true"
-        viewBox="0 0 20 20"
-        className="usage-link-pop size-5 shrink-0"
-      >
-        <circle cx="10" cy="10" r="10" className="fill-traffic-success" />
-        <path
-          d="M5.8 10.2l2.9 2.9 5.5-5.8"
-          fill="none"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          pathLength={1}
-          className="usage-link-tick stroke-bg-sub"
-        />
-      </svg>
-    );
-  }
-  if (state === 'checking') {
-    return (
-      <span className="flex size-5 shrink-0 items-center justify-center text-text-faint">
-        <Spinner />
-      </span>
-    );
-  }
-  return (
-    <span
-      aria-hidden="true"
-      className={cx(
-        'flex size-5 shrink-0 items-center justify-center rounded-full border text-caption tabular-nums',
-        state === 'todo'
-          ? 'border-accent text-accent-text'
-          : 'border-subtle-strong text-text-faint',
-      )}
-    >
-      {index}
-    </span>
-  );
-}
-
-const STATE_LABEL: Record<ItemState, string> = {
-  done: 'done',
-  todo: 'to do',
-  checking: 'checking',
-  idle: 'not started',
-};
-
-function Item({
-  index,
-  state,
-  title,
-  children,
-}: {
-  index: number;
-  state: ItemState;
-  title: string;
-  children?: ReactNode;
-}) {
-  return (
-    <li className="flex gap-3">
-      <ItemMark state={state} index={index} />
-      <div className="min-w-0 flex-1 space-y-1.5">
-        <p
-          className={cx(
-            'text-body-sm',
-            state === 'idle' ? 'text-text-muted' : 'text-text',
-          )}
-        >
-          {title}
-          <span className="sr-only">, {STATE_LABEL[state]}</span>
-        </p>
-        {children}
-      </div>
-    </li>
-  );
-}
-
 function useElapsedSeconds(since: number | null): number | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -250,60 +220,73 @@ function useElapsedSeconds(since: number | null): number | null {
   return since === null ? null : Math.max(0, Math.round((now - since) / 1000));
 }
 
+interface LinkCheck {
+  exchange: { federation_rule_id: string; service_account_id: string } | null;
+  serviceAccountName: string | null;
+  role: string | null;
+  /** Scopes on the token cc-lb last exchanged. */
+  scopes: string[];
+  hasScope: boolean;
+  /** Scope present and Anthropic's report observed. */
+  linked: boolean;
+  lastCheckAt: number | null;
+  checking: boolean;
+  checkError: string | null;
+  /** The first report is taking longer than ~90 s. */
+  reportSlow: boolean;
+  canRecheck: boolean;
+  /** Re-check right away (restarts the cadence). */
+  checkNow: () => void;
+}
+
 /**
- * Small dialog: what to change, with copyable values, and a live check.
- * While it is open it re-checks the upstream (the WIF section's Re-check)
- * until the token carries `org:admin`, then refreshes usage until
- * Anthropic's first report is observed. Closing it stops everything; a
- * hidden tab pauses the checks.
+ * While `active`, re-check the upstream (the WIF section's Re-check) every
+ * 10 s for the first 5 min, then every 30 s, until the token carries
+ * `org:admin`; then refresh usage until Anthropic's first report is
+ * observed. Inactive means nothing runs; a hidden tab pauses both loops.
  */
-export function UsageReportLinkGuide({
-  open,
-  onOpenChange,
+function useUsageReportLinkCheck({
+  active,
   upstream,
   provenance,
   canRecheck,
 }: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
+  active: boolean;
   upstream: Upstream;
   provenance: KeyUsageProvenance | undefined;
   canRecheck: boolean;
-}) {
+}): LinkCheck {
   const recheck = useRecheckApiKey();
   const qc = useQueryClient();
-  const exchange =
-    upstream.wif_config?.exchange.kind === 'anthropic_rfc7523'
-      ? upstream.wif_config.exchange
-      : null;
   const principal = upstream.wif_principal;
-  const hasScope = (principal?.scopes ?? []).includes(USAGE_REPORT_SCOPE);
-  const role = principal?.service_account?.organization_role ?? null;
+  const scopes = principal?.scopes ?? [];
+  const hasScope = scopes.includes(USAGE_REPORT_SCOPE);
   const reported = provenance?.source === 'reported';
-  const linked = hasScope && reported;
 
   const [lastCheckAt, setLastCheckAt] = useState<number | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
   const [scopeSeenAt, setScopeSeenAt] = useState<number | null>(null);
   const [reportSlow, setReportSlow] = useState(false);
+  const [nonce, setNonce] = useState(0);
   const openedAt = useRef(Date.now());
-  const elapsed = useElapsedSeconds(lastCheckAt);
 
   useEffect(() => {
-    if (!open) return;
+    if (!active) return;
     openedAt.current = Date.now();
     setLastCheckAt(null);
     setCheckError(null);
     setReportSlow(false);
-  }, [open]);
+  }, [active]);
   useEffect(() => {
-    if (open && hasScope && scopeSeenAt === null) setScopeSeenAt(Date.now());
-  }, [open, hasScope, scopeSeenAt]);
+    if (active && hasScope && scopeSeenAt === null) setScopeSeenAt(Date.now());
+  }, [active, hasScope, scopeSeenAt]);
 
   // Re-check while open, permitted, and the scope is still missing.
+  // `nonce` restarts the loop at once for Check now.
   const mutate = recheck.mutateAsync;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: nonce restarts the loop
   useEffect(() => {
-    if (!open || !canRecheck || hasScope) return;
+    if (!active || !canRecheck || hasScope) return;
     let cancelled = false;
     let timer: number | undefined;
     const run = async () => {
@@ -333,13 +316,14 @@ export function UsageReportLinkGuide({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, canRecheck, hasScope, mutate, upstream.id]);
+  }, [active, canRecheck, hasScope, mutate, upstream.id, nonce]);
 
   // After the scope lands: refresh usage until a report is observed.
   useEffect(() => {
-    if (!open || scopeSeenAt === null || reported) return;
+    if (!active || scopeSeenAt === null || reported) return;
     const refresh = window.setInterval(
       () => {
+        if (document.visibilityState === 'hidden') return;
         void qc.invalidateQueries({
           queryKey: ['upstream-key-usage', upstream.id],
         });
@@ -356,112 +340,266 @@ export function UsageReportLinkGuide({
       window.clearInterval(refresh);
       window.clearTimeout(slowDown);
     };
-  }, [open, scopeSeenAt, reported, reportSlow, qc, upstream.id]);
+  }, [active, scopeSeenAt, reported, reportSlow, qc, upstream.id]);
 
-  const roleState: ItemState = role === 'admin' ? 'done' : 'todo';
-  const scopeState: ItemState = hasScope
-    ? 'done'
-    : canRecheck && lastCheckAt === null
-      ? 'checking'
-      : 'todo';
-  const reportState: ItemState = reported
-    ? 'done'
-    : hasScope
-      ? 'checking'
-      : 'idle';
+  return {
+    exchange:
+      upstream.wif_config?.exchange.kind === 'anthropic_rfc7523'
+        ? upstream.wif_config.exchange
+        : null,
+    serviceAccountName: principal?.service_account?.name ?? null,
+    role: principal?.service_account?.organization_role ?? null,
+    scopes,
+    hasScope,
+    linked: hasScope && reported,
+    lastCheckAt,
+    checking: recheck.isPending,
+    checkError,
+    reportSlow,
+    canRecheck,
+    checkNow: () => setNonce((n) => n + 1),
+  };
+}
 
-  const status = linked
-    ? null
-    : !canRecheck && !hasScope
-      ? 'Ask someone with Re-check access to verify.'
-      : hasScope
-        ? reportSlow
-          ? 'Can take a few minutes. You can close this.'
-          : 'Waiting for the first report…'
-        : elapsed === null
-          ? 'Checking…'
-          : `Checking every few seconds · last ${elapsed === 0 ? 'just now' : `${elapsed}s ago`}`;
+// ─── Side panel ──────────────────────────────────────────────────────────────
 
+function Instructions({ check }: { check: LinkCheck }) {
+  const current = [...new Set(check.scopes)].join(' ');
   return (
-    <Modal
-      open={open}
-      onOpenChange={(next) => onOpenChange(next)}
-      size="sm"
-      title={linked ? 'Usage reports linked' : 'Show Anthropic’s usage'}
-      footer={
-        <>
-          <p
-            aria-live="polite"
-            data-testid="usage-link-status"
-            className="mr-auto text-caption text-text-faint"
-          >
-            {status}
-          </p>
-          <Button
-            variant={linked ? 'primary' : 'secondary'}
-            onClick={() => onOpenChange(false)}
-          >
-            {linked ? 'Done' : 'Close'}
-          </Button>
-        </>
-      }
-    >
-      <ol className="space-y-4">
-        <Item
-          index={1}
-          state={roleState}
-          title={
-            roleState === 'done'
-              ? `${principal?.service_account?.name ?? 'Service account'} is Admin`
-              : 'Make the service account Admin'
-          }
-        >
-          {roleState === 'done' || !exchange ? null : (
-            <CopyValue
-              value={exchange.service_account_id}
-              label="service account ID"
-            />
-          )}
-        </Item>
-        <Item
-          index={2}
-          state={scopeState}
-          title={
-            hasScope
-              ? 'Rule grants org:admin'
-              : 'Add org:admin to the federation rule'
-          }
-        >
-          {hasScope || !exchange ? null : (
-            <div className="flex flex-wrap items-center gap-1.5">
+    <div className="space-y-6 p-4 sm:p-6">
+      <p className="text-body-sm text-text-muted">
+        Requests already work; grant <code>{USAGE_REPORT_SCOPE}</code> to get
+        Anthropic’s usage and cost reports.
+      </p>
+
+      <section className="space-y-2">
+        <h3 className="text-label font-medium text-text">What changes</h3>
+        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3 rounded-sm bg-overlay-3 p-3 text-body-sm">
+          <div>
+            <p className="font-medium text-text">Estimated</p>
+            <p className="text-text-muted">by cc-lb</p>
+          </div>
+          <ArrowRight
+            aria-hidden="true"
+            className="size-4 text-text-muted"
+            strokeWidth={1.75}
+          />
+          <div>
+            <p className="font-medium text-text">Reported</p>
+            <p className="text-text-muted">by Anthropic</p>
+          </div>
+        </div>
+      </section>
+
+      <section className="space-y-3 border-t border-subtle pt-4">
+        <h3 className="text-label font-medium text-text">In Claude Console</h3>
+        <ul className="space-y-4 text-body-sm text-text">
+          <li className="space-y-2">
+            <p>In Workload identity, open the federation rule’s detail page.</p>
+            {check.exchange ? (
               <CopyValue
-                value={exchange.federation_rule_id}
+                value={check.exchange.federation_rule_id}
                 label="federation rule ID"
               />
-              <CopyValue value={USAGE_REPORT_SCOPE} label="scope" />
-              <a
-                href={CONSOLE_WORKLOAD_IDENTITY_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 text-caption text-accent-text underline underline-offset-2 hover:text-text max-md:min-h-11"
-              >
-                Console
-                <ExternalLink aria-hidden="true" className="size-3" />
-              </a>
-            </div>
-          )}
-        </Item>
-        <Item
-          index={3}
-          state={reportState}
-          title={reported ? 'Anthropic’s figures are in' : 'First report'}
-        />
-      </ol>
-      {checkError && !hasScope ? (
-        <p role="alert" className="mt-3 text-caption text-warn-text">
-          {checkError}
+            ) : null}
+          </li>
+          {check.role !== 'admin' ? (
+            <li className="space-y-2">
+              <p className="wrap-anywhere">
+                Make {check.serviceAccountName ?? 'the rule’s service account'}{' '}
+                an Admin.
+              </p>
+              {check.exchange ? (
+                <CopyValue
+                  value={check.exchange.service_account_id}
+                  label="service account ID"
+                />
+              ) : null}
+            </li>
+          ) : null}
+          <li className="space-y-2">
+            <p>
+              Edit the rule’s OAuth scope, keep its existing scopes, and save
+              with <code>{USAGE_REPORT_SCOPE}</code> added.
+            </p>
+            <dl className="space-y-2 rounded-sm bg-overlay-3 p-3">
+              <div className="space-y-1">
+                <dt className="text-caption text-text-muted">
+                  Scopes on last token
+                </dt>
+                <dd className="wrap-anywhere font-mono text-data text-text">
+                  {current || 'None observed'}
+                </dd>
+              </div>
+              <div className="space-y-1 border-t border-subtle pt-2">
+                <dt className="flex items-center gap-1 text-caption text-accent-text">
+                  <Plus
+                    aria-hidden="true"
+                    className="size-3"
+                    strokeWidth={1.75}
+                  />
+                  {current ? 'Set OAuth scope to' : 'Scope to add'}
+                </dt>
+                <dd>
+                  <CopyValue
+                    value={
+                      current
+                        ? `${current} ${USAGE_REPORT_SCOPE}`
+                        : USAGE_REPORT_SCOPE
+                    }
+                    label="OAuth scope"
+                  />
+                </dd>
+              </div>
+            </dl>
+          </li>
+        </ul>
+        <a
+          href={CONSOLE_WORKLOAD_IDENTITY_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className={buttonClassName('primary')}
+        >
+          Open Workload identity
+          <ArrowUpRight
+            aria-hidden="true"
+            className="size-4"
+            strokeWidth={1.75}
+          />
+          <span className="sr-only"> (opens in a new tab)</span>
+        </a>
+      </section>
+    </div>
+  );
+}
+
+function ListeningFooter({
+  check,
+  onClose,
+}: {
+  check: LinkCheck;
+  onClose: () => void;
+}) {
+  const [openedAt] = useState(Date.now);
+  const waitingForScope = check.canRecheck && !check.hasScope;
+  const sinceOpen = useElapsedSeconds(waitingForScope ? openedAt : null);
+  const sinceCheck = useElapsedSeconds(
+    waitingForScope ? check.lastCheckAt : null,
+  );
+  const failed = waitingForScope && check.checkError !== null;
+  const status = check.linked
+    ? 'Reported — the usage card now shows Anthropic’s figures.'
+    : !check.canRecheck && !check.hasScope
+      ? 'Ask someone with Re-check access to verify the change.'
+      : check.hasScope
+        ? check.reportSlow
+          ? 'org:admin found · the first report can take a few minutes. You can close this.'
+          : 'org:admin found · waiting for Anthropic’s first report'
+        : failed
+          ? 'Could not verify the latest token. Retrying.'
+          : sinceOpen !== null && sinceOpen * 1000 >= STILL_WAITING_MS
+            ? 'Still waiting — make sure you saved the rule’s OAuth scope.'
+            : 'Waiting for org:admin on a new token';
+
+  return (
+    <footer className="shrink-0 space-y-2 border-t border-subtle bg-panel px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+      <p
+        className="flex items-start gap-2 text-body-sm font-medium"
+        aria-live="polite"
+        data-testid="usage-link-status"
+      >
+        {check.linked ? (
+          <span className="usage-link-confirm inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-traffic-success/15 text-traffic-success-text">
+            <Check aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
+          </span>
+        ) : check.canRecheck || check.hasScope ? (
+          <span
+            aria-hidden="true"
+            className="usage-link-listen mt-1.5 size-2 shrink-0 rounded-full bg-accent"
+          />
+        ) : null}
+        <span>{status}</span>
+      </p>
+      {failed ? (
+        <p role="alert" className="text-caption text-warn-text">
+          {check.checkError}
         </p>
       ) : null}
-    </Modal>
+      <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
+        {waitingForScope && sinceCheck !== null ? (
+          <span className="mr-auto text-caption text-text-muted tabular-nums">
+            Last checked {sinceCheck === 0 ? 'just now' : `${sinceCheck}s ago`}
+          </span>
+        ) : null}
+        {waitingForScope ? (
+          <Button size="sm" loading={check.checking} onClick={check.checkNow}>
+            Check now
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          variant={check.linked ? 'primary' : 'ghost'}
+          onClick={onClose}
+        >
+          {check.linked ? 'Done' : 'Set up later'}
+        </Button>
+      </div>
+    </footer>
+  );
+}
+
+function GuideBody({
+  open,
+  onOpenChange,
+  upstream,
+  provenance,
+  canRecheck,
+}: UsageReportLinkGuideProps) {
+  const check = useUsageReportLinkCheck({
+    active: open,
+    upstream,
+    provenance,
+    canRecheck,
+  });
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {check.linked ? (
+          <p className="p-4 text-body-sm text-text-muted sm:p-6">
+            The federation token now includes <code>{USAGE_REPORT_SCOPE}</code>.
+          </p>
+        ) : (
+          <Instructions check={check} />
+        )}
+      </div>
+      <ListeningFooter check={check} onClose={() => onOpenChange(false)} />
+    </div>
+  );
+}
+
+type UsageReportLinkGuideProps = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  upstream: Upstream;
+  provenance: KeyUsageProvenance | undefined;
+  canRecheck: boolean;
+};
+
+/**
+ * Side panel kept open beside Claude Console: what to change (copyable
+ * values) and a footer that checks until the scope lands and Anthropic's
+ * first report is observed. Closing it stops everything.
+ */
+export function UsageReportLinkGuide(props: UsageReportLinkGuideProps) {
+  return (
+    <Drawer
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      title={GUIDE_TITLE}
+      width="md"
+      bodyScroll={false}
+    >
+      <GuideBody key={props.upstream.id} {...props} />
+    </Drawer>
   );
 }

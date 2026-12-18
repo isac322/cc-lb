@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { type ReactNode, useMemo } from 'react';
 import {
   Area,
   AreaChart,
@@ -42,7 +42,6 @@ import {
 } from '../ui/primitives';
 import { CreditStrip } from './CreditStrip';
 import { QUIET_LINK_CLASS } from './connect/parts';
-import { UsageReportLinkChip } from './UsageReportLink';
 
 // Model families reuse the quota series tokens so the same model reads in
 // the same hue everywhere; anything else cycles through the remaining ones.
@@ -117,12 +116,12 @@ type Props = {
    */
   vertexBillingHref?: string;
   /**
-   * Anthropic WIF without `org:admin`: the Estimated badge becomes the
-   * partly-linked chip that opens the report-link guide.
+   * Anthropic WIF without `org:admin`: replaces the Estimated badge with the
+   * setup progress (`UsageReportSetupProgress`).
    */
-  onLinkReports?: () => void;
-  /** Whether that guide is open (the chip then hides its hint). */
-  linkReportsOpen?: boolean;
+  setupProgress?: ReactNode;
+  /** The matching header action (`FinishUsageReportSetup`). */
+  setupAction?: ReactNode;
 };
 
 export function ApiUsageCard({
@@ -139,8 +138,8 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
-  onLinkReports,
-  linkReportsOpen = false,
+  setupProgress,
+  setupAction,
 }: Props) {
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
@@ -352,11 +351,8 @@ export function ApiUsageCard({
       title={
         <span className="inline-flex flex-wrap items-center gap-2">
           <span>API usage</span>
-          {estimated && onLinkReports ? (
-            <UsageReportLinkChip
-              onOpen={onLinkReports}
-              guideOpen={linkReportsOpen}
-            />
+          {estimated && setupProgress ? (
+            setupProgress
           ) : singleAfterBadgeLabel ? (
             <Badge>{singleAfterBadgeLabel}</Badge>
           ) : null}
@@ -367,7 +363,7 @@ export function ApiUsageCard({
       description={
         pendingFirstReport ? 'Reported figures arrive within 5 min' : undefined
       }
-      action={action}
+      action={estimated && setupAction ? setupAction : action}
     >
       <div className="flex flex-col gap-4">
         {nativeProvider && !nativeBillingStop ? (
