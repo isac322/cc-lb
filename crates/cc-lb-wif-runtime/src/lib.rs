@@ -31,7 +31,10 @@ use cc_lb_wif::{Stage2Transport, SubjectTokenProvider, TwoStageWifMinter};
 pub use aws_source::{AwsCredentials, AwsStsSubjectProvider};
 pub use azure_source::AzureImdsSubjectProvider;
 pub use file_source::{FileSubjectTokenProvider, read_jailed_file};
-pub use gcp_source::{GcpMetadataMode, GcpMetadataSubjectProvider};
+pub use gcp_source::{
+    GcpMetadataMode, GcpMetadataSubjectProvider, fetch_gcp_metadata_project_id,
+    fetch_gcp_metadata_project_id_from_base,
+};
 pub use k8s_source::K8sTokenRequestProvider;
 pub use policy::{
     IssuerReachability, WifRuntimeError, classify_issuer_reachability,
@@ -633,6 +636,73 @@ mod tests {
         assert_eq!(direct.kind, SubjectTokenKind::GcpAccessToken);
         assert_eq!(direct.token.as_str(), "ya29.direct");
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gcp_metadata_project_id_fetches_and_validates() {
+        let (ok_url, ok_handle) = spawn_http_test_server(|req| {
+            assert_eq!(req.method(), Method::GET);
+            assert_eq!(
+                req.headers()
+                    .get("metadata-flavor")
+                    .and_then(|v| v.to_str().ok()),
+                Some("Google")
+            );
+            assert_eq!(req.uri().path(), "/computeMetadata/v1/project/project-id");
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(bytes::Bytes::from_static(b"runbear-local\n")))
+                .unwrap()
+        })
+        .await;
+
+        let transport = LocalPlatformTransport::new();
+        assert_eq!(
+            fetch_gcp_metadata_project_id_from_base(&transport, &ok_url)
+                .await
+                .as_deref(),
+            Some("runbear-local")
+        );
+        ok_handle.abort();
+
+        let (err_url, err_handle) = spawn_http_test_server(|_| {
+            Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(bytes::Bytes::from_static(b"not found")))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            fetch_gcp_metadata_project_id_from_base(&transport, &err_url).await,
+            None
+        );
+        err_handle.abort();
+
+        let (bad_url, bad_handle) = spawn_http_test_server(|_| {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(bytes::Bytes::from_static(b"<html>error</html>")))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            fetch_gcp_metadata_project_id_from_base(&transport, &bad_url).await,
+            None
+        );
+        bad_handle.abort();
+
+        let (space_url, space_handle) = spawn_http_test_server(|_| {
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(bytes::Bytes::from_static(b"bad project")))
+                .unwrap()
+        })
+        .await;
+        assert_eq!(
+            fetch_gcp_metadata_project_id_from_base(&transport, &space_url).await,
+            None
+        );
+        space_handle.abort();
     }
 
     #[tokio::test]

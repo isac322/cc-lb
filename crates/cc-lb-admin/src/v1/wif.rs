@@ -22,8 +22,8 @@ use cc_lb_storage_api::{
 use cc_lb_wif::{Stage2Transport, SubjectTokenKind, decode_unverified_jwt_claims};
 use cc_lb_wif_runtime::{
     HardenedHttpsTransport, LocalPlatformTransport, WifRuntimeError, build_identity_probe_provider,
-    build_two_stage_minter, classify_issuer_reachability, identity_kind_restriction,
-    resolve_wif_config, validate_wif_base_url,
+    build_two_stage_minter, classify_issuer_reachability, fetch_gcp_metadata_project_id,
+    identity_kind_restriction, resolve_wif_config, validate_wif_base_url,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -461,7 +461,7 @@ pub(super) async fn inspect_wif_stage1(
             identity,
             &state.config.upstream_wif,
             probe_aud,
-            stage1_transport,
+            Arc::clone(&stage1_transport),
         ) {
             Ok(provider) => match tokio::time::timeout(
                 STAGE1_INSPECT_PROBE_TIMEOUT,
@@ -471,7 +471,19 @@ pub(super) async fn inspect_wif_stage1(
             {
                 Ok(Ok(subject)) => match subject.kind {
                     SubjectTokenKind::Jwt => match decode_unverified_jwt_claims(&subject.token) {
-                        Ok(claims) => (true, None, Some(claims)),
+                        Ok(mut claims) => {
+                            if identity.kind == UpstreamWifIdentityKind::GcpMetadata
+                                && claims.google_project_id.is_none()
+                                && let Ok(Some(project_id)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(500),
+                                    fetch_gcp_metadata_project_id(&stage1_transport),
+                                )
+                                .await
+                            {
+                                claims.google_project_id = Some(project_id);
+                            }
+                            (true, None, Some(claims))
+                        }
                         Err(err) => (false, Some(err.to_string()), None),
                     },
                     SubjectTokenKind::AwsSigV4Json | SubjectTokenKind::GcpAccessToken => {

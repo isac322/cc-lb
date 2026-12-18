@@ -162,3 +162,39 @@ impl SubjectTokenProvider for GcpMetadataSubjectProvider {
         }
     }
 }
+
+/// Fetches the current GCP/GKE project ID from the instance metadata server as best effort.
+///
+/// GKE Workload Identity's `/identity?format=full` JWT omits the `google.compute_engine`
+/// block, so `/computeMetadata/v1/project/project-id` supplies the runtime project ID cleanly.
+pub async fn fetch_gcp_metadata_project_id(transport: &LocalPlatformTransport) -> Option<String> {
+    let base_url = Url::parse(DEFAULT_GCP_METADATA_BASE).ok()?;
+    fetch_gcp_metadata_project_id_from_base(transport, &base_url).await
+}
+
+/// Fetches and validates `/computeMetadata/v1/project/project-id` from an explicit base URL.
+pub async fn fetch_gcp_metadata_project_id_from_base(
+    transport: &LocalPlatformTransport,
+    base_url: &Url,
+) -> Option<String> {
+    let mut url = base_url.clone();
+    url.set_path("/computeMetadata/v1/project/project-id");
+    let headers = vec![("metadata-flavor".to_owned(), "Google".to_owned())];
+    let response = transport
+        .send(Method::GET, &url, None, &headers, Vec::new(), None)
+        .await
+        .ok()?;
+    if response.status < 200 || response.status >= 300 {
+        return None;
+    }
+    let raw = String::from_utf8(response.body).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('<')
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}

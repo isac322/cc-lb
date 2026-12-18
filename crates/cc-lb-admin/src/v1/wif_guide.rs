@@ -208,6 +208,24 @@ fn extract_entra_tenant_id(issuer: Option<&str>) -> Option<String> {
     None
 }
 
+fn extract_gcp_project_from_sa_email(email: &str) -> Option<String> {
+    let trimmed = email.trim();
+    let (local, domain) = trimmed.split_once('@')?;
+    if local.is_empty() || domain.contains('@') {
+        return None;
+    }
+    let lowered_domain = domain.to_ascii_lowercase();
+    let project = lowered_domain.strip_suffix(".iam.gserviceaccount.com")?;
+    if project.is_empty()
+        || project.contains('.')
+        || project.contains('/')
+        || project.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(project.to_owned())
+}
+
 fn is_github_issuer(iss: Option<&str>) -> bool {
     iss.map(|s| s.trim_end_matches('/')) == Some("https://token.actions.githubusercontent.com")
 }
@@ -499,7 +517,14 @@ fn anthropic_steps(
                         "Project ID",
                         claims
                             .and_then(|c| c.google_project_id.as_deref())
-                            .unwrap_or("<GCP_PROJECT_ID>"),
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                claims
+                                    .and_then(|c| c.email.as_deref())
+                                    .or(identity.service_account.as_deref())
+                                    .and_then(extract_gcp_project_from_sa_email)
+                            })
+                            .unwrap_or_else(|| "<GCP_PROJECT_ID>".to_owned()),
                     ),
                     copy_field("Audience (optional/custom)", aud),
                 ],
@@ -1443,5 +1468,64 @@ mod tests {
                 .iter()
                 .any(|f| f.label.contains("Audiences → Audience 1"))
         );
+    }
+
+    #[test]
+    fn gcp_metadata_anthropic_project_id_resolution_priority() {
+        let gcp_default = id_for(UpstreamWifIdentityKind::GcpMetadata, false);
+        let project_field_value =
+            |ident: &UpstreamWifIdentityConfig, claims: Option<&UnverifiedJwtClaims>| -> String {
+                let res = build_inspect_response(
+                    ident,
+                    WifTargetProvider::Anthropic,
+                    "anthropic_rfc7523",
+                    true,
+                    None,
+                    claims,
+                    IssuerReachability::Public,
+                );
+                res.registration_steps[1]
+                    .fields
+                    .iter()
+                    .find(|f| f.label == "Project ID")
+                    .expect("Project ID field")
+                    .value
+                    .clone()
+            };
+
+        let mut claims_with_proj = UnverifiedJwtClaims {
+            iss: Some("https://accounts.google.com".to_owned()),
+            sub: Some("115578305323101920801".to_owned()),
+            aud: vec!["https://api.anthropic.com".to_owned()],
+            email: Some("cc-lb-wif@runbear.iam.gserviceaccount.com".to_owned()),
+            exp: None,
+            iat: None,
+            azp: None,
+            appid: None,
+            oid: None,
+            google_project_id: Some("runbear-local".to_owned()),
+            k8s_namespace: None,
+            k8s_service_account: None,
+        };
+        assert_eq!(
+            project_field_value(&gcp_default, Some(&claims_with_proj)),
+            "runbear-local"
+        );
+
+        claims_with_proj.google_project_id = None;
+        assert_eq!(
+            project_field_value(&gcp_default, Some(&claims_with_proj)),
+            "runbear"
+        );
+
+        claims_with_proj.email = Some("12345-compute@developer.gserviceaccount.com".to_owned());
+        assert_eq!(
+            project_field_value(&gcp_default, Some(&claims_with_proj)),
+            "<GCP_PROJECT_ID>"
+        );
+
+        let mut gcp_with_sa = gcp_default;
+        gcp_with_sa.service_account = Some("cc-lb-wif@runbear.iam.gserviceaccount.com".to_owned());
+        assert_eq!(project_field_value(&gcp_with_sa, None), "runbear");
     }
 }
