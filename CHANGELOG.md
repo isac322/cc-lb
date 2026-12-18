@@ -77,6 +77,7 @@ All notable changes to this project will be documented in this file.
 - API-key usage cards now preserve bounded provider error codes and classify documented OpenAI and Gemini billing or spend-limit failures with provider-specific remediation, while Anthropic billing-stop behavior and proxy responses remain unchanged. ([#1213](https://github.com/isac322/cc-lb/issues/1213))
 
 ### Fixed
+- Replacing an OpenAI or Gemini OAuth credential clears the account's current quota readings without deleting history. Until the new account reports usage, its quota is unknown instead of showing the previous account's values. ([#1449](https://github.com/isac322/cc-lb/issues/1449))
 - Grok conversations recorded before cc-lb tracked teams can now move to another subscription on the original account's current team when that account is disabled or at 100%. Previously they stayed on the original account and returned `409` or spent credits there.
 - OpenAI `reasoning`, `compaction`, and `compaction_summary` items now move unchanged between ChatGPT-subscription (`openai_oauth`) upstreams instead of being stripped or blocking failover.
 - Affinity for Anthropic containers, stored OpenAI and xAI response IDs, and OpenAI conversations now lasts at least 30 days, matching provider retention, even when `upstream_affinity.ttl_days` is shorter.

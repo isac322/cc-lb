@@ -568,6 +568,7 @@ impl SubscriptionQuotaIngestionPort for GatedQuotaIngestion {
         _headers: &axum::http::HeaderMap,
         _upstream_id: Uuid,
         _observed_at: SystemTime,
+        _oauth_token_generation: Option<u64>,
     ) {
         self.reached.send(()).expect("test awaits the gate");
         self.release
@@ -581,6 +582,7 @@ impl SubscriptionQuotaIngestionPort for GatedQuotaIngestion {
         _observations: &[cc_lb_quota::UnifiedQuotaObservation],
         _upstream_id: Uuid,
         _observed_at: SystemTime,
+        _oauth_token_generation: Option<u64>,
     ) {
         self.reached.send(()).expect("test awaits the gate");
         self.release

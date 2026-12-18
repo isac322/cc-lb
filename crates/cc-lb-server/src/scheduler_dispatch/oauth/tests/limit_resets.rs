@@ -1563,6 +1563,65 @@ async fn oauth_usage_poll_backs_off_after_429_and_resumes_after_interval_window(
 }
 
 #[tokio::test]
+async fn replacement_usage_poll_does_not_inherit_previous_accounts_backoff() {
+    use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
+    use cc_lb_scheduler::worker::CronJob;
+
+    let fixture = DispatchFixture::new().await;
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 25).await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    provider.state.usage_status.store(429, Ordering::SeqCst);
+    fixture
+        .dispatch
+        .dispatch_singleton(CronJob::OAuthUsagePoll(OAuthUsagePollCronJob::new(
+            1_700_000_000,
+        )))
+        .await
+        .unwrap();
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 1);
+
+    let mut bundle =
+        crate::scheduler_dispatch::http::decrypt_bundle(&upstream, fixture.aead.as_ref()).unwrap();
+    bundle.access_token = "replacement-test-token".to_owned();
+    let tokens =
+        EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &bundle, upstream.id.as_bytes())
+            .unwrap();
+    UpstreamStore::update(
+        fixture.storage.as_ref(),
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                tokens,
+                never_refresh: true,
+            }),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .unwrap();
+    provider.state.usage_status.store(200, Ordering::SeqCst);
+
+    let mut first_poll = OAuthUsagePollCronJob::new(1_700_000_000);
+    first_poll.upstream_id = Some(upstream.id);
+    fixture
+        .dispatch
+        .dispatch_singleton(CronJob::OAuthUsagePoll(first_poll))
+        .await
+        .unwrap();
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        fixture
+            .storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await
+            .unwrap()
+            .iter()
+            .any(|record| record.utilization == Some(0.25))
+    );
+}
+
+#[tokio::test]
 async fn anthropic_throttled_post_claim_refresh_uses_header_probe_and_unblocks_routing() {
     use cc_lb_scheduler::state_stores::OAuthUsagePollCursorsStore;
     use cc_lb_scheduler::worker::SchedulerBackend;

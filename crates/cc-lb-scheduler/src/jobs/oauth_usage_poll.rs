@@ -42,6 +42,9 @@ impl TraceparentCarrier for OAuthUsageRefreshJob {
 pub struct OAuthUsagePollCronJob {
     pub tick_unix_secs: u64,
     pub traceparent: Option<String>,
+    /// Connection bootstrap polls only the new credential, without the old cursor's backoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_id: Option<Uuid>,
 }
 
 impl OAuthUsagePollCronJob {
@@ -49,6 +52,7 @@ impl OAuthUsagePollCronJob {
         Self {
             tick_unix_secs,
             traceparent: None,
+            upstream_id: None,
         }
     }
 }

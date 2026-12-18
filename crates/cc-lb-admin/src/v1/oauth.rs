@@ -2456,7 +2456,7 @@ fn scheduler_error_response(error: &SchedulerError) -> Response {
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
 }
 
-async fn seed_oauth_reconnect_tasks(
+pub(super) async fn seed_oauth_reconnect_tasks(
     state: &AdminState,
     upstream: &UpstreamRecord,
     expires_at_unix_secs: u64,
@@ -2514,8 +2514,15 @@ async fn seed_oauth_usage_poll(
     let Some(scheduler) = state.scheduler.as_ref() else {
         return Ok(());
     };
+    let mut job = OAuthUsagePollCronJob::new(seed_secs);
+    if matches!(
+        upstream.kind,
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+    ) {
+        job.upstream_id = Some(upstream.id);
+    }
     let task = SchedulerPushTask {
-        args: CronJob::OAuthUsagePoll(OAuthUsagePollCronJob::new(seed_secs)),
+        args: CronJob::OAuthUsagePoll(job),
         idempotency_key: Some(format!(
             "oauth_usage_poll:connect:{}:{}",
             upstream.id, upstream.oauth_token_generation
@@ -3689,6 +3696,9 @@ async fn complete_provider_oauth(
                 return response;
             }
         };
+        let reset_quota = current.kind == UpstreamKind::GeminiOauth
+            && (old_bundle.project_id != account_identity.project_id
+                || old_bundle.oauth_profile != cc_lb_aead::GeminiOAuthProfile::Antigravity);
         old_bundle.access_token = credentials.access_token;
         old_bundle.refresh_token = credentials.refresh_token;
         old_bundle.expires_at_unix_secs = credentials.expires_at;
@@ -3716,7 +3726,7 @@ async fn complete_provider_oauth(
             provider,
             &current,
             snapshot,
-            encrypted,
+            (encrypted, reset_quota),
         )
         .await
         {
@@ -3886,7 +3896,7 @@ async fn persist_reconnect_grant(
     provider: OAuthProvider,
     current: &UpstreamRecord,
     snapshot: StoredOAuthPkceFlow,
-    encrypted: EncryptedOAuthTokens,
+    (encrypted, reset_quota): (EncryptedOAuthTokens, bool),
 ) -> Result<UpstreamRecord, Box<Response>> {
     if provider == OAuthProvider::Xai {
         commit_xai_device_success(
@@ -3906,10 +3916,16 @@ async fn persist_reconnect_grant(
             .await
             .map_err(Box::new)?;
     }
-    match storage
-        .store_oauth_tokens(current.id, current.revision, encrypted, false)
-        .await
-    {
+    let result = if reset_quota {
+        storage
+            .store_oauth_tokens_and_reset_quota(current.id, current.revision, encrypted, false)
+            .await
+    } else {
+        storage
+            .store_oauth_tokens(current.id, current.revision, encrypted, false)
+            .await
+    };
+    match result {
         Ok(value) => Ok(value),
         Err(StorageError::Conflict { .. }) => Err(Box::new(
             (
@@ -5127,7 +5143,7 @@ mod tests {
             OAuthProvider::Xai,
             &current,
             snapshot,
-            encrypted,
+            (encrypted, false),
         )
         .await
         .expect("poller A saves its successful reconnect");

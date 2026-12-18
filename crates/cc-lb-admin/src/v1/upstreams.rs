@@ -1725,6 +1725,7 @@ fn split_manual_warmup_settled_response(
 }
 
 struct FireNowAttempted {
+    oauth_token_generation: Option<u64>,
     holder: String,
     candidate_cycle_key: i64,
     dispatch_attempt: FireNowDispatchAttempt,
@@ -2105,6 +2106,11 @@ async fn fire_now_upstream_warmup_inner(
     )
     .await?;
     Ok(FireNowStage::Attempted(FireNowAttempted {
+        oauth_token_generation: matches!(
+            upstream.kind,
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        )
+        .then_some(upstream.oauth_token_generation),
         holder,
         candidate_cycle_key,
         dispatch_attempt,
@@ -2120,6 +2126,7 @@ async fn finish_fire_now_attempt(
     upstream_id: Uuid,
     lane: WarmupLane,
     FireNowAttempted {
+        oauth_token_generation,
         holder,
         candidate_cycle_key,
         dispatch_attempt,
@@ -2134,11 +2141,23 @@ async fn finish_fire_now_attempt(
     } = &dispatch_attempt
     {
         if !verified_observations && !headers.is_empty() {
-            record_fire_now_subscription_quota_observations(state, storage, upstream_id, headers)
-                .await?;
+            record_fire_now_subscription_quota_observations(
+                state,
+                storage,
+                upstream_id,
+                headers,
+                oauth_token_generation,
+            )
+            .await?;
         } else if !verified_observations {
-            record_fire_now_unified_quota_observations(state, storage, upstream_id, observations)
-                .await?;
+            record_fire_now_unified_quota_observations(
+                state,
+                storage,
+                upstream_id,
+                observations,
+                oauth_token_generation,
+            )
+            .await?;
         }
     }
     let status = fire_now_attempt_status(&dispatch_attempt);
@@ -2225,6 +2244,7 @@ async fn record_fire_now_subscription_quota_observations(
     storage: &dyn Storage,
     upstream_id: Uuid,
     headers: &HeaderMap,
+    oauth_token_generation: Option<u64>,
 ) -> Result<(), UpstreamError> {
     if headers.is_empty() {
         return Ok(());
@@ -2238,13 +2258,16 @@ async fn record_fire_now_subscription_quota_observations(
         let observed_at = UNIX_EPOCH
             .checked_add(Duration::from_millis(observed_at_unix_millis))
             .ok_or_else(|| invalid_warmup_state("warmup observed timestamp overflow"))?;
-        quota_ingestion.ingest_subscription_quota_headers(headers, upstream_id, observed_at);
+        quota_ingestion.ingest_subscription_quota_headers(
+            headers,
+            upstream_id,
+            observed_at,
+            oauth_token_generation,
+        );
         return Ok(());
     }
     let records = build_subscription_quota_samples(headers, upstream_id, observed_at_unix_millis);
-    if !records.is_empty() {
-        storage.record_subscription_quota_samples(&records).await?;
-    }
+    store_fire_now_quota(storage, upstream_id, oauth_token_generation, &records).await?;
     Ok(())
 }
 async fn record_fire_now_unified_quota_observations(
@@ -2252,6 +2275,7 @@ async fn record_fire_now_unified_quota_observations(
     storage: &dyn Storage,
     upstream_id: Uuid,
     observations: &[UnifiedQuotaObservation],
+    oauth_token_generation: Option<u64>,
 ) -> Result<(), UpstreamError> {
     let observed_at_unix_millis = unix_now_millis(&*state.clock)?;
     if let Some(quota_ingestion) = state
@@ -2266,6 +2290,7 @@ async fn record_fire_now_unified_quota_observations(
             observations,
             upstream_id,
             observed_at,
+            oauth_token_generation,
         );
         return Ok(());
     }
@@ -2280,8 +2305,24 @@ async fn record_fire_now_unified_quota_observations(
             )
         })
         .collect::<Vec<_>>();
+    store_fire_now_quota(storage, upstream_id, oauth_token_generation, &records).await?;
+    Ok(())
+}
+
+async fn store_fire_now_quota(
+    storage: &dyn Storage,
+    upstream_id: Uuid,
+    oauth_token_generation: Option<u64>,
+    records: &[SubscriptionQuotaSample],
+) -> Result<(), UpstreamError> {
     if !records.is_empty() {
-        storage.record_subscription_quota_samples(&records).await?;
+        if let Some(generation) = oauth_token_generation {
+            storage
+                .record_oauth_subscription_quota(upstream_id, generation, records)
+                .await?;
+        } else {
+            storage.record_subscription_quota_samples(records).await?;
+        }
     }
     Ok(())
 }
@@ -2615,6 +2656,7 @@ async fn update_upstream(
 
     let mut vertex_check = None;
     let mut oauth_tokens = None;
+    let mut oauth_expires_at = None;
     let api_key = match current.kind {
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
             if !body.skip_preflight
@@ -2693,8 +2735,11 @@ async fn update_upstream(
                     });
                 }
                 let mut bundle = decrypt_oauth_bundle(&state, &current)?;
-                bundle.project_id = Some(project_id.to_owned());
-                oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
+                if bundle.project_id.as_deref() != Some(project_id) {
+                    bundle.project_id = Some(project_id.to_owned());
+                    oauth_expires_at = Some(bundle.expires_at_unix_secs);
+                    oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
+                }
             }
             PreparedApiKeyUpdate::default()
         }
@@ -2719,7 +2764,7 @@ async fn update_upstream(
         },
         fields_changed,
         api_key.check,
-        "",
+        ("", oauth_expires_at),
     )
     .await
 }
@@ -2813,7 +2858,7 @@ async fn update_upstream_destination(
         },
         Vec::new(),
         check,
-        "/destination",
+        ("/destination", None),
     )
     .await
 }
@@ -2988,7 +3033,7 @@ async fn install_upstream_api_key(
         },
         fields_changed,
         api_key.check,
-        "/api-key",
+        ("/api-key", None),
     )
     .await
 }
@@ -3089,7 +3134,7 @@ async fn install_upstream_google_credential(
         },
         fields_changed,
         Some(check),
-        "/google-credential",
+        ("/google-credential", None),
     )
     .await
 }
@@ -3161,6 +3206,7 @@ async fn install_upstream_oauth_credential(
     if let Some(target) = base_url.as_ref() {
         probe_oauth_destination(&state, current.kind, target.as_ref(), &body.oauth_tokens).await?;
     }
+    let oauth_expires_at = body.oauth_tokens.expires_at_unix_secs;
     let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &body.oauth_tokens)?;
     drop(body);
     let mut fields_changed = vec!["oauth_tokens"];
@@ -3178,7 +3224,7 @@ async fn install_upstream_oauth_credential(
         },
         fields_changed,
         None,
-        "/oauth-credential",
+        ("/oauth-credential", Some(oauth_expires_at)),
     )
     .await
 }
@@ -3510,7 +3556,7 @@ async fn write_upstream(
     mut update: UpstreamUpdate,
     mut fields_changed: Vec<&'static str>,
     check: Option<KeyCheck>,
-    route_suffix: &'static str,
+    (route_suffix, oauth_expires_at): (&'static str, Option<u64>),
 ) -> Result<Response, UpstreamError> {
     let storage = storage_arc(&state)?;
     let (old_host, new_host) = update.base_url.as_ref().map_or((None, None), |url| {
@@ -3560,7 +3606,16 @@ async fn write_upstream(
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
         if oauth_changed {
-            if let Err(error) = super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await {
+            let seeded = if matches!(
+                updated.kind,
+                UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+            ) && let Some(expires_at) = oauth_expires_at
+            {
+                super::oauth::seed_oauth_reconnect_tasks(&state, &updated, expires_at).await
+            } else {
+                super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await
+            };
+            if let Err(error) = seeded {
                 super::oauth::rebuild_after_committed_failure(
                     &state,
                     "OAuth credential change seeding",
