@@ -28,7 +28,7 @@ use crate::probe::probe_hook_dispatch;
 // carried by a stale short-circuited slot.
 pub(crate) const VALIDATION_POLICY_VERSION: u32 = 3;
 
-const WASMTIME_CACHE_COMPATIBILITY_VERSION: &str = "wasmtime-50.0.2";
+const WASMTIME_CACHE_COMPATIBILITY_VERSION: &str = "wasmtime-50.0.5";
 
 pub(crate) fn compute_content_hash(
     engine: &Engine,
