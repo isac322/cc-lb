@@ -129,7 +129,7 @@ jobs:
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
       image: mcr.microsoft.com/playwright:v1.66.1-noble
-      options: --ipc=host
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -234,7 +234,7 @@ jobs:
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
       image: mcr.microsoft.com/playwright:v1.66.1-noble
-      options: --ipc=host
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -315,7 +315,7 @@ jobs:
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
       image: mcr.microsoft.com/playwright:v1.66.1-noble
-      options: --ipc=host
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
@@ -369,7 +369,7 @@ jobs:
     # and shared libraries are baked in; CI must not depend on apt mirrors.
     container:
       image: mcr.microsoft.com/playwright:v1.66.1-noble
-      options: --ipc=host
+      options: --ipc=host --init
     defaults:
       run:
         shell: bash
