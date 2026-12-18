@@ -923,6 +923,7 @@ fn api_key_access(project_id: Option<&str>, attempted_at: u64) -> ApiKeyAccessWr
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         last_error: None,
         checked_at_unix_secs: Some(attempted_at),
         last_attempt_at_unix_secs: attempted_at,

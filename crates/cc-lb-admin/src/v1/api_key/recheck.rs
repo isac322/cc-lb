@@ -129,10 +129,32 @@ pub(crate) async fn recheck_upstream_api_key(
             record.base_url.as_ref(),
             record.workspace_id.as_deref(),
             record.vertex.as_ref(),
+            true,
         )
         .await?;
+        let persisted = if outcome.access.wif_principal.is_some() {
+            match storage
+                .write_api_key_access(record.id, record.revision, &outcome.access)
+                .await
+            {
+                Ok(()) => true,
+                Err(StorageError::Conflict { .. }) => false,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            false
+        };
         let post_commit_tracker = state.post_commit_tracker.clone();
         return complete_after_commit(&post_commit_tracker, async move {
+            if persisted && outcome.access.usage_report_state == Some(ApiKeyOrgCapability::Ok) {
+                enqueue_usage_poll(
+                    &state,
+                    record.id,
+                    record.revision,
+                    outcome.access.last_attempt_at_unix_secs,
+                )
+                .await;
+            }
             let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
             let payload = AuditPayload::UpstreamRecheck {
                 upstream_id: record.id.to_string(),

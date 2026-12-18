@@ -129,6 +129,7 @@ mod tests {
             project_source: None,
             provider_report_state: None,
             provider_report_status_metadata: None,
+            wif_principal: None,
             last_error: Some("usage report denied".to_owned()),
             checked_at_unix_secs: Some(1_700),
             last_attempt_at_unix_secs: Some(1_700),

@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 pub use cc_lb_credential_runtime::MintedCredential;
 use cc_lb_credential_runtime::{
-    CLOUD_PLATFORM_SCOPE, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES, MintError,
-    RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport, TransportError,
-    generate_iam_access_token, parse_google_token_response,
+    AnthropicGrant, CLOUD_PLATFORM_SCOPE, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES,
+    MintError, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
+    TransportError, generate_iam_access_token, parse_google_token_response,
 };
 use cc_lb_domain::{
     OpenaiSubjectTokenType, UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource,
@@ -357,12 +357,16 @@ struct OAuthTokenResponseBody {
     token_type: Option<String>,
     #[serde(default)]
     expires_in: Option<i64>,
+    #[serde(default)]
+    scope: serde_json::Value,
+    #[serde(default)]
+    workspace_id: serde_json::Value,
 }
 
 fn parse_standard_oauth_exchange_response(
     response: Stage2Response,
     now: u64,
-    default_ttl_secs: Option<u64>,
+    capture_anthropic_grant: bool,
 ) -> Result<MintedCredential, WifError> {
     if response.body.len() > MAX_WIF_TOKEN_BYTES {
         return Err(WifError::Stage2(MintError::ResponseTooLarge));
@@ -408,13 +412,42 @@ fn parse_standard_oauth_exchange_response(
             u64::try_from(secs).map_err(|_| WifError::Stage2(MintError::InvalidExpiry))?
         }
         Some(_) => return Err(WifError::Stage2(MintError::InvalidExpiry)),
-        None => default_ttl_secs.ok_or(WifError::Stage2(MintError::InvalidExpiry))?,
+        None => 3600,
     };
 
+    let anthropic_grant = capture_anthropic_grant.then(|| {
+        let safe = |value: &str| {
+            value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
+                && matches!(
+                    cc_lb_upstream::scrub_secret(&parsed.access_token, value),
+                    std::borrow::Cow::Borrowed(_)
+                )
+        };
+        Arc::new(AnthropicGrant {
+            scopes: parsed
+                .scope
+                .as_str()
+                .unwrap_or_default()
+                .split_ascii_whitespace()
+                .filter(|value| value.contains(':') && safe(value))
+                .map(str::to_owned)
+                .take(32)
+                .collect(),
+            workspace_id: parsed
+                .workspace_id
+                .as_str()
+                .filter(|value| value.starts_with("wrkspc_") && safe(value))
+                .map(str::to_owned),
+        })
+    });
     Ok(MintedCredential {
         secret: Zeroizing::new(parsed.access_token),
         expires_at_unix: now.saturating_add(ttl),
         quota_project: None,
+        anthropic_grant,
     })
 }
 
@@ -519,7 +552,7 @@ pub async fn exchange_anthropic_rfc7523(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, Some(3600))
+    parse_standard_oauth_exchange_response(response, now, true)
 }
 
 /// Executes OpenAI RFC 8693 `token-exchange` Stage 2 exchange.
@@ -551,7 +584,7 @@ pub async fn exchange_openai_rfc8693(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, Some(3600))
+    parse_standard_oauth_exchange_response(response, now, false)
 }
 
 /// Executes Google Cloud STS RFC 8693 exchange (plus optional IAM Service Account impersonation).
@@ -676,6 +709,7 @@ pub fn package_google_direct_metadata(
         secret: subject.token.clone(),
         expires_at_unix,
         quota_project: quota_project_id.map(str::to_owned),
+        anthropic_grant: None,
     })
 }
 
@@ -1049,7 +1083,7 @@ mod tests {
             status: 200,
             headers: vec![],
             body:
-                br#"{"access_token":"sk-ant-oat01-minted","token_type":"bearer","expires_in":900}"#
+                br#"{"access_token":"sk-ant-oat01-minted","token_type":"bearer","expires_in":900,"scope":"org:admin workspace:developer workspace:sk-ant-oat01-minted","workspace_id":"wrkspc_Test"}"#
                     .to_vec(),
         })]);
         let minter = TwoStageWifMinter::with_clock(
@@ -1062,6 +1096,9 @@ mod tests {
         .expect("valid");
         let minted = minter.mint().await.expect("mint succeeds");
         assert_eq!(minted.secret.as_str(), "sk-ant-oat01-minted");
+        let grant = minted.anthropic_grant.expect("Anthropic exchange grant");
+        assert_eq!(grant.scopes, ["org:admin", "workspace:developer"]);
+        assert_eq!(grant.workspace_id.as_deref(), Some("wrkspc_Test"));
         assert_eq!(minted.expires_at_unix, 1_700_000_900);
         assert_eq!(
             minter.failure_policy(),

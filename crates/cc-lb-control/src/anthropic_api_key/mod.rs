@@ -14,6 +14,7 @@ pub mod preflight;
 mod probe;
 pub mod remediation;
 pub mod usage_report;
+mod wif_principal;
 pub mod wire;
 pub mod workspace_id;
 
@@ -34,6 +35,7 @@ pub use usage_report::{
     UsageBucketWidth, UsageFilter, UsageReportBucket, UsageReportPage, UsageReportQuery,
     UsageReportResult,
 };
+pub use wif_principal::WIF_REPORT_SCOPE_HINT;
 pub use wire::{
     AnthropicWorkspace, KeyBillingStop, KeyUsageEnvelope, KeyUsageMonth, KeyUsageSource,
     KeyUsageTotals, PreflightCapabilities, PreflightClassification, PreflightRequest,

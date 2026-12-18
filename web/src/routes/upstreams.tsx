@@ -3076,7 +3076,7 @@ export function DetailView({
                   title="Usage reports stopped"
                 >
                   {/* What the card shows meanwhile lives in its caption. */}
-                  {usageFixLine(keyUsage.key_class)}
+                  {keyUsage.report_hint ?? usageFixLine(keyUsage.key_class)}
                 </Notice>
               ) : null}
               {hasBillingNotice ? (

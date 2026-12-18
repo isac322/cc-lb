@@ -50,7 +50,7 @@ where
     conc_poll_claim_lease_expiry_is_reclaimable(Arc::clone(&backend)).await?;
     pol_completion_never_shortens_retry_after(Arc::clone(&backend)).await?;
     conc_access_write_releases_poll_claim(Arc::clone(&backend)).await?;
-    wif_upstreams_are_excluded_from_api_key_usage_poll(Arc::clone(&backend)).await?;
+    anthropic_wif_poll_claim_and_attribution(Arc::clone(&backend)).await?;
     reset_poll_state_keeps_usage_rows(backend).await
 }
 
@@ -512,6 +512,7 @@ scenario!(
                 project_source: None,
                 provider_report_state: None,
                 provider_report_status_metadata: None,
+                wif_principal: None,
                 last_error: Some(format!(
                     "키 오류 {index} — ✓ \u{1F511} \"quoted\"\n\ttab \\ backslash"
                 )),
@@ -2287,7 +2288,7 @@ scenario!(
 );
 
 scenario!(
-    wif_upstreams_are_excluded_from_api_key_usage_poll,
+    anthropic_wif_poll_claim_and_attribution,
     |store| async move {
         let store_ref = store.as_ref();
         let wif_created = UpstreamStore::create_wif(
@@ -2324,7 +2325,7 @@ scenario!(
             10,
         )
         .await?;
-        ensure!(candidate_created.is_empty(), "created WIF must not poll");
+        ensure!(candidate_created.len() == 1, "new Anthropic WIF must poll");
 
         let secret_upstream = create_api_key_upstream(store_ref, "wif-migrate-poll-skip").await?;
         ensure!(
@@ -2363,23 +2364,126 @@ scenario!(
         )
         .await?;
         ensure!(
-            candidates_after.is_empty(),
-            "migrated WIF upstream must leave usage poll candidates"
+            candidates_after.len() == 1,
+            "switched Anthropic WIF must poll"
         );
-        let claim_after = UpstreamApiKeyStore::claim_api_key_usage_poll(
-            store_ref,
-            migrated.id,
-            migrated.revision,
-            Uuid::new_v4(),
-            1_800_000_260,
-            "sk-ant-...",
-            1_800_000_200,
-        )
-        .await;
+        let now = 1_800_000_200;
+        let claim_id = Uuid::new_v4();
+        ensure!(claim(store_ref, &migrated, claim_id, now + 60, now).await?);
+        ensure!(!claim(store_ref, &migrated, Uuid::new_v4(), now + 60, now).await?);
+
+        let mut outcome = poll_outcome(now);
+        outcome.claim_token = Some(claim_id);
+        outcome.usage_report_state = Some(ApiKeyOrgCapability::Ok);
+        outcome.last_success_at_unix_secs = Some(now);
+        outcome.wif_principal = Some(cc_lb_storage_api::WifPrincipal {
+            scopes: vec!["org:admin".to_owned()],
+            service_account: None,
+            organization: None,
+            workspace: None,
+            checked_at_unix_secs: now,
+        });
+        let written = bucket(
+            ApiUsageAttribution::ServiceAccount,
+            "svac_mig",
+            3_600,
+            now,
+            "claude-test",
+            7,
+        );
+        outcome.buckets.push(written.clone());
+        store_ref
+            .write_api_key_usage_poll_outcome(migrated.id, migrated.revision, &outcome)
+            .await?;
+        let read = store_ref
+            .query_upstream_api_usage_buckets(&UpstreamApiUsageBucketQuery {
+                upstream_id: migrated.id,
+                attribution: ApiUsageAttribution::ServiceAccount,
+                subject_id: "svac_mig".to_owned(),
+                bucket_width_secs: 3_600,
+                start_unix_secs: now,
+                end_unix_secs: now + 3_600,
+            })
+            .await?;
+        ensure!(read == vec![record(written, now)]);
+        let details = store_ref.get_api_key_details(migrated.id).await?;
+        ensure!(details.and_then(|row| row.wif_principal) == outcome.wif_principal);
+        let later = now + 300;
+        let next = store_ref
+            .list_api_key_usage_poll_candidates(later, Some(migrated.id), 10)
+            .await?;
         ensure!(
-            matches!(claim_after, Err(StorageError::Conflict { .. })),
-            "claim against migrated WIF upstream must conflict: {claim_after:?}"
+            next.len() == 1,
+            "successful WIF polls remain eligible without an org-scoped API key"
         );
+        let second_claim = Uuid::new_v4();
+        ensure!(claim(store_ref, &migrated, second_claim, later + 60, later).await?);
+
+        let mut next_config = migrated.wif_config.clone().expect("WIF config");
+        if let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            service_account_id, ..
+        } = &mut next_config.exchange
+        {
+            "svac_other".clone_into(service_account_id);
+        }
+        let edited = store_ref
+            .set_wif_credential(migrated.id, migrated.revision, next_config)
+            .await?;
+        outcome.claim_token = Some(second_claim);
+        ensure!(matches!(
+            store_ref
+                .write_api_key_usage_poll_outcome(migrated.id, migrated.revision, &outcome)
+                .await,
+            Err(StorageError::Conflict { .. })
+        ));
+        ensure!(store_ref.get_api_key_details(migrated.id).await?.is_none());
+
+        let post_edit = later + 300;
+        let mut recheck = access(Some(post_edit));
+        recheck.key_class = ApiKeyClass::Unknown;
+        recheck.api_key_id = None;
+        recheck.wif_principal = outcome.wif_principal.clone();
+        ensure!(matches!(
+            store_ref
+                .write_api_key_access(edited.id, migrated.revision, &recheck)
+                .await,
+            Err(StorageError::Conflict { .. })
+        ));
+        store_ref
+            .write_api_key_access(edited.id, edited.revision, &recheck)
+            .await?;
+        let refreshed = store_ref.get_api_key_details(edited.id).await?.unwrap();
+        ensure!(refreshed.wif_principal == recheck.wif_principal);
+        let claim_after_edit = Uuid::new_v4();
+        ensure!(
+            claim(
+                store_ref,
+                &edited,
+                claim_after_edit,
+                post_edit + 60,
+                post_edit
+            )
+            .await?
+        );
+        let reverted = store_ref
+            .update(
+                edited.id,
+                edited.revision,
+                UpstreamUpdate {
+                    api_key_ciphertext: Some(vec![1, 2, 3]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        ensure!(reverted.credential_mode == cc_lb_domain::CredentialMode::StoredSecret);
+        outcome.claim_token = Some(claim_after_edit);
+        ensure!(matches!(
+            store_ref
+                .write_api_key_usage_poll_outcome(edited.id, edited.revision, &outcome)
+                .await,
+            Err(StorageError::Conflict { .. })
+        ));
+        ensure!(store_ref.get_api_key_details(edited.id).await?.is_none());
         Ok(())
     }
 );
@@ -2493,6 +2597,7 @@ fn access(checked_at_unix_secs: Option<u64>) -> ApiKeyAccessWrite {
         project_source: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         last_error: None,
         checked_at_unix_secs,
         last_attempt_at_unix_secs: checked_at_unix_secs.unwrap_or(1_800_000_000),
@@ -2506,6 +2611,7 @@ fn poll_outcome(attempted_at_unix_secs: u64) -> ApiKeyUsagePollOutcome {
         provider: None,
         provider_report_state: None,
         provider_report_status_metadata: None,
+        wif_principal: None,
         access_revision_seen: 0,
         consecutive_failures: 0,
         next_poll_after_unix_secs: None,

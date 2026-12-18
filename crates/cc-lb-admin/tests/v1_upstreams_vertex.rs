@@ -341,6 +341,7 @@ async fn qa_adm_5_legacy_vertex_principal_hint_is_hidden_and_credential_cannot_b
                 project_source: None,
                 provider_report_state: None,
                 provider_report_status_metadata: None,
+                wif_principal: None,
                 last_error: None,
                 checked_at_unix_secs: None,
                 last_attempt_at_unix_secs: 1_700_000_000,

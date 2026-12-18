@@ -37,11 +37,17 @@ const IDENTITY_LINKED_PHRASES: [&str; 3] = [
     "anthropic-workspace-id is required",
 ];
 
+#[derive(Clone, Copy)]
+pub(crate) enum ProbeAuth<'a> {
+    ApiKey(&'a str),
+    Bearer(&'a str),
+}
+
 /// One outbound probe.
 pub(crate) struct ProbeRequest<'a> {
     pub method: Method,
     pub url: Url,
-    pub key: &'a str,
+    pub auth: ProbeAuth<'a>,
     pub workspace_id: Option<&'a str>,
     /// JSON body; `None` sends an empty body.
     pub json_body: Option<Bytes>,
@@ -105,11 +111,19 @@ pub(crate) async fn send(
     if timeout.is_zero() {
         return Err(ProbeFailure::Timeout);
     }
-    let mut builder = Request::builder()
+    let builder = Request::builder()
         .method(request.method)
-        .uri(request.url.as_str())
-        .header("x-api-key", request.key)
-        .header("anthropic-version", ANTHROPIC_VERSION);
+        .uri(request.url.as_str());
+    let mut builder = match request.auth {
+        ProbeAuth::ApiKey(key) => builder.header("x-api-key", key),
+        ProbeAuth::Bearer(token) => {
+            let mut value = http::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| ProbeFailure::Unreachable)?;
+            value.set_sensitive(true);
+            builder.header(http::header::AUTHORIZATION, value)
+        }
+    }
+    .header("anthropic-version", ANTHROPIC_VERSION);
     if let Some(workspace_id) = request.workspace_id {
         builder = builder.header(WORKSPACE_HEADER, workspace_id);
     }

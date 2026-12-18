@@ -1289,6 +1289,7 @@ mod tests {
             secret: Zeroizing::new("ya29.stage1".to_owned()),
             expires_at_unix: 1_900_000_000,
             quota_project: Some("project-9860b797-ff6a-42bc-bcc".to_owned()),
+            anthropic_grant: None,
         };
 
         verify_wif_stage3(
