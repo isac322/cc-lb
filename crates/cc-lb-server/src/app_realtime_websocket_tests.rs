@@ -1523,6 +1523,7 @@ async fn realtime_and_live_principal_concurrent_limit_rejects_without_second_pro
             provider_ready_message(),
         );
         if http_control {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let response = reqwest::Client::new()
                 .post(format!("http://{proxy}/openai/v1/responses"))
                 .header("x-api-key", TEST_KEY.plaintext.as_str())
@@ -2678,6 +2679,7 @@ async fn codex_backend_root_non_ws_unauthenticated_persists_request_event() {
         Arc::new(cc_lb_observability::NoopMetricsHook),
     );
     let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let client = reqwest::Client::new();
 
     let unauth = client

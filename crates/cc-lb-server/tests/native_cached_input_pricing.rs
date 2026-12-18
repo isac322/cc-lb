@@ -329,7 +329,7 @@ struct Harness {
 
 impl Harness {
     async fn start(provider: Provider, read_rate: Option<f64>, cap: i64) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let catalog_guard = common::lock_custom_catalog().await;
         let fixture = fixture(provider, read_rate).await;
         let catalog_dir = tempfile::tempdir().expect("native catalog directory");

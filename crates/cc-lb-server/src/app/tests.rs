@@ -5985,7 +5985,7 @@ async fn read_ws_until_completed(
 
 #[tokio::test]
 async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::new();
     let foreign_ciphertext = "gAAAAABcliproxy_foreign";
 
@@ -6267,7 +6267,7 @@ async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
 
 #[tokio::test]
 async fn codex_unknown_reasoning_e2e_mixed_turn2_history() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::new();
     let owned_http = "gAAAAABcclb_turn1_http";
     let owned_ws = "gAAAAABcclb_turn1_ws";
@@ -9174,7 +9174,7 @@ async fn ws_relay_signing_failure_triggers_owner_failover_to_replacement() {
     use cc_lb_storage_api::upstream::UpstreamKind as StorageRecordKind;
     use sha2::{Digest, Sha256};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let b_seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let b_seen_srv = Arc::clone(&b_seen);
@@ -9368,7 +9368,7 @@ async fn ws_relay_slot_cap_one_reclaims_idle_socket_on_live_429_and_eviction_rep
     use cc_lb_storage_api::upstream::UpstreamKind as StorageRecordKind;
     use sha2::{Digest, Sha256};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_a = listener_a.local_addr().unwrap();
@@ -9735,7 +9735,7 @@ async fn ws_relay_full_pool_reuses_connected_c_and_respects_pending_dials() {
     use cc_lb_storage_api::upstream::UpstreamKind as StorageRecordKind;
     use sha2::{Digest, Sha256};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Subcase A: slot_cap = 2, connected busy sockets A & C, unconnected B ordered before C
     // in failover candidates. Live 429 on A must skip B (no TCP accept on B) and reuse C.

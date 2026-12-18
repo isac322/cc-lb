@@ -4,7 +4,6 @@ use bytes::Bytes;
 use http::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use http::{HeaderValue, Request};
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -121,8 +120,7 @@ pub struct OverageCredit {
 }
 
 pub fn make_metadata_http_client() -> MetadataHttpClient {
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+    let connector = crate::tls::webpki_connector_builder()
         .https_or_http()
         .enable_http1()
         .enable_http2()

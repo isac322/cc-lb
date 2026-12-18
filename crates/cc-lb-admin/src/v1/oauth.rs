@@ -589,7 +589,7 @@ async fn start_oauth_draft(
         }
         let now = cc_lb_clock::unix_secs(state.clock.now());
         let Some((device, verification_url)) =
-            start_xai_device(&reqwest::Client::new(), XAI_OAUTH_DEVICE_CODE_URL, now).await
+            start_xai_device(&http_client(), XAI_OAUTH_DEVICE_CODE_URL, now).await
         else {
             return xai_device_unavailable("device_login_unavailable");
         };
@@ -2822,7 +2822,7 @@ async fn request_openai_device_code(
         #[serde(default)]
         expires_at: Option<String>,
     }
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(config.device_usercode_url.clone())
         .json(&Request {
             client_id: &config.client_id,
@@ -2895,7 +2895,7 @@ async fn poll_openai_device_code(
         authorization_code: Option<String>,
         code_verifier: Option<String>,
     }
-    let response = reqwest::Client::new()
+    let response = http_client()
         .post(config.device_token_url.clone())
         .json(&Request {
             device_auth_id: &device.device_auth_id,
@@ -2989,7 +2989,7 @@ async fn complete_gemini_oauth(
     )
     .await
     .map_err(ProviderCompletionError::token)?;
-    let client = reqwest::Client::new();
+    let client = http_client();
     let mut identity = gemini_account_identity(&client, config, &credentials.access_token).await?;
     let base = config.code_assist_url.as_str().trim_end_matches('/');
     let endpoint = format!("{}/v1internal", base.trim_end_matches("/v1internal"));
@@ -3668,7 +3668,7 @@ async fn complete_provider_oauth(
                     cc_lb_oauth_protocol::account_id_from_access_token(&bundle.access_token)
                 } else {
                     let config = state.config.oauth.antigravity.clone().unwrap_or_default();
-                    gemini_account_identity(&reqwest::Client::new(), &config, &bundle.access_token)
+                    gemini_account_identity(&http_client(), &config, &bundle.access_token)
                         .await
                         .ok()
                         .and_then(|identity| identity.account_email)
@@ -4249,7 +4249,7 @@ async fn complete_xai_device(
             lease_deadline.saturating_sub(now).max(1),
         )));
     }
-    let result = poll_xai_device(&reqwest::Client::new(), endpoint, device, now).await;
+    let result = poll_xai_device(&http_client(), endpoint, device, now).await;
     match result {
         Ok(credentials) => Ok(credentials),
         Err(PollError::Pending | PollError::SlowDown) => {
@@ -4333,7 +4333,7 @@ async fn start_provider_oauth(
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let (handshake, device, verification_url) = if provider == OAuthProvider::Xai {
-        match start_xai_device(&reqwest::Client::new(), XAI_OAUTH_DEVICE_CODE_URL, now).await {
+        match start_xai_device(&http_client(), XAI_OAUTH_DEVICE_CODE_URL, now).await {
             Some((device, verification_url)) => (None, Some(device), Some(verification_url)),
             None => return xai_device_unavailable("device_login_unavailable"),
         }
@@ -4508,6 +4508,15 @@ async fn start_provider_oauth(
     })
     .into_response()
 }
+
+/// reqwest is built with `rustls-no-provider`, so install the workspace
+/// provider before building a client instead of relying on another TLS
+/// client having installed it first.
+fn http_client() -> reqwest::Client {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::new()
+}
+
 #[cfg(test)]
 mod tests {
     use cc_lb_aead::EncryptedOAuthTokens;
@@ -4562,7 +4571,7 @@ mod tests {
             .unwrap();
         let endpoint = base.join("token").unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(140));
         let storage = Arc::new(
             cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
@@ -4769,7 +4778,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve");
         });
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = reqwest::Client::new();
         let (device, verification_url) =
             start_xai_device(&client, &format!("http://{addr}/device"), 100)

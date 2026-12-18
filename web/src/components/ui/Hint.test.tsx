@@ -269,12 +269,19 @@ describe('Hint', () => {
       </>,
     );
 
-    act(() => screen.getByTestId('hint-trigger').focus());
-    hover(screen.getByTestId('hint-trigger'));
+    const trigger = screen.getByTestId('hint-trigger');
+    act(() => trigger.focus());
+    hover(trigger);
     act(() => vi.advanceTimersByTime(100));
     const other = screen.getByTestId('other-control');
     act(() => other.focus());
     act(() => vi.advanceTimersByTime(100));
+    // Base UI cancels a pending hover open when focus leaves the trigger.
+    expect(screen.queryByTestId('hint-content')).toBeNull();
+    expect(document.activeElement).toBe(other);
+    // Hovering again opens the hint without pulling focus back.
+    hover(trigger);
+    act(() => vi.advanceTimersByTime(200));
     expect(screen.getByTestId('hint-content')).toBeDefined();
     expect(document.activeElement).toBe(other);
     fireEvent.keyDown(document, { key: 'Escape' });

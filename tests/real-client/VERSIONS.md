@@ -5,9 +5,9 @@ Pinned versions are installed by `tests/real-client/install.sh` under `target/te
 | Client | npm package | Binary | Pinned version | Confirmation command | Output |
 | --- | --- | --- | --- | --- | --- |
 | `claude-code` | `@anthropic-ai/claude-code` | `claude` | `2.1.345` | `npm view @anthropic-ai/claude-code@stable version` | `2.1.345` |
-| `opencode` | `opencode-ai` | `opencode` | `1.19.5` | `npm view opencode-ai@1.19.5 version` | `1.19.5` |
+| `opencode` | `opencode-ai` | `opencode` | `1.19.6` | `npm view opencode-ai@1.19.6 version` | `1.19.6` |
 | `pi` | `@earendil-works/pi-coding-agent` | `pi` | `1.10.0` | `npm view @earendil-works/pi-coding-agent version` | `1.10.0` |
-| `senpi` | `@code-yeongyu/senpi` | `senpi` | `2026.11.2-2` | `npm view @code-yeongyu/senpi@2026.11.2-2 version` | `2026.11.2-2` |
+| `senpi` | `@code-yeongyu/senpi` | `senpi` | `2026.12.18-9` | `npm view @code-yeongyu/senpi@2026.12.18-9 version` | `2026.12.18-9` |
 
 The `pi` install pins `@earendil-works/pi-ai`, `@earendil-works/pi-agent-core`, and `@earendil-works/pi-tui` to `1.10.0`; `@earendil-works/pi-coding-agent` is the package that exposes the tested `pi` binary.
 

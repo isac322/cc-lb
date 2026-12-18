@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -100,8 +100,7 @@ impl fmt::Debug for AnthropicOrgApi {
 }
 
 fn probe_http_client() -> ProbeHttpClient {
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+    let connector = crate::tls::webpki_connector_builder()
         .https_or_http()
         .enable_http1()
         .build();

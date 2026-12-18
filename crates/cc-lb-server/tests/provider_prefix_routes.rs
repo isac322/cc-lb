@@ -298,7 +298,7 @@ async fn wait_for_openai_event(server: &common::InProcessServer) -> sqlx::sqlite
 
 #[tokio::test]
 async fn provider_prefixed_routes_dispatch_and_filter_by_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server().await;
     let fake = spawn_fake_upstream().await;
     let admin = reqwest::Client::new();
@@ -545,7 +545,7 @@ async fn provider_prefixed_routes_dispatch_and_filter_by_provider() {
 
 #[tokio::test]
 async fn output_token_cap_rejects_uncapped_responses_and_gemini_generation() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let server = common::spawn_inprocess_server_with_principal_limits(
         "",
         vec![Limit {

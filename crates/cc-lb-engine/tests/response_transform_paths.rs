@@ -2739,7 +2739,7 @@ async fn truncated_gzip_passthrough_is_recorded_as_upstream_decode_error()
         events[0]
             .upstream_error_message
             .as_deref()
-            .is_some_and(|message| message.contains("matching checksum"))
+            .is_some_and(|message| message.contains("incomplete deflate stream"))
     );
     Ok(())
 }
@@ -2837,7 +2837,7 @@ async fn truncated_gzip_after_transformed_output_is_upstream_decode_error()
     .await
     .expect("stream error observed");
     assert_eq!(error.error_type, "upstream_response_decode_error");
-    assert!(error.error_message.contains("matching checksum"));
+    assert!(error.error_message.contains("incomplete deflate stream"));
 
     test_bus.shutdown().await;
     let events = wait_for_events(storage.as_ref(), 1).await?;
@@ -2852,7 +2852,7 @@ async fn truncated_gzip_after_transformed_output_is_upstream_decode_error()
         event
             .upstream_error_message
             .as_deref()
-            .is_some_and(|message| message.contains("matching checksum"))
+            .is_some_and(|message| message.contains("incomplete deflate stream"))
     );
     // #663 Q02: truncation before message_stop stays fatal, records no warning,
     // and persists body-end attribution.
@@ -2865,9 +2865,11 @@ async fn truncated_gzip_after_transformed_output_is_upstream_decode_error()
     assert_eq!(event.upstream_body_bytes, Some(compressed_len));
     assert_eq!(event.upstream_content_encoding.as_deref(), Some("gzip"));
     assert_eq!(event.upstream_http_version.as_deref(), Some("HTTP/1.1"));
+    // The transport ended cleanly (body_end above); the gzip member itself was
+    // cut short, which the decoder reports as an unexpected EOF.
     assert_eq!(
         event.upstream_body_error_cause.as_deref(),
-        Some("decode_error")
+        Some("unexpected_eof")
     );
     Ok(())
 }
@@ -3447,7 +3449,7 @@ async fn truncated_gzip_before_transformed_output_emits_decode_error()
     let text = std::str::from_utf8(&output).expect("error frame is utf8");
     assert!(text.contains("event: error\n"));
     assert!(text.contains("\"api_error\""));
-    assert!(text.contains("matching checksum"));
+    assert!(text.contains("incomplete deflate stream"));
     assert!(transform.seen_events().is_empty());
     test_bus.shutdown().await;
     let events = wait_for_events(storage.as_ref(), 1).await?;

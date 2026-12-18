@@ -212,7 +212,7 @@ pub(crate) async fn setup(s: &common::TestServer, f: &Fake, c: &reqwest::Client)
 
 #[tokio::test]
 async fn openai_oauth_public_media_and_realtime_contract() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let f = spawn().await;
     let port = f.base.rsplit(':').next().unwrap();
     let s = common::spawn_test_server_with_openai_budget(&format!(
@@ -321,7 +321,7 @@ async fn openai_oauth_public_media_and_realtime_contract() {
 
 #[tokio::test]
 async fn openai_oauth_public_transcription_compatibility() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let f = spawn().await;
     let s = common::spawn_test_server_with_openai_budget("").await;
     let c = reqwest::Client::new();

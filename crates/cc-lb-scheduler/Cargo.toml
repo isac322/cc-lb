@@ -13,11 +13,11 @@ sqlite = ["sqlx/sqlite", "apalis-sqlite", "cc-lb-server/storage-sqlite"]
 postgres = ["sqlx/postgres", "apalis-postgres", "cc-lb-server/storage-postgres"]
 
 [dependencies]
-apalis = { version = "1.0.0", features = ["catch-panic", "limit", "prometheus"], default-features = false }
-apalis-codec = { version = "1.0.0", default-features = false, features = ["json"] }
-apalis-core = { version = "1.0.0", features = ["sleep"] }
-apalis-postgres = { version = "1.0.0", optional = true }
-apalis-sqlite = { version = "1.0.0", optional = true }
+apalis = { version = "1.4.0", features = ["catch-panic", "limit", "prometheus"], default-features = false }
+apalis-codec = { version = "1.4.0", default-features = false, features = ["json"] }
+apalis-core = { version = "1.4.0", features = ["sleep"] }
+apalis-postgres = { version = "1.2.0", default-features = false, features = ["migrate"], optional = true }
+apalis-sqlite = { version = "1.2.0", default-features = false, features = ["json", "migrate"], optional = true }
 backon = { workspace = true }
 cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-config = { path = "../cc-lb-config" }

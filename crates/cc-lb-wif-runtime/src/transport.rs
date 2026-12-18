@@ -22,8 +22,8 @@ const OAUTH2_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 type PlainHttpClient = Client<HttpConnector, Full<Bytes>>;
 
-fn install_ring_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 enum BoundedResponse {
@@ -147,7 +147,7 @@ fn token_endpoint_url(endpoint: TokenEndpoint) -> Result<Url, TransportError> {
 
 /// Hardened HTTPS-only transport shared by Stage 2 WIF exchanges and Google static credentials.
 ///
-/// Enforces webpki roots with `ring` crypto, HTTPS-only URLs, hardcoded Stage 2 endpoints,
+/// Enforces webpki roots with `aws-lc-rs` crypto, HTTPS-only URLs, hardcoded Stage 2 endpoints,
 /// redirect rejection (`TransportError::Redirect`), 64 KiB response capping, and 30s timeout.
 #[derive(Clone)]
 pub struct HardenedHttpsTransport {
@@ -172,9 +172,10 @@ impl Default for HardenedHttpsTransport {
 impl HardenedHttpsTransport {
     /// Creates a new [`HardenedHttpsTransport`] with 30-second timeout.
     pub fn new() -> Self {
-        install_ring_provider();
+        install_crypto_provider();
         let connector = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("the aws-lc-rs provider supports rustls' default protocol versions")
             .https_only()
             .enable_http1()
             .enable_http2()
@@ -277,9 +278,10 @@ impl Default for LocalPlatformTransport {
 impl LocalPlatformTransport {
     /// Creates a new [`LocalPlatformTransport`] with 10-second Stage 1 timeout.
     pub fn new() -> Self {
-        install_ring_provider();
+        install_crypto_provider();
         let https_connector = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_provider_and_webpki_roots(rustls::crypto::aws_lc_rs::default_provider())
+            .expect("the aws-lc-rs provider supports rustls' default protocol versions")
             .https_only()
             .enable_http1()
             .enable_http2()
@@ -355,7 +357,7 @@ impl LocalPlatformTransport {
 }
 
 fn custom_ca_client(ca_pem: &[u8]) -> Result<HttpsClient, WifError> {
-    install_ring_provider();
+    install_crypto_provider();
     let mut reader = std::io::BufReader::new(ca_pem);
     let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
@@ -372,9 +374,13 @@ fn custom_ca_client(ca_pem: &[u8]) -> Result<HttpsClient, WifError> {
             "Stage 1 CA bundle contained zero valid certificates".to_owned(),
         ));
     }
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let tls_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("the aws-lc-rs provider supports rustls' default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let connector = HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_only()

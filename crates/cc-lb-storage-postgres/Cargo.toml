@@ -25,7 +25,7 @@ metrics = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-sqlx = { workspace = true, features = ["chrono", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-ring", "uuid"] } # macros: required for sqlx::migrate!(). sqlx 0.9 split combined runtime+TLS features into separate runtime-tokio + tls-rustls-ring. macros no longer unconditionally pulls sqlx-mysql in 0.9 (uses optional ? dep refs).
+sqlx = { workspace = true, features = ["chrono", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "uuid"] } # macros: required for sqlx::migrate!(). sqlx 0.9 split combined runtime+TLS features into separate runtime-tokio + tls-rustls-aws-lc-rs. macros no longer unconditionally pulls sqlx-mysql in 0.9 (uses optional ? dep refs).
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

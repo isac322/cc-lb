@@ -197,7 +197,7 @@ impl Harness {
 
     pub async fn with_options(options: HarnessOptions) -> Result<Self, HarnessError> {
         // reqwest 0.13 needs a process-wide rustls provider before any client is built.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let now = match options.clock {
             ClockMode::Test { now_secs } => now_secs,
             ClockMode::System => unix_secs(SystemClock.now()),

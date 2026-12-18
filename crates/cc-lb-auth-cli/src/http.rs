@@ -34,7 +34,7 @@ pub struct ProxyTokenExchange {
 pub fn build_agent() -> Agent {
     let tls_config = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .unversioned_rustls_crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .build();
 
     Agent::config_builder()

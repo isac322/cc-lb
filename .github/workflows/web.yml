@@ -120,8 +120,13 @@ jobs:
           wait "$pid_ui_test" || rc=1
           wait "$pid_tc" || rc=1
           exit "$rc"
+      # jsdom targets Node: from jsdom 31 it needs undici's decompress
+      # interceptor, which Bun's built-in `undici` module does not provide.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
       - name: Run Vitest suite
-        run: bunx --bun vitest run --passWithNoTests --maxWorkers=3
+        run: bunx vitest run --passWithNoTests --maxWorkers=3
 
   web-visuals-a:
     runs-on: ubuntu-26.04

@@ -92,7 +92,7 @@ parking_lot = "0.13"
 rand = { workspace = true, features = ["std", "std_rng"] }
 rkyv = { workspace = true, features = ["std", "bytecheck"] }
 reqwest.workspace = true
-rustls = { workspace = true, default-features = false, features = ["std", "ring", "tls12"] }
+rustls = { workspace = true, default-features = false, features = ["std", "aws_lc_rs", "tls12"] }
 rustls-pemfile = "2"
 secrecy.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -105,7 +105,7 @@ thiserror.workspace = true
 tikv-jemallocator = "0.8"
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["timeout", "util"] }
 tracing.workspace = true
@@ -116,8 +116,8 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 cc-lb-workspace-hack.workspace = true
-apalis-postgres = "1.0.0"
-apalis-sqlite = "1.0.0"
+apalis-postgres = { version = "1.2.0", default-features = false, features = ["migrate"] }
+apalis-sqlite = { version = "1.2.0", default-features = false, features = ["json", "migrate"] }
 base64.workspace = true
 cc-lb-storage-postgres = { path = "../cc-lb-storage-postgres" }
 cc-lb-storage-sqlite = { path = "../cc-lb-storage-sqlite" }

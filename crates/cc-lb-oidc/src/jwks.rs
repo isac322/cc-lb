@@ -288,7 +288,7 @@ impl JwksCache {
         let client = match &source {
             JwksSource::Inline(_) => None,
             JwksSource::JwksUrl(_) | JwksSource::OidcDiscovery { .. } => {
-                let _ = rustls::crypto::ring::default_provider().install_default();
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
                 let mut builder = reqwest::Client::builder()
                     .timeout(REQUEST_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none());

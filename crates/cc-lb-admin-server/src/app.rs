@@ -334,7 +334,7 @@ async fn build_admin_app_with_storage_inner(
     clock: ClockHandle,
     admin_auth_override: Option<Arc<AdminAuthenticator>>,
 ) -> Result<AdminApp, AdminBuildError> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let _ = cc_lb_providers::builtin_provider_registry();
     startup_config_overrides.split_mode_read_only_config = true;
     cc_lb_runtime_sync::federation_bootstrap::bootstrap_federation_config(

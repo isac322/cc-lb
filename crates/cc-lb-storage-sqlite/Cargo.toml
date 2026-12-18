@@ -23,7 +23,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 metrics = { workspace = true }
-sqlx = { workspace = true, features = ["json", "macros", "migrate", "runtime-tokio", "sqlite", "tls-rustls-ring", "uuid"] }
+sqlx = { workspace = true, features = ["json", "macros", "migrate", "runtime-tokio", "sqlite", "tls-rustls-aws-lc-rs", "uuid"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 url = { workspace = true }

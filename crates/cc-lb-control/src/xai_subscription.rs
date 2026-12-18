@@ -16,6 +16,7 @@ use uuid::Uuid;
 const AUXILIARY_ORIGIN: &str = "https://cli-chat-proxy.grok.com/";
 const MAX_BODY_BYTES: usize = 64 * 1024;
 static CLIENT: LazyLock<Result<reqwest::Client, reqwest::Error>> = LazyLock::new(|| {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
