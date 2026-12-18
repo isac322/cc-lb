@@ -364,7 +364,7 @@ impl SchedulerDispatch {
                 ) && let WarmupDispatchResult::Response { observations, .. } =
                     final_attempt.result
                 {
-                    self.record_warmup_observations(&upstream, observations)?;
+                    self.record_warmup_observations(upstream, observations)?;
                 }
                 Ok(JobOutcome::Done)
             }
@@ -418,7 +418,7 @@ impl SchedulerDispatch {
                     if let WarmupDispatchResult::Response { observations, .. } =
                         final_attempt.result
                     {
-                        self.record_warmup_observations(&upstream, observations)?;
+                        self.record_warmup_observations(upstream, observations)?;
                     }
                 }
                 Ok(JobOutcome::Skip)
