@@ -80,7 +80,14 @@ export function AccessActorRow({
     () => new Set(bindings.map(({ role_id }) => role_id)),
     [bindings],
   );
-  const hasBuiltIn = assignedIds.has(VIEWER) || assignedIds.has(ADMIN);
+  const heldBuiltInId = assignedIds.has(ADMIN)
+    ? ADMIN
+    : assignedIds.has(VIEWER)
+      ? VIEWER
+      : null;
+  const heldBuiltInLabel = heldBuiltInId
+    ? (roleLabels.get(heldBuiltInId) ?? fallbackRoleName(heldBuiltInId))
+    : null;
   const assignedRoles = useMemo(
     () =>
       bindings
@@ -101,12 +108,19 @@ export function AccessActorRow({
     () =>
       sortRoles(roles)
         .filter((role) => !assignedIds.has(role.id))
-        .map((role) => ({
-          value: role.id,
-          label: roleLabels.get(role.id) ?? role.name,
-          disabled: !mayAssign(role, can),
-        })),
-    [roles, assignedIds, roleLabels, can],
+        .map((role) => {
+          const base = roleLabels.get(role.id) ?? role.name;
+          const label =
+            role.kind === 'builtin' && heldBuiltInLabel
+              ? `${base} (replaces ${heldBuiltInLabel})`
+              : base;
+          return {
+            value: role.id,
+            label,
+            disabled: !mayAssign(role, can),
+          };
+        }),
+    [roles, assignedIds, roleLabels, heldBuiltInLabel, can],
   );
 
   const addRole = (value: string) => {
@@ -115,7 +129,8 @@ export function AccessActorRow({
     if (!role) return;
     // The server allows at most one built-in role per actor; atomically swap
     // when the actor already holds the other built-in role.
-    const kind = role.kind === 'builtin' && hasBuiltIn ? 'replace' : 'bind';
+    const kind =
+      role.kind === 'builtin' && heldBuiltInId !== null ? 'replace' : 'bind';
     onChange({
       kind,
       actorId: actor.id,

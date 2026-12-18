@@ -98,7 +98,9 @@ test('lists all assigned built-in and custom roles and adds or removes any bindi
     name: 'Add role for Ada',
   });
   await user.click(picker);
-  expect(await screen.findByRole('option', { name: 'Admin' })).toBeDefined();
+  expect(
+    await screen.findByRole('option', { name: 'Admin (replaces Viewer)' }),
+  ).toBeDefined();
   expect(screen.getByRole('option', { name: 'Developer' })).toBeDefined();
   expect(screen.queryByRole('option', { name: 'Viewer' })).toBeNull();
   expect(screen.queryByRole('option', { name: 'History' })).toBeNull();
@@ -113,7 +115,9 @@ test('lists all assigned built-in and custom roles and adds or removes any bindi
 
   // Switching from Viewer to Admin uses atomic built-in replacement.
   await user.click(picker);
-  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  await user.click(
+    await screen.findByRole('option', { name: 'Admin (replaces Viewer)' }),
+  );
   expect(onChange).toHaveBeenLastCalledWith({
     kind: 'replace',
     actorId: 'actor-1',

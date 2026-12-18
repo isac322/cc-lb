@@ -162,7 +162,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await select(automation, emergency, 'Viewer');
     await expect(removeRole(emergency, 'Viewer', 'automation')).toBeVisible();
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, VIEWER].sort());
-    await select(automation, emergency, 'Admin');
+    await select(automation, emergency, 'Admin (replaces Viewer)');
     await expect(removeRole(emergency, 'Admin', 'automation')).toBeVisible();
     await expect(removeRole(emergency, 'Viewer', 'automation')).toHaveCount(0);
     expect((await actorState(agent.actor_id!)).bindings.map(({ role_id }) => role_id).sort()).toEqual([custom, ADMIN].sort());
@@ -186,7 +186,7 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
       return route.continue({ headers });
     };
     await emergency.route(noCas, stripCas, { times: 1 });
-    await select(automation, emergency, 'Admin');
+    await select(automation, emergency, 'Admin (replaces Viewer)');
     await expect(emergency.getByText('The server needs a fresh review', { exact: false })).toBeVisible();
     await expect(removeRole(emergency, 'Admin', 'automation')).toHaveCount(0);
     await removeRole(emergency, 'Viewer', 'automation').click();
