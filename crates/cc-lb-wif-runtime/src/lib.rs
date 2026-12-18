@@ -647,7 +647,7 @@ mod tests {
             assert_eq!(req.method(), Method::POST);
             assert_eq!(
                 req.uri().path(),
-                "/apis/authentication.k8s.io/v1/namespaces/prod/serviceaccounts/proxy/token"
+                "/api/v1/namespaces/prod/serviceaccounts/proxy/token"
             );
             Response::builder()
                 .status(StatusCode::CREATED)
