@@ -42,6 +42,7 @@ import {
 } from '../ui/primitives';
 import { CreditStrip } from './CreditStrip';
 import { QUIET_LINK_CLASS } from './connect/parts';
+import { UsageReportLinkChip } from './UsageReportLink';
 
 // Model families reuse the quota series tokens so the same model reads in
 // the same hue everywhere; anything else cycles through the remaining ones.
@@ -115,6 +116,13 @@ type Props = {
    * the console link for the upstream's project.
    */
   vertexBillingHref?: string;
+  /**
+   * Anthropic WIF without `org:admin`: the Estimated badge becomes the
+   * partly-linked chip that opens the report-link guide.
+   */
+  onLinkReports?: () => void;
+  /** Whether that guide is open (the chip then hides its hint). */
+  linkReportsOpen?: boolean;
 };
 
 export function ApiUsageCard({
@@ -131,6 +139,8 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
+  onLinkReports,
+  linkReportsOpen = false,
 }: Props) {
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
@@ -342,7 +352,12 @@ export function ApiUsageCard({
       title={
         <span className="inline-flex flex-wrap items-center gap-2">
           <span>API usage</span>
-          {singleAfterBadgeLabel ? (
+          {estimated && onLinkReports ? (
+            <UsageReportLinkChip
+              onOpen={onLinkReports}
+              guideOpen={linkReportsOpen}
+            />
+          ) : singleAfterBadgeLabel ? (
             <Badge>{singleAfterBadgeLabel}</Badge>
           ) : null}
           {notRefreshed ? <Badge>Not refreshed</Badge> : null}

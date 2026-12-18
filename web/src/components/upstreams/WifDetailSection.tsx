@@ -11,7 +11,6 @@ import {
 } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Button, StatusBadge } from '../ui/primitives';
-import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
 import { EndpointRow } from './EndpointRow';
 
 function legacySubjectSummary(wif: WifConfig): {
@@ -102,6 +101,7 @@ export function WifDetailSection({
   onEndpointEditingChange,
   onEditWif,
   onSwitchToStoredSecret,
+  onLinkUsageReports,
 }: {
   upstream: Upstream;
   canEdit: boolean;
@@ -112,6 +112,8 @@ export function WifDetailSection({
   onEndpointEditingChange: (editing: boolean) => void;
   onEditWif: () => void;
   onSwitchToStoredSecret?: () => void;
+  /** Anthropic WIF without `org:admin`: opens the report-link guide. */
+  onLinkUsageReports?: () => void;
 }) {
   const catalogQ = useUpstreamCatalog(true);
   const identities: readonly WifDeploymentIdentity[] =
@@ -255,23 +257,7 @@ export function WifDetailSection({
         </DetailFact>
         {principal ? (
           <>
-            <DetailFact
-              label={
-                // The hint lives in the label so it never wraps alone beside
-                // a long scope badge in a narrow column.
-                <span className="inline-flex items-center gap-1">
-                  Granted scope
-                  {!principal.scopes.includes('org:admin') &&
-                  isAnthropicBaseUrl(upstream.base_url ?? '') ? (
-                    <HelpIcon
-                      tone="help"
-                      label="Usage reporting requires org:admin"
-                      text="Grant org:admin on the Anthropic federation rule, then run Re-check."
-                    />
-                  ) : null}
-                </span>
-              }
-            >
+            <DetailFact label="Granted scope">
               <span className="flex flex-wrap items-center gap-1">
                 {principal.scopes.length
                   ? principal.scopes.map((scope) => (
@@ -280,6 +266,16 @@ export function WifDetailSection({
                       </Badge>
                     ))
                   : 'None'}
+                {onLinkUsageReports ? (
+                  // Same flow as the usage card's chip: one path to link reports.
+                  <button
+                    type="button"
+                    onClick={onLinkUsageReports}
+                    className="text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-10"
+                  >
+                    Add org:admin for usage reports
+                  </button>
+                ) : null}
               </span>
             </DetailFact>
             {principal.service_account ? (
