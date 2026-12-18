@@ -182,28 +182,28 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       setSessionState({ status: 'error' });
     };
 
+    const onFocus = () => {
+      if (previousOAuthScope.current != null) {
+        void loadSession(false);
+      }
+    };
+
     window.addEventListener('storage', onStorage);
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    window.addEventListener('focus', onFocus);
     void loadSession(true);
 
     return () => {
       requestSequence.current += 1;
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+      window.removeEventListener('focus', onFocus);
     };
   }, [endOAuthSession, loadSession, showRequired]);
 
   const refreshSession = useCallback(async () => {
     await loadSession(false);
   }, [loadSession]);
-
-  const authenticated = sessionState.status === 'authenticated';
-  useEffect(() => {
-    if (!authenticated) return;
-    const onFocus = () => void refreshSession();
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [authenticated, refreshSession]);
 
   if (sessionState.status === 'authenticated') {
     return (
