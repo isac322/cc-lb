@@ -5,10 +5,10 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use cc_lb_clock::{ClockHandle, TestClock};
 use cc_lb_storage_api::{
-    PoolQuotaHistoryStore, PoolQuotaSnapshotRecord, Provider, RequestEvent, RequestEventStore,
-    SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
-    SubscriptionQuotaStatus, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaAggregateStore,
-    UpstreamSubscriptionQuotaStore, UsageRollupStore,
+    PoolQuotaHistoryStore, PoolQuotaSnapshotRecord, Provider, SubscriptionQuotaSample,
+    SubscriptionQuotaSampleKind, SubscriptionQuotaSource, SubscriptionQuotaStatus,
+    SubscriptionQuotaWindow, UpstreamSubscriptionQuotaAggregateStore,
+    UpstreamSubscriptionQuotaStore,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -369,13 +369,30 @@ async fn subscription_quota_aggregate_refreshes_observed_at_from_latest_when_che
         ))
         .await;
     assert_eq!(status, StatusCode::OK);
-    for idx in 0..3 {
-        let series = history_body["windows"][idx]["series"].as_array().unwrap();
-        assert_eq!(
-            series.len(),
-            2,
-            "every pooled window must be recorded atomically at both ticks"
-        );
+    for (window, timestamps) in [
+        (
+            "5h",
+            vec![
+                CHECKPOINT_TEST_NOW_UNIX_SECS,
+                CHECKPOINT_TEST_NOW_UNIX_SECS + 60,
+            ],
+        ),
+        ("7d", vec![CHECKPOINT_TEST_NOW_UNIX_SECS]),
+        ("7d_fable", vec![CHECKPOINT_TEST_NOW_UNIX_SECS]),
+    ] {
+        let returned = history_body["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["window"] == window)
+            .unwrap();
+        let recorded = returned["series"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["snapshot_at_unix_secs"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(recorded, timestamps, "unexpected writes for {window}");
     }
 }
 
@@ -496,29 +513,6 @@ async fn subscription_quota_checkpoint_aggregate_carries_unaligned_checkpoints_t
         ])
         .await
         .unwrap();
-    server
-        .storage
-        .append_request_event(&usage_event(
-            CHECKPOINT_TEST_NOW_UNIX_SECS - 300,
-            "first-after-checkpoint",
-            first_upstream_id,
-            "checkpoint-aggregate-a",
-            250,
-        ))
-        .await
-        .unwrap();
-    server
-        .storage
-        .append_request_event(&usage_event(
-            CHECKPOINT_TEST_NOW_UNIX_SECS - 300,
-            "second-after-checkpoint",
-            second_upstream_id,
-            "checkpoint-aggregate-b",
-            500,
-        ))
-        .await
-        .unwrap();
-    server.storage.rollup_usage_once().await.unwrap();
 
     let (status, _, body) = server
         .client
@@ -532,18 +526,19 @@ async fn subscription_quota_checkpoint_aggregate_carries_unaligned_checkpoints_t
         .as_array()
         .expect("aggregate provider lots");
     assert_eq!(lots.len(), 2);
-    for lot in lots {
-        assert!(
-            lot["capacity_estimate_tokens"].as_f64().is_some(),
-            "provider lot should use carried-forward checkpoint state at the common evaluation time: {lot:?}"
-        );
+    for (lot, (utilization, observed)) in lots
+        .iter()
+        .zip([(0.25, first_checkpoint), (0.50, second_checkpoint)])
+    {
+        assert_close(lot["utilization"].as_f64(), utilization);
+        assert_eq!(lot["provider_reset_unix_secs"], reset_at);
+        assert_eq!(lot["observed_at_unix_millis"], observed * 1_000);
     }
     assert_eq!(body["windows"][0]["contributing_upstreams"], 2);
 }
 
 async fn subscription_quota_aggregate_matches_legacy_golden_for_multiple_windows_and_boundaries() {
-    // Given: two upstreams with 5h/7d observations and usage exactly on the
-    // provider-start and cc-lb-start interval boundaries.
+    // Two upstreams report different utilization in both subscription windows.
     let now_unix_secs = CHECKPOINT_TEST_NOW_UNIX_SECS + 3_600;
     let clock: ClockHandle = Arc::new(TestClock::new_at_secs(now_unix_secs));
     let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
@@ -551,11 +546,6 @@ async fn subscription_quota_aggregate_matches_legacy_golden_for_multiple_windows
     let second_upstream_id = create_oauth_upstream(&server, "aggregate-golden-b").await;
     let five_hour_reset = now_unix_secs + 3_600;
     let seven_day_reset = now_unix_secs + 2 * 24 * 3_600;
-    let five_hour_provider_start = five_hour_reset - 5 * 3_600;
-    let seven_day_provider_start = seven_day_reset - 7 * 24 * 3_600;
-    let five_hour_cc_start = now_unix_secs - now_unix_secs % (5 * 3_600);
-    let seven_day_cc_start = now_unix_secs - now_unix_secs % (7 * 24 * 3_600);
-
     let mut samples = Vec::new();
     for (upstream_id, seed, five_hour_utilization, seven_day_utilization) in [
         (first_upstream_id, 100_u128, 0.25, 0.40),
@@ -588,43 +578,6 @@ async fn subscription_quota_aggregate_matches_legacy_golden_for_multiple_windows
         .await
         .unwrap();
 
-    for (upstream_id, upstream_name, tokens) in [
-        (
-            first_upstream_id,
-            "aggregate-golden-a",
-            [200_u64, 300, 100, 400],
-        ),
-        (
-            second_upstream_id,
-            "aggregate-golden-b",
-            [75_u64, 125, 50, 175],
-        ),
-    ] {
-        for (index, (timestamp, token_count)) in [
-            seven_day_provider_start,
-            seven_day_cc_start,
-            five_hour_provider_start,
-            five_hour_cc_start,
-        ]
-        .into_iter()
-        .zip(tokens)
-        .enumerate()
-        {
-            server
-                .storage
-                .append_request_event(&usage_event(
-                    timestamp,
-                    &format!("aggregate-golden-{upstream_id}-{index}"),
-                    upstream_id,
-                    upstream_name,
-                    token_count,
-                ))
-                .await
-                .unwrap();
-        }
-    }
-    server.storage.rollup_usage_once().await.unwrap();
-
     // When: the public aggregate endpoint computes both windows.
     let (status, _, body) = server
         .client
@@ -633,29 +586,13 @@ async fn subscription_quota_aggregate_matches_legacy_golden_for_multiple_windows
         ))
         .await;
 
-    // Then: the pre-slim-path response remains the numeric golden authority.
+    // The observations still determine both plan-weighted percentages.
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["upstream_count"], 2);
     let windows = body["windows"].as_array().expect("aggregate windows");
     assert_eq!(windows.len(), 2);
-    assert_aggregate_window_matches_golden(
-        &windows[0],
-        "5h",
-        575,
-        0.375,
-        1_725.0,
-        1_150.0,
-        &[(0.25, 2_000.0, 500), (0.50, 450.0, 225)],
-    );
-    assert_aggregate_window_matches_golden(
-        &windows[1],
-        "7d",
-        1_150,
-        0.30,
-        3_925.0,
-        2_775.0,
-        &[(0.40, 2_500.0, 500), (0.20, 2_125.0, 200)],
-    );
+    assert_aggregate_window_matches_golden(&windows[0], "5h", 0.375, &[0.25, 0.50]);
+    assert_aggregate_window_matches_golden(&windows[1], "7d", 0.30, &[0.40, 0.20]);
 }
 
 struct AllWindowsCache;
@@ -1021,18 +958,6 @@ async fn subscription_quota_five_hour_absence_honors_requested_source() {
         ])
         .await
         .unwrap();
-    server
-        .storage
-        .append_request_event(&usage_event(
-            now - 180,
-            "source-specific-usage",
-            upstream,
-            "source-specific-absence",
-            250,
-        ))
-        .await
-        .unwrap();
-    server.storage.rollup_usage_once().await.unwrap();
 
     for newer_header in [false, true] {
         if newer_header {
@@ -1093,7 +1018,6 @@ async fn subscription_quota_five_hour_absence_honors_requested_source() {
                 let window = &windows[0];
                 assert_eq!(window["eligible_upstreams"], 1);
                 assert_eq!(window["contributing_upstreams"], 1);
-                assert_eq!(window["used_tokens"], 250);
                 assert_close(
                     window["utilization"].as_f64(),
                     if newer_header { 0.50 } else { 0.40 },
@@ -1109,8 +1033,8 @@ async fn subscription_quota_five_hour_absence_honors_requested_source() {
                     }
                 );
                 assert_close(
-                    lots[0]["capacity_estimate_tokens"].as_f64(),
-                    if newer_header { 500.0 } else { 625.0 },
+                    lots[0]["utilization"].as_f64(),
+                    if newer_header { 0.50 } else { 0.40 },
                 );
             }
         }
@@ -1370,6 +1294,7 @@ async fn create_kind_oauth_upstream(
     let kind = match kind {
         "openai_oauth" => UpstreamKind::OpenaiOauth,
         "gemini_oauth" => UpstreamKind::GeminiOauth,
+        "xai_oauth" => UpstreamKind::XaiOauth,
         other => panic!("unexpected provider fixture kind: {other}"),
     };
     UpstreamStore::create(
@@ -1519,75 +1444,29 @@ fn test_clock() -> ClockHandle {
     Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS))
 }
 
-fn usage_event(
-    ts: u64,
-    request_id: &str,
-    upstream_id: Uuid,
-    upstream_name: &str,
-    input_tokens: u64,
-) -> RequestEvent {
-    RequestEvent {
-        ts_ms: Some(ts.saturating_mul(1_000)),
-        event_id: Some(format!("event-{request_id}")),
-        request_id: request_id.to_owned(),
-        principal_id: Some("principal-a".to_owned()),
-        key_id: Some("test-key".to_owned()),
-        upstream_id: Some(upstream_id),
-        upstream_name: Some(upstream_name.to_owned()),
-        model: Some("claude-sonnet-4-5".to_owned()),
-        status: 200,
-        input_tokens: Some(input_tokens),
-        output_tokens: Some(0),
-        cache_creation_input_tokens: Some(0),
-        cache_read_input_tokens: Some(0),
-        cost_usd_micros: Some(0),
-        duration_ms: 10,
-        request_body_first_chunk_ms: None,
-        request_body_receive_ms: None,
-        request_body_wait_ms: None,
-        request_body_process_ms: None,
-        request_body_chunk_count: None,
-        response_body_wait_ms: None,
-        response_body_process_ms: None,
-        response_body_downstream_poll_gap_ms: None,
-        retry_overhead_ms: None,
-        ..Default::default()
-    }
-}
-
 fn assert_aggregate_window_matches_golden(
     window: &serde_json::Value,
     expected_window: &str,
-    expected_used_tokens: u64,
     expected_utilization: f64,
-    expected_capacity_to_now: f64,
-    expected_remaining_to_now: f64,
-    expected_lots: &[(f64, f64, u64)],
+    expected_lots: &[f64],
 ) {
     assert_eq!(window["window"], expected_window);
-    assert_eq!(window["used_tokens"], expected_used_tokens);
     assert_eq!(window["confidence"], "plan_weighted");
     assert_close(window["utilization"].as_f64(), expected_utilization);
     assert_close(
-        window["capacity_to_now_tokens_estimate"].as_f64(),
-        expected_capacity_to_now,
-    );
-    assert_close(
-        window["remaining_to_now_tokens_estimate"].as_f64(),
-        expected_remaining_to_now,
+        window["utilization_percent"].as_f64(),
+        expected_utilization * 100.0,
     );
 
     let lots = window["provider_lots"]
         .as_array()
         .expect("provider lots are returned");
     assert_eq!(lots.len(), expected_lots.len());
-    for (lot, (utilization, capacity, used_before)) in lots.iter().zip(expected_lots) {
+    for (lot, utilization) in lots.iter().zip(expected_lots) {
         assert_eq!(lot["source"], "header");
         assert_eq!(lot["state"], "fresh");
-        assert_eq!(lot["confidence"], "estimated");
-        assert_eq!(lot["used_before_cc_window_tokens"], *used_before);
+        assert_eq!(lot["confidence"], "observed");
         assert_close(lot["utilization"].as_f64(), *utilization);
-        assert_close(lot["capacity_estimate_tokens"].as_f64(), *capacity);
     }
 }
 
@@ -2111,6 +1990,385 @@ async fn provider_pool_history_unchanged_successes_outlive_checkpoint_deadband()
     }
 }
 
+#[tokio::test]
+async fn pool_history_overview_preserves_dense_week_and_real_predecessor() {
+    const WEEK: i64 = 7 * 24 * 60 * 60;
+    let now = CHECKPOINT_TEST_NOW_UNIX_SECS as i64 + 23;
+    let start = now - WEEK;
+    let predecessor = start - 3_960;
+    let server = admin_test_common::spawn_admin_server_with_clock(Arc::new(
+        TestClock::new_at_secs(now as u64),
+    ))
+    .await;
+    let gap_minute = 67;
+    let jitter_minute = gap_minute - 1;
+    let mut rows = vec![pool_history_record(predecessor, 0.4)];
+    rows.extend((1..=WEEK / 60).map(|minute| {
+        let utilization = if minute % 2 == 0 { 0.25 } else { 0.5 };
+        let mut row = pool_history_record(start - 23 + minute * 60, utilization);
+        if minute == gap_minute {
+            row.utilization = None;
+            row.contributing_upstreams = 0;
+        }
+        row
+    }));
+    // Older writers can record a second change inside a minute. Keep its
+    // actual timestamp, even when the week already has 10,080 minute rows.
+    let jitter_at = start - 23 + jitter_minute * 60 + 30;
+    rows.push(pool_history_record(jitter_at, 0.75));
+    rows.push(pool_history_record(now - 23 + 60, 0.9));
+    server
+        .storage
+        .record_pool_quota_snapshots(&rows)
+        .await
+        .unwrap();
+
+    let (status, _, body) = server
+        .client
+        .get("/admin/v1/subscription-quotas/pool-history?windows=7d_fable&series_projection=overview&relative_range_secs=604800&window_quantum_secs=60")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["now_unix_secs"], now);
+    assert_eq!(body["range_secs"], WEEK);
+    let series = body["windows"][0]["series"].as_array().unwrap();
+    assert_eq!(series.len(), 2 + WEEK as usize / 60);
+    assert_eq!(
+        series[0],
+        json!({"snapshot_at_unix_secs": predecessor, "utilization_percent": 40.0}),
+        "Retain the predecessor timestamp so an old observation is not stretched across an outage"
+    );
+    let jitter_index = jitter_minute as usize + 1;
+    assert_eq!(
+        series[jitter_index],
+        json!({"snapshot_at_unix_secs": jitter_at, "utilization_percent": 75.0})
+    );
+    let minute_points = series
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(index, _)| *index != jitter_index)
+        .map(|(_, point)| point);
+    for (minute, point) in (1..=WEEK / 60).zip(minute_points) {
+        assert_eq!(point["snapshot_at_unix_secs"], start - 23 + minute * 60);
+        let expected = if minute == gap_minute {
+            json!(null)
+        } else if minute % 2 == 0 {
+            json!(25.0)
+        } else {
+            json!(50.0)
+        };
+        assert_eq!(point["utilization_percent"], expected, "minute {minute}");
+        assert!(point.get("eligible_upstreams").is_none());
+    }
+}
+
+#[tokio::test]
+async fn pool_history_overview_preserves_current_timing_freshness_and_source() {
+    let clock = Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock.clone()).await;
+    let upstream = create_kind_oauth_upstream(&server, "live-openai", "openai_oauth").await;
+    let reset_at = CHECKPOINT_TEST_NOW_UNIX_SECS + 9_000;
+    let header = quota_observation_with_reset(
+        upstream,
+        CHECKPOINT_TEST_NOW_UNIX_SECS,
+        103_000,
+        SubscriptionQuotaSource::Header,
+        0.79,
+        reset_at,
+    );
+    let api = quota_observation_with_reset(
+        upstream,
+        CHECKPOINT_TEST_NOW_UNIX_SECS,
+        103_001,
+        SubscriptionQuotaSource::Api,
+        0.23,
+        reset_at,
+    );
+    server
+        .storage
+        .record_subscription_quota_samples(&[header, api])
+        .await
+        .unwrap();
+    let path = "/admin/v1/subscription-quotas/pool-history?provider=openai&windows=5h&series_projection=overview&relative_range_secs=3600&window_quantum_secs=60";
+    let (status, _, body) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let current = &body["windows"][0]["current"];
+    assert_close(current["utilization"].as_f64(), 0.23);
+    assert_eq!(current["contributing_upstreams"], 1);
+    assert_eq!(current["header_contributing_upstreams"], 0);
+    assert_eq!(current["api_contributing_upstreams"], 1);
+    assert_eq!(current["next_reset_unix_secs"], reset_at);
+    assert_close(current["pool_pace_fraction"].as_f64(), 0.5);
+    assert_eq!(
+        current["oldest_observed_at_unix_millis"],
+        CHECKPOINT_TEST_NOW_UNIX_SECS * 1_000
+    );
+    assert!(body["credits"].is_object());
+    assert_eq!(body["windows"][0]["series"], json!([]));
+    assert!(current.get("capacity_estimate_tokens").is_none());
+
+    let max_staleness = current["max_staleness_secs"].as_u64().unwrap();
+    clock.set_unix_secs(CHECKPOINT_TEST_NOW_UNIX_SECS + max_staleness + 1);
+    let (status, _, stale) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{stale}");
+    assert_eq!(stale["windows"][0]["current"]["stale_upstreams"], 1);
+    assert_eq!(stale["windows"][0]["current"]["contributing_upstreams"], 0);
+    assert_eq!(stale["windows"][0]["current"]["utilization"], json!(null));
+
+    let absent = quota_absent_observation(
+        upstream,
+        CHECKPOINT_TEST_NOW_UNIX_SECS + max_staleness + 1,
+        103_002,
+        SubscriptionQuotaSource::Api,
+    );
+    server
+        .storage
+        .record_subscription_quota_samples(&[absent])
+        .await
+        .unwrap();
+    let (status, _, absent) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{absent}");
+    assert_eq!(absent["windows"][0]["current"]["eligible_upstreams"], 0);
+    assert_eq!(
+        absent["windows"][0]["current"]["missing_observation_upstreams"],
+        0
+    );
+    assert_eq!(
+        absent["windows"][0]["current"]["next_reset_unix_secs"],
+        json!(null)
+    );
+
+    let (legacy_status, _, legacy) = server
+        .client
+        .get("/admin/v1/subscription-quotas/pool-history?provider=openai&windows=5h&series_projection=chart&max_points_per_series=1000")
+        .await;
+    assert_eq!(legacy_status, StatusCode::OK, "{legacy}");
+    assert!(legacy["windows"][0].get("current").is_none());
+    assert_eq!(legacy["windows"][0]["latest"]["eligible_upstreams"], 0);
+}
+
+#[tokio::test]
+async fn pool_history_overview_separates_anthropic_live_and_recorded() {
+    use cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now;
+
+    let now = CHECKPOINT_TEST_NOW_UNIX_SECS;
+    let clock = Arc::new(TestClock::new_at_secs(now));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock.clone()).await;
+    let upstream = create_oauth_upstream(&server, "anthropic-overview").await;
+    let mut historical = pool_history_record(now as i64 - 1_800, 0.62);
+    historical.window = SubscriptionQuotaWindow::FiveHour;
+    server
+        .storage
+        .record_pool_quota_snapshots(&[historical])
+        .await
+        .unwrap();
+    let fresh = quota_observation_with_reset(
+        upstream,
+        now - 10,
+        104_000,
+        SubscriptionQuotaSource::Api,
+        0.27,
+        now + 9_000,
+    );
+    server
+        .storage
+        .record_subscription_quota_samples(&[fresh])
+        .await
+        .unwrap();
+    let path = "/admin/v1/subscription-quotas/pool-history?windows=5h&series_projection=overview&relative_range_secs=3600";
+    let (status, _, overview) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let (status, _, aggregate) = server
+        .client
+        .get("/admin/v1/subscription-quotas/aggregate?windows=5h&source=merged")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{aggregate}");
+    assert_eq!(overview["weighting"], aggregate["weighting"]);
+    let window = &overview["windows"][0];
+    let live = &window["current"];
+    assert_close(window["series"][0]["utilization_percent"].as_f64(), 62.0);
+    assert_eq!(window["latest"]["snapshot_at_unix_secs"], now - 1_800);
+    assert_close(window["latest"]["utilization"].as_f64(), 0.62);
+    assert_close(live["utilization"].as_f64(), 0.27);
+    for field in [
+        "utilization_percent",
+        "pool_pace_fraction",
+        "next_reset_unix_secs",
+        "eligible_upstreams",
+        "stale_upstreams",
+        "contributing_upstreams",
+        "confidence",
+    ] {
+        assert_eq!(live[field], aggregate["windows"][0][field], "{field}");
+    }
+
+    let absent = quota_absent_observation(upstream, now, 104_001, SubscriptionQuotaSource::Api);
+    server
+        .storage
+        .record_subscription_quota_samples(&[absent])
+        .await
+        .unwrap();
+    let (status, _, absent) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{absent}");
+    assert_eq!(absent["windows"], json!([]));
+    let summaries = server
+        .storage
+        .list_latest_pool_quota_snapshot_summaries(
+            Provider::Anthropic,
+            &[SubscriptionQuotaWindow::FiveHour],
+        )
+        .await
+        .unwrap();
+    assert_eq!(summaries[0].utilization, Some(0.62));
+    record_provider_pool_quota_snapshots_now(
+        server.storage.as_ref(),
+        &server.dynamic_view,
+        Provider::Anthropic,
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+    let (status, _, absent_with_marker) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{absent_with_marker}");
+    assert_eq!(absent_with_marker["windows"], json!([]));
+
+    clock.set_unix_secs(now + 60);
+    let recovered = quota_observation(
+        upstream,
+        now + 60,
+        104_002,
+        SubscriptionQuotaSource::Api,
+        0.38,
+        Some(SubscriptionQuotaStatus::Allowed),
+    );
+    server
+        .storage
+        .record_subscription_quota_samples(&[recovered])
+        .await
+        .unwrap();
+    record_provider_pool_quota_snapshots_now(
+        server.storage.as_ref(),
+        &server.dynamic_view,
+        Provider::Anthropic,
+        clock.as_ref(),
+    )
+    .await
+    .unwrap();
+    let (status, _, recovered) = server.client.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{recovered}");
+    assert_eq!(
+        recovered["windows"][0]["series"],
+        json!([
+            {"snapshot_at_unix_secs": now - 1_800, "utilization_percent": 62.0},
+            {"snapshot_at_unix_secs": now, "utilization_percent": null},
+            {"snapshot_at_unix_secs": now + 60, "utilization_percent": 38.0},
+        ]),
+        "the account's recovery must not erase its absent minute"
+    );
+}
+
+#[tokio::test]
+async fn pool_history_overview_preserves_gemini_and_xai_live_shape() {
+    let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
+    let now = CHECKPOINT_TEST_NOW_UNIX_SECS;
+    for (seed, provider, name, kind, window, period_secs) in [
+        (
+            105_000,
+            Provider::Gemini,
+            "gemini",
+            "gemini_oauth",
+            SubscriptionQuotaWindow::ThirdPartyFiveHour,
+            5 * 60 * 60,
+        ),
+        (
+            105_001,
+            Provider::Xai,
+            "xai",
+            "xai_oauth",
+            SubscriptionQuotaWindow::XaiWeekly,
+            7 * 24 * 60 * 60,
+        ),
+    ] {
+        let upstream = create_kind_oauth_upstream(&server, name, kind).await;
+        let mut live = quota_observation_with_reset(
+            upstream,
+            now - 20,
+            seed,
+            SubscriptionQuotaSource::Api,
+            0.44,
+            now + 3_600,
+        );
+        live.window = window;
+        server
+            .storage
+            .record_subscription_quota_samples(&[live])
+            .await
+            .unwrap();
+        let mut first = pool_history_record(now as i64 - 3_660, 0.5);
+        first.provider = provider;
+        first.window = window;
+        let mut heartbeat = first.clone();
+        heartbeat.snapshot_at_unix_secs += 3_600;
+        server
+            .storage
+            .record_pool_quota_snapshots(&[first, heartbeat])
+            .await
+            .unwrap();
+        let path = format!(
+            "/admin/v1/subscription-quotas/pool-history?provider={name}&windows={}&relative_range_secs=3600",
+            window.as_str()
+        );
+        let (status, _, legacy) = server
+            .client
+            .get(&format!("{path}&series_projection=chart"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{legacy}");
+        let (status, _, overview) = server
+            .client
+            .get(&format!("{path}&series_projection=overview"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{overview}");
+        let overview_window = &overview["windows"][0];
+        assert_eq!(overview_window["latest"], legacy["windows"][0]["latest"]);
+        let live = &overview_window["current"];
+        assert_close(live["utilization"].as_f64(), 0.44);
+        assert_eq!(live["next_reset_unix_secs"], now + 3_600);
+        assert_close(
+            live["pool_pace_fraction"].as_f64(),
+            1.0 - 3_600.0 / f64::from(period_secs),
+        );
+        assert_eq!(
+            overview_window["series"],
+            json!([
+                {"snapshot_at_unix_secs": now - 3_660, "utilization_percent": 50.0},
+                {"snapshot_at_unix_secs": now - 60, "utilization_percent": 50.0}
+            ])
+        );
+        assert!(overview.get("credits").is_none());
+    }
+}
+
+#[tokio::test]
+async fn pool_history_overview_rejects_ambiguous_or_lossy_parameters() {
+    let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
+    for query in [
+        "",
+        "&relative_range_secs=0",
+        "&relative_range_secs=604801",
+        "&relative_range_secs=3600&until_unix_secs=1800000000",
+        "&relative_range_secs=3600&window_quantum_secs=1800",
+        "&relative_range_secs=3600&max_points_per_series=1000",
+    ] {
+        let (status, _, body) = server
+            .client
+            .get(&format!(
+                "/admin/v1/subscription-quotas/pool-history?series_projection=overview{query}",
+            ))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
+}
+
 async fn provider_pool_history_relative_range_uses_server_clock() {
     let base = CHECKPOINT_TEST_NOW_UNIX_SECS as i64;
     let server = admin_test_common::spawn_admin_server_with_clock(Arc::new(
@@ -2610,18 +2868,6 @@ async fn absence_tombstone_and_recovery() {
             .record_subscription_quota_samples(&[prior_cycle, numeric.clone()])
             .await
             .unwrap();
-        server
-            .storage
-            .append_request_event(&usage_event(
-                CHECKPOINT_TEST_NOW_UNIX_SECS - 90,
-                "tombstoned-usage",
-                first,
-                "tombstoned",
-                400,
-            ))
-            .await
-            .unwrap();
-        server.storage.rollup_usage_once().await.unwrap();
         let checkpoint_query = cc_lb_storage_api::SubscriptionQuotaCheckpointRangeQuery {
             upstream_ids: vec![first],
             windows: vec![window],
@@ -2662,7 +2908,7 @@ async fn absence_tombstone_and_recovery() {
         let (status, _, before_series) = server.client.get(&series_path).await;
         assert_eq!(status, StatusCode::OK);
         let before = absence_aggregate(&server, provider, window.as_str(), "api", 1_800).await;
-        assert_eq!(before["windows"][0]["used_tokens"], 400);
+        assert_close(before["windows"][0]["utilization"].as_f64(), 0.6);
         let absent = absence_sample(
             first,
             window,
@@ -2731,22 +2977,10 @@ async fn absence_tombstone_and_recovery() {
             )])
             .await
             .unwrap();
-        server
-            .storage
-            .append_request_event(&usage_event(
-                CHECKPOINT_TEST_NOW_UNIX_SECS - 90,
-                "surviving-usage",
-                second,
-                "surviving",
-                100,
-            ))
-            .await
-            .unwrap();
-        server.storage.rollup_usage_once().await.unwrap();
         let partial = absence_aggregate(&server, provider, window.as_str(), "api", 1_800).await;
         let live = &partial["windows"][0];
         assert_eq!(live["eligible_upstreams"], 1);
-        assert_eq!(live["used_tokens"], 100);
+        assert_close(live["utilization"].as_f64(), 0.2);
         assert_eq!(live["provider_lots"].as_array().unwrap().len(), 1);
         assert_eq!(live["provider_lots"][0]["upstream_id"], second.to_string());
         let mut recovered = numeric;
@@ -2760,7 +2994,7 @@ async fn absence_tombstone_and_recovery() {
             .unwrap();
         let restored = absence_aggregate(&server, provider, window.as_str(), "api", 1_800).await;
         assert_eq!(restored["windows"][0]["eligible_upstreams"], 2);
-        assert_eq!(restored["windows"][0]["used_tokens"], 500);
+        assert_close(restored["windows"][0]["utilization"].as_f64(), 0.4);
         let revived = restored["windows"][0]["provider_lots"]
             .as_array()
             .unwrap()
@@ -3094,6 +3328,12 @@ fn period_unknown_upstream(body: &serde_json::Value, upstream_id: Uuid) -> &serd
         .unwrap()
 }
 
+fn assert_no_raw_quota_bodies(upstream: &serde_json::Value) {
+    for field in ["raw_summary", "raw_fallback"] {
+        assert!(upstream.get(field).is_none(), "unexpected {field}");
+    }
+}
+
 // QA-12: raw API meters are display-only, credential-independent, and fenced per group.
 async fn latest_period_unknown_meters_contract() {
     let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
@@ -3382,21 +3622,7 @@ async fn latest_meters_survive_credential_rotation() {
     assert_eq!(baseline_meters.as_array().unwrap().len(), 2);
     assert!(!baseline.to_string().contains("identity_sha256"));
     assert!(!baseline.to_string().contains("\"binding\""));
-    let baseline_upstream = period_unknown_upstream(&baseline, gemini);
-    assert_eq!(
-        baseline_upstream["raw_summary"],
-        json!({
-            "observed_at_unix_millis": CHECKPOINT_TEST_NOW_UNIX_SECS * 1_000,
-            "body": {"description": "synthetic summary", "groups": [{"unknown": true}]}
-        })
-    );
-    assert_eq!(
-        baseline_upstream["raw_fallback"],
-        json!({
-            "observed_at_unix_millis": CHECKPOINT_TEST_NOW_UNIX_SECS * 1_000 - 60_000,
-            "body": {"description": "synthetic fallback", "buckets": [{"opaque": [1, null]}]}
-        })
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&baseline, gemini));
 
     // (a) Routine refresh with the same email/project keeps the meters.
     let refreshed = replace_gemini_credential(
@@ -3412,14 +3638,7 @@ async fn latest_meters_survive_credential_rotation() {
         period_unknown_upstream(&body, gemini)["period_unknown_meters"],
         baseline_meters
     );
-    assert_eq!(
-        period_unknown_upstream(&body, gemini)["raw_summary"],
-        baseline_upstream["raw_summary"]
-    );
-    assert_eq!(
-        period_unknown_upstream(&body, gemini)["raw_fallback"],
-        baseline_upstream["raw_fallback"]
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
     assert_eq!(
         refreshed.oauth_token_generation,
         first.oauth_token_generation + 1
@@ -3440,16 +3659,7 @@ async fn latest_meters_survive_credential_rotation() {
             .get("period_unknown_meters")
             .is_none()
     );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
     replace_gemini_credential(
         &server,
         gemini,
@@ -3464,16 +3674,7 @@ async fn latest_meters_survive_credential_rotation() {
             .get("period_unknown_meters")
             .is_none()
     );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
 
     // (c) Project-only imports are fenced to the OAuth token generation.
     let project_only = replace_gemini_credential(
@@ -3507,16 +3708,7 @@ async fn latest_meters_survive_credential_rotation() {
             .len(),
         2
     );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_summary")
-            .is_some()
-    );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_fallback")
-            .is_some()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
     replace_gemini_credential(
         &server,
         gemini,
@@ -3531,16 +3723,7 @@ async fn latest_meters_survive_credential_rotation() {
             .get("period_unknown_meters")
             .is_none()
     );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
     replace_gemini_credential(
         &server,
         gemini,
@@ -3550,24 +3733,15 @@ async fn latest_meters_survive_credential_rotation() {
     )
     .await;
     let body = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&body, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&body, gemini));
 }
 
 #[tokio::test]
-async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
+async fn latest_hides_raw_quota_across_profiles_without_hiding_meters() {
     use cc_lb_aead::GeminiOAuthProfile;
     use cc_lb_control::gemini_period_unknown_quota::{
         GeminiGroupPollUpdate, GeminiRawQuotaBinding, GeminiRawQuotaResponses,
-        persist_gemini_quota_observation,
+        load_gemini_period_unknown_quota, persist_gemini_quota_observation,
     };
 
     let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
@@ -3592,19 +3766,10 @@ async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
     );
     period_unknown_seed(&server, gemini, &record.to_string()).await;
     let before = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
-    assert!(
-        period_unknown_upstream(&before, gemini)
-            .get("raw_summary")
-            .is_some()
-    );
-    assert!(
-        period_unknown_upstream(&before, gemini)
-            .get("raw_fallback")
-            .is_some()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&before, gemini));
     let meters = period_unknown_upstream(&before, gemini)["period_unknown_meters"].clone();
+    assert_eq!(meters.as_array().unwrap().len(), 2);
 
-    // Legacy records without captured profile cannot expose native provider JSON.
     let mut legacy = record.clone();
     legacy["raw_responses"]
         .as_object_mut()
@@ -3612,16 +3777,7 @@ async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
         .remove("oauth_profile");
     period_unknown_seed(&server, gemini, &legacy.to_string()).await;
     let hidden = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
-    assert!(
-        period_unknown_upstream(&hidden, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&hidden, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&hidden, gemini));
     period_unknown_seed(&server, gemini, &record.to_string()).await;
 
     let antigravity = replace_gemini_credential_with_profile(
@@ -3635,16 +3791,7 @@ async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
     .await;
     assert!(antigravity.oauth_token_generation > cli.oauth_token_generation);
     let hidden = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
-    assert!(
-        period_unknown_upstream(&hidden, gemini)
-            .get("raw_summary")
-            .is_none()
-    );
-    assert!(
-        period_unknown_upstream(&hidden, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert_no_raw_quota_bodies(period_unknown_upstream(&hidden, gemini));
     assert_eq!(
         period_unknown_upstream(&hidden, gemini)["period_unknown_meters"],
         meters
@@ -3670,16 +3817,21 @@ async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
     )
     .await
     .unwrap();
-    let current = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
+    let raw = load_gemini_period_unknown_quota(server.storage.as_ref(), gemini)
+        .await
+        .unwrap()
+        .unwrap()
+        .raw_responses
+        .unwrap();
+    assert_eq!(raw.oauth_profile, Some(GeminiOAuthProfile::Antigravity));
     assert_eq!(
-        period_unknown_upstream(&current, gemini)["raw_summary"]["body"],
-        json!({"description": "synthetic AG summary", "groups": []})
+        raw.summary,
+        Some(json!({"description": "synthetic AG summary", "groups": []}))
     );
-    assert!(
-        period_unknown_upstream(&current, gemini)
-            .get("raw_fallback")
-            .is_none()
-    );
+    assert!(raw.fallback.is_none());
+
+    let current = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
+    assert_no_raw_quota_bodies(period_unknown_upstream(&current, gemini));
     assert_eq!(
         period_unknown_upstream(&current, gemini)["period_unknown_meters"],
         meters
@@ -3687,11 +3839,11 @@ async fn latest_raw_quota_is_fenced_to_captured_oauth_profile() {
 }
 
 #[tokio::test]
-async fn latest_raw_quota_preserves_distinct_receipt_times_after_overlap() {
+async fn stored_raw_quota_retains_distinct_receipt_times_without_api_exposure() {
     use cc_lb_aead::GeminiOAuthProfile;
     use cc_lb_control::gemini_period_unknown_quota::{
         GeminiGroupPollUpdate, GeminiRawQuotaBinding, GeminiRawQuotaResponses,
-        persist_gemini_quota_observation,
+        load_gemini_period_unknown_quota, persist_gemini_quota_observation,
     };
 
     let server = admin_test_common::spawn_admin_server_with_clock(test_clock()).await;
@@ -3741,22 +3893,23 @@ async fn latest_raw_quota_preserves_distinct_receipt_times_after_overlap() {
         .await
         .unwrap();
     }
+    let raw = load_gemini_period_unknown_quota(server.storage.as_ref(), gemini)
+        .await
+        .unwrap()
+        .unwrap()
+        .raw_responses
+        .unwrap();
+    assert_eq!(raw.summary, Some(summary_b));
+    assert_eq!(
+        raw.summary_observed_at_unix_millis,
+        Some(completed_at - 100)
+    );
+    assert_eq!(raw.fallback, Some(fallback_a));
+    assert_eq!(raw.fallback_observed_at_unix_millis, Some(completed_at));
+
     let body = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
     let upstream = period_unknown_upstream(&body, gemini);
-    assert_eq!(
-        upstream["raw_summary"],
-        json!({
-            "observed_at_unix_millis": completed_at - 100,
-            "body": summary_b
-        })
-    );
-    assert_eq!(
-        upstream["raw_fallback"],
-        json!({
-            "observed_at_unix_millis": completed_at,
-            "body": fallback_a
-        })
-    );
+    assert_no_raw_quota_bodies(upstream);
     assert!(upstream.get("period_unknown_meters").is_none());
 }
 
@@ -3790,7 +3943,6 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
     record["gemini"]["meters"][0]["origin"] = json!("retrieve_user_quota_summary");
     record["third_party"] = serde_json::Value::Null;
     record["raw_responses"]["summary_observed_at_unix_millis"] = json!(completed_at - 200);
-    period_unknown_seed(&server, gemini, &record.to_string()).await;
     let canonical = absence_sample(
         gemini,
         SubscriptionQuotaWindow::GeminiFiveHour,
@@ -3811,6 +3963,18 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
         .record_subscription_quota_samples(&[canonical])
         .await
         .unwrap();
+    let aggregate_before = absence_aggregate(&server, "gemini", "gemini_5h", "api", 60).await;
+    let series_url = format!(
+        "/admin/v1/subscription-quotas/series?upstream_ids={gemini}&windows=gemini_5h&source=api&since_unix_secs={}&until_unix_secs={}",
+        CHECKPOINT_TEST_NOW_UNIX_SECS - 300,
+        CHECKPOINT_TEST_NOW_UNIX_SECS + 1,
+    );
+    let (status, _, series_before) = server.client.get(&series_url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(series_before["series"][0]["window"], "gemini_5h");
+
+    period_unknown_seed(&server, gemini, &record.to_string()).await;
+
     let body = period_unknown_latest(&server, &format!("upstream_ids={gemini}")).await;
     let upstream = period_unknown_upstream(&body, gemini);
     let meters = upstream["period_unknown_meters"].as_array().unwrap();
@@ -3818,10 +3982,7 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
     assert_eq!(meters[0]["group"], "gemini");
     assert_eq!(meters[0]["observed_at_unix_millis"], completed_at);
     assert!(meters[0].get("known_period").is_none());
-    assert_eq!(
-        upstream["raw_summary"]["observed_at_unix_millis"],
-        completed_at - 200
-    );
+    assert_no_raw_quota_bodies(upstream);
     assert!(
         upstream["windows"]
             .as_array()
@@ -3829,5 +3990,49 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
             .iter()
             .any(|window| window["window"] == "gemini_5h"
                 && window["observed_at_unix_millis"] == completed_at)
+    );
+    let aggregate_after = absence_aggregate(&server, "gemini", "gemini_5h", "api", 60).await;
+    assert_eq!(aggregate_after, aggregate_before);
+    let (status, _, series_after) = server.client.get(&series_url).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(series_after, series_before);
+}
+
+#[tokio::test]
+async fn xai_oauth_series_defaults_to_xai_windows_when_windows_omitted() {
+    let clock = Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
+    let xai = create_kind_oauth_upstream(&server, "xai-series", "xai_oauth").await;
+    let mut weekly = quota_observation(
+        xai,
+        CHECKPOINT_TEST_NOW_UNIX_SECS - 1_800,
+        0x7771,
+        SubscriptionQuotaSource::Api,
+        0.24,
+        None,
+    );
+    weekly.window = SubscriptionQuotaWindow::XaiWeekly;
+    server
+        .storage
+        .record_subscription_quota_samples(&[weekly])
+        .await
+        .unwrap();
+
+    let (status, _, body) = server
+        .client
+        .get(&format!(
+            "/admin/v1/subscription-quotas/series?since_unix_secs={}&until_unix_secs={}",
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 3_600,
+            CHECKPOINT_TEST_NOW_UNIX_SECS,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let series = body["series"].as_array().expect("series array");
+    assert!(
+        series
+            .iter()
+            .any(|entry| entry["upstream_id"] == xai.to_string()
+                && entry["window"] == "xai_weekly"),
+        "expected xai_weekly series when windows omitted: {body}"
     );
 }

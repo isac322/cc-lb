@@ -8,6 +8,14 @@ import {
 } from 'react';
 import { cx } from './primitives';
 
+/**
+ * Canonical styling for a cross-route trailing link in a page-level `Tabs` bar.
+ * Matches the tab row height exactly (`h-10 md:h-9`, i.e. 40px / 36px) without
+ * colliding with `SECTION_LINK_CLASS`'s `max-md:min-h-11`.
+ */
+export const TAB_TRAILING_LINK_CLASS =
+  'inline-flex h-10 md:h-9 items-center gap-1 whitespace-nowrap rounded-sm text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+
 export interface TabItem<T extends string> {
   value: T;
   label: ReactNode;
@@ -200,7 +208,7 @@ export function Tabs<T extends string>({
     return (
       <div
         className={cx(
-          'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-subtle',
+          'flex flex-nowrap items-center justify-between gap-x-4 border-b border-subtle',
           className,
         )}
         data-testid={testId}

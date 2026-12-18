@@ -3,6 +3,11 @@ use cc_lb_pdk_wasmtime::types::v2::{CachePricingSummary, FilterResponse, Princip
 use cc_lb_pdk_wasmtime::types::v3::{
     FilterRequest, NativeCachePricing, NativeCachePricingProvider,
 };
+use cc_lb_pdk_wasmtime::types::v4::{
+    ArchivedNativeCachePricingProvider as ArchivedNativeCachePricingProviderV4,
+    FilterRequest as FilterRequestV4, NativeCachePricing as NativeCachePricingV4,
+    NativeCachePricingProvider as NativeCachePricingProviderV4,
+};
 use rkyv::rancor::Error as RkyvError;
 
 fn request() -> FilterRequest {
@@ -37,7 +42,16 @@ fn request() -> FilterRequest {
     }
 }
 
-fn copy_to_guest(request: &FilterRequest) -> (u32, u32) {
+fn copy_to_guest<T>(request: &T) -> (u32, u32)
+where
+    T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<
+                rkyv::util::AlignedVec,
+                rkyv::ser::allocator::ArenaHandle<'a>,
+                RkyvError,
+            >,
+        >,
+{
     let bytes = rkyv::to_bytes::<RkyvError>(request).expect("encode input");
     let len = u32::try_from(bytes.len()).expect("fixture fits u32");
     let ptr = alloc_bytes(len, DEFAULT_ALIGN);
@@ -76,6 +90,70 @@ fn run_filter_dispatches_archived_service_tier() {
     let packed = cc_lb_pdk_wasmtime::__private::run_filter_v3_view(ptr, len, |request| {
         let tier: Option<&str> = request.service_tier.as_ref().map(|value| &**value);
         assert_eq!(tier, Some("priority"));
+        FilterResponse {
+            results: Box::new([]),
+        }
+    });
+
+    free_response(packed);
+}
+
+fn request_v4_xai() -> FilterRequestV4 {
+    FilterRequestV4 {
+        request_id: Box::from("req-pdk-v4-xai"),
+        thread_id: None,
+        service_tier: Some(Box::from("priority")),
+        canonical_model_id: Box::from("grok-4"),
+        cache_pricing: CachePricingSummary {
+            status: Box::from("known"),
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: NativeCachePricingV4 {
+            version: 1,
+            provider: NativeCachePricingProviderV4::Xai,
+            rates: Box::new([]),
+        },
+        method: Box::from("POST"),
+        path: Box::from("/v1/responses"),
+        query: None,
+        headers: Box::new([]),
+        body: Box::from(&b"{}"[..]),
+        principal: Principal {
+            id: Box::from("tenant"),
+            kind: Box::from("api_key"),
+            claims: Box::new([]),
+        },
+        candidates: Box::new([]),
+    }
+}
+
+#[test]
+fn run_filter_v4_dispatches_owned_xai_pricing_provider() {
+    let (ptr, len) = copy_to_guest(&request_v4_xai());
+    let packed = cc_lb_pdk_wasmtime::__private::run_filter_v4(ptr, len, |request| {
+        assert_eq!(
+            request.native_pricing.provider,
+            NativeCachePricingProviderV4::Xai
+        );
+        FilterResponse {
+            results: Box::new([]),
+        }
+    });
+
+    free_response(packed);
+}
+
+#[test]
+fn run_filter_v4_dispatches_archived_xai_pricing_provider() {
+    let (ptr, len) = copy_to_guest(&request_v4_xai());
+    let packed = cc_lb_pdk_wasmtime::__private::run_filter_v4_view(ptr, len, |request| {
+        assert!(matches!(
+            request.native_pricing.provider,
+            ArchivedNativeCachePricingProviderV4::Xai
+        ));
         FilterResponse {
             results: Box::new([]),
         }

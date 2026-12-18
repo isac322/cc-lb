@@ -12,7 +12,6 @@ pub struct CodexRequestSignals<'a> {
     pub originator: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub has_codex_turn_metadata: bool,
-    pub is_compact_endpoint: bool,
 }
 
 fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -32,7 +31,7 @@ fn ascii_starts_with_ignore_case(haystack: &str, prefix: &str) -> bool {
         && haystack.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-fn classify_subagent_header(raw: &str) -> Option<ClientRequestKind> {
+pub(crate) fn classify_subagent_header(raw: &str) -> Option<ClientRequestKind> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -61,8 +60,14 @@ fn has_codex_provenance(view: &RequestView<'_>, signals: &CodexRequestSignals<'_
             .is_some_and(|user_agent| ascii_contains_ignore_case(user_agent, "codex"))
         || signals.has_codex_turn_metadata
         || signals.has_parent_thread
-        || view.any_system_contains("You are Codex, based on GPT")
-        || view.any_system_contains("You are Codex, a coding agent")
+        || has_signature(view)
+}
+
+pub(crate) fn has_signature(view: &RequestView<'_>) -> bool {
+    *view.markers.codex_system.get_or_init(|| {
+        view.any_system_contains("You are Codex, based on GPT")
+            || view.any_system_contains("You are Codex, a coding agent")
+    })
 }
 
 fn classify_codex_prompts(view: &RequestView<'_>) -> Option<ClientRequestKind> {
@@ -112,30 +117,41 @@ pub(crate) fn classify(
 ) -> Option<ClientRequestKind> {
     let signals = signals.copied().unwrap_or_default();
 
-    if signals.is_compact_endpoint {
-        return Some(ClientRequestKind::Compaction);
-    }
-    if let Some(subagent) = signals.subagent_header
-        && let Some(kind) = classify_subagent_header(subagent)
-    {
+    if let Some(kind) = header_kind(&signals) {
         return Some(kind);
-    }
-    if signals.guardian_header {
-        return Some(ClientRequestKind::Guardian);
     }
     if !has_codex_provenance(view, &signals) {
         return None;
     }
+    body_kind(view)
+        .or_else(|| {
+            signals
+                .has_parent_thread
+                .then_some(ClientRequestKind::Subagent)
+        })
+        .or(Some(ClientRequestKind::Main))
+}
+
+pub(crate) fn header_kind(signals: &CodexRequestSignals<'_>) -> Option<ClientRequestKind> {
+    signals
+        .subagent_header
+        .and_then(classify_subagent_header)
+        .or_else(|| {
+            signals
+                .guardian_header
+                .then_some(ClientRequestKind::Guardian)
+        })
+}
+
+pub(crate) fn body_kind(view: &RequestView<'_>) -> Option<ClientRequestKind> {
+    *view.markers.codex_auxiliary.get_or_init(|| scan_body(view))
+}
+
+fn scan_body(view: &RequestView<'_>) -> Option<ClientRequestKind> {
     if view.value().get("generate").and_then(Value::as_bool) == Some(false) {
         return Some(ClientRequestKind::Prewarm);
     }
-    if let Some(kind) = classify_codex_prompts(view) {
-        return Some(kind);
-    }
-    if signals.has_parent_thread {
-        return Some(ClientRequestKind::Subagent);
-    }
-    Some(ClientRequestKind::Main)
+    classify_codex_prompts(view)
 }
 
 #[cfg(test)]
@@ -189,19 +205,8 @@ mod tests {
     }
 
     #[test]
-    fn classifies_subagent_header_variants_and_compact_endpoint() {
+    fn classifies_subagent_header_variants() {
         let body = json!({"model": "gpt-5.4", "input": []});
-        assert_eq!(
-            classify_case(
-                body.clone(),
-                CodexRequestSignals {
-                    is_compact_endpoint: true,
-                    ..Default::default()
-                },
-            ),
-            Some(ClientRequestKind::Compaction)
-        );
-
         assert_eq!(
             classify_case(
                 body.clone(),

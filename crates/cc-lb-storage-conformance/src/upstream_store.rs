@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use cc_lb_aead::{AeadService, EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_clock::{ClockHandle, TestClock, unix_secs};
 use cc_lb_storage_api::upstream::{
-    UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
-    UpstreamUpdate, credential_failure_is_terminal, has_sticky_credential_failure,
+    CredentialMode, UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStatusUpdate,
+    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WifConfig, canonical_wif_config_hash,
+    credential_failure_is_terminal_for_mode, has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::{StorageError, StorageResult, validate_identifier};
 use tokio::sync::Mutex;
@@ -42,6 +43,9 @@ impl UpstreamStore for MemoryUpstreamStore {
             vertex: create.vertex,
             vertex_credential_type: create.vertex_credential_type,
             vertex_quota_project_id: create.vertex_quota_project_id,
+            credential_mode: create.kind.default_credential_mode(),
+            wif_config: None,
+            wif_config_hash: None,
             id: create.id,
             name: create.name,
             kind: create.kind,
@@ -64,6 +68,112 @@ impl UpstreamStore for MemoryUpstreamStore {
         };
         records.push(record.clone());
         Ok(record)
+    }
+
+    async fn create_wif(&self, create: UpstreamWifCreate) -> StorageResult<UpstreamRecord> {
+        validate_identifier("upstream.name", &create.name)?;
+        create
+            .wif_config
+            .validate_for_kind(create.kind)
+            .map_err(|err| StorageError::InvalidInput {
+                field: err.field,
+                reason: err.message,
+            })?;
+        let wif_config_hash = canonical_wif_config_hash(&create.wif_config)?;
+        let mut records = self.records.lock().await;
+        if records.iter().any(|record| record.id == create.id) {
+            return Err(conflict("upstream id already exists"));
+        }
+        if records
+            .iter()
+            .any(|record| record.name == create.name && record.deleted_at_unix_secs.is_none())
+        {
+            return Err(conflict("upstream name already exists"));
+        }
+        let now = unix_secs(self.clock.now());
+        let record = UpstreamRecord {
+            id: create.id,
+            name: create.name,
+            kind: create.kind,
+            base_url: create.base_url,
+            enabled: true,
+            revision: 1,
+            created_at_unix_secs: now,
+            updated_at_unix_secs: now,
+            warmup_enabled: create.warmup_enabled,
+            warmup_dialect_plugin: create.warmup_dialect_plugin,
+            workspace_id: create.workspace_id,
+            vertex: create.vertex,
+            vertex_quota_project_id: create.vertex_quota_project_id,
+            credential_mode: CredentialMode::Wif,
+            wif_config: Some(create.wif_config),
+            wif_config_hash: Some(wif_config_hash),
+            ..UpstreamRecord::default()
+        };
+        records.push(record.clone());
+        Ok(record)
+    }
+
+    async fn set_wif_credential(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+    ) -> StorageResult<UpstreamRecord> {
+        self.set_wif_credential_with_destination(id, expected_revision, wif_config, None)
+            .await
+    }
+
+    async fn set_wif_credential_with_destination(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        base_url_update: Option<Option<Url>>,
+    ) -> StorageResult<UpstreamRecord> {
+        let now = unix_secs(self.clock.now());
+        let mut records = self.records.lock().await;
+        let record = records
+            .iter_mut()
+            .find(|record| record.id == id && record.deleted_at_unix_secs.is_none())
+            .ok_or_else(|| conflict("upstream not found"))?;
+        if record.revision != expected_revision {
+            return Err(conflict("stale upstream revision"));
+        }
+        wif_config
+            .validate_for_kind(record.kind)
+            .map_err(|err| StorageError::InvalidInput {
+                field: err.field,
+                reason: err.message,
+            })?;
+        let wif_config_hash = canonical_wif_config_hash(&wif_config)?;
+        record.credential_mode = CredentialMode::Wif;
+        if record.kind == UpstreamKind::VertexCredential {
+            record.vertex_credential_type = None;
+            match &wif_config.exchange {
+                cc_lb_domain::WifExchangeConfig::GoogleSts {
+                    quota_project_id, ..
+                }
+                | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    quota_project_id, ..
+                } => {
+                    record.vertex_quota_project_id = quota_project_id.clone();
+                }
+                _ => {}
+            }
+        }
+        if let Some(next_base_url) = base_url_update {
+            record.base_url = next_base_url;
+        }
+        record.api_key_ciphertext = None;
+        record.oauth_credentials = None;
+        record.wif_config = Some(wif_config);
+        record.wif_config_hash = Some(wif_config_hash);
+        record.last_apply_error = None;
+        record.revision += 1;
+        record.owner_epoch += 1;
+        record.updated_at_unix_secs = now;
+        Ok(record.clone())
     }
 
     async fn get_by_name(&self, name: &str) -> StorageResult<Option<UpstreamRecord>> {
@@ -130,6 +240,11 @@ impl UpstreamStore for MemoryUpstreamStore {
             }
             if let Some(api_key_ciphertext) = update.api_key_ciphertext {
                 record.api_key_ciphertext = Some(api_key_ciphertext);
+                record.wif_config = None;
+                record.wif_config_hash = None;
+                if record.credential_mode == CredentialMode::Wif {
+                    record.credential_mode = CredentialMode::StoredSecret;
+                }
             }
             if let Some(oauth_token_generation) = update.oauth_token_generation {
                 record.oauth_token_generation = oauth_token_generation;
@@ -152,7 +267,7 @@ impl UpstreamStore for MemoryUpstreamStore {
             if let Some(quota_project_id) = update.vertex_quota_project_id {
                 record.vertex_quota_project_id = quota_project_id;
             }
-            if api_key_changed && record.kind == UpstreamKind::VertexCredential {
+            if api_key_changed {
                 record.last_apply_error = None;
             }
             if (api_key_changed || previous_vertex != record.vertex)
@@ -180,8 +295,15 @@ impl UpstreamStore for MemoryUpstreamStore {
                 return Err(conflict("stale upstream spec revision"));
             }
             if let Some(value) = last_apply_error
-                && (!has_sticky_credential_failure(record.kind, record.last_apply_error.as_deref())
-                    || credential_failure_is_terminal(record.kind, value.as_deref()))
+                && (!has_sticky_credential_failure_for_mode(
+                    record.kind,
+                    record.credential_mode,
+                    record.last_apply_error.as_deref(),
+                ) || credential_failure_is_terminal_for_mode(
+                    record.kind,
+                    record.credential_mode,
+                    value.as_deref(),
+                ))
             {
                 record.last_apply_error = value;
             }

@@ -52,7 +52,7 @@ pub fn sanitize_url_for_log(url: &str) -> Cow<'_, str> {
         Cow::Borrowed(url)
     }
 }
-const SECRET_PATTERNS: [&str; 17] = [
+const SECRET_PATTERNS: [&str; 18] = [
     r"sk-ant-[a-zA-Z0-9_-]+",
     r"sk-ant-ort01-[a-zA-Z0-9_-]+",
     r"Bearer\s+[a-zA-Z0-9._~\-/+]+",
@@ -61,6 +61,7 @@ const SECRET_PATTERNS: [&str; 17] = [
     r"api-key:\s*\S+",
     r"x-openai-actor-authorization:\s*\S+",
     r"AIza[0-9A-Za-z_-]{20,}",
+    r"\bxai-[A-Za-z0-9_-]{20,}",
     r"\bya29\.[a-zA-Z0-9._~\-/+]+",
     r"\bAQ\.[A-Za-z0-9_-]{20,}",
     r"eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+",
@@ -342,4 +343,42 @@ fn is_user_prompt_field(field_name: &str) -> bool {
     USER_PROMPT_FIELDS
         .iter()
         .any(|prompt_field| prompt_field.eq_ignore_ascii_case(field_name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_xai_api_keys_without_redacting_short_or_hyphenated_identifiers() {
+        let policy = RedactionPolicy::default();
+
+        let error_line = "Incorrect API key provided: xai-1234567890abcdefghijklmnop";
+        assert_eq!(
+            policy.redact_text(error_line),
+            "Incorrect API key provided: [REDACTED]"
+        );
+
+        let quoted = r#"{"error":"bad key xai-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"}"#;
+        assert_eq!(
+            policy.redact_text(quoted),
+            r#"{"error":"bad key [REDACTED]"}"#
+        );
+
+        let hyphenated = "Incorrect API key provided: xai-abcd_efgh-1234567890ijkl";
+        assert_eq!(
+            policy.redact_text(hyphenated),
+            "Incorrect API key provided: [REDACTED]"
+        );
+
+        for non_secret in [
+            "x-xai-token-auth header value: xai-grok-cli",
+            "upstream kind xai-oauth failed",
+            "header name xai-api-key missing",
+            "model xai-test-model selected",
+            "short token xai-1234567890abcdefghi",
+        ] {
+            assert_eq!(policy.redact_text(non_secret), non_secret);
+        }
+    }
 }

@@ -521,8 +521,17 @@ pub struct RealtimeConnectionTimings {
     pub connection_reused: Option<bool>,
 }
 
+pub(crate) struct RealtimeResignContext {
+    pub(crate) signer: Arc<dyn cc_lb_upstream::Signer>,
+    pub(crate) shaped: cc_lb_upstream::ShapedRequest,
+    pub(crate) add_alpha_header: bool,
+    pub(crate) retried: bool,
+}
+
 pub struct RealtimeWebSocketSession {
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
+    /// Revision of the upstream record this session was signed from.
+    pub(crate) credential_revision: u64,
     pub candidate: WebSocketCandidate,
     pub url: Url,
     pub headers: HeaderMap,
@@ -544,6 +553,7 @@ pub struct RealtimeWebSocketSession {
     pub(crate) connection_timings: RealtimeConnectionTimings,
     pub(crate) connected_at: Option<Instant>,
     pub(crate) first_frame_observed: bool,
+    pub(crate) resign: Option<RealtimeResignContext>,
 }
 
 impl RealtimeWebSocketSession {
@@ -552,6 +562,81 @@ impl RealtimeWebSocketSession {
     }
     pub fn vertex_config(&self) -> Option<&cc_lb_domain::VertexUpstreamConfig> {
         self.vertex_config.as_ref()
+    }
+
+    /// Records a durable API-key stop when the provider rejected this
+    /// session's handshake with explicit invalid-key or billing evidence.
+    pub fn record_handshake_rejection(
+        &self,
+        lifecycle: &crate::Lifecycle,
+        status: u16,
+        body: &[u8],
+    ) -> bool {
+        lifecycle.record_websocket_api_key_stop(
+            self.candidate.upstream_id,
+            self.credential_revision,
+            &self.model,
+            status,
+            body,
+        )
+    }
+
+    /// Attempts one credential refresh and re-sign after an upstream HTTP 401
+    /// during the realtime/live WebSocket handshake.
+    pub async fn refresh_after_unauthorized(
+        &mut self,
+    ) -> Result<bool, crate::responses_websocket::WebSocketError> {
+        let Some(ctx) = self.resign.as_mut() else {
+            return Ok(false);
+        };
+        if ctx.retried {
+            return Ok(false);
+        }
+        ctx.retried = true;
+        let cc_lb_upstream::RetryDecision::Refresh { new_signer } = ctx
+            .signer
+            .on_unauthorized(&cc_lb_upstream::UpstreamError::Unauthorized {
+                status: StatusCode::UNAUTHORIZED,
+                body: None,
+            })
+            .await
+        else {
+            return Ok(false);
+        };
+        let sign_started = Instant::now();
+        let signed = cc_lb_upstream::sign_request(new_signer.as_ref(), ctx.shaped.clone())
+            .await
+            .map_err(|_| {
+                crate::responses_websocket::WebSocketError::new(
+                    502,
+                    "upstream_signing_failed",
+                    "could not sign provider WebSocket request",
+                )
+            })?;
+        self.sign_ms = Some(sign_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        let mut signed_headers = signed.headers().clone();
+        crate::strip_hop_by_hop(&mut signed_headers);
+        if ctx.add_alpha_header {
+            let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
+            signed_headers
+                .entry(name)
+                .or_insert(http::HeaderValue::from_static(value));
+        }
+        self.headers = signed_headers;
+        ctx.signer = new_signer;
+        Ok(true)
+    }
+
+    /// Notifies the retried signer if the second handshake attempt also fails with HTTP 401.
+    pub async fn notify_retry_unauthorized(&self) {
+        if let Some(ctx) = self.resign.as_ref() {
+            ctx.signer
+                .on_retry_unauthorized(&cc_lb_upstream::UpstreamError::Unauthorized {
+                    status: StatusCode::UNAUTHORIZED,
+                    body: None,
+                })
+                .await;
+        }
     }
 
     /// Transforms a provider WebSocket frame using the configured upstream hook.
@@ -1180,18 +1265,35 @@ impl RealtimeUsage {
                 iterations: counts.iterations.clone(),
                 pricing_slices: counts.pricing_slices.clone(),
                 provider_cost_usd_ticks: counts.provider_cost_usd_ticks,
+                num_server_side_tools_used: counts.num_server_side_tools_used,
+                num_sources_used: counts.num_sources_used,
+                server_side_tool_usage: counts.server_side_tool_usage.clone(),
+                prefer_provider_cost_when_zero_token: counts.prefer_provider_cost_when_zero_token,
             })
             .unwrap_or_default()
     }
 }
 
 /// Extract routing metadata only from the first authenticated Gemini setup frame.
-pub fn gemini_setup_model(_auth: &crate::Authenticated, frame: &[u8]) -> Option<String> {
-    let value: Value = sonic_rs::from_slice(frame).ok()?;
-    value
-        .pointer("/setup/model")
+pub fn gemini_setup_model(auth: &crate::Authenticated, frame: &[u8]) -> Option<String> {
+    parse_gemini_setup(auth, frame)
+        .as_ref()
+        .and_then(gemini_model_from_setup)
+        .map(str::to_owned)
+}
+
+pub(crate) fn parse_gemini_setup(_auth: &crate::Authenticated, frame: &[u8]) -> Option<Value> {
+    sonic_rs::from_slice::<Value>(frame)
+        .ok()?
+        .get_mut("setup")
+        .map(Value::take)
+}
+
+pub(crate) fn gemini_model_from_setup(setup: &Value) -> Option<&str> {
+    setup
+        .get("model")
         .and_then(Value::as_str)
-        .map(|model| model.strip_prefix("models/").unwrap_or(model).to_owned())
+        .map(|model| model.strip_prefix("models/").unwrap_or(model))
 }
 
 #[cfg(test)]
@@ -1436,6 +1538,7 @@ mod tests {
                 );
                 let session = super::RealtimeWebSocketSession {
                     upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+                    credential_revision: 1,
                     candidate: crate::responses_websocket::WebSocketCandidate {
                         upstream_id: uuid::Uuid::nil(),
                         upstream_name: "embedded-realtime".to_owned(),
@@ -1474,6 +1577,7 @@ mod tests {
                     connection_timings: Default::default(),
                     connected_at: None,
                     first_frame_observed: false,
+                    resign: None,
                 };
                 session.finish(
                     usage,
@@ -1981,6 +2085,7 @@ mod tests {
 
         let mut session = super::RealtimeWebSocketSession {
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
+            credential_revision: 1,
             candidate: crate::responses_websocket::WebSocketCandidate {
                 upstream_id: uuid::Uuid::nil(),
                 upstream_name: "realtime-ttfb".to_owned(),
@@ -2010,6 +2115,7 @@ mod tests {
             connection_timings: Default::default(),
             connected_at: None,
             first_frame_observed: false,
+            resign: None,
         };
 
         session.connected_with_timings(

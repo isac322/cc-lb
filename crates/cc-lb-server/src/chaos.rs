@@ -182,28 +182,46 @@ fn truncate_bytes_response(response: Response<Body>, limit: u64) -> Response<Bod
 fn truncate_sse_response(response: Response<Body>, event_limit: u64) -> Response<Body> {
     let (parts, mut body) = response.into_parts();
     let stream = async_stream::stream! {
+        let mut decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
         let mut seen = 0_u64;
-        let mut line_start = true;
-        loop {
+        'outer: loop {
             if seen >= event_limit {
                 break;
             }
             let Some(frame) = body.frame().await else {
+                if let Some(tail) = decoder.finish() {
+                    yield Ok::<Bytes, axum::Error>(tail);
+                }
                 break;
             };
             match frame {
                 Ok(frame) => {
-                    if let Ok(data) = frame.into_data() {
-                        let (chunk, next_seen, next_line_start) = sse_prefix_through_events(
-                            &data,
-                            seen,
-                            event_limit,
-                            line_start,
-                        );
-                        seen = next_seen;
-                        line_start = next_line_start;
-                        if !chunk.is_empty() {
-                            yield Ok::<Bytes, axum::Error>(chunk);
+                    let Ok(data) = frame.into_data() else {
+                        continue;
+                    };
+                    decoder.push(&data);
+                    loop {
+                        match decoder.next_block() {
+                            Ok(Some(cc_lb_upstream::SseBlock::NonDispatch(block))) => {
+                                yield Ok::<Bytes, axum::Error>(block.raw().clone());
+                            }
+                            Ok(Some(cc_lb_upstream::SseBlock::Event(event))) => {
+                                seen = seen.saturating_add(1);
+                                if seen > event_limit {
+                                    break 'outer;
+                                }
+                                yield Ok::<Bytes, axum::Error>(event.raw().clone());
+                                if seen >= event_limit {
+                                    break 'outer;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                yield Err::<Bytes, axum::Error>(chaos_body_error(
+                                    "chaos SSE decode failed",
+                                ));
+                                break 'outer;
+                            }
                         }
                     }
                 }
@@ -215,29 +233,6 @@ fn truncate_sse_response(response: Response<Body>, event_limit: u64) -> Response
         }
     };
     Response::from_parts(parts, Body::from_stream(stream))
-}
-
-fn sse_prefix_through_events(
-    data: &Bytes,
-    mut seen: u64,
-    limit: u64,
-    mut line_start: bool,
-) -> (Bytes, u64, bool) {
-    let mut end = data.len();
-    let bytes = data.as_ref();
-    let mut index = 0_usize;
-    while index < bytes.len() {
-        if line_start && bytes[index..].starts_with(b"data:") {
-            seen = seen.saturating_add(1);
-            if seen > limit {
-                end = index;
-                break;
-            }
-        }
-        line_start = bytes[index] == b'\n';
-        index += 1;
-    }
-    (data.slice(..end), seen, line_start)
 }
 
 fn chaos_body_error(message: &'static str) -> axum::Error {
@@ -257,4 +252,26 @@ fn parse_drop_pct_env() -> u8 {
         .and_then(|value| value.parse::<u8>().ok())
         .filter(|value| *value <= 100)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn truncated(input: &'static str, limit: u64) -> String {
+        let response = Response::new(Body::from(input));
+        let body = truncate_sse_response(response, limit).into_body();
+        let bytes = body.collect().await.expect("collect").to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("utf8")
+    }
+
+    #[tokio::test]
+    async fn multi_line_data_event_counts_once_and_comments_do_not_count() {
+        let input = ": keepalive\n\ndata: a\ndata: b\n\ndata: c\n\n";
+        assert_eq!(
+            truncated(input, 1).await,
+            ": keepalive\n\ndata: a\ndata: b\n\n"
+        );
+        assert_eq!(truncated(input, 2).await, input);
+    }
 }

@@ -1,4 +1,4 @@
-import { useQueries, useQueryClient } from '@tanstack/react-query';
+import { Popover as BasePopover } from '@base-ui/react/popover';
 import {
   createFileRoute,
   Link,
@@ -6,13 +6,18 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  ArrowUpDown,
   ArrowUpRight,
+  Check,
   Coins,
   ExternalLink,
   KeyRound,
   Plus,
   PowerOff,
   RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -56,6 +61,8 @@ import {
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { SplitFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import {
   Badge,
@@ -65,6 +72,7 @@ import {
   cx,
   EmptyState,
   IconButton,
+  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
@@ -94,6 +102,7 @@ import {
   serverClockOffsetMillis,
 } from '../components/upstreams/codexCredits';
 import {
+  apiKeyRemediationMessage,
   isAnthropicBaseUrl,
   usageFixLine,
 } from '../components/upstreams/connect/apiKeyCopy';
@@ -137,18 +146,20 @@ import {
   QuotaFreshnessCaption,
   upstreamHealth,
 } from '../components/upstreams/upstreamHealth';
+import { WifDetailSection } from '../components/upstreams/WifDetailSection';
 import { WarmupCardMinimal } from '../components/upstreams/warmup/WarmupCardMinimal';
 import {
   ApiError,
   type ApiKeyProvider,
   apiKeyAccessOf,
+  isPermissionDenied,
   keyUsageProvenance,
   type OrganizationMetadataInner,
-  type SubscriptionMetadataResponse,
   type UpstreamOAuthStatusResponse,
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { getWindowColor } from '../lib/colors';
 import {
   creditChartCoordinate,
@@ -158,7 +169,6 @@ import {
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
-  classifyOAuthReconnect,
   isTerminalOAuthReconnectReason,
   type OAuthReconnectNudge,
   REFRESH_EXPIRING_SOON_SECS,
@@ -168,6 +178,7 @@ import { providerPlanLabel } from '../lib/providerPlan';
 import {
   capabilitiesOf,
   classifyVertexCredential,
+  isMissingCredentialError,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -181,11 +192,8 @@ import {
   vertexBillingUrl,
 } from '../lib/providers';
 import {
-  POLLING_INTERVALS,
-  qk,
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
-  upstreamSubscriptionMetadataQueryOptions,
   useCreditHistory,
   useDeleteUpstream,
   usePrincipalNameMap,
@@ -215,7 +223,6 @@ import {
   useSharedTimeRange,
 } from '../lib/timePresets';
 import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
-import { useVisibility } from '../lib/visibilityManager';
 
 const UPSTREAM_FILTERS = [
   'all',
@@ -224,22 +231,43 @@ const UPSTREAM_FILTERS = [
   'oauth',
   'api_key',
   'credential',
+  'wif',
 ] as const;
 type UpstreamFilter = (typeof UPSTREAM_FILTERS)[number];
+const UPSTREAM_STATUS_FILTERS = ['all', 'attention', 'disabled'] as const;
+type UpstreamStatusFilter = (typeof UPSTREAM_STATUS_FILTERS)[number];
+const UPSTREAM_AUTH_FILTERS = [
+  'all',
+  'oauth',
+  'api_key',
+  'credential',
+  'wif',
+] as const;
+type UpstreamAuthFilter = (typeof UPSTREAM_AUTH_FILTERS)[number];
+const UPSTREAM_PROVIDER_FILTERS = ['all', ...PROVIDER_FAMILIES] as const;
+type UpstreamProviderFilter = (typeof UPSTREAM_PROVIDER_FILTERS)[number];
 const UPSTREAM_SORTS = ['attention', 'usage', 'name'] as const;
 type UpstreamSort = (typeof UPSTREAM_SORTS)[number];
 
 const UPSTREAM_VIEW_DEFAULTS = {
   q: '',
   filter: 'all',
+  status: 'all',
+  auth: 'all',
+  providerFilter: 'all',
   sort: 'attention',
 } as const;
 
 const upstreamSearchSchema = z.object({
   selectedId: z.string().optional(),
   action: z.enum(['new', 'reconnect']).optional(),
+  wifIdentity: z.string().optional(),
+  wifProvider: z.enum(PROVIDER_FAMILIES).optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
+  status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
+  auth: z.enum(UPSTREAM_AUTH_FILTERS).default('all').catch('all'),
+  providerFilter: z.enum(UPSTREAM_PROVIDER_FILTERS).default('all').catch('all'),
   sort: z.enum(UPSTREAM_SORTS).default('attention').catch('attention'),
 });
 
@@ -260,6 +288,7 @@ const UPSTREAM_FILTER_OPTIONS: readonly {
   { value: 'oauth', label: 'Subscription' },
   { value: 'api_key', label: 'API key' },
   { value: 'credential', label: 'Credential' },
+  { value: 'wif', label: 'Workload identity (WIF)' },
 ];
 const UPSTREAM_SORT_OPTIONS: readonly {
   value: UpstreamSort;
@@ -412,6 +441,8 @@ function rowProblem(
   row: UpstreamUsageRow,
 ): { tone: 'warn' | 'danger'; label: string } | null {
   if (row.nudge) return { tone: row.nudge.tone, label: row.nudge.label };
+  if (isMissingCredentialError(row.upstream.status.last_apply_error))
+    return { tone: 'warn', label: 'Needs credential' };
   if (
     row.upstream.kind !== 'anthropic_oauth' &&
     row.upstream.kind.endsWith('_oauth') &&
@@ -479,17 +510,355 @@ function upstreamRowId(row: UpstreamUsageRow): string {
   return row.upstream.id;
 }
 
+function UpstreamSidebarToolbar({
+  q,
+  status,
+  auth,
+  provider,
+  availableProviders,
+  sort,
+  attentionCount,
+  disabledCount,
+  onChange,
+  onClearFacets,
+}: {
+  q: string;
+  status: UpstreamStatusFilter;
+  auth: UpstreamAuthFilter;
+  provider: UpstreamProviderFilter;
+  availableProviders: readonly ProviderFamily[];
+  sort: UpstreamSort;
+  attentionCount: number;
+  disabledCount: number;
+  onChange: (patch: {
+    q?: string;
+    filter?: UpstreamFilter;
+    status?: UpstreamStatusFilter;
+    auth?: UpstreamAuthFilter;
+    providerFilter?: UpstreamProviderFilter;
+    sort?: UpstreamSort;
+  }) => void;
+  onClearFacets: () => void;
+}) {
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sortOpen, setSortOpen] = useState(false);
+
+  const activeLabels = [
+    status === 'attention'
+      ? 'Needs attention'
+      : status === 'disabled'
+        ? 'Disabled'
+        : null,
+    auth === 'oauth'
+      ? 'Subscription'
+      : auth === 'api_key'
+        ? 'API key'
+        : auth === 'credential'
+          ? 'Credential'
+          : auth === 'wif'
+            ? 'Workload identity (WIF)'
+            : null,
+    provider !== 'all' ? PROVIDER_LABELS[provider] : null,
+  ].filter((x): x is string => x !== null);
+
+  const sortLabel =
+    sort === 'attention'
+      ? 'Attention'
+      : sort === 'usage'
+        ? 'Highest usage'
+        : 'Name';
+
+  return (
+    <div className="flex flex-col gap-2" data-testid="upstream-sidebar-toolbar">
+      <label className="relative block">
+        <span className="sr-only">Search upstreams</span>
+        <Search
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+        />
+        <input
+          type="search"
+          value={q}
+          placeholder="Search upstreams"
+          onChange={(e) => onChange({ q: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && q !== '') {
+              e.preventDefault();
+              onChange({ q: '' });
+            }
+          }}
+          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
+          data-testid="entity-list-search"
+        />
+      </label>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BasePopover.Root open={filterOpen} onOpenChange={setFilterOpen}>
+            <BasePopover.Trigger
+              type="button"
+              data-testid="upstream-filter-trigger"
+              className={cx(
+                buttonClassName(
+                  activeLabels.length > 0 ? 'secondary' : 'ghost',
+                  'sm',
+                ),
+                'h-7 px-2 max-md:h-10',
+              )}
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Filter</span>
+            </BasePopover.Trigger>
+            <BasePopover.Portal>
+              <BasePopover.Positioner
+                align="start"
+                sideOffset={6}
+                className="z-50"
+              >
+                <BasePopover.Popup
+                  data-testid="upstream-filter-popover"
+                  className="glass-strong w-64 rounded-md p-2.5 shadow-overlay outline-none"
+                >
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Status
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'All statuses' },
+                          {
+                            id: 'attention',
+                            label:
+                              attentionCount > 0
+                                ? `Needs attention (${attentionCount})`
+                                : 'Needs attention',
+                          },
+                          {
+                            id: 'disabled',
+                            label:
+                              disabledCount > 0
+                                ? `Disabled (${disabledCount})`
+                                : 'Disabled',
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', status: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            status === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {status === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Auth
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any auth' },
+                          { id: 'oauth', label: 'Subscription' },
+                          { id: 'api_key', label: 'API key' },
+                          { id: 'credential', label: 'Credential' },
+                          { id: 'wif', label: 'Workload identity (WIF)' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', auth: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            auth === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {auth === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    {availableProviders.length > 1 ? (
+                      <div className="border-t border-row pt-2">
+                        <div className="px-2 pb-1 text-overline text-text-faint">
+                          Provider
+                        </div>
+                        {(
+                          [
+                            { id: 'all', label: 'Any provider' },
+                            ...availableProviders.map((p) => ({
+                              id: p,
+                              label: PROVIDER_LABELS[p],
+                            })),
+                          ] as readonly {
+                            id: UpstreamProviderFilter;
+                            label: string;
+                          }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                filter: 'all',
+                                providerFilter: opt.id,
+                              })
+                            }
+                            className={cx(
+                              'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                              provider === opt.id
+                                ? 'bg-selected font-medium text-text'
+                                : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                            )}
+                          >
+                            <span>{opt.label}</span>
+                            {provider === opt.id ? (
+                              <Check className="size-3.5" aria-hidden="true" />
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </BasePopover.Popup>
+              </BasePopover.Positioner>
+            </BasePopover.Portal>
+          </BasePopover.Root>
+
+          {activeLabels.length > 0 ? (
+            <span
+              data-testid="upstream-active-filter-pill"
+              className="inline-flex h-6 max-w-[11rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
+              title={activeLabels.join(' · ')}
+            >
+              <span className="truncate">{activeLabels.join(' · ')}</span>
+              <button
+                type="button"
+                aria-label="Clear active filters"
+                onClick={onClearFacets}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
+        </div>
+
+        <BasePopover.Root open={sortOpen} onOpenChange={setSortOpen}>
+          <BasePopover.Trigger
+            type="button"
+            data-testid="upstream-sort-trigger"
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'h-7 shrink-0 px-2 max-md:h-10',
+            )}
+          >
+            <ArrowUpDown className="size-3.5" aria-hidden="true" />
+            <span className="text-text-muted">
+              Sort: <span className="font-medium text-text">{sortLabel}</span>
+            </span>
+          </BasePopover.Trigger>
+          <BasePopover.Portal>
+            <BasePopover.Positioner align="end" sideOffset={6} className="z-50">
+              <BasePopover.Popup
+                data-testid="upstream-sort-popover"
+                className="glass-strong w-48 rounded-md p-1.5 shadow-overlay outline-none"
+              >
+                {(
+                  [
+                    { id: 'attention', label: 'Needs attention first' },
+                    { id: 'usage', label: 'Highest usage' },
+                    { id: 'name', label: 'Name (A–Z)' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChange({ sort: opt.id });
+                      setSortOpen(false);
+                    }}
+                    className={cx(
+                      'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                      sort === opt.id
+                        ? 'bg-selected font-medium text-text'
+                        : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {sort === opt.id ? (
+                      <Check className="size-3.5" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </BasePopover.Popup>
+            </BasePopover.Positioner>
+          </BasePopover.Portal>
+        </BasePopover.Root>
+      </div>
+    </div>
+  );
+}
+
 function UpstreamsPage() {
+  const can = useOrdinaryPermission();
+  const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
+  const mayCreate =
+    can('upstreams:create') || can('upstream_credentials:update');
+  const mayReconnect = can('upstream_credentials:update');
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
-  const { selectedId, action } = search;
+  const { selectedId, action, wifIdentity, wifProvider } = search;
+  const legacyFilter = search.filter ?? 'all';
+  const searchStatus = search.status ?? 'all';
+  const searchAuth = search.auth ?? 'all';
+  const searchProvider = search.providerFilter ?? 'all';
+  const effectiveStatus: UpstreamStatusFilter =
+    searchStatus !== 'all'
+      ? searchStatus
+      : legacyFilter === 'attention' || legacyFilter === 'disabled'
+        ? legacyFilter
+        : 'all';
+  const effectiveAuth: UpstreamAuthFilter =
+    searchAuth !== 'all'
+      ? searchAuth
+      : legacyFilter === 'oauth' ||
+          legacyFilter === 'api_key' ||
+          legacyFilter === 'credential'
+        ? legacyFilter
+        : 'all';
+  const effectiveProvider: UpstreamProviderFilter = searchProvider;
+  const hasActiveFacets =
+    effectiveStatus !== 'all' ||
+    effectiveAuth !== 'all' ||
+    effectiveProvider !== 'all';
   const view: EntityListView<UpstreamFilter, UpstreamSort> = {
     q: search.q ?? '',
-    filter: search.filter ?? 'all',
+    filter: legacyFilter,
     sort: search.sort ?? 'attention',
   };
   const navigate = useNavigate({ from: Route.fullPath });
-  const queryClient = useQueryClient();
   // Upstreams, the 5s /latest poll, runtime status, reconnect nudges and
   // 7-day spend in one place; the DetailView polls /latest with the same
   // key, so TanStack dedups it into one request.
@@ -518,12 +887,23 @@ function UpstreamsPage() {
     }
     if (handledCreateAction.current) return;
     handledCreateAction.current = true;
-    openCreate();
+    if (mayCreate) {
+      setConnectTarget({
+        mode: 'create',
+        ...(wifIdentity ? { initialWifIdentityId: wifIdentity } : {}),
+        ...(wifProvider ? { initialProvider: wifProvider } : {}),
+      });
+    }
     navigate({
       replace: true,
-      search: (previous) => ({ ...previous, action: undefined }),
+      search: (previous) => ({
+        ...previous,
+        action: undefined,
+        wifIdentity: undefined,
+        wifProvider: undefined,
+      }),
     });
-  }, [action, navigate, openCreate]);
+  }, [action, mayCreate, navigate, wifIdentity, wifProvider]);
 
   // One clock for every quota judgment on this render: the row figures, the
   // attention filter and the attention sort.
@@ -533,33 +913,50 @@ function UpstreamsPage() {
   >(
     () => ({
       searchText: ({ upstream }) => {
-        const oauth = upstreamAuthMode(upstream.kind) === 'subscription';
-        // Search and captions share the same provider metadata cache.
-        const plan = oauth
-          ? providerPlanLabel(
-              providerOf(upstream.kind),
-              queryClient.getQueryData<SubscriptionMetadataResponse>(
-                qk.upstreamSubscriptionMetadata(upstream.id),
-              ),
-            )
-          : null;
+        const plan =
+          mayReadAccount && upstreamAuthMode(upstream.kind) === 'subscription'
+            ? providerPlanLabel(
+                providerOf(upstream.kind),
+                upstream.subscription_plan,
+              )
+            : null;
         return [
           upstream.name,
           upstream.id,
-          upstreamKindLabel(upstream.kind),
+          upstreamKindLabel(upstream.kind, upstream.credential_mode),
           plan,
         ];
       },
+      alwaysShowToolbar: true,
       defaultFilter: 'all',
       filters: {
         all: () => true,
         attention: (row) => needsAttention(row, nowUnixSecs),
         disabled: (row) => !row.upstream.enabled,
-        oauth: (row) => upstreamMatchesAuthFilter(row.upstream.kind, 'oauth'),
+        oauth: (row) =>
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'oauth',
+            row.upstream.credential_mode,
+          ),
         api_key: (row) =>
-          upstreamMatchesAuthFilter(row.upstream.kind, 'api_key'),
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'api_key',
+            row.upstream.credential_mode,
+          ),
         credential: (row) =>
-          upstreamMatchesAuthFilter(row.upstream.kind, 'credential'),
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'credential',
+            row.upstream.credential_mode,
+          ),
+        wif: (row) =>
+          upstreamMatchesAuthFilter(
+            row.upstream.kind,
+            'wif',
+            row.upstream.credential_mode,
+          ),
       },
       sorts: {
         attention: (a, b) =>
@@ -569,7 +966,7 @@ function UpstreamsPage() {
         name: compareUpstreamNames,
       },
     }),
-    [queryClient, nowUnixSecs],
+    [mayReadAccount, nowUnixSecs],
   );
   const scopedRows = upstreamUsage.rows.filter(
     (row) =>
@@ -577,44 +974,61 @@ function UpstreamsPage() {
       providerScope.includes(providerOf(row.upstream.kind)),
   );
   const reconnectCount = countReconnectNudges(scopedRows);
-  const flatListView = useEntityListView(scopedRows, view, viewConfig);
-  const visibility = useVisibility();
-  const isHidden = visibility.gracePeriodElapsed || !visibility.visible;
-  const wasHiddenRef = useRef(isHidden);
-  // Mounted captions and the selected detail already own this query's cadence.
-  const mountedMetadataIds = new Set(
-    flatListView.visible.map((row) => row.upstream.id),
+  const attentionCount = useMemo(
+    () => scopedRows.filter((row) => needsAttention(row, nowUnixSecs)).length,
+    [scopedRows, nowUnixSecs],
   );
-  if (selectedId) mountedMetadataIds.add(selectedId);
-  const searchedRows = view.q.trim()
-    ? scopedRows.filter(
-        (row) => upstreamAuthMode(row.upstream.kind) === 'subscription',
-      )
-    : [];
-  const pollingSearchRows = searchedRows.filter(
-    (row) => !mountedMetadataIds.has(row.upstream.id),
+  const disabledCount = useMemo(
+    () => scopedRows.filter((row) => !row.upstream.enabled).length,
+    [scopedRows],
   );
-  useQueries({
-    queries: searchedRows.map((row) => ({
-      ...upstreamSubscriptionMetadataQueryOptions(row.upstream.id),
-      refetchInterval:
-        !isHidden && !mountedMetadataIds.has(row.upstream.id)
-          ? POLLING_INTERVALS.UPSTREAM_SUB_META_MS
-          : (false as const),
-    })),
-    combine: (results) => results.map((query) => query.data),
-  });
-  useEffect(() => {
-    if (wasHiddenRef.current && !isHidden) {
-      for (const row of pollingSearchRows) {
-        void queryClient.refetchQueries({
-          queryKey: qk.upstreamSubscriptionMetadata(row.upstream.id),
-          exact: true,
-        });
+  const availableProviders = useMemo(() => {
+    const present = new Set(
+      scopedRows.map((row) => providerOf(row.upstream.kind)),
+    );
+    return PROVIDER_FAMILIES.filter((p) => present.has(p));
+  }, [scopedRows]);
+  const facetFilteredRows = useMemo(() => {
+    if (!hasActiveFacets) return scopedRows;
+    return scopedRows.filter((row) => {
+      if (effectiveStatus === 'attention' && !needsAttention(row, nowUnixSecs))
+        return false;
+      if (effectiveStatus === 'disabled' && row.upstream.enabled) return false;
+      if (
+        effectiveAuth !== 'all' &&
+        !upstreamMatchesAuthFilter(
+          row.upstream.kind,
+          effectiveAuth,
+          row.upstream.credential_mode,
+        )
+      ) {
+        return false;
       }
-    }
-    wasHiddenRef.current = isHidden;
-  }, [isHidden, pollingSearchRows, queryClient]);
+      if (
+        effectiveProvider !== 'all' &&
+        providerOf(row.upstream.kind) !== effectiveProvider
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    scopedRows,
+    hasActiveFacets,
+    effectiveStatus,
+    effectiveAuth,
+    effectiveProvider,
+    nowUnixSecs,
+  ]);
+  const flatListViewRaw = useEntityListView(
+    facetFilteredRows,
+    { ...view, filter: 'all' },
+    viewConfig,
+  );
+  const flatListView = {
+    ...flatListViewRaw,
+    narrowed: flatListViewRaw.narrowed || hasActiveFacets,
+  };
   const providerCount = new Set(
     scopedRows.map((row) => providerOf(row.upstream.kind)),
   ).size;
@@ -632,23 +1046,40 @@ function UpstreamsPage() {
       }
     : flatListView;
 
-  const selected =
-    scopedRows.find((row) => row.upstream.id === selectedId)?.upstream ?? null;
+  const selectedRow = scopedRows.find((row) => row.upstream.id === selectedId);
+  const selected = selectedRow?.upstream ?? null;
   // `resetScroll: false`: the router's scroll restoration would otherwise
   // snap the list pane back to its top on every selection, so arrowing to
   // a row below the fold would leave it out of view.
   const select = (id: string | undefined) =>
     navigate({
-      search: { selectedId: id, ...view },
+      search: {
+        selectedId: id,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        providerFilter: effectiveProvider,
+      },
       resetScroll: false,
     });
   const changeView = (
-    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>>,
+    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>> & {
+      status?: UpstreamStatusFilter;
+      auth?: UpstreamAuthFilter;
+      providerFilter?: UpstreamProviderFilter;
+    },
   ) =>
     navigate({
       replace: true,
       resetScroll: false,
-      search: { selectedId, ...view, ...patch },
+      search: {
+        selectedId,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        providerFilter: effectiveProvider,
+        ...patch,
+      },
     });
 
   // From md the detail pane is never blank: pick the first row of the
@@ -672,9 +1103,10 @@ function UpstreamsPage() {
   }, [sortInputsPending, selected, firstVisibleId, navigate]);
 
   const total = scopedRows.length;
+  const denied = isPermissionDenied(upstreamUsage.inventoryError);
 
   return (
-    <div className="h-shell min-h-0 flex w-full max-w-[90rem] mx-auto">
+    <SplitFrame>
       <EntityList
         className={cx(
           'w-full shrink-0 border-r border-subtle md:w-[360px] xl:w-[400px]',
@@ -700,14 +1132,16 @@ function UpstreamsPage() {
                 .join(' · ')
         }
         action={
-          <Button
-            size="sm"
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={openCreate}
-          >
-            Add upstream
-          </Button>
+          mayCreate && !denied ? (
+            <Button
+              size="sm"
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={openCreate}
+            >
+              Add upstream
+            </Button>
+          ) : undefined
         }
         loading={upstreamUsage.isLoading}
         totalCount={total}
@@ -717,8 +1151,36 @@ function UpstreamsPage() {
           filterOptions: UPSTREAM_FILTER_OPTIONS,
           sortOptions: UPSTREAM_SORT_OPTIONS,
           onViewChange: changeView,
-          onClear: () => changeView({ q: '', filter: 'all' }),
+          onClear: () =>
+            changeView({
+              q: '',
+              filter: 'all',
+              status: 'all',
+              auth: 'all',
+              providerFilter: 'all',
+            }),
         }}
+        toolbarSlot={
+          <UpstreamSidebarToolbar
+            q={view.q}
+            status={effectiveStatus}
+            auth={effectiveAuth}
+            provider={effectiveProvider}
+            availableProviders={availableProviders}
+            sort={view.sort}
+            attentionCount={attentionCount}
+            disabledCount={disabledCount}
+            onChange={changeView}
+            onClearFacets={() =>
+              changeView({
+                filter: 'all',
+                status: 'all',
+                auth: 'all',
+                providerFilter: 'all',
+              })
+            }
+          />
+        }
         getId={upstreamRowId}
         renderRow={(row) => {
           const { upstream } = row;
@@ -841,7 +1303,10 @@ function UpstreamsPage() {
             ) : null,
             caption: (
               <>
-                <UpstreamPlanCaption upstream={upstream} />
+                <UpstreamPlanCaption
+                  mayReadAccount={mayReadAccount}
+                  upstream={upstream}
+                />
                 {problem ? (
                   <>
                     <span
@@ -981,7 +1446,10 @@ function UpstreamsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
-        empty={<UpstreamsListEmpty onCreate={openCreate} />}
+        empty={
+          <UpstreamsListEmpty onCreate={mayCreate ? openCreate : undefined} />
+        }
+        unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="upstream-list-loading-row"
       />
 
@@ -992,14 +1460,15 @@ function UpstreamsPage() {
         key={selected?.id ?? 'none'}
         className={cx(
           'min-h-0 min-w-0 flex-1 flex-col',
-          selected ? 'flex' : 'hidden md:flex',
+          denied ? 'hidden' : selected ? 'flex' : 'hidden md:flex',
         )}
         data-testid="upstream-detail-pane"
       >
-        {selected ? (
+        {denied ? null : selected ? (
           <DetailView
             key={selected.id}
             upstream={selected}
+            reconnectNudge={selectedRow?.nudge}
             onBack={() => select(undefined)}
             onConnect={() =>
               setConnectTarget({ mode: 'reconnect', upstream: selected })
@@ -1027,11 +1496,16 @@ function UpstreamsPage() {
       </div>
 
       <UpstreamConnectDialog
-        target={connectTarget}
+        target={
+          !denied &&
+          (connectTarget?.mode === 'reconnect' ? mayReconnect : mayCreate)
+            ? connectTarget
+            : null
+        }
         onClose={() => setConnectTarget(null)}
         onCreated={(created) => select(created.id)}
       />
-    </div>
+    </SplitFrame>
   );
 }
 
@@ -1170,9 +1644,9 @@ function oauthBadge(
   lastApplyError: string | null | undefined,
   nowUnixSecs: number,
 ): OAuthBadge {
-  if (!entry || entry.status === 'wrong_kind')
+  if (entry?.status === 'wrong_kind')
     return { tone: 'neutral', label: 'Unknown' };
-  if (entry.status === 'corrupted')
+  if (entry?.status === 'corrupted')
     return { tone: 'danger', label: 'Reconnect required' };
   if (reconnect?.tone === 'danger')
     return {
@@ -1184,6 +1658,7 @@ function oauthBadge(
           ? 'Login expired'
           : 'Reconnect required',
     };
+  if (!entry) return { tone: 'neutral', label: 'Unknown' };
   if (!entry.has_credentials || entry.status === 'missing')
     return { tone: 'neutral', label: 'Not connected' };
   if (lastApplyError)
@@ -1283,20 +1758,29 @@ function PaymentWarning({
 
 export function DetailView({
   upstream,
+  reconnectNudge = null,
   onBack,
   onConnect,
 }: {
   upstream: Upstream;
+  reconnectNudge?: OAuthReconnectNudge | null;
   onBack: () => void;
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('upstreams:update');
+  const canDelete = can('upstreams:delete');
+  const canReplace = can('upstream_credentials:update');
+  const canEditVertexTarget = canEdit && upstream.vertex?.express === false;
+  const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
   const capabilities = capabilitiesOf(upstream.kind);
+  const isWif = upstream.credential_mode === 'wif';
   const authMode = upstreamAuthMode(upstream.kind);
   const isSubscription = authMode === 'subscription';
-  const isApiKey = authMode === 'api_key';
-  const isVertexCredential = authMode === 'google_credential';
+  const isApiKey = authMode === 'api_key' && !isWif;
+  const isVertexCredential = authMode === 'google_credential' && !isWif;
   const navigate = useNavigate({ from: Route.fullPath });
   const toggle = useUpdateUpstreamWarmupSettings();
   const del = useDeleteUpstream();
@@ -1344,8 +1828,8 @@ export function DetailView({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-    if (isSubscription) onConnect();
-  }, [action, isSubscription, onConnect, navigate]);
+    if (isSubscription && canReplace) onConnect();
+  }, [action, canReplace, isSubscription, onConnect, navigate]);
 
   // Keep a separate wall clock for snapshot freshness/countdowns. Series
   // requests use stable range keys and resolve their own absolute bounds
@@ -1506,7 +1990,7 @@ export function DetailView({
     'tokens',
   );
   const apiUsageQ = useUpstreamKeyUsage(
-    isApiKey ? upstream.id : null,
+    isApiKey || isWif ? upstream.id : null,
     range,
     range === '7d' || range === '24h' ? 'hour' : 'minute',
   );
@@ -1641,9 +2125,14 @@ export function DetailView({
     maxRetained: 500,
   });
 
+  const metadataDenied =
+    !can('upstreams:read_account') ||
+    isPermissionDenied(subscriptionMetadataQ.error);
+  const metadata = metadataDenied ? undefined : subscriptionMetadataQ.data;
   const metadataPending =
     isSubscription &&
-    subscriptionMetadataQ.data === undefined &&
+    !metadataDenied &&
+    metadata === undefined &&
     subscriptionMetadataQ.isPending;
   const quotaLatestPending =
     quotaLatest.data === undefined && quotaLatest.isPending;
@@ -1654,19 +2143,14 @@ export function DetailView({
     isSubscription &&
     upstreamOAuthQ.data === undefined &&
     upstreamOAuthQ.isPending;
-  const subMeta = subscriptionMetadataQ.data?.subscription_metadata;
-  const orgMeta = subscriptionMetadataQ.data?.organization_metadata;
+  const subMeta = metadata?.subscription_metadata;
+  const orgMeta = metadata?.organization_metadata;
   const principalEntry = upstreamOAuthQ.data?.has_credentials
     ? upstreamOAuthQ.data
     : null;
   const hasBoundToken = Boolean(principalEntry);
-  const reconnectNudge = isSubscription
-    ? classifyOAuthReconnect(
-        upstreamOAuthQ.data,
-        upstream.status.last_apply_error,
-        nowUnixSecs,
-      )
-    : null;
+  // Credential status needs `upstreams:read_account`; a denial is not a failure.
+  const oauthStatusDenied = isPermissionDenied(upstreamOAuthQ.error);
   const oauthStatusBadge: OAuthBadge =
     upstreamOAuthQ.isError && reconnectNudge?.tone !== 'danger'
       ? { tone: 'danger', label: 'Unavailable' }
@@ -1680,6 +2164,7 @@ export function DetailView({
     upstream.enabled,
     upstreamRuntimeStatus?.status,
     reconnectNudge,
+    upstream.status.last_apply_error,
   );
   const recheckKey = useRecheckApiKey();
   const keyAccess = apiKeyAccessOf(upstream);
@@ -1697,8 +2182,10 @@ export function DetailView({
             : null;
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
+  const [wifSwitchOpen, setWifSwitchOpen] = useState(false);
+  const [wifRevertOpen, setWifRevertOpen] = useState(false);
   const keyUsage =
-    keyAccess && apiUsageQ.data
+    (keyAccess || isWif) && apiUsageQ.data
       ? keyUsageProvenance(apiUsageQ.data, keyAccess)
       : undefined;
   const usageReportsStopped = keyUsage?.stopped === true;
@@ -1718,9 +2205,8 @@ export function DetailView({
     upstream.kind === 'vertex_api_key' && upstream.vertex?.express
       ? 'Express: generate and count only'
       : isSubscription
-        ? (providerPlanLabel(upstreamProvider, subscriptionMetadataQ.data) ??
-          'Subscription')
-        : upstreamTypeLabel(upstream.kind);
+        ? (providerPlanLabel(upstreamProvider, metadata) ?? 'Subscription')
+        : upstreamTypeLabel(upstream.kind, upstream.credential_mode);
   // The header carries plan, account and organization; the collapsed
 
   const vertexCredentialHealth = isVertexCredential
@@ -1729,30 +2215,26 @@ export function DetailView({
           upstreamRuntimeStatus?.last_apply_error,
       )
     : null;
-  const vertexCredentialError = isVertexCredential
+  // A credential-less shell is a setup step owned by the `No credential yet`
+  // notice, not an error to repeat as raw validator text.
+  const vertexApplyError = isVertexCredential
     ? (upstream.status.last_apply_error ??
       upstreamRuntimeStatus?.last_apply_error ??
       null)
     : null;
+  const vertexCredentialError = isMissingCredentialError(vertexApplyError)
+    ? null
+    : vertexApplyError;
   // metadata section keeps only what the header does not say. API-key
   // endpoint and key status live in Access, where they are edited.
-  const accountEmail =
-    orgMeta?.account_email || subscriptionMetadataQ.data?.account_email;
-  const accountName =
-    orgMeta?.account_display_name || subscriptionMetadataQ.data?.account_name;
+  const accountEmail = orgMeta?.account_email || metadata?.account_email;
+  const accountName = orgMeta?.account_display_name || metadata?.account_name;
   const accountIdentity = accountEmail || accountName;
   const teamName =
-    upstreamProvider === 'xai'
-      ? subscriptionMetadataQ.data?.account_team_name
-      : null;
+    upstreamProvider === 'xai' ? metadata?.account_team_name : null;
   const workspaceId =
-    upstreamProvider === 'openai'
-      ? subscriptionMetadataQ.data?.account_id
-      : null;
-  const projectId =
-    upstreamProvider === 'gemini'
-      ? subscriptionMetadataQ.data?.project_id
-      : null;
+    upstreamProvider === 'openai' ? metadata?.account_id : null;
+  const projectId = upstreamProvider === 'gemini' ? metadata?.project_id : null;
   const headerValues = Array.from(
     new Set(
       [
@@ -1804,7 +2286,7 @@ export function DetailView({
     });
 
   const identityRefreshButton =
-    upstreamProvider === 'anthropic' ? (
+    upstreamProvider === 'anthropic' && canRecheck ? (
       <IconButton
         label="Refresh subscription metadata"
         disabled={triggerSubscriptionMetadataRefresh.isPending}
@@ -1812,6 +2294,19 @@ export function DetailView({
           triggerSubscriptionMetadataRefresh.mutate(upstream.id, {
             onSuccess: () => toast.success('Metadata refreshed'),
             onError: (error) => {
+              if (
+                error instanceof ApiError &&
+                error.status === 409 &&
+                error.code === 'stale_oauth_credential'
+              ) {
+                toast.error(
+                  'Reconnect this upstream to refresh account metadata.',
+                  {
+                    action: { label: 'Reconnect', onClick: onConnect },
+                  },
+                );
+                return;
+              }
               const message =
                 error instanceof ApiError
                   ? error.message || `Request failed (${error.status})`
@@ -1843,7 +2338,9 @@ export function DetailView({
       headerAction={identityRefreshButton}
     >
       <div data-testid="upstream-metadata-strip" className="min-h-9">
-        {metadataPending ? (
+        {metadataDenied ? (
+          <PermissionState headingLevel={3} />
+        ) : metadataPending ? (
           <IdentitySkeleton />
         ) : subscriptionMetadataQ.isError && !subscriptionMetadataQ.data ? (
           <p className="text-body-sm text-danger-text">
@@ -1881,6 +2378,15 @@ export function DetailView({
     <DetailSection
       span="full"
       title="Quota"
+      titleAddon={
+        upstream.kind === 'xai_oauth' ? (
+          <HelpIcon
+            tone="help"
+            label="xAI quota and warm-up"
+            text="Grok subscriptions use billing-period quotas (7d and untimed 1mo) rather than rolling 5-hour windows, so xAI OAuth upstreams are excluded from scheduled warm-up unless rolling windows are verified."
+          />
+        ) : undefined
+      }
       description={
         showQuotaFreshness || showQuotaPace ? (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption">
@@ -1957,11 +2463,8 @@ export function DetailView({
           ))}
         </QuotaWindowRows>
       )}
-      {upstreamProvider === 'xai' &&
-      subscriptionMetadataQ.data?.xai_credit_balances ? (
-        <XaiCreditStrip
-          balances={subscriptionMetadataQ.data.xai_credit_balances}
-        />
+      {upstreamProvider === 'xai' && metadata?.xai_credit_balances ? (
+        <XaiCreditStrip balances={metadata.xai_credit_balances} />
       ) : null}
     </DetailSection>
   );
@@ -2390,20 +2893,26 @@ export function DetailView({
 
   const titleId = 'upstream-detail-title';
   const hasBillingNotice =
-    capabilities.credits &&
+    capabilities.anthropicBillingNotice &&
     (orgMeta?.claude_code_trial_ends_at ||
       orgMeta?.payment_auth_hosted_invoice_url ||
       orgMeta?.overage_credit_granted ||
       orgMeta?.overage_credit_eligible ||
       (orgMeta?.overage_credit_amount_minor_units != null &&
         orgMeta.overage_credit_amount_minor_units > 0));
-  const applyError = isSubscription
-    ? null
-    : upstreamRuntimeStatus?.last_apply_error;
+  // A shell created before its credential is installed is a setup step.
+  const credentialMissing =
+    isMissingCredentialError(upstream.status.last_apply_error) ||
+    isMissingCredentialError(upstreamRuntimeStatus?.last_apply_error);
+  const applyError =
+    isSubscription || credentialMissing
+      ? null
+      : upstreamRuntimeStatus?.last_apply_error;
   const refreshFailing =
     isSubscription &&
     upstream.kind !== 'anthropic_oauth' &&
     !reconnectNudge &&
+    !credentialMissing &&
     Boolean(
       upstream.status.last_apply_error ||
         upstreamRuntimeStatus?.last_apply_error,
@@ -2411,6 +2920,7 @@ export function DetailView({
   const hasNotices =
     reconnectNudge != null ||
     refreshFailing ||
+    credentialMissing ||
     keyNotice != null ||
     !!applyError ||
     !!hasBillingNotice ||
@@ -2456,9 +2966,10 @@ export function DetailView({
             onEnabledChange={(checked) =>
               setEnabledConfirm({ open: true, enabled: checked })
             }
-            enabledDisabled={toggle.isPending}
+            enabledDisabled={!canEdit || toggle.isPending}
             pendingLabel={togglePendingLabel}
             onDelete={() => setConfirmDeleteOpen(true)}
+            deleteDisabled={!canDelete}
             deleting={del.isPending}
           />
         }
@@ -2481,8 +2992,14 @@ export function DetailView({
                   kind={keyNotice}
                   provider={apiKeyProvider}
                   lastError={keyAccess?.last_error ?? null}
-                  onReplace={() => setReplaceOpen(true)}
-                  onRecheck={() => recheckKey.mutate(upstream.id)}
+                  onReplace={
+                    canReplace ? () => setReplaceOpen(true) : undefined
+                  }
+                  onRecheck={
+                    canRecheck
+                      ? () => recheckKey.mutate(upstream.id)
+                      : undefined
+                  }
                   rechecking={recheckKey.isPending}
                   recheckError={
                     recheckKey.error ? errorMessage(recheckKey.error) : null
@@ -2504,13 +3021,14 @@ export function DetailView({
                     <Button
                       size="sm"
                       iconLeft={<KeyRound />}
+                      disabled={!canReplace}
                       onClick={() => setReplaceOpen(true)}
                     >
                       Replace credential
                     </Button>
                   }
                 >
-                  Replace the credential → get requests routing again.
+                  Replace the credential to restore routing.
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'warning' ? (
@@ -2522,6 +3040,7 @@ export function DetailView({
                       size="sm"
                       iconLeft={<RefreshCw />}
                       loading={recheckKey.isPending}
+                      disabled={!canRecheck}
                       onClick={() => recheckKey.mutate(upstream.id)}
                     >
                       {recheckKey.isPending ? 'Checking…' : 'Re-check'}
@@ -2537,6 +3056,12 @@ export function DetailView({
                       Re-check failed: {errorMessage(recheckKey.error)}
                     </p>
                   ) : null}
+                </Notice>
+              ) : null}
+              {credentialMissing ? (
+                <Notice tone="warning" title="No credential yet">
+                  Connect a credential to start routing requests to this
+                  upstream.
                 </Notice>
               ) : null}
               {applyError ? (
@@ -2571,7 +3096,7 @@ export function DetailView({
               {quotaWindowsSection}
               {capabilities.quotaHistory ? quotaHistory : null}
             </>
-          ) : isApiKey ? (
+          ) : isApiKey || isWif ? (
             <ApiUsageCard
               provider={providerOf(upstream.kind)}
               data={apiUsageQ.data}
@@ -2586,9 +3111,14 @@ export function DetailView({
               monthError={
                 apiUsageQ.error ? errorMessage(apiUsageQ.error) : null
               }
-              usageModeShown={apiKeyUsable(keyAccess)}
+              usageModeShown={
+                !isWif &&
+                providerOf(upstream.kind) !== 'xai' &&
+                apiKeyUsable(keyAccess)
+              }
               vertexBillingHref={
-                upstream.kind === 'vertex_api_key'
+                upstream.kind === 'vertex_api_key' ||
+                upstream.kind === 'vertex_credential'
                   ? vertexBillingUrl(upstream.vertex?.project_id)
                   : undefined
               }
@@ -2598,7 +3128,7 @@ export function DetailView({
               <p role="status" className="text-body-sm font-medium text-text">
                 Provider quota not collected for{' '}
                 {PROVIDER_LABELS[providerOf(upstream.kind)]}{' '}
-                {upstreamTypeLabel(upstream.kind)}.
+                {upstreamTypeLabel(upstream.kind, upstream.credential_mode)}.
               </p>
               <p className="mt-2 text-body-sm text-text-muted">
                 <Link
@@ -2666,7 +3196,7 @@ export function DetailView({
                         <span>Credential</span>
                         {oauthStatusPending ? (
                           <Skeleton as="span" className="h-5 w-20" />
-                        ) : (
+                        ) : oauthStatusDenied ? null : (
                           <span data-testid="oauth-current-status">
                             <StatusBadge
                               tone={oauthStatusBadge.tone}
@@ -2683,6 +3213,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -2712,6 +3243,8 @@ export function DetailView({
                             <Skeleton className="mt-1 h-3 w-full max-w-56" />
                           </div>
                         </div>
+                      ) : oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
                       ) : upstreamOAuthQ.isError || !upstreamOAuthQ.data ? (
                         <p className="text-body-sm text-danger-text">
                           Credential status could not be loaded. Refresh this
@@ -2913,6 +3446,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -2924,8 +3458,10 @@ export function DetailView({
                       data-testid="provider-oauth-connection"
                       className="space-y-3"
                     >
-                      {(upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
-                      !reconnectNudge ? (
+                      {oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
+                      ) : (upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
+                        !reconnectNudge ? (
                         <p className="text-body-sm text-danger-text">
                           Connection status could not be loaded. Refresh this
                           page to try again.
@@ -2942,6 +3478,7 @@ export function DetailView({
                     </div>
                   </DetailSection>
                   {metadataFacts.length > 0 ||
+                  metadataDenied ||
                   metadataPending ||
                   subscriptionMetadataQ.isError
                     ? identity
@@ -2955,6 +3492,21 @@ export function DetailView({
                 />
               ) : null}
             </>
+          ) : isWif ? (
+            <WifDetailSection
+              upstream={upstream}
+              canEdit={canReplace}
+              canRecheck={canRecheck}
+              canSwitchToStoredSecret={canReplace}
+              applyErrorOverride={
+                upstream.status.last_apply_error ??
+                upstreamRuntimeStatus?.last_apply_error
+              }
+              endpointEditing={activeEditor === 'endpoint'}
+              onEndpointEditingChange={editorToggle('endpoint')}
+              onEditWif={() => setReplaceOpen(true)}
+              onSwitchToStoredSecret={() => setWifRevertOpen(true)}
+            />
           ) : isVertexCredential ? (
             <DetailSection
               span="full"
@@ -2976,32 +3528,50 @@ export function DetailView({
                     ) : (
                       <StatusBadge
                         tone={keyAccess?.verified ? 'ok' : 'neutral'}
-                        label={keyAccess?.verified ? 'Verified' : 'Unverified'}
+                        label={
+                          !upstream.api_key_access
+                            ? 'No credentials installed'
+                            : keyAccess?.verified
+                              ? 'Verified'
+                              : 'Unverified'
+                        }
                       />
                     )}
                   </span>
                 </span>
               }
               action={
-                vertexCredentialHealth === 'rejected' ? undefined : (
-                  <Button
-                    size="sm"
-                    iconLeft={<KeyRound />}
-                    onClick={() => setReplaceOpen(true)}
-                  >
-                    Replace credential
+                canReplace ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {vertexCredentialHealth !== 'rejected' ? (
+                      <Button
+                        size="sm"
+                        iconLeft={<KeyRound />}
+                        onClick={() => setReplaceOpen(true)}
+                      >
+                        {upstream.api_key_access
+                          ? 'Replace credential'
+                          : 'Install credential'}
+                      </Button>
+                    ) : null}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setWifSwitchOpen(true)}
+                    >
+                      Switch to WIF
+                    </Button>
+                  </div>
+                ) : !canReplace && canEditVertexTarget ? (
+                  <Button size="sm" onClick={() => setReplaceOpen(true)}>
+                    Edit target
                   </Button>
-                )
+                ) : undefined
               }
             >
               <DetailFacts>
                 <DetailFact label="Type">
                   {upstream.vertex?.credential_type ?? 'Unknown'}
-                </DetailFact>
-                <DetailFact label="Principal hint">
-                  {upstream.vertex?.principal_hint ??
-                    keyAccess?.key_hint ??
-                    '—'}
                 </DetailFact>
                 <DetailFact label="Quota project">
                   {upstream.vertex?.quota_project_id ? (
@@ -3009,17 +3579,13 @@ export function DetailView({
                       {upstream.vertex.quota_project_id}
                     </span>
                   ) : (
-                    <span>
-                      Not set
-                      <span className="mt-0.5 block text-caption text-text-faint">
-                        Add a quota project to the credential file → get
-                        requests billed to your project.
-                      </span>
-                    </span>
+                    <span>Not set</span>
                   )}
                 </DetailFact>
                 <DetailFact label="Last error">
-                  {keyAccess?.last_error ?? vertexCredentialError ?? '—'}
+                  {apiKeyRemediationMessage(keyAccess?.last_error) ??
+                    vertexCredentialError ??
+                    '—'}
                 </DetailFact>
               </DetailFacts>
               <DetailRows className="mt-3">
@@ -3039,6 +3605,14 @@ export function DetailView({
               endpointEditing={activeEditor === 'endpoint'}
               onEndpointEditingChange={editorToggle('endpoint')}
               onReplace={() => setReplaceOpen(true)}
+              onSwitchToWif={
+                !isWif &&
+                (upstream.kind === 'anthropic_api_key' ||
+                  upstream.kind === 'openai_api_key' ||
+                  upstream.kind === 'gemini_api_key')
+                  ? () => setWifSwitchOpen(true)
+                  : undefined
+              }
               usageReportsStopped={usageReportsStopped}
               usageAttribution={keyUsage?.attribution}
             />
@@ -3048,14 +3622,34 @@ export function DetailView({
 
       {isSubscription ? null : (
         <UpstreamConnectDialog
-          target={replaceOpen ? { mode: 'replace', upstream } : null}
-          onClose={() => setReplaceOpen(false)}
-          onCreated={() => setReplaceOpen(false)}
+          target={
+            wifRevertOpen && canReplace
+              ? { mode: 'replace', upstream }
+              : wifSwitchOpen && canReplace
+                ? { mode: 'wif-replace', upstream }
+                : isWif
+                  ? canReplace && replaceOpen
+                    ? { mode: 'wif-replace', upstream }
+                    : null
+                  : (canReplace || canEditVertexTarget) && replaceOpen
+                    ? { mode: 'replace', upstream }
+                    : null
+          }
+          onClose={() => {
+            setReplaceOpen(false);
+            setWifSwitchOpen(false);
+            setWifRevertOpen(false);
+          }}
+          onCreated={() => {
+            setReplaceOpen(false);
+            setWifSwitchOpen(false);
+            setWifRevertOpen(false);
+          }}
         />
       )}
 
       <ConfirmDialog
-        open={confirmDeleteOpen}
+        open={canDelete && confirmDeleteOpen}
         onOpenChange={setConfirmDeleteOpen}
         title="Delete upstream?"
         description={
@@ -3083,7 +3677,7 @@ export function DetailView({
       />
 
       <ConfirmDialog
-        open={enabledConfirm.open}
+        open={canEdit && enabledConfirm.open}
         onOpenChange={(open) =>
           setEnabledConfirm((prev) => ({ ...prev, open }))
         }

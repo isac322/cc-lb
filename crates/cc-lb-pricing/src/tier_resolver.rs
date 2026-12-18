@@ -182,20 +182,66 @@ pub(crate) fn threshold_bands_affect_input_or_cache(
     bands: &BTreeMap<u64, ThresholdBand>,
     tier: Option<&str>,
 ) -> bool {
-    bands.values().any(|band| {
-        let rate_affects_input_or_cache = |rate: &crate::ThresholdRate| {
-            rate.input_per_million_usd.is_some()
-                || rate.cache_creation_per_million_usd.is_some()
-                || rate.cache_read_per_million_usd.is_some()
-        };
-        rate_affects_input_or_cache(&band.default)
-            || tier.is_some_and(|name| {
-                band.by_tier
-                    .get(name)
-                    .is_some_and(rate_affects_input_or_cache)
-                    || tier_alias(name)
-                        .and_then(|alias| band.by_tier.get(alias))
-                        .is_some_and(rate_affects_input_or_cache)
-            })
+    bands_match_predicate(bands, tier, |rate| {
+        rate.input_per_million_usd.is_some()
+            || rate.cache_creation_per_million_usd.is_some()
+            || rate.cache_read_per_million_usd.is_some()
     })
+}
+
+pub(crate) fn threshold_bands_affect_ordinary_input(
+    bands: &BTreeMap<u64, ThresholdBand>,
+    tier: Option<&str>,
+) -> bool {
+    reachable_bands_match_predicate(bands, tier, |rate| rate.input_per_million_usd.is_some())
+}
+
+pub(crate) fn threshold_bands_affect_cache_read(
+    bands: &BTreeMap<u64, ThresholdBand>,
+    tier: Option<&str>,
+) -> bool {
+    reachable_bands_match_predicate(bands, tier, |rate| {
+        rate.cache_read_per_million_usd.is_some()
+    })
+}
+
+pub(crate) fn native_cached_read_has_threshold_bands(
+    native: &ProviderNativePricing,
+    tier: Option<&str>,
+) -> bool {
+    threshold_bands_affect_cache_read(&native.cached_input_read_above_tokens, tier)
+}
+
+fn bands_match_predicate(
+    bands: &BTreeMap<u64, ThresholdBand>,
+    tier: Option<&str>,
+    predicate: impl Fn(&crate::ThresholdRate) -> bool + Copy,
+) -> bool {
+    bands
+        .values()
+        .any(|band| band_matches(band, tier, predicate))
+}
+
+fn reachable_bands_match_predicate(
+    bands: &BTreeMap<u64, ThresholdBand>,
+    tier: Option<&str>,
+    predicate: impl Fn(&crate::ThresholdRate) -> bool + Copy,
+) -> bool {
+    bands
+        .iter()
+        .any(|(threshold, band)| *threshold < u64::MAX && band_matches(band, tier, predicate))
+}
+
+fn band_matches(
+    band: &ThresholdBand,
+    tier: Option<&str>,
+    predicate: impl Fn(&crate::ThresholdRate) -> bool + Copy,
+) -> bool {
+    predicate(&band.default)
+        || tier.is_some_and(|name| {
+            band.by_tier.get(name).is_some_and(predicate)
+                || tier_alias(name)
+                    .and_then(|alias| band.by_tier.get(alias))
+                    .is_some_and(predicate)
+        })
 }

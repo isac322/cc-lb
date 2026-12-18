@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+source "$ROOT_DIR/tests/seed-fake-anthropic.sh"
 MODE=${1:-all}
 FAKE_PID=''
 PROXY_PID=''
@@ -121,16 +122,7 @@ seed_runtime() {
     fail "create principal expected HTTP 201 or 409, got $principal_code"
   fi
 
-  upstream_body=$(printf '{"name":"fake_anthropic","kind":"anthropic_api_key","base_url":"http://127.0.0.1:%s","api_key_value":"sk-ant-test"}' "$fake_port")
-  upstream_code=$(curl -sS -o "$TMP_DIR/admin-upstream.json" -w '%{http_code}' -X POST \
-    -H "Authorization: Bearer $ADMIN_TOKEN" \
-    -H 'content-type: application/json' \
-    --data "$upstream_body" \
-    "http://127.0.0.1:$admin_port/admin/v1/upstreams") || upstream_code=000
-  if [ "$upstream_code" != "201" ] && [ "$upstream_code" != "409" ]; then
-    cat "$TMP_DIR/admin-upstream.json" >&2 || true
-    fail "create upstream expected HTTP 201 or 409, got $upstream_code"
-  fi
+  seed_fake_anthropic "$admin_port" "$ADMIN_TOKEN" "$fake_port" "$TMP_DIR" || fail "seed test upstream"
 
   principal_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['id'])" "$TMP_DIR/admin-principal.json")
   curl -sS -o "$TMP_DIR/admin-key.json" -X POST \

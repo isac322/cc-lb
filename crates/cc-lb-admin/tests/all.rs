@@ -70,6 +70,8 @@ mod principal_post_commit;
 mod principals_cache_keepalive_roundtrip;
 #[path = "principals_openai_oauth_compat_roundtrip.rs"]
 mod principals_openai_oauth_compat_roundtrip;
+#[path = "rbac_http.rs"]
+mod rbac_http;
 #[path = "reorder_rebalance_revalidates_slot.rs"]
 mod reorder_rebalance_revalidates_slot;
 #[path = "snapshot_audit_query.rs"]
@@ -112,5 +114,7 @@ mod v1_upstreams_api_key_read;
 mod v1_upstreams_api_key_write;
 #[path = "v1_upstreams_vertex.rs"]
 mod v1_upstreams_vertex;
+#[path = "v1_upstreams_wif.rs"]
+mod v1_upstreams_wif;
 #[path = "wasm_upload.rs"]
 mod wasm_upload;

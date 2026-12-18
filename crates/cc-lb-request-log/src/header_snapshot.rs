@@ -67,4 +67,10 @@ pub struct CostBreakdown {
     pub cache_write_30m_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_12h_micros: Option<i64>,
+    /// Pricing source that produced this breakdown (`"catalog"` or `"provider_total"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
 }

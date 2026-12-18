@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { toast } from 'sonner';
 import {
   ApiError,
   AUTH_REQUIRED_EVENT,
@@ -23,6 +24,14 @@ import {
   setAdminToken,
 } from '../lib/auth';
 import { AuthSessionProvider } from '../lib/authSession';
+import { qk } from '../lib/queries';
+import { queryClient } from '../lib/queryClient';
+import {
+  clearViewAsRoleId,
+  getViewAsRoleId,
+  notifyViewAsRoleChanged,
+  setViewAsRoleId,
+} from '../lib/viewAsRole';
 import { BrandMark } from './layout/Sidebar';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
@@ -41,7 +50,45 @@ type SessionState =
   /** `storedTokenRejected`: a saved token existed and the server refused it. */
   | { status: 'required'; storedTokenRejected: boolean }
   | { status: 'external_required' }
+  /** The server knows this person, but an access administrator disabled them. */
+  | { status: 'disabled' }
   | { status: 'error' };
+
+function oauthCacheScope({
+  authority,
+  subject,
+  kind,
+  mode,
+  permissions,
+  view_as,
+}: AuthSession) {
+  const enforced = mode === 'enforce' || view_as != null;
+  return JSON.stringify([
+    authority,
+    subject,
+    kind,
+    view_as?.role_id ?? null,
+    !enforced || permissions.includes('upstreams:read'),
+    !enforced || permissions.includes('upstreams:read_account'),
+  ]);
+}
+
+function evictOAuthQueries() {
+  queryClient.removeQueries({ queryKey: qk.upstreams, exact: true });
+  queryClient.removeQueries({ queryKey: qk.upstreamOauthStatuses });
+  queryClient.removeQueries({ queryKey: qk.upstreamSubscriptionMetadataAll });
+}
+
+function evictProtectedQueries() {
+  queryClient.removeQueries({
+    predicate: (query) => query.queryKey[0] !== 'health',
+  });
+}
+
+function effectiveEventDetailAllowed(session: AuthSession): boolean {
+  const enforced = session.mode === 'enforce' || session.view_as != null;
+  return !enforced || session.permissions.includes('request_events:get');
+}
 
 export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [sessionState, setSessionState] = useState<SessionState>({
@@ -51,6 +98,17 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const requestSequence = useRef(0);
+  const previousOAuthScope = useRef<string | null>(null);
+  const previousViewAsRole = useRef<string | null | undefined>(undefined);
+  const previousEventDetailAllowed = useRef<boolean | null>(null);
+  const endOAuthSession = useCallback(() => {
+    if (previousOAuthScope.current == null) return;
+    evictOAuthQueries();
+    queryClient.removeQueries({ queryKey: ['request-event-detail'] });
+    previousOAuthScope.current = null;
+    previousViewAsRole.current = undefined;
+    previousEventDetailAllowed.current = null;
+  }, []);
 
   const showRequired = useCallback((storedTokenRejected: boolean) => {
     setSessionState({ status: 'required', storedTokenRejected });
@@ -68,7 +126,9 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       const requestId = ++requestSequence.current;
       let sentStoredToken = Boolean(getAdminToken());
       let retriedWithoutToken = false;
+      let retriedWithoutViewAs = false;
       if (showLoading) {
+        endOAuthSession();
         setSessionState({ status: 'loading' });
       }
 
@@ -76,10 +136,48 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
         try {
           const session = await getAuthSession();
           if (requestId !== requestSequence.current) return 'loading';
+          const scope = oauthCacheScope(session);
+          const nextViewAs = session.view_as?.role_id ?? null;
+          const nextEventDetail = effectiveEventDetailAllowed(session);
+          if (
+            previousViewAsRole.current !== undefined &&
+            previousViewAsRole.current !== nextViewAs
+          ) {
+            evictProtectedQueries();
+          } else {
+            if (previousOAuthScope.current !== scope) evictOAuthQueries();
+            if (
+              previousEventDetailAllowed.current === true &&
+              !nextEventDetail
+            ) {
+              queryClient.removeQueries({ queryKey: ['request-event-detail'] });
+              notifyViewAsRoleChanged();
+            }
+          }
+          previousOAuthScope.current = scope;
+          previousViewAsRole.current = nextViewAs;
+          previousEventDetailAllowed.current = nextEventDetail;
           setSessionState({ status: 'authenticated', session });
           return 'authenticated';
         } catch (error) {
           if (requestId !== requestSequence.current) return 'loading';
+          if (
+            error instanceof ApiError &&
+            !retriedWithoutViewAs &&
+            getViewAsRoleId() !== null &&
+            ((error.status === 404 && error.code === 'rbac_not_found') ||
+              (error.status === 403 && error.code === 'forbidden') ||
+              (error.status === 400 && error.code === 'invalid_view_as_role'))
+          ) {
+            clearViewAsRoleId();
+            evictProtectedQueries();
+            retriedWithoutViewAs = true;
+            toast.warning(
+              'Exited role view because the selected role is no longer available.',
+            );
+            continue;
+          }
+          endOAuthSession();
           if (error instanceof ApiError && error.status === 401) {
             const authMode = getUnauthorizedAuthMode(error);
             if (
@@ -103,12 +201,21 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
               return 'external_required';
             }
           }
+          if (
+            error instanceof ApiError &&
+            error.status === 403 &&
+            error.code === 'actor_disabled'
+          ) {
+            clearViewAsRoleId();
+            setSessionState({ status: 'disabled' });
+            return 'disabled';
+          }
           setSessionState({ status: 'error' });
           return 'error';
         }
       }
     },
-    [showRequired],
+    [endOAuthSession, showRequired],
   );
 
   useEffect(() => {
@@ -120,6 +227,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     const onAuthRequired = (event: Event) => {
       const detail = (event as CustomEvent<AuthRequiredEventDetail>).detail;
       requestSequence.current += 1;
+      endOAuthSession();
       clearAdminToken();
       if (detail?.authMode === 'external') {
         if (detail.hadToken) {
@@ -136,20 +244,49 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       setSessionState({ status: 'error' });
     };
 
+    const onFocus = () => {
+      if (previousOAuthScope.current != null) {
+        void loadSession(false);
+      }
+    };
+
     window.addEventListener('storage', onStorage);
     window.addEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+    window.addEventListener('focus', onFocus);
     void loadSession(true);
 
     return () => {
       requestSequence.current += 1;
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
+      window.removeEventListener('focus', onFocus);
     };
-  }, [loadSession, showRequired]);
+  }, [endOAuthSession, loadSession, showRequired]);
+
+  const refreshSession = useCallback(async () => {
+    await loadSession(false);
+  }, [loadSession]);
+
+  const setViewAsRole = useCallback(
+    async (roleId: string | null) => {
+      setViewAsRoleId(roleId);
+      const status = await loadSession(false);
+      if (status === 'authenticated') {
+        await queryClient.resetQueries({
+          predicate: (query) => query.queryKey[0] !== 'health',
+        });
+      }
+    },
+    [loadSession],
+  );
 
   if (sessionState.status === 'authenticated') {
     return (
-      <AuthSessionProvider session={sessionState.session}>
+      <AuthSessionProvider
+        session={sessionState.session}
+        refreshSession={refreshSession}
+        setViewAsRole={setViewAsRole}
+      >
         {children}
       </AuthSessionProvider>
     );
@@ -168,6 +305,22 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
         >
           <Spinner />
           Checking admin session…
+        </div>
+      </AuthGateFrame>
+    );
+  }
+
+  if (sessionState.status === 'disabled') {
+    return (
+      <AuthGateFrame>
+        <div className={GATE_PANEL_CLASS}>
+          <h1 className="text-title-section text-text">
+            Admin access disabled
+          </h1>
+          <p className="mt-1.5 text-body text-text-muted">
+            An access administrator disabled admin access for this account. Ask
+            them to enable it, then reload this page.
+          </p>
         </div>
       </AuthGateFrame>
     );

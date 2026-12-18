@@ -421,6 +421,67 @@ async fn qa_err_1_and_3_vertex_400_403_do_not_fail_over_and_429_is_bounded() {
 }
 
 #[tokio::test]
+async fn vertex_rejected_api_key_is_not_selected_on_the_next_request() {
+    const REJECTED: &[u8] = br#"{"error":{"code":401,"message":"API keys are not supported by this API. Expected OAuth2 access token or other authentication credentials that assert a principal. See https://cloud.google.com/docs/authentication","status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CREDENTIALS_MISSING","domain":"googleapis.com","metadata":{"method":"google.cloud.aiplatform.v1beta1.PredictionService.GenerateContent","service":"aiplatform.googleapis.com"}}]}}"#;
+    for regional in [false, true] {
+        let dispatch = Arc::new(Dispatch {
+            replies: Mutex::new(VecDeque::from([Reply::Json(
+                StatusCode::UNAUTHORIZED,
+                REJECTED,
+            )])),
+            ..Dispatch::default()
+        });
+        let lifecycle = lifecycle(
+            vec![record(1, UpstreamKind::VertexApiKey, regional)],
+            dispatch.clone(),
+            false,
+        );
+        let request = || {
+            gemini_request(
+                Method::POST,
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                br#"{"contents":[{"parts":[{"text":"ping"}]}]}"#,
+            )
+        };
+        let (first, _, body) = send(&lifecycle, request()).await;
+        assert_eq!(first, StatusCode::UNAUTHORIZED);
+        assert_eq!(body.as_ref(), REJECTED);
+        let (second, _, _) = send(&lifecycle, request()).await;
+        assert_eq!(dispatch.requests.lock().unwrap().len(), 1);
+        assert_eq!(second, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::UNAUTHORIZED, REJECTED),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let pool = lifecycle(
+        vec![
+            record(1, UpstreamKind::VertexApiKey, false),
+            record(2, UpstreamKind::VertexApiKey, true),
+        ],
+        dispatch.clone(),
+        false,
+    );
+    for expected_attempts in [2, 3] {
+        let (status, _, _) = send(
+            &pool,
+            gemini_request(
+                Method::POST,
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                br#"{"contents":[{"parts":[{"text":"ping"}]}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dispatch.requests.lock().unwrap().len(), expected_attempts);
+    }
+}
+
+#[tokio::test]
 async fn qa_err_2_credential_401_refreshes_once_then_retries() {
     let dispatch = Arc::new(Dispatch {
         replies: Mutex::new(VecDeque::from([

@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
-    StorageResult, UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+    StorageError, StorageResult, UpstreamSubscriptionMetadataRecord,
+    UpstreamSubscriptionMetadataStore, UpstreamSubscriptionPlanInputs,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -110,6 +111,60 @@ impl UpstreamSubscriptionMetadataStore for SqliteStorage {
         .map_err(map_sqlx_error)?;
 
         rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        anthropic_ids: &[Uuid],
+        identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>> {
+        if anthropic_ids.is_empty() && identity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "WITH selected(upstream_id, is_anthropic) AS ( \
+                 SELECT value, 1 FROM json_each(?) \
+                 UNION ALL \
+                 SELECT value, 0 FROM json_each(?) \
+             ), metadata AS ( \
+                 SELECT s.upstream_id, s.is_anthropic, \
+                        CASE WHEN json_valid(m.payload) THEN m.payload END AS payload \
+                 FROM selected s \
+                 JOIN upstream_subscription_metadata_v1 m ON m.upstream_id = s.upstream_id \
+             ), joined AS ( \
+                 SELECT m.*, CASE WHEN json_valid(o.value) THEN o.value END AS organization \
+                 FROM metadata m LEFT JOIN organization_metadata_v1 o \
+                   ON m.is_anthropic AND o.key = \
+                      CASE WHEN json_type(m.payload, '$.organization_uuid') = 'text' \
+                           THEN m.payload ->> '$.organization_uuid' END \
+             ) \
+             SELECT upstream_id, \
+                    CASE WHEN json_type(organization, '$.organization_type') = 'text' \
+                         THEN organization ->> '$.organization_type' END AS organization_type, \
+                    CASE WHEN json_type(organization, '$.rate_limit_tier') = 'text' \
+                         THEN organization ->> '$.rate_limit_tier' END AS rate_limit_tier, \
+                    CASE WHEN NOT is_anthropic AND json_type(payload, '$.raw_bootstrap') = 'text' \
+                         THEN payload ->> '$.raw_bootstrap' END AS raw_bootstrap \
+             FROM joined",
+        )
+        .bind(serde_json::to_string(anthropic_ids)?)
+        .bind(serde_json::to_string(identity_ids)?)
+        .fetch_all(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter()
+            .map(|row| {
+                let id: String = row.try_get("upstream_id").map_err(map_sqlx_error)?;
+                Ok(UpstreamSubscriptionPlanInputs {
+                    upstream_id: Uuid::parse_str(&id).map_err(|error| StorageError::Corrupted {
+                        message: error.to_string(),
+                    })?,
+                    organization_type: row.try_get("organization_type").map_err(map_sqlx_error)?,
+                    rate_limit_tier: row.try_get("rate_limit_tier").map_err(map_sqlx_error)?,
+                    raw_bootstrap: row.try_get("raw_bootstrap").map_err(map_sqlx_error)?,
+                })
+            })
+            .collect()
     }
 }
 

@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 type Provider = 'anthropic' | 'openai' | 'gemini';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
@@ -103,6 +104,7 @@ async function installFixtures(page: Page, current: CurrentCase) {
         display_name: 'OAuth reconnect operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET')
@@ -154,17 +156,6 @@ async function installFixtures(page: Page, current: CurrentCase) {
       });
     if (pathname === '/admin/v1/subscription-quotas/latest')
       return json(200, { now_unix_secs: Math.floor(Date.now() / 1000), max_staleness_secs: 300, upstreams: [{ upstream_id: UPSTREAM_ID, windows: [] }] });
-    if (pathname === '/admin/v1/subscription-quotas/aggregate') {
-      const now = Math.floor(Date.now() / 1000);
-      return json(200, {
-        now_unix_secs: now,
-        window_anchor_unix_secs: now - 86400,
-        max_staleness_secs: 300,
-        upstream_count: 1,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (pathname === '/admin/v1/subscription-quotas/credit-history') {
       const now = Math.floor(Date.now() / 1000);
       return json(200, {

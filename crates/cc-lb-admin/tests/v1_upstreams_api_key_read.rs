@@ -486,6 +486,40 @@ async fn rck_01_recheck_probes_the_stored_key() {
     assert_eq!(h.requests(ORG_PREFIX).len(), 0);
 }
 
+#[tokio::test]
+async fn recheck_uses_persisted_api_key_stops_without_a_proxy_cache() {
+    use cc_lb_storage_api::{ApiKeyStop, ApiKeyStopReason, UpstreamHealthStateStore};
+    let h = spawn_api_key_harness().await;
+    h.set_policy(BND, bound_policy());
+    let record = h.seed_legacy_api_key_upstream("bound", BND).await;
+    for reason in [ApiKeyStopReason::Invalid, ApiKeyStopReason::Billing] {
+        let stop = ApiKeyStop {
+            upstream_id: record.id,
+            revision: record.revision,
+            reason,
+            generation: Uuid::new_v4(),
+            model: "claude-3-5-sonnet-20241022".into(),
+            failures: 0,
+        };
+        assert!(h.storage.record_api_key_stop(&stop).await.unwrap());
+        assert_eq!(recheck(&h, record.id).await.body["verdict"], "ok");
+        let remaining = h.storage.list_api_key_stops().await.unwrap();
+        match reason {
+            ApiKeyStopReason::Invalid => assert!(remaining.is_empty()),
+            ApiKeyStopReason::Billing => {
+                assert_eq!(remaining, [stop]);
+                let due = h
+                    .storage
+                    .claim_api_key_probe(Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(due.upstream_id, record.id);
+            }
+        }
+    }
+}
+
 async fn rck_02_recheck_persists_the_snapshot_for_a_legacy_row() {
     let h = spawn_api_key_harness().await;
     h.set_policy(BND, bound_policy());
@@ -633,12 +667,12 @@ async fn rck_04_revoked_key_reads_denied_without_key_material() {
     let access = &detail.body["api_key_access"];
     assert_eq!(access["verified"], false, "{}", detail.body);
     assert_eq!(access["inference"], "denied");
-    let last_error = access["last_error"].as_str().expect("operator last_error");
-    // The harness's org origin is the fake, so the key was checked "at
-    // Anthropic" and the reason says so (D8).
+    let last_error = access["last_error"].as_str().expect("remediation code");
+    assert_eq!(last_error, "key_invalid");
+    let stored_error = h.details(record.id).await.expect("details").last_error;
     assert_eq!(
-        last_error,
-        "Anthropic rejected this key. Check for a typo, or the key is expired or deleted."
+        stored_error.as_deref(),
+        Some("Anthropic rejected this key. Check for a typo, or the key is expired or deleted.")
     );
     // A rejected key has no workspace fact: `required`, no id (D9).
     assert_eq!(
@@ -651,7 +685,7 @@ async fn rck_04_revoked_key_reads_denied_without_key_material() {
     assert_no_key_material(&detail.body.to_string(), BAD_KEY);
 }
 
-async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
+async fn rck_04b_rejection_detail_stays_out_of_reads() {
     let h = spawn_api_key_harness().await;
     let custom_cfg = fake_anthropic::AppConfig::default();
     let rejected_policy = KeyPolicy {
@@ -680,7 +714,7 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
         .await;
     assert_eq!(
         custom_created.status,
-        StatusCode::CREATED,
+        StatusCode::OK,
         "{}",
         custom_created.body
     );
@@ -688,8 +722,15 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
     assert_eq!(custom_recheck.status, StatusCode::OK);
     assert_eq!(custom_recheck.body["verdict"], "rejected");
     let custom_detail = h.get_upstream(custom_created.id()).await;
-    let custom_last_error = custom_detail.body["api_key_access"]["last_error"]
-        .as_str()
+    assert_eq!(
+        custom_detail.body["api_key_access"]["last_error"],
+        "key_invalid"
+    );
+    let custom_last_error = h
+        .details(custom_created.id())
+        .await
+        .expect("custom details")
+        .last_error
         .expect("custom operator last_error");
     assert!(
         custom_last_error.contains("Your endpoint"),
@@ -707,8 +748,15 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
     assert_eq!(org_recheck.status, StatusCode::OK);
     assert_eq!(org_recheck.body["verdict"], "rejected");
     let org_detail = h.get_upstream(org_upstream.id).await;
-    let org_last_error = org_detail.body["api_key_access"]["last_error"]
-        .as_str()
+    assert_eq!(
+        org_detail.body["api_key_access"]["last_error"],
+        "key_invalid"
+    );
+    let org_last_error = h
+        .details(org_upstream.id)
+        .await
+        .expect("org details")
+        .last_error
         .expect("org operator last_error");
     assert!(org_last_error.contains("Anthropic"), "{org_last_error}");
 }
@@ -719,7 +767,7 @@ async fn rck_05_recheck_sends_the_stored_workspace_and_persists_not_found() {
     let created = h
         .create_api_key_upstream("org", ORG, json!({"workspace_id": "wrkspc_P"}))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     h.recorder.clear();
 
@@ -767,7 +815,7 @@ async fn rck_07_recheck_restores_usage_reports_after_demotion() {
     let created = h
         .create_api_key_upstream("org", ORG, json!({"workspace_id": "wrkspc_P"}))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let access_revision = h
         .details(id)
@@ -858,7 +906,7 @@ async fn rck_10_bound_key_stored_with_a_foreign_workspace_is_caught() {
             json!({"skip_preflight": true, "workspace_id": "wrkspc_P"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
 
     let response = recheck(&h, id).await;
@@ -940,7 +988,7 @@ async fn wsl_03_custom_host_is_refused_with_zero_outbound() {
             json!({"base_url": "http://127.0.0.1:9/", "skip_preflight": true}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     h.recorder.clear();
 
     let response = workspaces(&h, created.id()).await;
@@ -1308,7 +1356,7 @@ async fn usg_06_custom_host_is_estimated_even_when_ok() {
             json!({"base_url": "http://127.0.0.1:9/", "skip_preflight": true}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     h.seed_details(
         id,
@@ -1696,20 +1744,35 @@ async fn estimated_month_preserves_legacy_cache_write_fallback_before_folding_ro
 async fn usg_12_estimated_month_starts_at_the_retention_cut() {
     let h = spawn_api_key_harness().await;
     let legacy = h.seed_legacy_api_key_upstream("legacy", ORG).await;
+    let other = h.seed_legacy_api_key_upstream("other", ORG).await;
     let day_20 = OCT_1 + 19 * DAY + 12 * HOUR;
+    let retention_start = day_20 - 7 * DAY;
     append_and_roll_up(
         &h,
         &[
-            usage_event(legacy.id, OCT_1 + 9 * DAY, "old", 1_000),
+            usage_event(legacy.id, retention_start - HOUR, "before-cut", 1_000),
+            usage_event(legacy.id, retention_start, "at-cut", 2),
             usage_event(legacy.id, OCT_1 + 14 * DAY + 600, "recent", 5),
+            usage_event(other.id, OCT_1 + 14 * DAY + 600, "unrelated", 99),
         ],
     )
     .await;
+    // The malformed row lies inside the retained month but outside this
+    // upstream and the short displayed range.
+    assert_eq!(
+        sqlx::query("UPDATE usage_rollups_v2 SET input_tokens = 'corrupt' WHERE resolution = 'hour' AND upstream_id = ?")
+            .bind(other.id.to_string())
+            .execute(h.storage.pool())
+            .await
+            .unwrap()
+            .rows_affected(),
+        1,
+    );
     h.clock.set_unix_secs(day_20);
     let mut state = h.state.clone();
     let mut config = (*state.config).clone();
     config.request_event_retention_days = 7;
-    state.config = Arc::new(config);
+    state.config = Arc::new(crate::admin_test_common::with_default_admin_profile(config));
     let app = router(state);
 
     let (status, body) = send(
@@ -1722,9 +1785,9 @@ async fn usg_12_estimated_month_starts_at_the_retention_cut() {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["source"], "estimated");
-    assert_eq!(body["month"]["start_unix_secs"], day_20 - 7 * DAY);
+    assert_eq!(body["month"]["start_unix_secs"], retention_start);
     assert_eq!(body["month"]["end_unix_secs"], NOV_1);
-    assert_eq!(body["month"]["tokens"], 5);
+    assert_eq!(body["month"]["tokens"], 7);
 }
 
 async fn usg_14_invalid_parameters_are_flat_400s() {
@@ -2204,7 +2267,7 @@ async fn conc_02_recheck_racing_a_key_replace_is_discarded() {
             json!({"base_url": endpoint.as_str(), "skip_preflight": true, "workspace_id": "wrkspc_A"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let etag = h.get_upstream(id).await.etag();
     let before = h.record(id).await.revision;
@@ -2213,7 +2276,7 @@ async fn conc_02_recheck_racing_a_key_replace_is_discarded() {
         &h,
         &gate,
         id,
-        h.put(
+        h.put_api_key(
             id,
             &etag,
             json!({"api_key_value": ORG_2, "skip_preflight": true}),
@@ -2244,7 +2307,7 @@ async fn conc_03_recheck_racing_a_workspace_change_is_discarded() {
             json!({"base_url": endpoint.as_str(), "skip_preflight": true, "workspace_id": "wrkspc_A"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let etag = h.get_upstream(id).await.etag();
 
@@ -2280,7 +2343,7 @@ async fn v1_upstreams_api_key_read_suite_part_1() {
     rck_02_recheck_persists_the_snapshot_for_a_legacy_row().await;
     rck_03_acc_05_recheck_never_bumps_the_spec_or_rebuilds_the_view().await;
     rck_04_revoked_key_reads_denied_without_key_material().await;
-    rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic().await;
+    rck_04b_rejection_detail_stays_out_of_reads().await;
     rck_05_recheck_sends_the_stored_workspace_and_persists_not_found().await;
     rck_07_recheck_restores_usage_reports_after_demotion().await;
     rck_08_wrong_kind_missing_and_deleted_upstreams_make_no_calls().await;

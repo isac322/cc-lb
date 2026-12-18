@@ -1,5 +1,23 @@
 Third-party notices for the cc-lb admin web
 
+Harness marks identify their respective clients. All marks belong to their
+respective owners. The Admin Web serves them locally.
+
+Claude Code (Anthropic, cropped and resized Clawd sprite)
+https://claude.ai/images/clawd/core/Clawd-Still.png
+Codex (OpenAI app artwork, distributed by CodexBar)
+https://github.com/steipete/CodexBar/blob/1a9a8cba8b445d351b10a263bbe7317e8b0cd486/Sources/CodexBar/Resources/Brand-ProviderIcon-codex.png
+OMP (Oh My Pi browser extension)
+https://github.com/can1357/oh-my-pi/blob/e3b95344b3f24c7bbe42c9e482b05419cd337a00/packages/browser-relay/extension/icons/omp-16.png
+OpenCode
+https://opencode.ai/favicon-96x96-v3.png
+Hermes Agent (Nous Research)
+https://github.com/NousResearch/hermes-agent/blob/626b07203f6518ef05f5ca9b1ccd2128ec53c5d4/apps/docs/public/img/favicon-16x16.png
+Aside
+https://aside.com/hero-illustration/new-tab-favicon.svg
+Senpi (OmO launcher mark)
+https://omo.dev/brand/omo-mark.svg
+
 Provider marks for Gemini and xAI in src/components/ui/ProviderLogo.tsx come from
 Lobe Icons (https://github.com/lobehub/lobe-icons).
 

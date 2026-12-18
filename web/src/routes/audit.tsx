@@ -8,6 +8,8 @@ import { RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import {
   type MouseEvent,
   type ReactNode,
+  useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -18,11 +20,9 @@ import {
   AUDIT_CATEGORY_LABEL,
   AUDIT_TYPE_FILTERS,
   AUDIT_TYPE_NOUN,
-  type AuditEntryLike,
   type AuditTarget,
   type AuditTypeFilter,
   auditActorLabel,
-  auditCategory,
   auditDetailParts,
   auditTarget,
   humanizeAuditAction,
@@ -31,16 +31,16 @@ import {
   parseAuditAction,
   readableRoute,
 } from '../components/audit/auditEntry';
-import { HelpIcon } from '../components/ui/HelpIcon';
+import { ConsoleFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
   EmptyState,
-  FullPage,
   IconButton,
-  PageHeader,
   SegmentedControl,
   SkeletonRow,
+  Spinner,
 } from '../components/ui/primitives';
 import { RelativeTime } from '../components/ui/RelativeTime';
 import { Select } from '../components/ui/Select';
@@ -53,7 +53,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
-import { eventTime } from '../lib/api';
+import { type AuditEntry, eventTime, isPermissionDenied } from '../lib/api';
 import { httpStatusTextClass } from '../lib/format';
 import { useLocale, useTimezone } from '../lib/locale';
 import {
@@ -69,8 +69,6 @@ import {
   type TimePreset,
 } from '../lib/timePresets';
 import { MAX_FORMATTABLE_UNIX_SECONDS } from '../lib/timezone';
-
-const AUDIT_LIMIT = 200;
 
 type RangePreset = TimePreset;
 
@@ -89,8 +87,7 @@ const auditSearchSchema = z
     principal_id: z.string().optional(),
     since: unixSecondsSearchParam,
     until: unixSecondsSearchParam,
-    // Absent means the default "write" view; the server has no action-type
-    // filter, so this one is applied to the loaded entries in the browser.
+    // Omit the default Writes view from the URL.
     type: z.enum(AUDIT_TYPE_FILTERS).optional().catch(undefined),
     // Marks which preset produced `since`; only used to highlight it.
     range: z.enum(TIME_PRESETS).optional().catch(undefined),
@@ -139,7 +136,7 @@ const RANGE_OPTIONS = TIME_PRESET_OPTIONS_WITH_ALL;
 // its full text stays in the cell title and the entry drawer. From 80rem
 // (1920px screens, or 1440px with the rail collapsed) the fixed columns widen
 // a step and the actor kind shows. Order: Time, Action, Target, Details,
-// Actor, Request, Open.
+// Actor, Request.
 const AUDIT_COLUMN_CLASS_NAMES = [
   'w-[6rem]',
   '@4xl:w-[12.5rem] @7xl:w-[14rem]',
@@ -147,7 +144,6 @@ const AUDIT_COLUMN_CLASS_NAMES = [
   'hidden @4xl:table-cell',
   'w-[8.5rem] @4xl:w-[9.5rem] @7xl:w-[11rem]',
   'w-[4rem] @4xl:w-auto',
-  'w-[3.5rem]',
 ] as const;
 
 const AUDIT_SKELETON_CELL_CLASS_NAMES = [
@@ -164,7 +160,6 @@ const AUDIT_SKELETON_CLASS_NAMES = [
   'w-48',
   'w-28',
   'w-8 ml-auto @4xl:ml-0 @4xl:w-40',
-  'w-6 ml-auto',
 ] as const;
 
 const ENTITY_LINK_CLASS =
@@ -215,12 +210,6 @@ function TargetName({ target, maps }: { target: AuditTarget; maps: NameMaps }) {
 const PHONE_FULL_SEGMENTS =
   'max-md:flex max-md:w-full max-md:[&>button]:flex-1';
 
-interface AuditRow {
-  entry: AuditEntryLike;
-  key: string;
-  parsed: ParsedAction;
-}
-
 function changedFieldsSummary(parsed: ParsedAction): string | null {
   const changed = parsed.params.find(
     ([key]) => key === 'fields' || key === 'slots',
@@ -232,9 +221,9 @@ function AuditPage() {
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const principals = usePrincipals();
+  const typeFilter: AuditTypeFilter = filters.type ?? 'write';
   const audit = useAudit({
-    limit: String(AUDIT_LIMIT),
-    admin_only: 'true',
+    category: typeFilter === 'all' ? undefined : typeFilter,
     principal_id: filters.principal_id,
     since: filters.since?.toString(),
     until: filters.until?.toString(),
@@ -272,12 +261,10 @@ function AuditPage() {
       }),
     [locale, timezone],
   );
-  const [selected, setSelected] = useState<AuditEntryLike | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
+  const [selected, setSelected] = useState<AuditEntry | null>(null);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
-  const refreshInFlightRef = useRef(false);
+  const sentinelRef = useRef<HTMLDivElement>(null);
 
-  const typeFilter: AuditTypeFilter = filters.type ?? 'write';
   const rangeValue =
     filters.range ??
     (filters.since == null && filters.until == null ? 'all' : 'custom');
@@ -286,47 +273,60 @@ function AuditPage() {
   );
   const showDesktopCustomRange = customRangeOpen || rangeValue === 'custom';
 
-  const loadedRows = useMemo(() => {
-    const entries = (audit.data?.entries ?? []) as unknown as AuditEntryLike[];
-    const identityOccurrences = new Map<string, number>();
-    return entries
-      .filter((r) => (r.admin_action ?? null) != null)
-      .map((entry): AuditRow => {
-        const identity = JSON.stringify([
-          entry.request_id,
-          entry.ts_ms ?? null,
-          entry.ts ?? null,
-          entry.principal_id ?? null,
-          entry.actor ?? null,
-          entry.route ?? null,
-          entry.upstream ?? null,
-          entry.admin_action ?? null,
-          entry.status,
-        ]);
-        const occurrence = identityOccurrences.get(identity) ?? 0;
-        identityOccurrences.set(identity, occurrence + 1);
-        return {
-          entry,
-          key: `${identity}:${occurrence}`,
-          parsed: parseAuditAction(entry),
-        };
-      })
-      .sort(
-        (a, b) =>
-          (eventTime(b.entry)?.getTime() ?? 0) -
-          (eventTime(a.entry)?.getTime() ?? 0),
-      );
-  }, [audit.data]);
-
-  const visibleRows = useMemo(
+  const pages = audit.data?.pages;
+  const rows = useMemo(
     () =>
-      typeFilter === 'all'
-        ? loadedRows
-        : loadedRows.filter(
-            (row) => auditCategory(row.parsed.name) === typeFilter,
-          ),
-    [loadedRows, typeFilter],
+      pages?.flatMap((page, pageIndex) =>
+        page.entries.map((entry, rowIndex) => ({
+          entry,
+          // Request IDs can repeat. Appends do not change an existing position.
+          key: `${pageIndex}:${rowIndex}:${entry.request_id}`,
+          parsed: parseAuditAction(entry),
+        })),
+      ) ?? [],
+    [pages],
   );
+  const {
+    fetchNextPage,
+    hasNextPage,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    isPending,
+    isRefreshing: refreshing,
+    restart: refreshAudit,
+  } = audit;
+
+  const loadOlder = useCallback(() => {
+    if (hasNextPage && !isFetching) {
+      void fetchNextPage({ cancelRefetch: false });
+    }
+  }, [fetchNextPage, hasNextPage, isFetching]);
+
+  const nextCursor = pages?.at(-1)?.next_cursor;
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (
+      !sentinel ||
+      !nextCursor ||
+      isFetching ||
+      isFetchNextPageError ||
+      typeof IntersectionObserver === 'undefined'
+    ) {
+      return;
+    }
+    // The viewport clips against the desktop scroll pane and the phone page
+    // uses document scroll. Re-observe after appending to fill short viewports.
+    let active = true;
+    const observer = new IntersectionObserver((entries) => {
+      if (active && entries.some((entry) => entry.isIntersecting)) loadOlder();
+    });
+    observer.observe(sentinel);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [nextCursor, isFetching, isFetchNextPageError, loadOlder]);
 
   const serverFilterCount =
     Number(Boolean(filters.principal_id)) +
@@ -360,38 +360,16 @@ function AuditPage() {
     });
   };
 
-  const refreshAudit = async () => {
-    if (refreshInFlightRef.current) return;
-
-    refreshInFlightRef.current = true;
-    setRefreshing(true);
-    try {
-      await audit.refetch();
-    } finally {
-      refreshInFlightRef.current = false;
-      setRefreshing(false);
-    }
-  };
-
   const [singular, plural] = AUDIT_TYPE_NOUN[typeFilter];
-  const reachedLimit = (audit.data?.entries.length ?? 0) >= AUDIT_LIMIT;
-  const summary = audit.isLoading ? null : (
-    <span className="inline-flex items-center gap-1.5">
-      <span>
-        <span className="font-medium text-text">{visibleRows.length}</span>{' '}
-        {visibleRows.length === 1 ? singular : plural}
-        {typeFilter === 'all' ? null : ` · ${loadedRows.length} loaded`}
-      </span>
-      {reachedLimit ? (
-        <HelpIcon
-          label="Audit result cap"
-          text={`Capped at the newest ${AUDIT_LIMIT} entries matching the server filters.`}
-        />
-      ) : null}
-    </span>
-  );
+  const count = rows.length;
+  const summary = audit.data ? (
+    <>
+      <span className="font-medium text-text">{count}</span>{' '}
+      {count === 1 ? singular : plural} loaded
+    </>
+  ) : null;
 
-  const formatTime = (entry: AuditEntryLike) => {
+  const formatTime = (entry: AuditEntry) => {
     const date = eventTime(entry);
     return date ? timeFormat.format(date) : '—';
   };
@@ -407,8 +385,16 @@ function AuditPage() {
     </Button>
   ) : null;
 
+  if (isPermissionDenied(audit.error)) {
+    return (
+      <ConsoleFrame title="Audit">
+        <PermissionState />
+      </ConsoleFrame>
+    );
+  }
+
   let emptyState: ReactNode = null;
-  if (audit.isError) {
+  if (audit.isError && !audit.data) {
     emptyState = (
       <EmptyState
         title="Couldn't load the audit trail"
@@ -422,28 +408,18 @@ function AuditPage() {
         }
       />
     );
-  } else if (visibleRows.length === 0 && loadedRows.length > 0) {
+  } else if (!isPending && count === 0 && !hasNextPage) {
     emptyState = (
       <EmptyState
-        title={`No ${plural} in the loaded entries`}
-        description={`${loadedRows.length} ${loadedRows.length === 1 ? 'entry matches' : 'entries match'} the principal and time filters, but none are ${plural}.`}
+        title={typeFilter === 'all' ? 'No audit entries' : `No ${plural}`}
+        description="Nothing matches the current filters."
         action={
-          <Button size="sm" variant="primary" onClick={() => setType('all')}>
-            Show all entries
-          </Button>
+          typeFilter !== 'all' ? (
+            <Button size="sm" onClick={() => setType('all')}>
+              Show all entries
+            </Button>
+          ) : null
         }
-      />
-    );
-  } else if (visibleRows.length === 0) {
-    emptyState = (
-      <EmptyState
-        title="No audit entries"
-        description={
-          serverFilterCount
-            ? 'Nothing matches the principal and time filters.'
-            : 'No admin actions have been recorded yet.'
-        }
-        action={clearButton}
       />
     );
   }
@@ -454,13 +430,7 @@ function AuditPage() {
   }));
 
   return (
-    // Same content width and side padding as PageContainer pages (plugins,
-    // settings); FullPage keeps the viewport-fit scroller. Both overrides are
-    // `lg:` variants so they reliably win over FullPage's base classes; below
-    // `lg` the viewport is already narrower than 90rem.
-    <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
-      <PageHeader title="Audit" />
-
+    <ConsoleFrame title="Audit">
       {/* Filters sit on the ground; only the entries keep a flat surface.
           Phones lead with the action type across the full width, then one
           toolbar row (Filters disclosure, Refresh); the time range joins the
@@ -537,7 +507,7 @@ function AuditPage() {
             <Button
               size="md"
               className={cx(
-                'hidden md:inline-flex shrink-0',
+                'max-md:hidden shrink-0',
                 showDesktopCustomRange && 'bg-overlay-4',
               )}
               aria-expanded={showDesktopCustomRange}
@@ -545,7 +515,7 @@ function AuditPage() {
             >
               Custom range
             </Button>
-            <div className="md:hidden">
+            <div className="flex flex-col gap-3 md:hidden">
               <TimeRangeBounds
                 since={filters.since}
                 until={filters.until}
@@ -565,7 +535,7 @@ function AuditPage() {
           </div>
           <Button
             data-testid="audit-refresh"
-            className="ml-auto hidden shrink-0 md:inline-flex"
+            className="ml-auto shrink-0 max-md:hidden"
             iconLeft={<RefreshCw aria-hidden="true" />}
             loading={refreshing}
             onClick={refreshAudit}
@@ -598,8 +568,20 @@ function AuditPage() {
             aria-live="polite"
             data-testid="audit-summary"
           >
-            {summary ?? (
-              <span className="skeleton inline-block h-3 w-48 align-middle" />
+            {isPending ? (
+              <>
+                <span className="sr-only">
+                  {refreshing
+                    ? 'Refreshing audit trail'
+                    : 'Loading audit trail'}
+                </span>
+                <span
+                  aria-hidden="true"
+                  className="skeleton inline-block h-3 w-48 align-middle"
+                />
+              </>
+            ) : (
+              summary
             )}
           </p>
           {clearButton}
@@ -608,9 +590,12 @@ function AuditPage() {
 
       {/* The card is as tall as its rows; past the viewport the list scrolls.
           Phones drop the frame: the rows run edge to edge between two rules. */}
-      <div className="flex min-h-0 flex-col max-md:-mx-4 max-md:border-y max-md:border-row md:glass md:rounded-md">
+      <section
+        aria-label="Audit entries"
+        className="@container min-h-0 max-md:-mx-4 max-md:border-y max-md:border-row md:glass md:overflow-auto md:rounded-md"
+      >
         {/* Desktop table */}
-        <div className="@container hidden min-h-0 overflow-auto md:block">
+        <div className="hidden md:block">
           <Table className="table-fixed min-w-[45rem]">
             <TableHead>
               <tr>
@@ -641,28 +626,28 @@ function AuditPage() {
               </tr>
             </TableHead>
             <tbody>
-              {audit.isLoading ? (
+              {isPending ? (
                 Array.from({ length: 5 }).map((_, i) => (
                   <SkeletonRow
                     key={i}
                     className="h-10"
-                    cols={AUDIT_COLUMN_CLASS_NAMES.length - 1}
+                    cols={AUDIT_COLUMN_CLASS_NAMES.length}
                     cellClassNames={AUDIT_SKELETON_CELL_CLASS_NAMES}
-                    skeletonClassNames={AUDIT_SKELETON_CLASS_NAMES.slice(0, -1)}
+                    skeletonClassNames={AUDIT_SKELETON_CLASS_NAMES}
                   />
                 ))
               ) : emptyState ? (
                 <tr>
-                  <td colSpan={AUDIT_COLUMN_CLASS_NAMES.length - 1}>
+                  <td colSpan={AUDIT_COLUMN_CLASS_NAMES.length}>
                     {emptyState}
                   </td>
                 </tr>
               ) : (
-                visibleRows.map(({ entry, key, parsed }) => {
+                rows.map(({ entry, key, parsed }) => {
                   const target = auditTarget(entry, parsed, maps);
                   const changed = changedFieldsSummary(parsed);
                   const details = auditDetailParts(entry, parsed, maps, target);
-                  const category = auditCategory(parsed.name);
+                  const { category } = entry;
                   const actor = auditActorLabel(entry);
                   const actorKind = entry.actor_kind?.replaceAll('_', ' ');
                   const action = humanizeAuditAction(parsed.name);
@@ -674,6 +659,7 @@ function AuditPage() {
                       className="has-[:focus-visible]:bg-overlay-3 focus-visible:bg-overlay-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
                       onClick={() => setSelected(entry)}
                       onKeyDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
                         if (event.key === 'Enter' || event.key === ' ') {
                           event.preventDefault();
                           setSelected(entry);
@@ -764,14 +750,18 @@ function AuditPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex min-w-0 items-baseline justify-end gap-2 @4xl:justify-start">
-                          <span
-                            className={cx(
-                              'shrink-0 tabular-nums',
-                              httpStatusTextClass(entry.status),
-                            )}
-                          >
-                            {entry.status}
-                          </span>
+                          {/* A shadow row is recorded at the policy decision,
+                          before the handler; it has no response status. */}
+                          {entry.admin_action === 'shadow_would_deny' ? null : (
+                            <span
+                              className={cx(
+                                'shrink-0 tabular-nums',
+                                httpStatusTextClass(entry.status),
+                              )}
+                            >
+                              {entry.status}
+                            </span>
+                          )}
                           {/* Every admin route shares `/admin/v1`; the title
                           keeps the full path. */}
                           {entry.route ? (
@@ -796,8 +786,8 @@ function AuditPage() {
         </div>
 
         {/* Mobile cards */}
-        <div className="min-h-0 overflow-auto md:hidden">
-          {audit.isLoading ? (
+        <div className="md:hidden">
+          {isPending ? (
             <div className="flex flex-col gap-2 p-4" aria-hidden="true">
               {Array.from({ length: 4 }).map((_, i) => (
                 <div key={i} className="skeleton h-16 rounded-xs" />
@@ -807,10 +797,10 @@ function AuditPage() {
             emptyState
           ) : (
             <ul className="divide-y divide-row">
-              {visibleRows.map(({ entry, key, parsed }) => {
+              {rows.map(({ entry, key, parsed }) => {
                 const target = auditTarget(entry, parsed, maps);
                 const changed = changedFieldsSummary(parsed);
-                const category = auditCategory(parsed.name);
+                const { category } = entry;
                 const date = eventTime(entry);
                 return (
                   <li key={key}>
@@ -855,15 +845,19 @@ function AuditPage() {
                         <span className="min-w-0 truncate">
                           {auditActorLabel(entry)}
                         </span>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={cx(
-                            'shrink-0 tabular-nums',
-                            httpStatusTextClass(entry.status),
-                          )}
-                        >
-                          {entry.status}
-                        </span>
+                        {entry.admin_action === 'shadow_would_deny' ? null : (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={cx(
+                                'shrink-0 tabular-nums',
+                                httpStatusTextClass(entry.status),
+                              )}
+                            >
+                              {entry.status}
+                            </span>
+                          </>
+                        )}
                       </span>
                     </button>
                   </li>
@@ -872,13 +866,49 @@ function AuditPage() {
             </ul>
           )}
         </div>
-      </div>
+        {audit.data && (hasNextPage || count > 0) ? (
+          <div
+            ref={sentinelRef}
+            className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 border-t border-row px-4 py-2"
+          >
+            <div
+              role="status"
+              className="flex items-center gap-2 text-caption text-text-muted empty:absolute"
+            >
+              {isFetchNextPageError ? (
+                <span className="text-danger-text">
+                  Couldn't load older entries.
+                </span>
+              ) : hasNextPage ? null : (
+                'No more entries'
+              )}
+            </div>
+            {hasNextPage ? (
+              <Button
+                size="sm"
+                className="max-md:min-h-11 aria-disabled:control-disabled"
+                onClick={loadOlder}
+                aria-disabled={isFetching || undefined}
+                aria-busy={isFetchingNextPage || undefined}
+                aria-live="polite"
+                iconLeft={isFetchingNextPage ? <Spinner /> : undefined}
+              >
+                {isFetchingNextPage
+                  ? 'Loading older entries…'
+                  : isFetchNextPageError
+                    ? 'Retry loading older entries'
+                    : 'Load older entries'}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+      </section>
 
       <AuditEntryDrawer
         entry={selected}
         maps={maps}
         onClose={() => setSelected(null)}
       />
-    </FullPage>
+    </ConsoleFrame>
   );
 }

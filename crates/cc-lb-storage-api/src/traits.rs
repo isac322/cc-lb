@@ -1,21 +1,20 @@
 use async_trait::async_trait;
 
 use crate::{
-    ApiKeyMutation, AuditEntry, AuditQueryScope, BackendKind, CacheKeepaliveDecisionRow,
-    ConfigDraftState, HistoryEntry, IssueParams, OverviewExcludedErrorBucket,
-    PriceCatalogSnapshotFetch, RequestEvent, RequestEventHistogramBucket,
-    RequestEventHistogramQuery, RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery,
-    RequestEventListItem, RequestEventListQuery, RequestEventProjections,
-    RequestEventStreamFilters, RuntimeChangeNotifier, StorageError, StorageResult,
-    StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun, UsageTokenInterval,
-    UsageTokenIntervalSum,
+    ApiKeyMutation, AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, BackendKind,
+    CacheKeepaliveDecisionRow, ConfigDraftState, HistoryEntry, IssueParams,
+    OverviewExcludedErrorBucket, PriceCatalogSnapshotFetch, RequestEvent,
+    RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventKeyLastUsed,
+    RequestEventKeyLastUsedQuery, RequestEventListItem, RequestEventListQuery,
+    RequestEventProjections, RequestEventStreamFilters, RuntimeChangeNotifier, StorageError,
+    StorageResult, StoredApiKeyRecord, UsageRollup, UsageRollupResolution, UsageRollupRun,
     anthropic_compatibility_kv::AnthropicCompatibilityKvStore,
     cache_keepalive_sessions::{CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStore},
     oauth_pkce::OAuthPkceStore,
     organization_metadata::OrganizationMetadataStore,
     prompt_cache_observation::PromptCacheObservationStore,
-    thread_sticky_subagent::ThreadStickySubagentStore,
     upstream_affinity::UpstreamAffinityStore,
+    upstream_health::UpstreamHealthStateStore,
     upstream_rate_limit::UpstreamRateLimitStateStore,
     upstream_subscription_metadata::UpstreamSubscriptionMetadataStore,
     upstream_subscription_quota::{
@@ -46,6 +45,10 @@ pub trait AuditStore: Send + Sync {
         limit: usize,
         admin_only: bool,
     ) -> StorageResult<Vec<AuditEntry>>;
+
+    /// Returns a newest-first page within inclusive time bounds.
+    /// Scope, admin, category and exclusive cursor filters apply before the limit.
+    async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage>;
 
     async fn query_audit_by_actor(
         &self,
@@ -147,6 +150,24 @@ pub trait RequestEventStore: Send + Sync {
         })
     }
 
+    /// Returns the latest event timestamp for one key in the same window as
+    /// [`Self::request_event_key_last_used`].
+    async fn request_event_last_used_for_key(
+        &self,
+        query: &RequestEventKeyLastUsedQuery,
+        key_id: &str,
+    ) -> StorageResult<Option<u64>> {
+        if key_id.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .request_event_key_last_used(query)
+            .await?
+            .into_iter()
+            .find(|row| row.key_id == key_id)
+            .map(|row| row.last_used_at_unix_secs))
+    }
+
     async fn request_event_histogram(
         &self,
         query: &RequestEventHistogramQuery,
@@ -218,6 +239,43 @@ pub trait UsageRollupStore: Send + Sync {
         window_start_unix_secs: u64,
         window_end_unix_secs: u64,
     ) -> StorageResult<Vec<UsageRollup>>;
+
+    /// Filters rollups before projection. `None` means all upstreams;
+    /// `Some(&[])` means none. Backends with indexed reads should apply
+    /// these predicates before loading rows.
+    async fn query_usage_rollups_filtered(
+        &self,
+        resolution: UsageRollupResolution,
+        window_start_unix_secs: u64,
+        window_end_unix_secs: u64,
+        upstream_ids: Option<&[uuid::Uuid]>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Vec<UsageRollup>> {
+        if upstream_ids.is_some_and(<[_]>::is_empty) {
+            return Ok(Vec::new());
+        }
+        let mut rows = self
+            .query_usage_rollups_in_range(resolution, window_start_unix_secs, window_end_unix_secs)
+            .await?;
+        rows.retain(|row| {
+            upstream_ids.is_none_or(|ids| ids.contains(&row.upstream_id))
+                && principal_id.is_none_or(|id| id == row.principal)
+        });
+        Ok(rows)
+    }
+
+    /// Optional optimized projection of the same rows selected by the filtered read.
+    /// `None` uses that raw read instead. `Some(vec![])` means no rows matched.
+    /// Results are not ranked; costs must still be sanitized against virtual cost.
+    async fn query_principal_usage_totals(
+        &self,
+        _resolution: UsageRollupResolution,
+        _window: (u64, u64),
+        _scope: crate::PrincipalUsageScope<'_>,
+        _principal_id: Option<&str>,
+    ) -> StorageResult<Option<Vec<crate::PrincipalUsageTotal>>> {
+        Ok(None)
+    }
 
     async fn query_overview_excluded_error_buckets_in_range(
         &self,
@@ -335,16 +393,6 @@ pub trait ApiKeyConcurrencyHoldStore: Send + Sync {
         cap: u32,
         max_age_secs: u64,
     ) -> StorageResult<bool>;
-}
-
-#[async_trait]
-pub trait UsageTokenIntervalStore: Send + Sync {
-    /// Sums all token columns for each interval. Both boundaries are inclusive:
-    /// `bucket_start >= start_unix_secs AND bucket_start <= end_unix_secs`.
-    async fn sum_usage_tokens_for_intervals(
-        &self,
-        intervals: &[UsageTokenInterval],
-    ) -> StorageResult<Vec<UsageTokenIntervalSum>>;
 }
 
 #[async_trait]
@@ -496,6 +544,19 @@ pub trait PriceCatalogCache: Send + Sync {
         &self,
         current_hash: &str,
     ) -> StorageResult<PriceCatalogSnapshotFetch>;
+
+    async fn put_price_overlay(
+        &self,
+        source: &str,
+        json_bytes: &[u8],
+        fetched_at_ms: u64,
+    ) -> StorageResult<()>;
+
+    async fn get_price_overlay_if_changed(
+        &self,
+        source: &str,
+        current_hash: &str,
+    ) -> StorageResult<PriceCatalogSnapshotFetch>;
 }
 
 #[async_trait]
@@ -506,10 +567,11 @@ pub trait Storage:
     + crate::pool_quota_history::PoolQuotaHistoryStore
     + crate::principal::PrincipalStore
     + crate::federation::FederationStore
+    + crate::rbac::RbacStore
     + crate::upstream::UpstreamStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
-    + ThreadStickySubagentStore
+    + UpstreamHealthStateStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
     + UpstreamRateLimitStateStore
@@ -525,7 +587,6 @@ pub trait Storage:
     + UsageRollupStore
     + ApiKeyUsageBucketStore
     + ApiKeyConcurrencyHoldStore
-    + UsageTokenIntervalStore
     + PriceCatalogCache
     + ConfigStore
     + MetaStore
@@ -544,10 +605,11 @@ impl<T> Storage for T where
         + crate::pool_quota_history::PoolQuotaHistoryStore
         + crate::principal::PrincipalStore
         + crate::federation::FederationStore
+        + crate::rbac::RbacStore
         + crate::upstream::UpstreamStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
-        + ThreadStickySubagentStore
+        + UpstreamHealthStateStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore
         + UpstreamRateLimitStateStore
@@ -561,7 +623,6 @@ impl<T> Storage for T where
         + CacheKeepaliveSessionStore
         + CacheKeepaliveSessionReadStore
         + UsageRollupStore
-        + UsageTokenIntervalStore
         + ApiKeyUsageBucketStore
         + ApiKeyConcurrencyHoldStore
         + PriceCatalogCache

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const PRINCIPAL_ID = 'openai-principal';
 
@@ -85,6 +86,7 @@ async function installFixtures(page: Page) {
         display_name: 'E2E operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/status') {
@@ -115,6 +117,15 @@ async function installFixtures(page: Page) {
     }
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(pathname)) {
       return json({ keys: [] });
+    }
+    if (pathname === '/admin/v1/federation/issuers') {
+      return json({ issuers: [] });
+    }
+    if (pathname === '/admin/v1/federation/rules') {
+      return json({ rules: [] });
+    }
+    if (pathname === '/admin/v1/federation/identities') {
+      return json({ identities: [] });
     }
     if (pathname === '/admin/v1/dashboard/usage') {
       return json({
@@ -233,7 +244,7 @@ for (const key of ['Enter', 'Space', 'hover']) {
         observed: true,
       }),
     }));
-    await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
+    await page.goto(`/logs?principal_id=${PRINCIPAL_ID}`);
     const metric = page.getByRole('button', { name: /^Latency .* show breakdown$/ });
     const breakdown = page.getByText('Latency by responsibility', { exact: true });
     await expect(metric).toBeVisible();

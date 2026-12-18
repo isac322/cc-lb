@@ -633,6 +633,9 @@ fn oauth_upstream_record() -> UpstreamRecord {
         warmup_dialect_plugin: None,
         last_warmup_at_unix_secs: None,
         workspace_id: None,
+        credential_mode: Default::default(),
+        wif_config: None,
+        wif_config_hash: None,
     }
 }
 
@@ -808,6 +811,52 @@ async fn gemini_camel_case_tier_reaches_limit_estimator_without_rewriting_body()
             dispatch.bodies.lock().expect("forwarded body").as_slice(),
             &[body]
         );
+    }
+}
+
+/// Google Gen AI SDKs default to the stable `v1` API. A Gemini API key
+/// upstream must receive the client's own API version, with the same
+/// pre-dispatch cost reservation as `v1beta`.
+#[tokio::test]
+async fn gemini_v1_model_actions_reach_api_key_upstream_with_client_version() {
+    for version in ["v1beta", "v1"] {
+        for action in ["generateContent", "streamGenerateContent", "countTokens"] {
+            let state = TestState::default();
+            let estimator = Arc::new(RecordingLimitCostEstimator::default());
+            let dispatch = CapturingSignedDispatch::default();
+            let lifecycle = limited_lifecycle(
+                StorageUpstreamKind::GeminiApiKey,
+                Vec::new(),
+                &state,
+                Some(Arc::new(dispatch.clone())),
+            )
+            .with_limit_cost_estimator(estimator.clone());
+            let path = format!("/{version}/models/{PRICED_GEMINI_MODEL}:{action}");
+            let response = handle(
+                &lifecycle,
+                provider_post_request(&path, Bytes::from_static(br#"{"contents":[]}"#)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            response.into_body().collect().await.expect("response body");
+            let urls = dispatch.urls.lock().expect("captured URLs").clone();
+            assert_eq!(urls.len(), 1, "{path}: {urls:?}");
+            assert!(
+                urls.first().is_some_and(|url| url.contains(path.as_str())),
+                "{path}: {urls:?}"
+            );
+            if action != "countTokens" {
+                assert_eq!(
+                    estimator
+                        .service_tiers
+                        .lock()
+                        .expect("recorded tiers")
+                        .len(),
+                    1,
+                    "{path} must reserve pre-dispatch cost like v1beta"
+                );
+            }
+        }
     }
 }
 
@@ -1028,7 +1077,7 @@ async fn gemini_observed_tiers_and_requested_thinking_reach_durable_history()
                             loop {
                                 match updates.recv().await.expect("event bus") {
                                     cc_lb_request_log::RequestEventUpdate::Partial(partial) => {
-                                        if partial.thinking_level.as_deref() == Some("LOW") {
+                                        if partial.thinking_level.as_deref() == Some("low") {
                                             parsed_partial = true;
                                             assert_eq!(partial.thinking_budget_tokens, Some(1024));
                                             assert_eq!(partial.reasoning_effort, None);
@@ -1055,7 +1104,7 @@ async fn gemini_observed_tiers_and_requested_thinking_reach_durable_history()
                         "observed tier appears before finalization"
                     );
                     assert_eq!(event.service_tier.as_deref(), observed);
-                    assert_eq!(event.thinking_level.as_deref(), Some("LOW"));
+                    assert_eq!(event.thinking_level.as_deref(), Some("low"));
                     assert_eq!(event.thinking_budget_tokens, Some(1024));
                     assert_eq!(event.reasoning_effort, None);
                     assert_eq!(event.thinking_tokens, Some(4));
@@ -1122,7 +1171,7 @@ async fn review_1166_gemini_native_snake_thinking_reaches_durable_history()
     })
     .await
     .expect("final persisted event");
-    assert_eq!(event.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(event.thinking_level.as_deref(), Some("low"));
     assert_eq!(event.thinking_budget_tokens, Some(1024));
     assert_eq!(event.thinking_tokens, Some(2));
     let persisted = cc_lb_storage_api::RequestEventStore::get_request_event(
@@ -1131,7 +1180,7 @@ async fn review_1166_gemini_native_snake_thinking_reaches_durable_history()
     )
     .await?
     .expect("history row");
-    assert_eq!(persisted.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(persisted.thinking_level.as_deref(), Some("low"));
     assert_eq!(persisted.thinking_budget_tokens, Some(1024));
     Ok(())
 }
@@ -2046,6 +2095,26 @@ impl LimitCostEstimator for CatalogLimitCostEstimator {
             )
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_body_bounded_cache_for_context(
+                model,
+                max_input,
+                max_output,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
 }
 
 fn priced_catalog() -> Arc<PriceCatalog> {
@@ -2072,6 +2141,7 @@ fn priced_catalog() -> Arc<PriceCatalog> {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: image_rate,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )
@@ -2723,17 +2793,10 @@ async fn local_limit_retryability_permanent_failures_preserve_declaration_order(
     }
 }
 
-#[tokio::test]
-async fn cache_bearing_request_below_body_cliff_reserves_cliff_cost_and_cache_token_bound() {
-    // Base input rate is $1/M (4,000 min tokens => 4,000 micros), while above-200k cliff input
-    // rate is $10/M. A request with a 4,000-token body estimate and an opaque cache marker
-    // reserves the policy worst-case bound (1,048,576 total tokens = 4,000 input + 1,044,576
-    // cache tokens at $10/M => 10,485,760 micros), covering even a 1,000,000-token cached
-    // prefix (10,040,000 micros). A 10,000,000-micro cap (well above the 2,000,010-micro
-    // minimum cliff-crossing amount) is rejected, while an 11,000,000-micro cap is admitted.
+async fn assert_responses_cost_boundary(body: String, boundary_micros: i64) {
     for (cap_micros, expected_status, expected_calls) in [
-        (10_000_000, StatusCode::TOO_MANY_REQUESTS, 0),
-        (11_000_000, StatusCode::OK, 1),
+        (boundary_micros - 1, StatusCode::TOO_MANY_REQUESTS, 0),
+        (boundary_micros, StatusCode::OK, 1),
     ] {
         let state = TestState::default();
         let lifecycle =
@@ -2742,18 +2805,58 @@ async fn cache_bearing_request_below_body_cliff_reserves_cliff_cost_and_cache_to
             .method("POST")
             .uri("/v1/responses")
             .header("x-api-key", managed_api_key())
-            .body(Bytes::from_static(
-                br#"{"model":"gpt-limit-test","prompt_cache_key":"cache-ns-1","input":"hi"}"#,
-            ))
+            .body(Bytes::from(body.clone()))
             .expect("OpenAI request builds");
         let response = handle(&lifecycle, request).await;
         let (status, _headers, _body) = collect_body(response).await;
-        assert_eq!(status, expected_status, "cap {cap_micros}");
+        assert_eq!(status, expected_status, "{body}, cap {cap_micros}");
         assert_eq!(
             state.upstream_calls.load(Ordering::Relaxed),
             expected_calls,
-            "cap {cap_micros}"
+            "{body}, cap {cap_micros}"
         );
+    }
+}
+
+#[tokio::test]
+async fn opaque_cache_reference_reserves_the_worst_case_cliff_bound() {
+    // A `container` reference adds provider-held content the body cannot bound:
+    // 1,048,576 total tokens at the above-200k $10/M rate => 10,485,760 micros.
+    assert_responses_cost_boundary(
+        r#"{"model":"gpt-limit-test","container":"cntr_opaque","input":"hi"}"#.to_owned(),
+        10_485_760,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cache_hint_with_provider_held_input_keeps_the_opaque_bound() {
+    // A stored prompt or a comparison response is provider-held input the body
+    // cannot size, so a hint next to it keeps the 10,485,760-micro opaque bound.
+    for body in [
+        r#"{"model":"gpt-limit-test","prompt_cache_key":"k","prompt":{"id":"pmpt_1"},"input":"hi"}"#,
+        r#"{"model":"gpt-limit-test","prompt_cache_options":{"comparison_response_id":"resp_1"},"input":"hi"}"#,
+    ] {
+        assert_responses_cost_boundary(body.to_owned(), 10_485_760).await;
+    }
+}
+
+#[tokio::test]
+async fn request_level_cache_hints_reserve_the_body_estimate_not_the_opaque_worst_case() {
+    // A request-level hint caches a prefix of this request's own input, so the
+    // cached prompt never exceeds the body. API-key writes may settle at the
+    // 12-hour rate (2.5x the $1/M input): the 4,000-token floor reserves
+    // 10,000 micros instead of the 10,485,760-micro opaque bound.
+    for hint in [
+        r#""prompt_cache_key":"cache-ns-1""#,
+        r#""prompt_cache_retention":"24h""#,
+        r#""prompt_cache_options":{"mode":"explicit","ttl":"12h"}"#,
+    ] {
+        assert_responses_cost_boundary(
+            format!(r#"{{"model":"gpt-limit-test",{hint},"input":"hi"}}"#),
+            10_000,
+        )
+        .await;
     }
 }
 
@@ -3162,7 +3265,7 @@ async fn admission_automatic_and_explicit_local_markers_share_request_floor_once
 async fn admission_local_plus_opaque_marker_preserves_local_precedence() {
     let body = serde_json::json!({
         "model":PRICED_RAW_CLAUDE_ALIAS, "max_tokens":1,
-        "prompt_cache_key":"opaque-context",
+        "previous_response_id":"resp_opaque",
         "system":[{"type":"text","text":"p".repeat(16_000),"cache_control":{"type":"ephemeral","ttl":"5m"}}],
         "messages":[{"role":"user","content":[{"type":"text","text":"t".repeat(40_000)}]}]
     });
@@ -3909,6 +4012,7 @@ async fn admission_missing_and_unsupported_image_sources_keep_generic_estimate()
 #[derive(Clone, Default)]
 struct CapturingSignedDispatch {
     bodies: Arc<Mutex<Vec<Bytes>>>,
+    urls: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -3921,6 +4025,10 @@ impl UpstreamDispatch for CapturingSignedDispatch {
             .lock()
             .expect("captured bodies lock")
             .push(request.body().clone());
+        self.urls
+            .lock()
+            .expect("captured URLs lock")
+            .push(request.url().to_string());
         Ok(http::Response::new(Body::from(Bytes::from_static(
             br#"{"type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#,
         ))))

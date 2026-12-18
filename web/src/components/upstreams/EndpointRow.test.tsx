@@ -8,8 +8,9 @@ import {
 } from '@testing-library/react';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { ApiError } from '../../lib/api';
-import type { UpdateUpstreamRequest, Upstream } from '../../lib/queries';
+import { ApiError, type UpstreamDestinationRequest } from '../../lib/api';
+import { AuthSessionProvider } from '../../lib/authSession';
+import type { Upstream } from '../../lib/queries';
 import * as queries from '../../lib/queries';
 import {
   failedMutation,
@@ -23,7 +24,7 @@ vi.mock('../../lib/queries', async () => {
   const actual = (await vi.importActual('../../lib/queries')) as typeof queries;
   return {
     ...actual,
-    useUpdateUpstream: vi.fn(),
+    useUpdateUpstreamDestination: vi.fn(),
   };
 });
 
@@ -46,7 +47,7 @@ const upstream: Upstream = {
 // The hook's result contract; the mock below must stay assignable to it.
 type UpdateVariables = {
   id: string;
-  body: UpdateUpstreamRequest;
+  body: UpstreamDestinationRequest;
   spec_revision: number;
 };
 type UpdateMutation = UseMutationResult<Upstream, Error, UpdateVariables>;
@@ -65,7 +66,9 @@ const succeedWith =
 beforeEach(() => {
   vi.clearAllMocks();
   updateMutation = idleMutation(fns);
-  vi.mocked(queries.useUpdateUpstream).mockImplementation(() => updateMutation);
+  vi.mocked(queries.useUpdateUpstreamDestination).mockImplementation(
+    () => updateMutation,
+  );
 });
 
 afterEach(cleanup);
@@ -235,6 +238,42 @@ describe('EndpointRow default', () => {
 });
 
 describe('EndpointRow custom', () => {
+  test.each([
+    ['upstreams:update', false],
+    ['upstream_credentials:update', true],
+  ] as const)(
+    'offers Change in enforce mode with %s: %s',
+    (permission, allowed) => {
+      render(
+        <AuthSessionProvider
+          session={{
+            authority: 'issuer',
+            subject: 'operator',
+            kind: 'human',
+            provider_id: 'access',
+            auth_mode: 'external',
+            mode: 'enforce',
+            permissions: ['upstreams:read', permission],
+            email: null,
+            display_name: null,
+            expires_at_unix_secs: null,
+            catalog_epoch: 1,
+            actor_id: 'operator-id',
+            actor_etag: 2,
+            settings_etag: 3,
+          }}
+          refreshSession={async () => {}}
+        >
+          <EndpointRow upstream={upstream} kind="api_key" />
+        </AuthSessionProvider>,
+      );
+      expect(screen.getByText(upstream.base_url!)).toBeDefined();
+      expect(
+        screen.queryByRole('button', { name: 'Change endpoint' }) !== null,
+      ).toBe(allowed);
+    },
+  );
+
   test('shows the URL in mono with the kind hint', () => {
     render(<EndpointRow upstream={upstream} kind="api_key" />);
     expect(screen.getByText('https://proxy.example.com').className).toContain(
@@ -444,41 +483,6 @@ describe('EndpointRow custom', () => {
     );
   });
 
-  test('keeps editing when the server does not confirm the clear', () => {
-    const success = vi.spyOn(toast, 'success');
-    const error = vi.spyOn(toast, 'error');
-    // An old backend ignores clear_base_url and returns the stored URL.
-    mutate.mockImplementationOnce(
-      succeedWith({ ...upstream, spec_revision: 8 }),
-    );
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use default' }));
-
-    expect(mutate.mock.calls[0][0].body.clear_base_url).toBe(true);
-    expect(success).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText('Base URL')).toBeDefined();
-  });
-
-  test('treats a missing base_url field as an unconfirmed clear', () => {
-    const success = vi.spyOn(toast, 'success');
-    const error = vi.spyOn(toast, 'error');
-    // An even older DTO omits base_url entirely from the response.
-    const { base_url: _omitted, ...withoutBaseUrl } = upstream;
-    mutate.mockImplementationOnce(succeedWith(withoutBaseUrl as Upstream));
-    render(<EndpointRow upstream={upstream} kind="api_key" />);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Use default' }));
-
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(success).not.toHaveBeenCalled();
-    expect(error).toHaveBeenCalledTimes(1);
-    expect(screen.getByLabelText('Base URL')).toBeDefined();
-  });
-
   test('offers no inline key fields: the key is replaced from Access', () => {
     render(<EndpointRow upstream={upstream} kind="api_key" />);
 
@@ -528,13 +532,6 @@ describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
       );
     },
   );
-
-  test('the update opts out of the global toast: failures render inline', () => {
-    render(<EndpointRow upstream={upstream} kind="oauth" />);
-    expect(queries.useUpdateUpstream).toHaveBeenCalledWith({
-      inlineError: true,
-    });
-  });
 
   test('OAuth custom URL reads with the OAuth hint and offers Use default', () => {
     render(<EndpointRow upstream={upstream} kind="oauth" />);

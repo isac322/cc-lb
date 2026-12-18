@@ -99,20 +99,6 @@ pub(crate) fn usage_event(
     }
 }
 
-pub(crate) fn legacy_inclusive_tokens(
-    buckets: &[(u64, u64)],
-    start_unix_secs: u64,
-    end_unix_secs: u64,
-) -> u64 {
-    buckets
-        .iter()
-        .filter(|(bucket_start_unix_secs, _)| {
-            *bucket_start_unix_secs >= start_unix_secs && *bucket_start_unix_secs <= end_unix_secs
-        })
-        .map(|(_, tokens)| *tokens)
-        .sum()
-}
-
 pub(crate) fn assert_close(actual: &serde_json::Value, expected: f64) {
     let actual = actual.as_f64().expect("aggregate field is numeric");
     assert!(

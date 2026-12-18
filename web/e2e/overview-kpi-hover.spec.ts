@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type {
   DashboardSummaryResponse,
   DashboardUsageResponse,
@@ -89,12 +90,23 @@ const summary: DashboardSummaryResponse = {
   observed: true,
 };
 
-/**
- * The same window with an empty sparkline. Totals stay put, so the page still
- * renders while the KPI charts hold zero buckets.
- */
 const emptySummary: DashboardSummaryResponse = {
   ...summary,
+  range: '1h',
+  window_end_unix_secs: TIMESTAMPS[0] + 3600,
+  totals: {
+    request_count: 0,
+    input_tokens: 0,
+    output_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    error_count: 0,
+    error_rate: 0,
+    virtual_cost_micros: 0,
+    avg_latency_ms: 0,
+    pricing_completeness: 'unknown',
+  },
+  observed: false,
   sparkline: { buckets: [] },
 };
 
@@ -274,7 +286,7 @@ const PRINCIPAL_COST_VALUES = [
   'Output',
   '$0.4000',
   '13%',
-  'Unattributed',
+  'Unsplit / total-only',
   '$2.0000',
   '67%',
   'Total',
@@ -294,7 +306,7 @@ const REFRESHED_PRINCIPAL_COST_VALUES = [
   'Output',
   '$0.2000',
   '7%',
-  'Unattributed',
+  'Unsplit / total-only',
   '$2.0000',
   '67%',
   'Total',
@@ -401,7 +413,7 @@ type OverviewFixtures = {
   summaryRanges: () => readonly string[];
   principalUsageRanges: () => readonly string[];
   principalUsageProjections: () => readonly string[];
-  poolHistoryPointLimits: () => readonly string[];
+  poolHistoryProjections: () => readonly string[];
   serveSummary: (next: DashboardSummaryResponse) => void;
   servePrincipalUsage: (next: DashboardUsageResponse) => void;
   servePoolHistory: (next: PoolHistoryResponse) => void;
@@ -418,7 +430,7 @@ async function installOverviewFixtures(page: Page): Promise<OverviewFixtures> {
   // The Overview issues exactly one usage query: the principal grouping.
   const principalUsageRanges: string[] = [];
   const principalUsageProjections: string[] = [];
-  const poolHistoryPointLimits: string[] = [];
+  const poolHistoryProjections: string[] = [];
 
   await page.addInitScript(() => {
     window.localStorage.setItem('cc-lb-admin-token', 'mock-token');
@@ -454,6 +466,7 @@ async function installOverviewFixtures(page: Page): Promise<OverviewFixtures> {
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/principals') {
@@ -544,19 +557,9 @@ async function installOverviewFixtures(page: Page): Promise<OverviewFixtures> {
     if (pathname === '/admin/v1/events/recent') {
       return json(200, { events: [], observed: true, count: 0, limit: 200 });
     }
-    if (pathname === '/admin/v1/subscription-quotas/aggregate') {
-      return json(200, {
-        now_unix_secs: TIMESTAMPS[2],
-        window_anchor_unix_secs: TIMESTAMPS[0],
-        max_staleness_secs: 300,
-        upstream_count: 1,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (pathname === '/admin/v1/subscription-quotas/pool-history') {
-      poolHistoryPointLimits.push(
-        url.searchParams.get('max_points_per_series') ?? '',
+      poolHistoryProjections.push(
+        url.searchParams.get('series_projection') ?? '',
       );
       return json(200, servedPoolHistory);
     }
@@ -580,7 +583,7 @@ async function installOverviewFixtures(page: Page): Promise<OverviewFixtures> {
     summaryRanges: () => [...summaryRanges],
     principalUsageRanges: () => [...principalUsageRanges],
     principalUsageProjections: () => [...principalUsageProjections],
-    poolHistoryPointLimits: () => [...poolHistoryPointLimits],
+    poolHistoryProjections: () => [...poolHistoryProjections],
     serveSummary: (next) => {
       servedSummary = next;
     },
@@ -841,7 +844,9 @@ test.describe('Overview KPI hover', () => {
     expect(
       fixtures.principalUsageProjections().every((value) => value === 'totals'),
     ).toBe(true);
-    await expect.poll(() => fixtures.poolHistoryPointLimits()).toContain('1000');
+    await expect
+      .poll(() => fixtures.poolHistoryProjections())
+      .toContain('overview');
 
     const surfaceLuminance: number[] = [];
     for (const theme of THEMES) {
@@ -910,14 +915,15 @@ test.describe('Overview KPI hover', () => {
     await hoverChartCenter(page, 'tokens');
     await expectSynchronizedTooltips(page);
 
-    // Buckets drain away under an open tooltip: the tiles survive, the charts
-    // and their tooltips leave with the data.
+    // Old readings clear even though the chart remains as a zero baseline.
     fixtures.serveSummary(emptySummary);
     await selectRange(page, '1h');
     await expect.poll(() => fixtures.summaryRanges()).toContain('1h');
-    await expect(page.getByTestId('overview-kpi-chart-tokens')).toHaveCount(0);
+    await expect(page.getByTestId('overview-kpi-chart-tokens')).toBeVisible();
     await expectTooltipsHidden(page);
-    await expect(page.getByTestId('overview-kpi-tokens')).toBeVisible();
+    await expect(
+      page.getByTestId('overview-kpi-tokens').locator('[data-slot="value"]'),
+    ).toHaveText('0 (0 tokens)');
 
     // Buckets come back: hovering still resolves to the same shared bucket
     // across all five charts.
@@ -948,6 +954,13 @@ test.describe('Overview KPI hover', () => {
     const stalePrincipalRow = await page
       .getByTestId('top-principal-row')
       .innerText();
+
+    const hoverTarget = await page
+      .getByTestId('overview-kpi-chart-tokens')
+      .evaluateHandle((chart) => {
+        const box = chart.getBoundingClientRect();
+        return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      });
 
     // Parked on this document: a reload would take it with the stale numbers,
     // so finding it later proves the fresh numbers landed in place.
@@ -996,6 +1009,8 @@ test.describe('Overview KPI hover', () => {
     // band than the 40/50 the first payload drew.
     const liveSeries = await readTokensSecondaryGeometry(page);
     expect(liveSeries.height).toBeGreaterThan(staleSeries.height);
+    expect(await hoverTarget.evaluate((node) => node?.isConnected)).toBe(true);
+    await hoverTarget.dispose();
 
     // Only the cache hit moved in the principal row. The refreshed payload keeps
     // its requests, tokens and cost, so anything else changing here means the
@@ -1124,6 +1139,8 @@ test.describe('Overview KPI hover', () => {
     const fixtures = await installOverviewFixtures(page);
     const nowUnixSecs = Math.floor(Date.now() / 1000);
     const latestPoint = (utilizationPercent: number) => ({
+      pool_pace_fraction: null,
+      next_reset_unix_secs: null,
       snapshot_at_unix_secs: nowUnixSecs - 60,
       utilization: utilizationPercent / 100,
       utilization_percent: utilizationPercent,
@@ -1132,12 +1149,20 @@ test.describe('Overview KPI hover', () => {
       stale_upstreams: 0,
       max_observed_at_unix_millis: (nowUnixSecs - 60) * 1000,
     });
+    // Hourly heartbeats establish continuous coverage between the peak and
+    // the last reading. A six-day gap would correctly break the line.
+    const heartbeats = (percent: number) =>
+      Array.from({ length: 6 * 24 }, (_, index) => ({
+        snapshot_at_unix_secs: nowUnixSecs - (6 * 24 - index) * 3600,
+        utilization_percent: percent,
+      }));
     fixtures.servePoolHistory({
       now_unix_secs: nowUnixSecs,
       windows: [
         {
           window: '5h',
-          latest: latestPoint(18),
+          latest: latestPoint(20),
+          current: latestPoint(18),
           series: [
             {
               snapshot_at_unix_secs: nowUnixSecs - 60,
@@ -1147,12 +1172,10 @@ test.describe('Overview KPI hover', () => {
         },
         {
           window: '7d',
-          latest: latestPoint(35),
+          latest: latestPoint(38),
+          current: latestPoint(35),
           series: [
-            {
-              snapshot_at_unix_secs: nowUnixSecs - 6 * 24 * 60 * 60,
-              utilization_percent: 40,
-            },
+            ...heartbeats(40),
             {
               snapshot_at_unix_secs: nowUnixSecs - 60,
               utilization_percent: 38,
@@ -1161,12 +1184,10 @@ test.describe('Overview KPI hover', () => {
         },
         {
           window: '7d_fable',
-          latest: latestPoint(109),
+          latest: latestPoint(110),
+          current: latestPoint(109),
           series: [
-            {
-              snapshot_at_unix_secs: nowUnixSecs - 6 * 24 * 60 * 60,
-              utilization_percent: 137,
-            },
+            ...heartbeats(137),
             {
               snapshot_at_unix_secs: nowUnixSecs - 60,
               utilization_percent: 110,

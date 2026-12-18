@@ -68,9 +68,10 @@ export function OAuthReconnectSummary({
           ),
     [provider, upstreams.data],
   );
-  const { nudges, isError: nudgeError } =
-    useOAuthReconnectNudges(scopedUpstreams);
-  const isError = upstreams.isError || nudgeError;
+  const { nudges, isError } = useOAuthReconnectNudges(
+    scopedUpstreams,
+    upstreams.error,
+  );
 
   const entries = useMemo(() => {
     const list: { id: string; name: string; nudge: OAuthReconnectNudge }[] = [];

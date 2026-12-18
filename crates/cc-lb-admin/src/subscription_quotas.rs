@@ -6,7 +6,7 @@ mod series;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -16,12 +16,12 @@ use cc_lb_control::gemini_period_unknown_quota::{
     GeminiQuotaGroupKind, GeminiRawMeterOrigin, load_gemini_period_unknown_quota,
 };
 use cc_lb_control::subscription_quotas::{
-    AggregateBuildParams, AggregateResponse, POOL_SNAPSHOT_HEARTBEAT_SECS,
+    AggregateBuildParams, AggregateResponse, POOL_SNAPSHOT_HEARTBEAT_SECS, ProviderPoolSnapshot,
     build_cc_lb_aggregate_response_for_provider, build_provider_pool_quota_snapshots,
-    current_quota_observation, data_state_str, index_current_quota_samples,
-    list_all_upstreams_storage, now_unix_millis, pool_provider_kind, pool_provider_weighting,
-    pool_quota_upstreams, provider_quota_windows, provider_supports_window,
-    snapshot_matches_source, sources_for_merge,
+    build_provider_pool_quota_snapshots_for_upstreams, current_quota_observation, data_state_str,
+    index_current_quota_samples, list_all_upstreams_storage, now_unix_millis, pool_provider_kind,
+    pool_provider_weighting, pool_quota_upstreams, provider_quota_windows,
+    provider_supports_window, snapshot_matches_source, sources_for_merge,
 };
 use cc_lb_domain::{
     SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaCredits, SubscriptionQuotaDataState,
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::AdminState;
+use crate::{AdminState, rbac::routes::ProtectedRouter};
 use series::list_subscription_quota_series;
 
 const DEFAULT_SERIES_BUCKET_SECS: u64 = 300;
@@ -47,9 +47,10 @@ const MAX_SERIES_UPSTREAMS: usize = 50;
 const RESET_DROP_THRESHOLD: f64 = 0.5;
 const GAP_MARKER_MULTIPLIER: u64 = 2;
 const POOL_HISTORY_GAP_SLACK_SECS: i64 = 300;
+const MAX_OVERVIEW_POOL_HISTORY_RANGE_SECS: i64 = 7 * 24 * 60 * 60;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/subscription-quotas/latest", get(handle_latest))
         .route("/admin/v1/subscription-quotas/series", get(handle_series))
         .route(
@@ -88,17 +89,6 @@ struct LatestUpstreamResponse {
     windows: Vec<LatestWindowResponse>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     period_unknown_meters: Vec<LatestPeriodUnknownMeterResponse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_summary: Option<LatestRawQuotaResponse>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_fallback: Option<LatestRawQuotaResponse>,
-}
-
-/// Opaque provider evidence with its own successful observation time.
-#[derive(Debug, Serialize, Deserialize)]
-struct LatestRawQuotaResponse {
-    observed_at_unix_millis: u64,
-    body: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -276,6 +266,8 @@ struct PoolHistoryQuery {
 #[derive(Debug, Serialize)]
 struct PoolHistoryResponse {
     now_unix_secs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range_secs: Option<i64>,
     weighting: &'static str,
     windows: Vec<PoolHistoryWindowResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +278,8 @@ struct PoolHistoryResponse {
 struct PoolHistoryWindowResponse {
     window: String,
     latest: Option<PoolHistoryPoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<PoolHistoryCurrent>,
     series: PoolHistorySeries,
 }
 
@@ -313,6 +307,18 @@ struct PoolHistoryPoint {
 }
 
 #[derive(Debug, Serialize)]
+struct PoolHistoryCurrent {
+    #[serde(flatten)]
+    point: PoolHistoryPoint,
+    pool_pace_fraction: Option<f64>,
+    next_reset_unix_secs: Option<u64>,
+    confidence: Option<String>,
+    missing_metadata_upstreams: i64,
+    header_contributing_upstreams: i64,
+    api_contributing_upstreams: i64,
+}
+
+#[derive(Debug, Serialize)]
 struct PoolHistorySeriesPoint {
     snapshot_at_unix_secs: i64,
     utilization_percent: Option<f64>,
@@ -325,7 +331,20 @@ async fn build_pool_history_response(
     let provider = parse_pool_quota_provider(query.provider.as_deref())?;
     let mut windows = parse_pool_history_windows(query.windows.as_deref(), provider)?;
     let storage = storage(state)?;
+    let history_now_unix_millis = now_unix_millis(&*state.clock);
     let compact_series = match query.series_projection.as_deref() {
+        Some("overview") => {
+            let range_secs = overview_pool_history_range(&query)?;
+            return build_overview_pool_history(
+                state,
+                storage,
+                provider,
+                windows,
+                range_secs,
+                history_now_unix_millis,
+            )
+            .await;
+        }
         None | Some("full") => false,
         Some("chart") => true,
         Some(value) => {
@@ -336,7 +355,6 @@ async fn build_pool_history_response(
                 .into_response());
         }
     };
-    let history_now_unix_millis = now_unix_millis(&*state.clock);
     let now_unix_secs = (history_now_unix_millis / 1_000) as i64;
     let default_lookback_secs: i64 = 6 * 60 * 60;
     let (since_unix_secs, until_unix_secs) = if let Some(range_secs) = query.relative_range_secs {
@@ -486,12 +504,10 @@ async fn build_pool_history_response(
         .map_err(storage_error)?
         .into_iter()
         .map(|snapshot| {
-            let mut point = pool_history_point_from_record(&PoolQuotaSnapshotSummaryRecord::from(
-                &snapshot.record,
-            ));
-            point.oldest_observed_at_unix_millis = snapshot.oldest_observed_at_unix_millis;
-            point.max_staleness_secs = Some(snapshot.max_staleness_secs);
-            (snapshot.record.window, point)
+            (
+                snapshot.record.window,
+                pool_history_point_from_snapshot(&snapshot),
+            )
         })
         .collect()
     };
@@ -542,6 +558,7 @@ async fn build_pool_history_response(
         .map(|window| PoolHistoryWindowResponse {
             window: window.as_str().to_owned(),
             latest: latest_by_window.remove(&window),
+            current: None,
             series: if compact_series {
                 PoolHistorySeries::Chart(chart_series_by_window.remove(&window).unwrap_or_default())
             } else {
@@ -575,10 +592,163 @@ async fn build_pool_history_response(
 
     Ok(PoolHistoryResponse {
         now_unix_secs,
+        range_secs: None,
         weighting: pool_provider_weighting(provider),
         windows: response_windows,
         credits,
     })
+}
+
+fn overview_pool_history_range(query: &PoolHistoryQuery) -> Result<i64, Response> {
+    if query.since_unix_secs.is_some() || query.until_unix_secs.is_some() {
+        return Err(bad_request(
+            "ambiguous_history_range",
+            "pool history overview accepts only a server-relative range",
+        ));
+    }
+    if query.max_points_per_series.is_some() {
+        return Err(bad_request(
+            "invalid_history_point_limit",
+            "pool history overview does not downsample; omit max_points_per_series",
+        ));
+    }
+    if query
+        .window_quantum_secs
+        .is_some_and(|quantum| quantum != 60)
+    {
+        return Err(bad_request(
+            "invalid_window_quantum",
+            "pool history overview requires a 60-second window quantum",
+        ));
+    }
+    query
+        .relative_range_secs
+        .filter(|range| (1..=MAX_OVERVIEW_POOL_HISTORY_RANGE_SECS).contains(range))
+        .ok_or_else(|| {
+            bad_request(
+                "invalid_relative_range",
+                "pool history overview requires relative_range_secs between 1 and 604800",
+            )
+        })
+}
+
+async fn build_overview_pool_history(
+    state: &AdminState,
+    storage: &dyn Storage,
+    provider: PoolQuotaProvider,
+    mut windows: Vec<SubscriptionQuotaWindow>,
+    range_secs: i64,
+    now_unix_millis: u64,
+) -> Result<PoolHistoryResponse, Response> {
+    let now_unix_secs = (now_unix_millis / 1_000) as i64;
+    let since_unix_secs = now_unix_secs - range_secs;
+    let upstreams = pool_quota_upstreams(
+        list_all_upstreams(storage).await?,
+        None,
+        pool_provider_kind(provider),
+    );
+    let mut current = build_provider_pool_quota_snapshots_for_upstreams(
+        storage,
+        &state.dynamic_view,
+        provider,
+        &windows,
+        &upstreams,
+        &*state.clock,
+    )
+    .await
+    .map_err(storage_error)?
+    .into_iter()
+    .map(|snapshot| {
+        (
+            snapshot.record.window,
+            PoolHistoryCurrent {
+                point: pool_history_point_from_snapshot(&snapshot),
+                pool_pace_fraction: snapshot.pool_pace_fraction,
+                next_reset_unix_secs: snapshot.next_reset_unix_secs,
+                confidence: snapshot.confidence,
+                missing_metadata_upstreams: snapshot.record.missing_metadata_upstreams,
+                header_contributing_upstreams: snapshot.record.header_contributing_upstreams,
+                api_contributing_upstreams: snapshot.record.api_contributing_upstreams,
+            },
+        )
+    })
+    .collect::<BTreeMap<_, _>>();
+    // An all-absent Anthropic window is not unknown and must not be revived
+    // by an older stored series. The live builder leaves that window out.
+    windows.retain(|window| current.contains_key(window));
+    let mut recorded_latest = if provider == PoolQuotaProvider::Anthropic {
+        storage
+            .list_latest_pool_quota_snapshot_summaries(provider, &windows)
+            .await
+            .map_err(storage_error)?
+            .iter()
+            .map(|record| (record.window, pool_history_point_from_record(record)))
+            .collect::<BTreeMap<_, _>>()
+    } else {
+        BTreeMap::new()
+    };
+
+    let mut series = BTreeMap::<_, Vec<_>>::new();
+    for record in storage
+        .list_pool_quota_exact_points_in_range(provider, &windows, since_unix_secs, now_unix_secs)
+        .await
+        .map_err(storage_error)?
+    {
+        series
+            .entry(record.window)
+            .or_default()
+            .push(pool_history_series_point_from_record(&record));
+    }
+    let windows = windows
+        .into_iter()
+        .filter_map(|window| {
+            let current = current.remove(&window)?;
+            let latest = if provider == PoolQuotaProvider::Anthropic {
+                recorded_latest.remove(&window)
+            } else {
+                Some(current.point.clone())
+            };
+            Some(PoolHistoryWindowResponse {
+                window: window.as_str().to_owned(),
+                latest,
+                current: Some(current),
+                series: PoolHistorySeries::Chart(series.remove(&window).unwrap_or_default()),
+            })
+        })
+        .collect();
+
+    let credits = if provider == PoolQuotaProvider::Openai {
+        Some(
+            credits::build_history(
+                state,
+                upstreams,
+                since_unix_secs.max(0) as u64,
+                now_unix_secs as u64,
+                now_unix_millis,
+                DEFAULT_SERIES_MAX_POINTS as usize,
+            )
+            .await?
+            .pool,
+        )
+    } else {
+        None
+    };
+
+    Ok(PoolHistoryResponse {
+        now_unix_secs,
+        range_secs: Some(range_secs),
+        weighting: pool_provider_weighting(provider),
+        windows,
+        credits,
+    })
+}
+
+fn pool_history_point_from_snapshot(snapshot: &ProviderPoolSnapshot) -> PoolHistoryPoint {
+    let mut point =
+        pool_history_point_from_record(&PoolQuotaSnapshotSummaryRecord::from(&snapshot.record));
+    point.oldest_observed_at_unix_millis = snapshot.oldest_observed_at_unix_millis;
+    point.max_staleness_secs = Some(snapshot.max_staleness_secs);
+    point
 }
 
 fn parse_pool_history_windows(
@@ -712,11 +882,9 @@ async fn build_latest_response(
                 .await
                 .map_err(storage_error)?
             {
-                if !cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.contains(&sample.window) {
-                    dynamic_view
-                        .subscription_quota_cache
-                        .upsert_durable_if_newer(&sample);
-                }
+                dynamic_view
+                    .subscription_quota_cache
+                    .upsert_durable_if_newer(&sample);
                 durable_latest_by_upstream
                     .entry(sample.upstream_id)
                     .or_default()
@@ -727,16 +895,14 @@ async fn build_latest_response(
     let mut response_upstreams = Vec::with_capacity(upstreams.len());
 
     for upstream in upstreams {
-        let mut snapshots = if upstream.kind == UpstreamKind::XaiOauth {
-            // xAI is display-only; the proxy routing cache never holds these windows.
-            Vec::new()
-        } else {
-            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+        let mut snapshots = dynamic_view
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
-            )
-        };
+            );
         let cache_has_no_observations = snapshots.is_empty()
             || (db_only_split
                 && snapshots
@@ -755,50 +921,23 @@ async fn build_latest_response(
                 );
         }
         let mut period_unknown_meters = Vec::new();
-        let mut raw_summary = None;
-        let mut raw_fallback = None;
         if upstream.kind == UpstreamKind::GeminiOauth && include_period_unknown_meters {
-            let mut credential_profile = None;
             let record = load_gemini_period_unknown_quota(storage, upstream.id)
                 .await
                 .map_err(storage_error)?
                 .filter(|record| match upstream.oauth_credentials.as_ref() {
                     Some(credentials) => credentials
                         .decrypt(&state.aead, upstream.id.as_bytes())
-                        .map(|bundle| {
-                            credential_profile = Some(bundle.oauth_profile);
+                        .is_ok_and(|bundle| {
                             record.binding.matches_credential(
                                 bundle.account_id.as_deref(),
                                 bundle.project_id.as_deref(),
                                 upstream.oauth_token_generation,
                             )
-                        })
-                        .unwrap_or(false),
+                        }),
                     None => record.binding.is_unscoped(),
                 });
             if let Some(record) = record {
-                // Raw provider bodies require a real owner binding; legacy
-                // unscoped meter records remain displayable, but never raw JSON.
-                if record.binding.identity_sha256.is_some()
-                    && let Some(responses) = record.raw_responses
-                    && responses.oauth_profile.is_some()
-                    && responses.oauth_profile == credential_profile
-                {
-                    raw_summary = responses
-                        .summary
-                        .zip(responses.summary_observed_at_unix_millis)
-                        .map(|(body, observed_at_unix_millis)| LatestRawQuotaResponse {
-                            observed_at_unix_millis,
-                            body,
-                        });
-                    raw_fallback = responses
-                        .fallback
-                        .zip(responses.fallback_observed_at_unix_millis)
-                        .map(|(body, observed_at_unix_millis)| LatestRawQuotaResponse {
-                            observed_at_unix_millis,
-                            body,
-                        });
-                }
                 for (group, group_record, canonical_windows) in [
                     (
                         GeminiQuotaGroupKind::Gemini,
@@ -878,8 +1017,6 @@ async fn build_latest_response(
             upstream_name: upstream.name,
             windows,
             period_unknown_meters,
-            raw_summary,
-            raw_fallback,
         });
     }
 
@@ -925,16 +1062,27 @@ async fn build_series_response(
         .windows
         .as_deref()
         .is_none_or(|raw| raw.trim().is_empty())
-        && upstreams
+    {
+        if upstreams
             .iter()
             .any(|upstream| upstream.kind == UpstreamKind::GeminiOauth)
-    {
-        windows.extend([
-            SubscriptionQuotaWindow::GeminiFiveHour,
-            SubscriptionQuotaWindow::GeminiSevenDay,
-            SubscriptionQuotaWindow::ThirdPartyFiveHour,
-            SubscriptionQuotaWindow::ThirdPartySevenDay,
-        ]);
+        {
+            windows.extend([
+                SubscriptionQuotaWindow::GeminiFiveHour,
+                SubscriptionQuotaWindow::GeminiSevenDay,
+                SubscriptionQuotaWindow::ThirdPartyFiveHour,
+                SubscriptionQuotaWindow::ThirdPartySevenDay,
+            ]);
+        }
+        if upstreams
+            .iter()
+            .any(|upstream| upstream.kind == UpstreamKind::XaiOauth)
+        {
+            windows.extend([
+                SubscriptionQuotaWindow::XaiWeekly,
+                SubscriptionQuotaWindow::XaiMonthly,
+            ]);
+        }
     }
     let upstream_ids = upstreams
         .into_iter()

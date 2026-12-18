@@ -1,6 +1,6 @@
 import { ChevronRight } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { eventTime } from '../../lib/api';
+import { type AuditEntry, eventTime } from '../../lib/api';
 import { httpStatusTextClass } from '../../lib/format';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -8,9 +8,7 @@ import { cx, Drawer } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
   AUDIT_CATEGORY_LABEL,
-  type AuditEntryLike,
   auditActorLabel,
-  auditCategory,
   auditTarget,
   cleanAuditPayload,
   humanizeAuditAction,
@@ -59,7 +57,7 @@ export function AuditEntryDrawer({
   maps,
   onClose,
 }: {
-  entry: AuditEntryLike | null;
+  entry: AuditEntry | null;
   maps: NameMaps;
   onClose: () => void;
 }) {
@@ -107,7 +105,7 @@ export function AuditEntryDrawer({
                 )}
               </DetailRow>
               <DetailRow label="Type">
-                {AUDIT_CATEGORY_LABEL[auditCategory(parsed.name)]}
+                {AUDIT_CATEGORY_LABEL[entry.category]}
               </DetailRow>
               <DetailRow label="Target">
                 {target ? (
@@ -141,14 +139,20 @@ export function AuditEntryDrawer({
                 </span>
               </DetailRow>
               <DetailRow label="Status">
-                <span
-                  className={cx(
-                    'tabular-nums',
-                    httpStatusTextClass(entry.status),
-                  )}
-                >
-                  {entry.status}
-                </span>
+                {entry.admin_action === 'shadow_would_deny' ? (
+                  <span className="text-text-muted">
+                    Allowed in shadow mode; recorded before the response
+                  </span>
+                ) : (
+                  <span
+                    className={cx(
+                      'tabular-nums',
+                      httpStatusTextClass(entry.status),
+                    )}
+                  >
+                    {entry.status}
+                  </span>
+                )}
               </DetailRow>
               <DetailRow label="Entry ID">
                 <span className="font-mono text-data">{entry.request_id}</span>

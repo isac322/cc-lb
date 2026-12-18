@@ -7,9 +7,12 @@ pub mod loader;
 mod loader_cache;
 mod subscription_rules;
 mod tier_resolver;
+pub mod xai_catalog_parser;
+pub mod xai_overlay_loader;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -19,8 +22,7 @@ pub use cost::{
     virtual_cost_micros_full_with_context_and_provider_writes_for_context,
 };
 use cost::{
-    record_missing_price_field, resolved_cache_creation_1h_price,
-    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot,
+    record_missing_price_field, resolved_cache_creation_1h_price, virtual_cost_with_gemini_rates,
 };
 pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
@@ -32,6 +34,14 @@ pub use lifecycle_pricing_subscriber::{
     PricingSubscriberHandle, spawn_lifecycle_pricing_subscriber,
 };
 pub use loader::{FetchedCatalog, LiteLlmLoader, LoaderError};
+pub use xai_catalog_parser::{
+    XAI_PRICE_CATALOG_SOURCE, XaiCatalogOverlay, parse_xai_catalog_overlay_json,
+};
+pub use xai_overlay_loader::{
+    MAX_XAI_OAUTH_OVERLAY_SOURCES_PER_TICK, SelectedXaiOverlaySources, XAI_OAUTH_CLIENT_VERSION,
+    XaiOverlayAuthKind, XaiOverlayLoader, XaiOverlaySource, is_trusted_xai_catalog_base_url,
+    select_trusted_xai_api_key_upstreams, select_trusted_xai_oauth_overlay_sources,
+};
 
 /// Prices normalized usage counters using a caller-supplied catalog snapshot.
 #[allow(clippy::too_many_arguments)]
@@ -53,13 +63,14 @@ fn compute_usage_fields_cost_in_snapshot(
     service_tier: Option<&str>,
     usage_present: bool,
     pricing_context: PricingContext,
+    gemini: cost::GeminiCostOptions<'_>,
 ) -> ComputedCostBreakdown {
     if !usage_present
         || cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
         return ComputedCostBreakdown::unknown();
     }
-    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+    virtual_cost_with_gemini_rates(
         snapshot,
         model,
         input_tokens,
@@ -75,55 +86,15 @@ fn compute_usage_fields_cost_in_snapshot(
         cache_write_input_tokens_12h,
         service_tier,
         pricing_context,
+        gemini,
     )
     .unwrap_or_else(ComputedCostBreakdown::unknown)
 }
 
-/// Prices normalized usage counters without treating absent or invalid usage as free.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_usage_fields_cost(
-    model: &str,
-    input_tokens: u64,
-    output_tokens: u64,
-    input_image_tokens: Option<u64>,
-    output_image_tokens: Option<u64>,
-    cache_creation_input_tokens: u64,
-    cache_creation_input_tokens_5m: u64,
-    cache_creation_input_tokens_1h: u64,
-    cache_read_input_tokens: u64,
-    cache_write_input_tokens: Option<u64>,
-    cache_write_input_tokens_30m: Option<u64>,
-    cache_write_input_tokens_12h: Option<u64>,
-    cache_write_evidence: Option<cc_lb_request_log::RequestCacheEvidence>,
-    service_tier: Option<&str>,
-    usage_present: bool,
-    pricing_context: PricingContext,
-) -> ComputedCostBreakdown {
-    if !usage_present
-        || cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
-    {
-        return ComputedCostBreakdown::unknown();
-    }
-    let snapshot = global_catalog().current();
-    compute_usage_fields_cost_in_snapshot(
-        &snapshot,
-        model,
-        input_tokens,
-        output_tokens,
-        input_image_tokens,
-        output_image_tokens,
-        cache_creation_input_tokens,
-        cache_creation_input_tokens_5m,
-        cache_creation_input_tokens_1h,
-        cache_read_input_tokens,
-        cache_write_input_tokens,
-        cache_write_input_tokens_30m,
-        cache_write_input_tokens_12h,
-        cache_write_evidence,
-        service_tier,
-        usage_present,
-        pricing_context,
-    )
+fn derived_cost_matches_provider_ticks(computed_micros: i64, ticks_micros: i64) -> bool {
+    let diff = computed_micros.abs_diff(ticks_micros);
+    let tolerance = (ticks_micros.unsigned_abs() / 100).max(10);
+    diff <= tolerance
 }
 
 /// Prices each upstream call slice against one coherent catalog snapshot and sums components.
@@ -155,19 +126,30 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         }
     };
     let mut all_slices_catalog_priced = true;
-    let mut total_ticks: Option<u128> = Some(0);
+    let mut any_slice_unknown = false;
+    let mut catalog_total_micros: i64 = 0;
+    let mut ticks_only_sum: u128 = 0;
+    let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
     for slice in slices {
         if slice.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid) {
             return ComputedCostBreakdown::unknown();
         }
-        total_ticks = total_ticks
-            .zip(slice.provider_cost_usd_ticks)
-            .map(|(acc, ticks)| acc.saturating_add(u128::from(ticks)));
-        if !all_slices_catalog_priced {
+        let slice_requires_provider_cost = pricing_context == PricingContext::Xai
+            && (slice.has_server_side_tool_usage() || slice.prefer_provider_cost_when_zero_token);
+        if slice_requires_provider_cost {
+            all_slices_catalog_priced = false;
+            if let Some(ticks) = slice.provider_cost_usd_ticks {
+                ticks_only_sum = ticks_only_sum.saturating_add(u128::from(ticks));
+            } else {
+                any_slice_unknown = true;
+            }
             continue;
         }
         let slice_context = match pricing_context {
-            PricingContext::Api | PricingContext::Xai => pricing_context,
+            PricingContext::Api
+            | PricingContext::Gemini
+            | PricingContext::Vertex
+            | PricingContext::Xai => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
@@ -190,43 +172,67 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             slice.service_tier.as_deref(),
             true,
             slice_context,
+            cost::GeminiCostOptions::default(),
         );
         if slice_cost.pricing_status == PricingStatus::Unknown {
             all_slices_catalog_priced = false;
+            if let Some(ticks) = slice.provider_cost_usd_ticks {
+                ticks_only_sum = ticks_only_sum.saturating_add(u128::from(ticks));
+            } else {
+                any_slice_unknown = true;
+            }
             continue;
         }
-        total.input_micros = total.input_micros.saturating_add(slice_cost.input_micros);
-        total.output_micros = total.output_micros.saturating_add(slice_cost.output_micros);
-        total.cache_creation_5m_micros = total
-            .cache_creation_5m_micros
-            .saturating_add(slice_cost.cache_creation_5m_micros);
-        total.cache_creation_1h_micros = total
-            .cache_creation_1h_micros
-            .saturating_add(slice_cost.cache_creation_1h_micros);
-        total.cache_read_micros = total
-            .cache_read_micros
-            .saturating_add(slice_cost.cache_read_micros);
-        add_opt(&mut total.cache_write_micros, slice_cost.cache_write_micros);
-        add_opt(
-            &mut total.cache_write_30m_micros,
-            slice_cost.cache_write_30m_micros,
-        );
-        add_opt(
-            &mut total.cache_write_12h_micros,
-            slice_cost.cache_write_12h_micros,
-        );
-        total.total_micros = total.total_micros.saturating_add(slice_cost.total_micros);
+        if is_derived_variant && let Some(ticks) = slice.provider_cost_usd_ticks {
+            let ticks_micros = xai_ticks_to_micros_usd(ticks);
+            if !derived_cost_matches_provider_ticks(slice_cost.total_micros, ticks_micros) {
+                cost::record_missing_price_field(
+                    &normalize_model_id(model),
+                    "derived_variant_ticks_mismatch",
+                );
+                all_slices_catalog_priced = false;
+                ticks_only_sum = ticks_only_sum.saturating_add(u128::from(ticks));
+                continue;
+            }
+        }
+        catalog_total_micros = catalog_total_micros.saturating_add(slice_cost.total_micros);
+        if all_slices_catalog_priced {
+            total.input_micros = total.input_micros.saturating_add(slice_cost.input_micros);
+            total.output_micros = total.output_micros.saturating_add(slice_cost.output_micros);
+            total.cache_creation_5m_micros = total
+                .cache_creation_5m_micros
+                .saturating_add(slice_cost.cache_creation_5m_micros);
+            total.cache_creation_1h_micros = total
+                .cache_creation_1h_micros
+                .saturating_add(slice_cost.cache_creation_1h_micros);
+            total.cache_read_micros = total
+                .cache_read_micros
+                .saturating_add(slice_cost.cache_read_micros);
+            add_opt(&mut total.cache_write_micros, slice_cost.cache_write_micros);
+            add_opt(
+                &mut total.cache_write_30m_micros,
+                slice_cost.cache_write_30m_micros,
+            );
+            add_opt(
+                &mut total.cache_write_12h_micros,
+                slice_cost.cache_write_12h_micros,
+            );
+            total.total_micros = total.total_micros.saturating_add(slice_cost.total_micros);
+        }
     }
-    if all_slices_catalog_priced {
-        total
-    } else if let Some(ticks) = total_ticks {
-        ComputedCostBreakdown::known_total_only(xai_ticks_to_micros_usd_u128(ticks))
-    } else {
+    if any_slice_unknown {
         ComputedCostBreakdown::unknown()
+    } else if all_slices_catalog_priced {
+        total
+    } else {
+        ComputedCostBreakdown::known_total_only(
+            catalog_total_micros.saturating_add(xai_ticks_to_micros_usd_u128(ticks_only_sum)),
+        )
     }
 }
 
 /// Prices each upstream call slice independently against a single catalog snapshot.
+#[cfg(test)]
 pub(crate) fn compute_usage_slices_cost(
     model: &str,
     slices: &[cc_lb_lifecycle::UsagePricingSlice],
@@ -255,19 +261,51 @@ pub fn compute_usage_snapshot_cost_with_context(
     usage_present: bool,
     pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
+    compute_usage_snapshot_cost_for_endpoint(model, usage, usage_present, pricing_context, false)
+}
+
+pub fn compute_usage_snapshot_cost_for_endpoint(
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    pricing_context: PricingContext,
+    vertex_regional_endpoint: bool,
+) -> ComputedCostBreakdown {
     if !usage_present
         || usage.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
         return ComputedCostBreakdown::unknown();
     }
+    let installed = global_catalog().snapshot.load();
+    let snapshot = &installed.catalog;
     if !usage.pricing_slices.is_empty() {
-        return compute_usage_slices_cost(model, &usage.pricing_slices, pricing_context);
+        return compute_usage_slices_cost_in_snapshot(
+            snapshot,
+            model,
+            &usage.pricing_slices,
+            pricing_context,
+        );
     }
-    let breakdown = compute_usage_fields_cost(
+    if pricing_context == PricingContext::Xai
+        && (usage.has_server_side_tool_usage() || usage.prefer_provider_cost_when_zero_token)
+    {
+        return usage
+            .provider_cost_usd_ticks
+            .map(xai_ticks_to_micros_usd)
+            .map(ComputedCostBreakdown::known_total_only)
+            .unwrap_or_else(ComputedCostBreakdown::unknown);
+    }
+    let is_derived_variant = snapshot.is_derived_xai_variant(model, pricing_context);
+    let breakdown = compute_usage_fields_cost_in_snapshot(
+        snapshot,
         model,
-        usage.input_tokens,
+        usage
+            .input_tokens
+            .saturating_add(usage.tool_use_prompt_tokens.unwrap_or_default()),
         usage.output_tokens,
-        usage.input_image_tokens,
+        usage
+            .input_image_tokens
+            .map(|tokens| tokens.min(usage.input_tokens)),
         usage.output_image_tokens,
         usage.cache_creation_input_tokens,
         usage.cache_creation_input_tokens_5m,
@@ -280,8 +318,23 @@ pub fn compute_usage_snapshot_cost_with_context(
         usage.service_tier.as_deref(),
         usage_present,
         pricing_context,
+        cost::GeminiCostOptions {
+            model_rates: Some(&installed.gemini_rates),
+            regional_vertex: vertex_regional_endpoint,
+            tools: usage.server_side_tool_usage.as_ref(),
+        },
     );
     if breakdown.pricing_status == PricingStatus::Known {
+        if is_derived_variant && let Some(ticks) = usage.provider_cost_usd_ticks {
+            let ticks_micros = xai_ticks_to_micros_usd(ticks);
+            if !derived_cost_matches_provider_ticks(breakdown.total_micros, ticks_micros) {
+                cost::record_missing_price_field(
+                    &normalize_model_id(model),
+                    "derived_variant_ticks_mismatch",
+                );
+                return ComputedCostBreakdown::known_total_only(ticks_micros);
+            }
+        }
         return breakdown;
     }
     usage
@@ -344,6 +397,7 @@ pub enum NativePricingProvider {
     Anthropic,
     OpenAi,
     Gemini,
+    Xai,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -428,6 +482,8 @@ pub struct Pricing {
     pub input_image_per_million_usd: Option<UsdPerMillion>,
     #[serde(default)]
     pub output_image_per_million_usd: Option<UsdPerMillion>,
+    #[serde(default)]
+    pub image_price_micros_usd: Option<u64>,
     #[serde(default)]
     pub by_tier: BTreeMap<String, TierRate>,
     /// Provider-native prompt-cache rates. `None` preserves legacy catalog
@@ -532,6 +588,7 @@ impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
         match breakdown.pricing_status {
             PricingStatus::Known if breakdown.total_only => Self {
                 total_micros: Some(breakdown.total_micros),
+                cost_source: Some("provider_total".to_owned()),
                 ..Self::default()
             },
             PricingStatus::Known => Self {
@@ -544,6 +601,8 @@ impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
                 cache_write_micros: breakdown.cache_write_micros,
                 cache_write_30m_micros: breakdown.cache_write_30m_micros,
                 cache_write_12h_micros: breakdown.cache_write_12h_micros,
+                cost_source: Some("catalog".to_owned()),
+                server_side_tool_usage: None,
             },
             PricingStatus::Unknown => Self::default(),
         }
@@ -574,6 +633,30 @@ pub enum CatalogStatus {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct XaiImagePricingTier {
+    pub quality: Option<String>,
+    pub resolution: Option<String>,
+    pub size: Option<String>,
+    pub price_micros_usd: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct XaiModelMetadata {
+    #[serde(default)]
+    pub reasoning_effort: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub long_context_threshold: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub image_pricing_tiers: Vec<XaiImagePricingTier>,
+    #[serde(default)]
+    pub has_unbounded_image_pricing: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
     pub payload_hash: String,
     pub fetched_at_ms: u64,
@@ -587,7 +670,84 @@ pub struct CatalogSnapshot {
     pub cache_read_per_million_usd_by_tier: HashMap<String, BTreeMap<String, UsdPerMillion>>,
     #[serde(default)]
     pub above_tokens_rates: HashMap<String, BTreeMap<u64, ThresholdBand>>,
+    #[serde(default)]
+    pub xai_model_metadata: HashMap<String, XaiModelMetadata>,
     pub status: CatalogStatus,
+}
+
+pub(crate) struct ResolvedCatalogEntry<'a> {
+    pub(crate) model_key: Cow<'a, str>,
+    pub(crate) pricing: Cow<'a, Pricing>,
+    pub(crate) above_tokens_rates: Option<Cow<'a, BTreeMap<u64, ThresholdBand>>>,
+    pub(crate) cache_creation_per_million_usd: Option<UsdPerMillion>,
+    pub(crate) cache_read_per_million_usd: Option<UsdPerMillion>,
+    pub(crate) cache_creation_per_million_usd_by_tier:
+        Option<Cow<'a, BTreeMap<String, UsdPerMillion>>>,
+    pub(crate) cache_read_per_million_usd_by_tier: Option<Cow<'a, BTreeMap<String, UsdPerMillion>>>,
+}
+
+fn scale_native_rate(rate: &NativePricingRate, num: u64, den: u64) -> NativePricingRate {
+    NativePricingRate {
+        status: rate.status,
+        price_per_million_usd: rate
+            .price_per_million_usd
+            .map(|price| subscription_rules::scale_price(price, num, den)),
+    }
+}
+
+fn scale_threshold_rate(rate: &ThresholdRate, num: u64, den: u64) -> ThresholdRate {
+    ThresholdRate {
+        input_per_million_usd: rate
+            .input_per_million_usd
+            .map(|price| subscription_rules::scale_price(price, num, den)),
+        output_per_million_usd: rate
+            .output_per_million_usd
+            .map(|price| subscription_rules::scale_price(price, num, den)),
+        cache_creation_per_million_usd: rate
+            .cache_creation_per_million_usd
+            .map(|price| subscription_rules::scale_price(price, num, den)),
+        cache_read_per_million_usd: rate
+            .cache_read_per_million_usd
+            .map(|price| subscription_rules::scale_price(price, num, den)),
+    }
+}
+
+fn scale_threshold_bands(
+    bands: &BTreeMap<u64, ThresholdBand>,
+    num: u64,
+    den: u64,
+) -> BTreeMap<u64, ThresholdBand> {
+    bands
+        .iter()
+        .map(|(&threshold, band)| {
+            (
+                threshold,
+                ThresholdBand {
+                    default: scale_threshold_rate(&band.default, num, den),
+                    by_tier: band
+                        .by_tier
+                        .iter()
+                        .map(|(tier, rate)| (tier.clone(), scale_threshold_rate(rate, num, den)))
+                        .collect(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn scale_tier_price_map(
+    map: &BTreeMap<String, UsdPerMillion>,
+    num: u64,
+    den: u64,
+) -> BTreeMap<String, UsdPerMillion> {
+    map.iter()
+        .map(|(tier, price)| {
+            (
+                tier.clone(),
+                subscription_rules::scale_price(*price, num, den),
+            )
+        })
+        .collect()
 }
 
 impl CatalogSnapshot {
@@ -602,6 +762,7 @@ impl CatalogSnapshot {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::CostDisabled,
         }
     }
@@ -611,11 +772,7 @@ impl CatalogSnapshot {
     ) -> Option<(&'a String, &'a Pricing)> {
         self.models.get_key_value(model).or_else(|| {
             let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized).or_else(|| {
-                (!model.contains('/'))
-                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
-                    .flatten()
-            })
+            self.models.get_key_value(&normalized)
         })
     }
 
@@ -624,20 +781,307 @@ impl CatalogSnapshot {
         model: &str,
         pricing_context: PricingContext,
     ) -> Option<(&'a String, &'a Pricing)> {
-        self.models.get_key_value(model).or_else(|| {
-            let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized).or_else(|| {
-                (pricing_context == PricingContext::Xai && !model.contains('/'))
-                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
-                    .flatten()
-            })
-        })
+        match pricing_context {
+            PricingContext::Xai if !model.contains('/') => {
+                if let Some(found) = self.models.get_key_value(&format!("xai/{model}")) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if normalized != model
+                    && let Some(found) = self.models.get_key_value(&format!("xai/{normalized}"))
+                {
+                    return Some(found);
+                }
+            }
+            PricingContext::Vertex => {
+                if let Some(found) = self.lookup_model_entry(model) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if !normalized.contains('/') {
+                    if let Some(found) = self
+                        .models
+                        .get_key_value(&format!("vertex_ai/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                }
+                return None;
+            }
+            PricingContext::Gemini => {
+                if let Some(found) = self.lookup_model_entry(model) {
+                    return Some(found);
+                }
+                let normalized = normalize_model_id(model);
+                if !normalized.contains('/') {
+                    if let Some(found) = self.models.get_key_value(&format!("gemini/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                    if let Some(found) = self
+                        .models
+                        .get_key_value(&format!("vertex_ai/{normalized}"))
+                    {
+                        return Some(found);
+                    }
+                }
+                return None;
+            }
+            PricingContext::Api => {
+                if let Some(found) = self.lookup_model_entry(model) {
+                    return Some(found);
+                }
+                if !model.starts_with("openai/") && !model.starts_with("xai/") {
+                    let normalized = normalize_model_id(model);
+                    if !normalized.contains('/') {
+                        if let Some(found) =
+                            self.models.get_key_value(&format!("gemini/{normalized}"))
+                        {
+                            return Some(found);
+                        }
+                        if let Some(found) = self
+                            .models
+                            .get_key_value(&format!("vertex_ai/{normalized}"))
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+        self.lookup_model_entry(model)
+    }
+
+    fn direct_resolved_entry<'a>(
+        &'a self,
+        model_key: &'a String,
+        pricing: &'a Pricing,
+    ) -> ResolvedCatalogEntry<'a> {
+        ResolvedCatalogEntry {
+            model_key: Cow::Borrowed(model_key.as_str()),
+            pricing: Cow::Borrowed(pricing),
+            above_tokens_rates: self.above_tokens_rates.get(model_key).map(Cow::Borrowed),
+            cache_creation_per_million_usd: self
+                .cache_creation_per_million_usd
+                .get(model_key)
+                .copied(),
+            cache_read_per_million_usd: self.cache_read_per_million_usd.get(model_key).copied(),
+            cache_creation_per_million_usd_by_tier: self
+                .cache_creation_per_million_usd_by_tier
+                .get(model_key)
+                .map(Cow::Borrowed),
+            cache_read_per_million_usd_by_tier: self
+                .cache_read_per_million_usd_by_tier
+                .get(model_key)
+                .map(Cow::Borrowed),
+        }
+    }
+
+    fn scale_xai_variant_entry<'a>(
+        &'a self,
+        rule: &subscription_rules::XaiSubscriptionVariantRule,
+        base_key: &'a String,
+        base_pricing: &'a Pricing,
+    ) -> ResolvedCatalogEntry<'a> {
+        let (base_num, base_den) = rule.base_multiplier;
+        let (lc_num, lc_den) = rule.long_context_multiplier;
+        let variant_key = format!("xai/{}", rule.variant);
+        let native = base_pricing
+            .native
+            .as_ref()
+            .map(|native| ProviderNativePricing {
+                provider: native.provider,
+                ordinary_input: scale_native_rate(&native.ordinary_input, base_num, base_den),
+                cached_input_read: scale_native_rate(&native.cached_input_read, base_num, base_den),
+                cached_input_read_by_tier: native
+                    .cached_input_read_by_tier
+                    .iter()
+                    .map(|(tier, rate)| (tier.clone(), scale_native_rate(rate, base_num, base_den)))
+                    .collect(),
+                cached_input_read_above_tokens: scale_threshold_bands(
+                    &native.cached_input_read_above_tokens,
+                    lc_num,
+                    lc_den,
+                ),
+                total_write: native
+                    .total_write
+                    .iter()
+                    .map(|(lifetime, rate)| {
+                        (*lifetime, scale_native_rate(rate, base_num, base_den))
+                    })
+                    .collect(),
+                explicit_resource: native.explicit_resource.clone(),
+            });
+        let pricing = Pricing {
+            model: variant_key.clone(),
+            input_per_million_usd: subscription_rules::scale_price(
+                base_pricing.input_per_million_usd,
+                base_num,
+                base_den,
+            ),
+            output_per_million_usd: subscription_rules::scale_price(
+                base_pricing.output_per_million_usd,
+                base_num,
+                base_den,
+            ),
+            input_image_per_million_usd: base_pricing
+                .input_image_per_million_usd
+                .map(|price| subscription_rules::scale_price(price, base_num, base_den)),
+            output_image_per_million_usd: base_pricing
+                .output_image_per_million_usd
+                .map(|price| subscription_rules::scale_price(price, base_num, base_den)),
+            image_price_micros_usd: None,
+            by_tier: base_pricing
+                .by_tier
+                .iter()
+                .map(|(tier, rate)| {
+                    (
+                        tier.clone(),
+                        TierRate {
+                            input_per_million_usd: subscription_rules::scale_price(
+                                rate.input_per_million_usd,
+                                base_num,
+                                base_den,
+                            ),
+                            output_per_million_usd: subscription_rules::scale_price(
+                                rate.output_per_million_usd,
+                                base_num,
+                                base_den,
+                            ),
+                        },
+                    )
+                })
+                .collect(),
+            native,
+        };
+        ResolvedCatalogEntry {
+            model_key: Cow::Owned(variant_key),
+            pricing: Cow::Owned(pricing),
+            above_tokens_rates: self
+                .above_tokens_rates
+                .get(base_key)
+                .map(|bands| Cow::Owned(scale_threshold_bands(bands, lc_num, lc_den))),
+            cache_creation_per_million_usd: self
+                .cache_creation_per_million_usd
+                .get(base_key)
+                .copied()
+                .map(|price| subscription_rules::scale_price(price, base_num, base_den)),
+            cache_read_per_million_usd: self
+                .cache_read_per_million_usd
+                .get(base_key)
+                .copied()
+                .map(|price| subscription_rules::scale_price(price, base_num, base_den)),
+            cache_creation_per_million_usd_by_tier: self
+                .cache_creation_per_million_usd_by_tier
+                .get(base_key)
+                .map(|rates| Cow::Owned(scale_tier_price_map(rates, base_num, base_den))),
+            cache_read_per_million_usd_by_tier: self
+                .cache_read_per_million_usd_by_tier
+                .get(base_key)
+                .map(|rates| Cow::Owned(scale_tier_price_map(rates, base_num, base_den))),
+        }
+    }
+
+    pub(crate) fn resolve_model_entry_for_context<'a>(
+        &'a self,
+        model: &str,
+        pricing_context: PricingContext,
+    ) -> Option<ResolvedCatalogEntry<'a>> {
+        if let Some((model_key, pricing)) =
+            self.lookup_model_entry_for_context(model, pricing_context)
+        {
+            return Some(self.direct_resolved_entry(model_key, pricing));
+        }
+        let rule = subscription_rules::xai_subscription_variant_rule(model, pricing_context)?;
+        let (base_key, base_pricing) =
+            self.lookup_model_entry_for_context(rule.base_model, PricingContext::Xai)?;
+        Some(self.scale_xai_variant_entry(rule, base_key, base_pricing))
+    }
+
+    pub(crate) fn is_derived_xai_variant(
+        &self,
+        model: &str,
+        pricing_context: PricingContext,
+    ) -> bool {
+        if self
+            .lookup_model_entry_for_context(model, pricing_context)
+            .is_some()
+        {
+            return false;
+        }
+        let Some(rule) = subscription_rules::xai_subscription_variant_rule(model, pricing_context)
+        else {
+            return false;
+        };
+        self.lookup_model_entry_for_context(rule.base_model, PricingContext::Xai)
+            .is_some()
     }
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
+        self.lookup_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Per-image unit price for xAI `/v1/images/generations` admission,
+    /// populated by `/v1/image-generation-models` (`image_price` or `pricing`
+    /// tier matrix). Returns `None` when absent, unmatched, or unbounded so
+    /// `CostUsd`-limited principals fail closed with `CostUnavailable`.
+    pub fn xai_image_unit_price_micros(&self, model: &str) -> Option<u64> {
+        self.xai_image_unit_price_micros_for_options(model, None, None, None)
+    }
+
+    /// Resolves per-image unit price for xAI `/v1/images/generations` admission
+    /// using optional request `quality`, `resolution`, and `size` axes.
+    pub fn xai_image_unit_price_micros_for_options(
+        &self,
+        model: &str,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<u64> {
+        let (model_key, pricing) =
+            self.lookup_model_entry_for_context(model, PricingContext::Xai)?;
+        if let Some(meta) = self.xai_model_metadata.get(model_key) {
+            if meta.has_unbounded_image_pricing {
+                return None;
+            }
+            if !meta.image_pricing_tiers.is_empty() {
+                let req_quality = normalize_xai_image_option(quality);
+                let req_resolution = normalize_xai_image_option(resolution);
+                let req_size = normalize_xai_image_option(size);
+                return meta
+                    .image_pricing_tiers
+                    .iter()
+                    .filter(|tier| {
+                        xai_image_quality_matches(tier.quality.as_deref(), req_quality.as_deref())
+                            && xai_image_axis_matches(
+                                tier.resolution.as_deref(),
+                                req_resolution.as_deref(),
+                            )
+                            && xai_image_axis_matches(tier.size.as_deref(), req_size.as_deref())
+                    })
+                    .map(|tier| tier.price_micros_usd)
+                    .max();
+            }
+        }
+        pricing.image_price_micros_usd
+    }
+
+    /// Resolves catalog pricing for `model` and `service_tier` under `pricing_context`.
+    pub fn lookup_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<Pricing> {
         let mut pricing = self
-            .lookup_model_entry(model)
-            .map(|(_, pricing)| pricing.clone())?;
+            .resolve_model_entry_for_context(model, pricing_context)
+            .map(|resolved| resolved.pricing.into_owned())?;
         let tier = canonical_service_tier(service_tier);
         let resolved = resolve_tier_rate(&pricing, tier.as_deref());
         pricing.input_per_million_usd = resolved.input_per_million_usd;
@@ -653,7 +1097,17 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> Option<ProviderNativePricing> {
-        self.lookup(model, service_tier)
+        self.native_pricing_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Returns provider-native pricing under an explicit [`PricingContext`].
+    pub fn native_pricing_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<ProviderNativePricing> {
+        self.lookup_for_context(model, service_tier, pricing_context)
             .and_then(|pricing| pricing.native)
     }
 
@@ -667,35 +1121,135 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> bool {
-        let Some((model_key, _)) = self.lookup_model_entry(model) else {
+        self.has_routing_cache_threshold_bands_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Context-aware variant of [`Self::has_routing_cache_threshold_bands`].
+    pub fn has_routing_cache_threshold_bands_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> bool {
+        let Some(resolved) = self.resolve_model_entry_for_context(model, pricing_context) else {
             return false;
         };
         let tier = canonical_service_tier(service_tier);
-        self.above_tokens_rates.get(model_key).is_some_and(|bands| {
+        resolved.above_tokens_rates.as_deref().is_some_and(|bands| {
             crate::tier_resolver::threshold_bands_affect_input_or_cache(bands, tier.as_deref())
         })
     }
 
-    fn resolve_base_cache_rates<'a>(
+    /// Returns whether `model` under `pricing_context` defines threshold bands
+    /// affecting native ordinary-input or cached-input-read rates.
+    pub fn xai_native_threshold_needs_estimate(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> bool {
+        let Some(resolved) = self.resolve_model_entry_for_context(model, pricing_context) else {
+            return false;
+        };
+        let tier = canonical_service_tier(service_tier);
+        let input_affected = resolved.above_tokens_rates.as_deref().is_some_and(|bands| {
+            crate::tier_resolver::threshold_bands_affect_ordinary_input(bands, tier.as_deref())
+        });
+        let cache_read_affected = resolved.pricing.native.as_ref().is_some_and(|native| {
+            crate::tier_resolver::native_cached_read_has_threshold_bands(native, tier.as_deref())
+        }) || resolved.above_tokens_rates.as_deref().is_some_and(
+            |bands| crate::tier_resolver::threshold_bands_affect_cache_read(bands, tier.as_deref()),
+        );
+        input_affected || cache_read_affected
+    }
+
+    /// Resolves threshold-aware xAI native ordinary-input and cached-read rates
+    /// for `gross_input_tokens`. When `gross_input_tokens` is `None`, any rate
+    /// with reachable threshold bands becomes `NativePricingStatus::Unknown`.
+    pub fn resolve_xai_native_pricing_for_prompt_tokens(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+        gross_input_tokens: Option<u64>,
+    ) -> Option<ProviderNativePricing> {
+        let resolved_entry = self.resolve_model_entry_for_context(model, pricing_context)?;
+        let mut native = resolved_entry.pricing.native.clone()?;
+        let tier = canonical_service_tier(service_tier);
+        let bands = resolved_entry.above_tokens_rates.as_deref();
+        let input_affected = bands.is_some_and(|b| {
+            crate::tier_resolver::threshold_bands_affect_ordinary_input(b, tier.as_deref())
+        });
+        let cache_read_affected =
+            crate::tier_resolver::native_cached_read_has_threshold_bands(&native, tier.as_deref())
+                || bands.is_some_and(|b| {
+                    crate::tier_resolver::threshold_bands_affect_cache_read(b, tier.as_deref())
+                });
+
+        let resolved_tier = resolve_tier_rate(&resolved_entry.pricing, tier.as_deref());
+        if let Some(gross_input_tokens) = gross_input_tokens {
+            if native.ordinary_input.status == NativePricingStatus::Known {
+                let mut input_price = resolved_tier.input_per_million_usd;
+                let mut output_price = resolved_tier.output_per_million_usd;
+                crate::tier_resolver::apply_threshold_bands(
+                    bands,
+                    gross_input_tokens,
+                    tier.as_deref(),
+                    &mut input_price,
+                    &mut output_price,
+                    None,
+                    None,
+                );
+                native.ordinary_input = NativePricingRate::known(input_price);
+            }
+            native.cached_input_read = crate::tier_resolver::resolve_native_cached_read_rate(
+                &native,
+                gross_input_tokens,
+                tier.as_deref(),
+                true,
+            );
+        } else {
+            if input_affected {
+                native.ordinary_input = NativePricingRate::unknown();
+            } else if native.ordinary_input.status == NativePricingStatus::Known {
+                native.ordinary_input =
+                    NativePricingRate::known(resolved_tier.input_per_million_usd);
+            }
+            if cache_read_affected {
+                native.cached_input_read = NativePricingRate::unknown();
+            } else {
+                native.cached_input_read = crate::tier_resolver::resolve_native_cached_read_rate(
+                    &native,
+                    0,
+                    tier.as_deref(),
+                    false,
+                );
+            }
+        }
+        Some(native)
+    }
+
+    fn resolve_base_cache_rates_for_context<'a>(
         &'a self,
         model: &str,
         service_tier: Option<&str>,
+        pricing_context: PricingContext,
     ) -> Option<BaseCacheRates<'a>> {
-        let (model_key, pricing) = self.lookup_model_entry(model)?;
+        let resolved = self.resolve_model_entry_for_context(model, pricing_context)?;
         let tier = canonical_service_tier(service_tier);
-        let rate = resolve_tier_rate(pricing, tier.as_deref());
+        let rate = resolve_tier_rate(&resolved.pricing, tier.as_deref());
         let cache_creation_5m_per_million_usd = resolve_optional_price(
-            self.cache_creation_per_million_usd.get(model_key).copied(),
-            self.cache_creation_per_million_usd_by_tier.get(model_key),
+            resolved.cache_creation_per_million_usd,
+            resolved.cache_creation_per_million_usd_by_tier.as_deref(),
             tier.as_deref(),
         );
         let cache_read_per_million_usd = resolve_optional_price(
-            self.cache_read_per_million_usd.get(model_key).copied(),
-            self.cache_read_per_million_usd_by_tier.get(model_key),
+            resolved.cache_read_per_million_usd,
+            resolved.cache_read_per_million_usd_by_tier.as_deref(),
             tier.as_deref(),
         );
         Some(BaseCacheRates {
-            model_key,
+            above_tokens_rates: resolved.above_tokens_rates,
             tier,
             input_per_million_usd: rate.input_per_million_usd,
             output_per_million_usd: rate.output_per_million_usd,
@@ -714,8 +1268,25 @@ impl CatalogSnapshot {
         service_tier: Option<&str>,
         gross_input_tokens: Option<u64>,
     ) -> Option<RoutingCachePricing> {
-        let mut base = self.resolve_base_cache_rates(model, service_tier)?;
-        if let Some(bands) = self.above_tokens_rates.get(base.model_key).filter(|bands| {
+        self.routing_cache_pricing_for_prompt_tokens_with_context(
+            model,
+            service_tier,
+            PricingContext::Api,
+            gross_input_tokens,
+        )
+    }
+
+    /// Context-aware variant of [`Self::routing_cache_pricing_for_prompt_tokens`].
+    pub fn routing_cache_pricing_for_prompt_tokens_with_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+        gross_input_tokens: Option<u64>,
+    ) -> Option<RoutingCachePricing> {
+        let mut base =
+            self.resolve_base_cache_rates_for_context(model, service_tier, pricing_context)?;
+        if let Some(bands) = base.above_tokens_rates.as_deref().filter(|bands| {
             crate::tier_resolver::threshold_bands_affect_input_or_cache(bands, base.tier.as_deref())
         }) {
             let gross_input_tokens = gross_input_tokens?;
@@ -759,10 +1330,11 @@ impl CatalogSnapshot {
         ) {
             return None;
         }
-        let mut base = self.resolve_base_cache_rates(model, service_tier)?;
+        let mut base =
+            self.resolve_base_cache_rates_for_context(model, service_tier, PricingContext::Api)?;
         if let Some(gross_input_tokens) = gross_input_tokens {
             crate::tier_resolver::apply_threshold_bands(
-                self.above_tokens_rates.get(base.model_key),
+                base.above_tokens_rates.as_deref(),
                 gross_input_tokens,
                 base.tier.as_deref(),
                 &mut base.input_per_million_usd,
@@ -784,7 +1356,7 @@ impl CatalogSnapshot {
             base.cache_creation_5m_per_million_usd,
             base.cache_read_per_million_usd,
         );
-        if let Some(bands) = self.above_tokens_rates.get(base.model_key) {
+        if let Some(bands) = base.above_tokens_rates.as_deref() {
             for (threshold, band) in bands {
                 // `apply_threshold_bands` requires strictly `gross_input_tokens > threshold`,
                 // so a `u64::MAX` threshold is never reachable.
@@ -821,7 +1393,7 @@ impl CatalogSnapshot {
 }
 
 struct BaseCacheRates<'a> {
-    model_key: &'a String,
+    above_tokens_rates: Option<Cow<'a, BTreeMap<u64, ThresholdBand>>>,
     tier: Option<String>,
     input_per_million_usd: UsdPerMillion,
     output_per_million_usd: UsdPerMillion,
@@ -846,8 +1418,23 @@ fn select_keepalive_write_and_read_rates(
     Some((write_per_million_usd, cache_read_per_million_usd?))
 }
 
+// Publish Gemini charges with the same generation as token pricing. Keep the
+// public catalog snapshot and its existing persisted schema unchanged.
+struct InstalledPricing {
+    catalog: Arc<CatalogSnapshot>,
+    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
+}
+
+struct PriceCatalogLayers {
+    base: Arc<CatalogSnapshot>,
+    gemini_rates: Arc<HashMap<String, catalog_parser::GeminiModelRates>>,
+    overlay: Option<Arc<XaiCatalogOverlay>>,
+    revision: u64,
+}
+
 pub struct PriceCatalog {
-    snapshot: ArcSwap<CatalogSnapshot>,
+    snapshot: ArcSwap<InstalledPricing>,
+    layers: Mutex<PriceCatalogLayers>,
 }
 
 /// Policy-defined worst-case gross input token bound (1 MiB / 1,048,576 tokens) reserved
@@ -857,17 +1444,81 @@ pub const OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS: u64 = 1_048_576;
 
 impl PriceCatalog {
     pub fn new_empty() -> Arc<Self> {
+        let base = Arc::new(CatalogSnapshot::empty_cost_disabled());
+        let gemini_rates = Arc::new(HashMap::new());
         Arc::new(Self {
-            snapshot: ArcSwap::from_pointee(CatalogSnapshot::empty_cost_disabled()),
+            snapshot: ArcSwap::from_pointee(InstalledPricing {
+                catalog: Arc::clone(&base),
+                gemini_rates: Arc::clone(&gemini_rates),
+            }),
+            layers: Mutex::new(PriceCatalogLayers {
+                base,
+                gemini_rates,
+                overlay: None,
+                revision: 0,
+            }),
         })
     }
 
     pub fn install_snapshot(&self, snap: CatalogSnapshot) {
-        self.snapshot.store(Arc::new(snap));
+        let gemini_rates = Arc::new(catalog_parser::parse_gemini_model_rates(&snap));
+        let mut layers = self.layers.lock().expect("price catalog layers lock");
+        layers.base = Arc::new(snap);
+        layers.gemini_rates = gemini_rates;
+        layers.revision = layers.revision.saturating_add(1);
+        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
+    }
+
+    pub fn install_xai_overlay(&self, overlay: XaiCatalogOverlay) {
+        let mut layers = self.layers.lock().expect("price catalog layers lock");
+        layers.overlay = Some(Arc::new(overlay));
+        layers.revision = layers.revision.saturating_add(1);
+        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_xai_overlay_for_test(&self) {
+        let mut layers = self.layers.lock().expect("price catalog layers lock");
+        layers.overlay = None;
+        layers.revision = layers.revision.saturating_add(1);
+        let merged = rebuild_merged_snapshot(&layers.base, None);
+        self.snapshot.store(Arc::new(InstalledPricing {
+            catalog: merged,
+            gemini_rates: Arc::clone(&layers.gemini_rates),
+        }));
+    }
+
+    pub fn base_snapshot(&self) -> Arc<CatalogSnapshot> {
+        Arc::clone(&self.layers.lock().expect("price catalog layers lock").base)
+    }
+
+    pub fn overlay_payload_hash(&self) -> String {
+        self.layers
+            .lock()
+            .expect("price catalog layers lock")
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.payload_hash.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn installed_revision(&self) -> u64 {
+        self.layers
+            .lock()
+            .expect("price catalog layers lock")
+            .revision
     }
 
     pub fn current(&self) -> Arc<CatalogSnapshot> {
-        self.snapshot.load_full()
+        Arc::clone(&self.snapshot.load().catalog)
     }
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
@@ -1226,8 +1877,97 @@ impl PriceCatalog {
         Some(u64::try_from(total).unwrap_or(u64::MAX))
     }
 
+    /// Admission estimate for a request-level prompt-cache hint whose cached
+    /// prefix is part of the request's own input. Every body token is priced
+    /// at the highest input-side rate it can settle at: the image-aware input
+    /// rate, the 5-minute write and cache-read rates, and, where cache writes
+    /// carry a separate surcharge, the 12-hour write rate (2.5x input), which
+    /// also covers the derived 1-hour rate.
+    pub fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        let snapshot = self.current();
+        let resolved = resolve_admission_rates_for_context(
+            &snapshot,
+            model,
+            service_tier,
+            pricing_context,
+            use_image_rates,
+            |_| ((), max_input),
+        )?;
+        let surcharge_write_price =
+            subscription_rules::has_separate_cache_write_surcharge(pricing_context).then(|| {
+                UsdPerMillion::from_micros_usd(
+                    resolved.input_price.as_micros_usd().saturating_mul(5) / 2,
+                )
+            });
+        let input_unit_price = [
+            resolved.cache_creation_price,
+            resolved.cache_read_price,
+            surcharge_write_price,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(resolved.non_cache_input_price, |max, candidate| {
+            if candidate.as_micros_usd() > max.as_micros_usd() {
+                candidate
+            } else {
+                max
+            }
+        });
+        let input_cost =
+            u128::from(max_input) * u128::from(input_unit_price.as_micros_usd()) / 1_000_000;
+        let output_cost = u128::from(max_output)
+            * u128::from(resolved.non_cache_output_price.as_micros_usd())
+            / 1_000_000;
+        Some(u64::try_from(input_cost.saturating_add(output_cost)).unwrap_or(u64::MAX))
+    }
+
     pub fn status(&self) -> CatalogStatus {
         self.current().status
+    }
+
+    /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
+    pub fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<u64> {
+        let snapshot = self.current();
+        let unit_price =
+            snapshot.xai_image_unit_price_micros_for_options(model, quality, resolution, size)?;
+        let total = u128::from(unit_price).saturating_mul(u128::from(image_count));
+        Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+}
+
+fn normalize_xai_image_option(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn xai_image_quality_matches(tier_quality: Option<&str>, req_quality: Option<&str>) -> bool {
+    match req_quality {
+        None | Some("auto") => true,
+        Some(req) => tier_quality.is_none_or(|tier| tier == req),
+    }
+}
+
+fn xai_image_axis_matches(tier_value: Option<&str>, req_value: Option<&str>) -> bool {
+    match req_value {
+        None => true,
+        Some(req) => tier_value.is_none_or(|tier| tier == req),
     }
 }
 
@@ -1249,12 +1989,12 @@ fn resolve_admission_rates_for_context<T>(
     compute_gross_input: impl FnOnce(Option<&BTreeMap<u64, ThresholdBand>>) -> (T, u64),
 ) -> Option<ResolvedAdmissionRates<T>> {
     let normalized = normalize_model_id(model);
-    let Some((model_key, base_pricing)) =
-        snapshot.lookup_model_entry_for_context(model, pricing_context)
+    let Some(resolved_entry) = snapshot.resolve_model_entry_for_context(model, pricing_context)
     else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
+    let base_pricing = resolved_entry.pricing.as_ref();
     let tier = canonical_service_tier(service_tier);
     let speed_override = subscription_rules::included_speed_multiplier(
         &normalized,
@@ -1271,22 +2011,19 @@ fn resolve_admission_rates_for_context<T>(
     let mut input_price = resolved.input_per_million_usd;
     let mut output_price = resolved.output_per_million_usd;
     let mut cache_creation_price = resolve_optional_price(
-        snapshot
-            .cache_creation_per_million_usd
-            .get(model_key)
-            .copied(),
-        snapshot
+        resolved_entry.cache_creation_per_million_usd,
+        resolved_entry
             .cache_creation_per_million_usd_by_tier
-            .get(model_key),
+            .as_deref(),
         effective_tier,
     );
     let mut cache_read_price = resolve_optional_price(
-        snapshot.cache_read_per_million_usd.get(model_key).copied(),
-        snapshot.cache_read_per_million_usd_by_tier.get(model_key),
+        resolved_entry.cache_read_per_million_usd,
+        resolved_entry.cache_read_per_million_usd_by_tier.as_deref(),
         effective_tier,
     );
     let bands = (!skip_long_context)
-        .then(|| snapshot.above_tokens_rates.get(model_key))
+        .then_some(resolved_entry.above_tokens_rates.as_deref())
         .flatten();
     let (extra, gross_input) = compute_gross_input(bands);
     crate::tier_resolver::apply_threshold_bands(
@@ -1336,6 +2073,41 @@ fn resolve_admission_rates_for_context<T>(
     })
 }
 
+fn rebuild_merged_snapshot(
+    base: &Arc<CatalogSnapshot>,
+    overlay: Option<&XaiCatalogOverlay>,
+) -> Arc<CatalogSnapshot> {
+    let Some(overlay) = overlay else {
+        return Arc::clone(base);
+    };
+
+    let mut merged = (**base).clone();
+    for key in &overlay.owned_model_keys {
+        merged.cache_creation_per_million_usd.remove(key);
+        merged.cache_read_per_million_usd.remove(key);
+        merged.cache_creation_per_million_usd_by_tier.remove(key);
+        merged.cache_read_per_million_usd_by_tier.remove(key);
+        merged.above_tokens_rates.remove(key);
+        merged.xai_model_metadata.remove(key);
+    }
+    for (key, pricing) in &overlay.models {
+        merged.models.insert(key.clone(), pricing.clone());
+    }
+    for (key, bands) in &overlay.above_tokens_rates {
+        merged.above_tokens_rates.insert(key.clone(), bands.clone());
+    }
+    for (key, metadata) in &overlay.xai_model_metadata {
+        merged
+            .xai_model_metadata
+            .insert(key.clone(), metadata.clone());
+    }
+    merged.fetched_at_ms = base.fetched_at_ms.max(overlay.fetched_at_ms);
+    if base.status == CatalogStatus::Ok || !merged.models.is_empty() {
+        merged.status = CatalogStatus::Ok;
+    }
+    Arc::new(merged)
+}
+
 fn max_price(generic: UsdPerMillion, image: Option<UsdPerMillion>) -> UsdPerMillion {
     image
         .filter(|candidate| candidate.as_micros_usd() > generic.as_micros_usd())
@@ -1381,6 +2153,7 @@ mod tests {
             output_per_million_usd: UsdPerMillion::from_whole_usd(output_usd),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
             native: None,
         }
@@ -1413,8 +2186,49 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         }
+    }
+
+    #[test]
+    fn body_bounded_cache_hint_prices_each_body_token_at_its_highest_settlement_rate() {
+        let catalog = PriceCatalog::new_empty();
+        let mut snapshot = snapshot_with(
+            "hint-model",
+            pricing_with_images("hint-model", 2, 10, Some(8), None),
+        );
+        catalog.install_snapshot(snapshot.clone());
+        let estimate = |use_image_rates, context| {
+            catalog.estimate_max_body_bounded_cache_for_context(
+                "hint-model",
+                10_000,
+                100,
+                use_image_rates,
+                None,
+                context,
+            )
+        };
+        let subscription = PricingContext::openai_subscription(None);
+        // Subscription writes carry no surcharge: text input only, plus output.
+        assert_eq!(estimate(false, subscription), Some(10_000 * 2 + 100 * 10));
+        // Image-capable operations keep the image input rate.
+        assert_eq!(estimate(true, subscription), Some(10_000 * 8 + 100 * 10));
+        // API-key writes may settle at the 12-hour rate, 2.5x input.
+        assert_eq!(
+            estimate(false, PricingContext::Api),
+            Some(10_000 * 5 + 100 * 10)
+        );
+        assert_eq!(
+            estimate(true, PricingContext::Api),
+            Some(10_000 * 8 + 100 * 10)
+        );
+
+        snapshot
+            .cache_creation_per_million_usd
+            .insert("hint-model".to_owned(), UsdPerMillion::from_whole_usd(9));
+        catalog.install_snapshot(snapshot);
+        assert_eq!(estimate(false, subscription), Some(10_000 * 9 + 100 * 10));
     }
 
     #[test]
@@ -1641,6 +2455,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(6)),
                 output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
@@ -1817,9 +2632,18 @@ mod tests {
         .expect("valid xai catalog entry");
         global_catalog().install_snapshot(snap.clone());
 
-        assert!(snap.lookup("grok-4.7", Some("default")).is_some());
+        assert!(snap.lookup("grok-4.7", Some("default")).is_none());
+        assert!(
+            snap.lookup_for_context("grok-4.7", Some("default"), PricingContext::Xai)
+                .is_some()
+        );
         assert!(snap.lookup("openai/grok-4.7", Some("default")).is_none());
-        assert!(snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(!snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(snap.has_routing_cache_threshold_bands_for_context(
+            "grok-4.7",
+            Some("default"),
+            PricingContext::Xai,
+        ));
         assert!(
             resolve_admission_rates_for_context(
                 &snap,
@@ -1875,6 +2699,16 @@ mod tests {
         assert_eq!(listed_cost.output_micros, 192);
         assert_eq!(listed_cost.total_micros, 898);
         assert_eq!(
+            cc_lb_request_log::CostBreakdown::from(listed_cost)
+                .cost_source
+                .as_deref(),
+            Some("catalog")
+        );
+        assert_eq!(
+            cc_lb_request_log::CostBreakdown::from(ComputedCostBreakdown::unknown()).cost_source,
+            None
+        );
+        assert_eq!(
             compute_usage_snapshot_cost_with_context(
                 "openai/grok-4.7",
                 &listed,
@@ -1897,7 +2731,7 @@ mod tests {
             ..Default::default()
         };
         let fallback_cost = compute_usage_snapshot_cost_with_context(
-            "grok-4.7-build-fast",
+            "grok-unlisted-preview",
             &unlisted,
             true,
             PricingContext::Xai,
@@ -1908,6 +2742,7 @@ mod tests {
         assert_eq!(log_breakdown.input_micros, None);
         assert_eq!(log_breakdown.output_micros, None);
         assert_eq!(log_breakdown.cache_read_micros, None);
+        assert_eq!(log_breakdown.cost_source.as_deref(), Some("provider_total"));
 
         let invalid_cache = cc_lb_lifecycle::UsageSnapshot {
             cache_write_evidence: Some(cc_lb_request_log::RequestCacheEvidence::Invalid),
@@ -1915,7 +2750,7 @@ mod tests {
         };
         assert_eq!(
             compute_usage_snapshot_cost_with_context(
-                "grok-4.7-build-fast",
+                "grok-unlisted-preview",
                 &invalid_cache,
                 true,
                 PricingContext::Xai,
@@ -1942,7 +2777,7 @@ mod tests {
         };
         assert_eq!(
             compute_usage_snapshot_cost_with_context(
-                "grok-4.7-build-fast",
+                "grok-unlisted-preview",
                 &fanout_slices,
                 true,
                 PricingContext::Xai,
@@ -2012,6 +2847,936 @@ mod tests {
         assert!(!explicit_zero_cache.total_only);
         assert_eq!(explicit_zero_cache.cache_read_micros, 0);
         assert_eq!(explicit_zero_cache.total_micros, 322);
+
+        // Dual catalog entries: Xai context prefers `xai/<model>`, Api stays isolated.
+        let dual_snap = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "xai/grok-dual": {
+                    "input_cost_per_token": 0.000003,
+                    "output_cost_per_token": 0.000015,
+                    "cache_read_input_token_cost": 0.00000075,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                },
+                "grok-dual": {
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.000002,
+                    "litellm_provider": "openai",
+                    "mode": "chat"
+                }
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("dual catalog");
+        let xai_pricing = dual_snap
+            .lookup_for_context("grok-dual", None, PricingContext::Xai)
+            .expect("xai dual lookup");
+        assert_eq!(xai_pricing.input_per_million_usd.as_micros_usd(), 3_000_000);
+        assert_eq!(
+            xai_pricing.native.expect("xai native").provider,
+            NativePricingProvider::Xai
+        );
+        let api_pricing = dual_snap
+            .lookup_for_context("grok-dual", None, PricingContext::Api)
+            .expect("api bare lookup");
+        assert_eq!(api_pricing.input_per_million_usd.as_micros_usd(), 1_000_000);
+
+        // Even when global catalog is unpopulated/empty (`CatalogStatus::CostDisabled`),
+        // xAI `provider_cost_usd_ticks` fallback still records total-only cost.
+        let empty_snap = CatalogSnapshot::empty_cost_disabled();
+        assert_eq!(empty_snap.status, CatalogStatus::CostDisabled);
+        let ticks_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 10,
+            output_tokens: 5,
+            provider_cost_usd_ticks: Some(20_360_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-only-unlisted-model",
+                &ticks_usage,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(2_036)
+        );
+    }
+
+    #[test]
+    fn xai_server_side_tools_and_images_prefer_provider_ticks_and_fail_closed() {
+        let mut catalog_models = HashMap::new();
+        catalog_models.insert(
+            "xai/grok-4.7".to_owned(),
+            Pricing {
+                model: "xai/grok-4.7".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(3),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(15),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: None,
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-image".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        let snap = CatalogSnapshot {
+            payload_hash: "xai-tools".to_owned(),
+            fetched_at_ms: 1,
+            models: catalog_models,
+            raw_json: Vec::new(),
+            cache_creation_per_million_usd: HashMap::new(),
+            cache_read_per_million_usd: HashMap::new(),
+            cache_creation_per_million_usd_by_tier: HashMap::new(),
+            cache_read_per_million_usd_by_tier: HashMap::new(),
+            above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
+            status: CatalogStatus::Ok,
+        };
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-imagine-image"),
+            Some(20_000)
+        );
+        assert_eq!(snap.xai_image_unit_price_micros("grok-4.7"), None);
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = global_catalog().current();
+        global_catalog().install_snapshot(snap.clone());
+
+        // 1. Server-side tool call with cost_in_usd_ticks overrides catalog tokens (no double-add).
+        let tool_with_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            num_server_side_tools_used: Some(2),
+            provider_cost_usd_ticks: Some(50_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_with_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(5_000)
+        );
+
+        // 2. Explicit ticks == 0 preserves known $0.
+        let tool_zero_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            server_side_tool_usage: Some(BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                1,
+            )])),
+            provider_cost_usd_ticks: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_zero_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(0)
+        );
+
+        // 3. Server-side tool call WITHOUT cost_in_usd_ticks fails closed (Unknown, never token-only).
+        let tool_no_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_no_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 4. Fail-closed guards (!usage_present or Invalid cache_write_evidence) still run first.
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_with_ticks,
+                false,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+        let invalid_tool = cc_lb_lifecycle::UsageSnapshot {
+            cache_write_evidence: Some(cc_lb_request_log::RequestCacheEvidence::Invalid),
+            ..tool_with_ticks.clone()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &invalid_tool,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 5. Image generation (prefer_provider_cost_when_zero_token) honors ticks and fails closed when missing.
+        let img_ticks = cc_lb_lifecycle::UsageSnapshot {
+            prefer_provider_cost_when_zero_token: true,
+            provider_cost_usd_ticks: Some(200_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &img_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(20_000)
+        );
+        let img_no_ticks = cc_lb_lifecycle::UsageSnapshot {
+            prefer_provider_cost_when_zero_token: true,
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &img_no_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 6. Mixed slices: catalog-priced slice ($3 + $15 = $18 -> 18_000_000 micros) + tool-priced slice (5_000 micros).
+        let catalog_slice = cc_lb_lifecycle::UsagePricingSlice {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let tool_slice = cc_lb_lifecycle::UsagePricingSlice {
+            input_tokens: 500_000,
+            output_tokens: 500_000,
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: Some(50_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_slices_cost_in_snapshot(
+                &snap,
+                "grok-4.7",
+                &[catalog_slice.clone(), tool_slice],
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(18_005_000)
+        );
+        // Mixed slices fail closed if tool slice lacks ticks.
+        let tool_slice_missing_ticks = cc_lb_lifecycle::UsagePricingSlice {
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_slices_cost_in_snapshot(
+                &snap,
+                "grok-4.7",
+                &[catalog_slice, tool_slice_missing_ticks],
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        global_catalog().install_snapshot((*prev).clone());
+    }
+
+    #[test]
+    fn xai_image_matrix_pricing_matches_options_auto_omitted_and_fails_closed() {
+        let mut catalog_models = HashMap::new();
+        catalog_models.insert(
+            "xai/grok-imagine-image".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-image-pro".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image-pro".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-unbounded".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-unbounded".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        let mut xai_model_metadata = HashMap::new();
+        xai_model_metadata.insert(
+            "xai/grok-imagine-image-pro".to_owned(),
+            XaiModelMetadata {
+                image_pricing_tiers: vec![
+                    XaiImagePricingTier {
+                        quality: Some("medium".to_owned()),
+                        resolution: Some("1k".to_owned()),
+                        size: None,
+                        price_micros_usd: 20_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("high".to_owned()),
+                        resolution: Some("1k".to_owned()),
+                        size: None,
+                        price_micros_usd: 40_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("medium".to_owned()),
+                        resolution: Some("2k".to_owned()),
+                        size: None,
+                        price_micros_usd: 50_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("high".to_owned()),
+                        resolution: Some("2k".to_owned()),
+                        size: None,
+                        price_micros_usd: 80_000,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        xai_model_metadata.insert(
+            "xai/grok-imagine-unbounded".to_owned(),
+            XaiModelMetadata {
+                has_unbounded_image_pricing: true,
+                ..Default::default()
+            },
+        );
+
+        let snap = CatalogSnapshot {
+            payload_hash: "xai-image-matrix".to_owned(),
+            fetched_at_ms: 1,
+            models: catalog_models,
+            raw_json: Vec::new(),
+            cache_creation_per_million_usd: HashMap::new(),
+            cache_read_per_million_usd: HashMap::new(),
+            cache_creation_per_million_usd_by_tier: HashMap::new(),
+            cache_read_per_million_usd_by_tier: HashMap::new(),
+            above_tokens_rates: HashMap::new(),
+            xai_model_metadata,
+            status: CatalogStatus::Ok,
+        };
+
+        // Flat model still uses image_price regardless of options.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image",
+                Some("high"),
+                Some("2K"),
+                None,
+            ),
+            Some(20_000)
+        );
+
+        // Exact matrix matching (case-insensitive).
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("MEDIUM"),
+                Some("1K"),
+                None,
+            ),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("high"),
+                Some("2k"),
+                None,
+            ),
+            Some(80_000)
+        );
+
+        // Omitted options take conservative max across matching tiers.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                None,
+                Some("1k"),
+                None,
+            ),
+            Some(40_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-imagine-image-pro"),
+            Some(80_000)
+        );
+
+        // "auto" quality takes conservative max across all qualities for the requested resolution.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("AUTO"),
+                Some("1k"),
+                None,
+            ),
+            Some(40_000)
+        );
+
+        // Unknown resolution fails closed (does NOT fall back to flat image_price).
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("high"),
+                Some("4k"),
+                None,
+            ),
+            None
+        );
+
+        // Unbounded image pricing fails closed even when flat image_price is set.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-unbounded",
+                Some("medium"),
+                Some("1k"),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn grok_4_7_build_fast_derives_cost_categories_and_guards_ticks() {
+        struct GlobalCatalogRestore(Arc<CatalogSnapshot>);
+        impl Drop for GlobalCatalogRestore {
+            fn drop(&mut self) {
+                global_catalog().clear_xai_overlay_for_test();
+                global_catalog().install_snapshot((*self.0).clone());
+            }
+        }
+
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = GlobalCatalogRestore(global_catalog().base_snapshot());
+
+        // 1. Base LiteLLM snapshot with `xai/grok-4.7` (`above_200k_tokens` threshold = 200_000).
+        let litellm_snap = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "xai/grok-4.7": {
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000006,
+                    "cache_read_input_token_cost": 0.0000005,
+                    "input_cost_per_token_above_200k_tokens": 0.000004,
+                    "output_cost_per_token_above_200k_tokens": 0.000012,
+                    "cache_read_input_token_cost_above_200k_tokens": 0.000001,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                }
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("litellm grok-4.7");
+        let catalog = PriceCatalog::new_empty();
+        catalog.install_snapshot(litellm_snap.clone());
+
+        // Helper methods must resolve derived `grok-4.7-build-fast` under PricingContext::Xai only.
+        assert!(
+            catalog
+                .current()
+                .lookup_for_context("grok-4.7-build-fast", None, PricingContext::Api)
+                .is_none()
+        );
+        assert!(
+            catalog
+                .current()
+                .lookup_for_context("openai/grok-4.7-build-fast", None, PricingContext::Xai)
+                .is_none()
+        );
+        assert!(catalog.current().xai_native_threshold_needs_estimate(
+            "grok-4.7-build-fast",
+            None,
+            PricingContext::Xai
+        ));
+        let short_native = catalog
+            .current()
+            .resolve_xai_native_pricing_for_prompt_tokens(
+                "grok-4.7-build-fast",
+                None,
+                PricingContext::Xai,
+                Some(100_000),
+            )
+            .expect("short native pricing");
+        assert_eq!(
+            short_native.ordinary_input.price_per_million_usd,
+            Some(UsdPerMillion::from_micros_usd(4_000_000))
+        );
+        assert_eq!(
+            short_native.cached_input_read.price_per_million_usd,
+            Some(UsdPerMillion::from_micros_usd(1_000_000))
+        );
+        let long_native = catalog
+            .current()
+            .resolve_xai_native_pricing_for_prompt_tokens(
+                "grok-4.7-build-fast",
+                None,
+                PricingContext::Xai,
+                Some(250_000),
+            )
+            .expect("long native pricing");
+        assert_eq!(
+            long_native.ordinary_input.price_per_million_usd,
+            Some(UsdPerMillion::from_micros_usd(6_000_000))
+        );
+        assert_eq!(
+            long_native.cached_input_read.price_per_million_usd,
+            Some(UsdPerMillion::from_micros_usd(1_500_000))
+        );
+        let routing_short = catalog
+            .current()
+            .routing_cache_pricing_for_prompt_tokens_with_context(
+                "grok-4.7-build-fast",
+                None,
+                PricingContext::Xai,
+                Some(100_000),
+            )
+            .expect("routing short");
+        assert_eq!(
+            routing_short.input_per_million_usd.as_micros_usd(),
+            4_000_000
+        );
+        let routing_long = catalog
+            .current()
+            .routing_cache_pricing_for_prompt_tokens_with_context(
+                "grok-4.7-build-fast",
+                None,
+                PricingContext::Xai,
+                Some(250_000),
+            )
+            .expect("routing long");
+        assert_eq!(
+            routing_long.input_per_million_usd.as_micros_usd(),
+            6_000_000
+        );
+        assert_eq!(
+            catalog.estimate_max_with_local_cache_for_context(
+                "grok-4.7-build-fast",
+                LocalCacheInputEstimate {
+                    uncached_input_tokens: 1_000_000,
+                    cache_prefix_5m_tokens: 0,
+                    cache_prefix_1h_tokens: 0,
+                },
+                1_000_000,
+                None,
+                PricingContext::Xai,
+            ),
+            Some(24_000_000)
+        );
+
+        // 2. Install xAI overlay (`long_context_threshold: 200_000` -> strict threshold 199_999).
+        let overlay = crate::xai_catalog_parser::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-4.7",
+                        "prompt_text_token_price": 20000,
+                        "cached_prompt_text_token_price": 5000,
+                        "completion_text_token_price": 60000,
+                        "prompt_text_token_price_long_context": 40000,
+                        "cached_prompt_text_token_price_long_context": 10000,
+                        "completion_text_token_price_long_context": 120000,
+                        "long_context_threshold": 200000
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("xai overlay");
+        global_catalog().install_snapshot(litellm_snap);
+        global_catalog().install_xai_overlay(overlay);
+
+        // Short context (<200k): real captured numbers (in=412, out=445, cr=172_288, ticks=1792760000).
+        let short_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 412,
+            output_tokens: 445,
+            cache_read_input_tokens: 172_288,
+            provider_cost_usd_ticks: Some(1_792_760_000),
+            ..Default::default()
+        };
+        let short_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &short_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert_eq!(short_cost.pricing_status, PricingStatus::Known);
+        assert!(!short_cost.total_only);
+        assert_eq!(short_cost.input_micros, 1_648);
+        assert_eq!(short_cost.output_micros, 5_340);
+        assert_eq!(short_cost.cache_read_micros, 172_288);
+        assert_eq!(short_cost.total_micros, 179_276);
+        assert_eq!(
+            cc_lb_request_log::CostBreakdown::from(short_cost)
+                .cost_source
+                .as_deref(),
+            Some("catalog")
+        );
+
+        // Long context (>=200k): real captured numbers (in=17571, out=2010, cr=224256, ticks=4779900000).
+        let long_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 17_571,
+            output_tokens: 2_010,
+            cache_read_input_tokens: 224_256,
+            provider_cost_usd_ticks: Some(4_779_900_000),
+            ..Default::default()
+        };
+        let long_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &long_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert_eq!(long_cost.pricing_status, PricingStatus::Known);
+        assert!(!long_cost.total_only);
+        assert_eq!(long_cost.input_micros, 105_426);
+        assert_eq!(long_cost.output_micros, 36_180);
+        assert_eq!(long_cost.cache_read_micros, 336_384);
+        assert_eq!(long_cost.total_micros, 477_990);
+
+        // Exact inclusive boundary `gross = 200_000` uses 1.5x long-context rates under xAI overlay.
+        let boundary_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 100_000,
+            output_tokens: 0,
+            cache_read_input_tokens: 100_000,
+            provider_cost_usd_ticks: Some(7_500_000_000),
+            ..Default::default()
+        };
+        let boundary_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &boundary_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert!(!boundary_cost.total_only);
+        assert_eq!(boundary_cost.input_micros, 600_000);
+        assert_eq!(boundary_cost.cache_read_micros, 150_000);
+        assert_eq!(boundary_cost.total_micros, 750_000);
+
+        // 3. Ticks mismatch guard: Event #9 (in=79391, out=1779, cr=302720, ticks=10774480000 vs derived 962448).
+        let mismatch_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 79_391,
+            output_tokens: 1_779,
+            cache_read_input_tokens: 302_720,
+            provider_cost_usd_ticks: Some(10_774_480_000),
+            ..Default::default()
+        };
+        let mismatch_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &mismatch_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert_eq!(
+            mismatch_cost,
+            ComputedCostBreakdown::known_total_only(1_077_448)
+        );
+
+        // 4. Server-side tools still force provider_total.
+        let tool_usage = cc_lb_lifecycle::UsageSnapshot {
+            num_server_side_tools_used: Some(1),
+            ..short_usage.clone()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7-build-fast",
+                &tool_usage,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(179_276)
+        );
+
+        // 5. Multi-slice fanout: matching slices sum as catalog, mismatched slice falls back to provider_total.
+        let matching_slices = cc_lb_lifecycle::UsageSnapshot {
+            pricing_slices: vec![
+                cc_lb_lifecycle::UsagePricingSlice {
+                    input_tokens: 412,
+                    output_tokens: 445,
+                    cache_read_input_tokens: 172_288,
+                    provider_cost_usd_ticks: Some(1_792_760_000),
+                    ..Default::default()
+                },
+                cc_lb_lifecycle::UsagePricingSlice {
+                    input_tokens: 17_571,
+                    output_tokens: 2_010,
+                    cache_read_input_tokens: 224_256,
+                    provider_cost_usd_ticks: Some(4_779_900_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let slices_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &matching_slices,
+            true,
+            PricingContext::Xai,
+        );
+        assert!(!slices_cost.total_only);
+        assert_eq!(slices_cost.input_micros, 1_648 + 105_426);
+        assert_eq!(slices_cost.output_micros, 5_340 + 36_180);
+        assert_eq!(slices_cost.cache_read_micros, 172_288 + 336_384);
+        assert_eq!(slices_cost.total_micros, 179_276 + 477_990);
+
+        let mismatched_slices = cc_lb_lifecycle::UsageSnapshot {
+            pricing_slices: vec![
+                matching_slices.pricing_slices[0].clone(),
+                cc_lb_lifecycle::UsagePricingSlice {
+                    input_tokens: 79_391,
+                    output_tokens: 1_779,
+                    cache_read_input_tokens: 302_720,
+                    provider_cost_usd_ticks: Some(10_774_480_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7-build-fast",
+                &mismatched_slices,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(179_276 + 1_077_448)
+        );
+
+        // 6. Direct catalog entry for `xai/grok-4.7-build-fast` takes precedence over derived rule.
+        let direct_overlay = crate::xai_catalog_parser::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-4.7",
+                        "prompt_text_token_price": 20000,
+                        "cached_prompt_text_token_price": 5000,
+                        "completion_text_token_price": 60000
+                    },
+                    {
+                        "id": "grok-4.7-build-fast",
+                        "prompt_text_token_price": 50000,
+                        "cached_prompt_text_token_price": 12500,
+                        "completion_text_token_price": 150000
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("direct overlay");
+        global_catalog().install_xai_overlay(direct_overlay);
+        let direct_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &short_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert!(!direct_cost.total_only);
+        assert_eq!(direct_cost.input_micros, 2_060);
+        assert_eq!(direct_cost.output_micros, 6_675);
+        assert_eq!(direct_cost.cache_read_micros, 215_360);
+        assert_eq!(direct_cost.total_micros, 224_095);
+
+        // 7. Missing base model falls back to ticks `provider_total`.
+        global_catalog().clear_xai_overlay_for_test();
+        global_catalog().install_snapshot(CatalogSnapshot::empty_cost_disabled());
+        let missing_base_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &short_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert_eq!(
+            missing_base_cost,
+            ComputedCostBreakdown::known_total_only(179_276)
+        );
+    }
+
+    #[test]
+    fn lookup_resolves_litellm_gemini_and_vertex_prefixed_models_and_priority_tiers() {
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "gemini/gemini-4-neon": {
+                    "litellm_provider": "gemini",
+                    "input_cost_per_token": 0.000003,
+                    "input_cost_per_token_priority": 0.0000054,
+                    "input_cost_per_token_flex": 0.0000015,
+                    "output_cost_per_token": 0.000015,
+                    "output_cost_per_token_priority": 0.000027,
+                    "output_cost_per_token_flex": 0.0000075,
+                    "cache_read_input_token_cost": 0.00000015,
+                    "cache_read_input_token_cost_priority": 0.00000027,
+                    "cache_read_input_token_cost_flex": 0.000000075
+                },
+                "vertex_ai/gemini-4-neon": {
+                    "litellm_provider": "vertex_ai",
+                    "input_cost_per_token": 0.000003,
+                    "input_cost_per_token_priority": 0.0000054,
+                    "output_cost_per_token": 0.000015,
+                    "output_cost_per_token_priority": 0.000027,
+                    "cache_read_input_token_cost": 0.00000015,
+                    "cache_read_input_token_cost_priority": 0.00000027
+                },
+                "vertex_ai/gemini-3-pro-preview": {
+                    "litellm_provider": "vertex_ai",
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000012
+                }
+            }"#,
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("litellm gemini/vertex catalog parses");
+
+        let catalog = PriceCatalog::new_empty();
+        catalog.install_snapshot(snapshot.clone());
+
+        // Pre-route Api lookup resolves gemini/gemini-4-neon and vertex_ai-only models.
+        for model in [
+            "gemini-4-neon",
+            "models/gemini-4-neon",
+            "google/gemini-4-neon",
+        ] {
+            let p = catalog
+                .lookup(model, None)
+                .expect("api lookup finds gemini-4-neon");
+            assert_eq!(p.input_per_million_usd.as_micros_usd(), 3_000_000);
+            assert_eq!(p.output_per_million_usd.as_micros_usd(), 15_000_000);
+
+            let prio = snapshot
+                .lookup_for_context(model, Some("priority"), PricingContext::Vertex)
+                .expect("vertex priority lookup finds vertex_ai/gemini-4-neon");
+            assert_eq!(prio.model, "vertex_ai/gemini-4-neon");
+            assert_eq!(prio.input_per_million_usd.as_micros_usd(), 5_400_000);
+            assert_eq!(prio.output_per_million_usd.as_micros_usd(), 27_000_000);
+
+            let gem = snapshot
+                .lookup_for_context(model, Some("flex"), PricingContext::Gemini)
+                .expect("gemini flex lookup finds gemini/gemini-4-neon");
+            assert_eq!(gem.model, "gemini/gemini-4-neon");
+            assert_eq!(gem.input_per_million_usd.as_micros_usd(), 1_500_000);
+            assert_eq!(gem.output_per_million_usd.as_micros_usd(), 7_500_000);
+        }
+
+        // Vertex-only catalog entry resolves under both Vertex and Api contexts.
+        assert_eq!(
+            snapshot
+                .lookup_for_context("gemini-3-pro-preview", None, PricingContext::Vertex)
+                .expect("vertex-only entry")
+                .model,
+            "vertex_ai/gemini-3-pro-preview"
+        );
+        assert_eq!(
+            catalog
+                .lookup("gemini-3-pro-preview", None)
+                .expect("api fallback to vertex_ai entry")
+                .model,
+            "vertex_ai/gemini-3-pro-preview"
+        );
+
+        // End-to-end cost computation for Vertex standard + priority + cache read.
+        global_catalog().install_snapshot(snapshot.clone());
+        let usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            service_tier: Some("priority".to_owned()),
+            ..cc_lb_lifecycle::UsageSnapshot::default()
+        };
+        let vertex_prio = compute_usage_snapshot_cost_with_context(
+            "gemini-4-neon",
+            &usage,
+            true,
+            PricingContext::from_upstream_kind_label(Some("vertex_credential"), None),
+        );
+        assert_eq!(vertex_prio.pricing_status, PricingStatus::Known);
+        assert_eq!(vertex_prio.input_micros, 5_400_000);
+        assert_eq!(vertex_prio.output_micros, 27_000_000);
+        assert_eq!(vertex_prio.cache_read_micros, 270_000);
+        assert_eq!(vertex_prio.total_micros, 32_670_000);
+
+        let std_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_input_tokens: 1_000_000,
+            service_tier: Some("standard".to_owned()),
+            ..cc_lb_lifecycle::UsageSnapshot::default()
+        };
+        let vertex_std = compute_usage_snapshot_cost_with_context(
+            "gemini-4-neon",
+            &std_usage,
+            true,
+            PricingContext::from_upstream_kind_label(Some("vertex_credential"), None),
+        );
+        assert_eq!(vertex_std.pricing_status, PricingStatus::Known);
+        assert_eq!(vertex_std.input_micros, 3_000_000);
+        assert_eq!(vertex_std.output_micros, 15_000_000);
+        assert_eq!(vertex_std.cache_read_micros, 150_000);
+        assert_eq!(vertex_std.total_micros, 18_150_000);
+
+        // Unrelated provider contexts and openai/-prefixed models must NOT fall back to Google keys.
+        assert!(
+            snapshot
+                .lookup_for_context(
+                    "gemini-4-neon",
+                    None,
+                    PricingContext::openai_subscription(None)
+                )
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .lookup_for_context("gemini-4-neon", None, PricingContext::Xai)
+                .is_none()
+        );
+        assert!(
+            snapshot
+                .lookup_for_context("openai/gemini-4-neon", None, PricingContext::Api)
+                .is_none()
+        );
     }
 }
 

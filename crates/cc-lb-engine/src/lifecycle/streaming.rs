@@ -92,6 +92,12 @@ pub(super) const UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE: &str =
     "upstream affinity is not established for opaque request content";
 pub(super) const SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this OpenAI resource belongs to one API account, but \
      more than one OpenAI API-key upstream is eligible; restrict the API key to one";
+pub(super) const XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this xAI resource belongs to one API account, but \
+     more than one api.x.ai xAI upstream is eligible for this principal; restrict the principal to the owning upstream or pass previous_response_id";
+pub(super) const XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE: &str = "xAI external resources require an api.x.ai upstream; no host-eligible xAI upstream is configured for this principal";
+pub(super) const XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE: &str = "xAI store: true requests require an api.x.ai upstream; cli-chat-proxy.grok.com does not support stored responses";
+pub(super) const XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE: &str =
+    "deferred xAI image generation is not supported; use synchronous image generation";
 pub(super) const UPSTREAM_SSE_INSPECTION_FAILED_MESSAGE: &str =
     "upstream SSE response could not be safely processed";
 pub(super) const UPSTREAM_BUFFERED_BODY_FAILED_MESSAGE: &str =
@@ -293,7 +299,7 @@ pub(super) fn make_stream_error_frame(
         return frame;
     }
 
-    let mut separated = BytesMut::with_capacity(2 + frame.len());
+    let mut separated = bytes::BytesMut::with_capacity(2 + frame.len());
     separated.extend_from_slice(b"\n\n");
     separated.extend_from_slice(&frame);
     separated.freeze()
@@ -305,17 +311,6 @@ pub(super) const fn decompression_output_budget_bytes(body_cap_bytes: usize) -> 
 
 pub(super) const fn incomplete_sse_event_budget_bytes(body_cap_bytes: usize) -> usize {
     body_cap_bytes.saturating_mul(INCOMPLETE_SSE_EVENT_BUDGET_BODY_CAP_MULTIPLIER)
-}
-
-pub(super) fn split_sse_event(buffer: &mut BytesMut, end: usize) -> Bytes {
-    let raw = buffer.split_to(end).freeze();
-    let retained_capacity = buffer.capacity();
-    if retained_capacity > SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES
-        && raw.len() < retained_capacity / SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION
-    {
-        *buffer = BytesMut::from(buffer.as_ref());
-    }
-    raw
 }
 
 pub(super) fn semantic_body_bytes(body: &Bytes, plaintext: std::borrow::Cow<'_, [u8]>) -> Bytes {
@@ -425,29 +420,29 @@ pub(super) fn affinity_stream_error() -> cc_lb_lifecycle::StreamError {
 /// bound for this response are skipped, so stateless events keep the exact
 /// ungated passthrough.
 pub(super) fn unsolicited_anthropic_sse_affinity_keys(
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     principal_id: &str,
     bound_keys: &HashSet<UpstreamAffinityKey>,
-) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
+) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     if !matches!(
         event.event_type(),
         Some("content_block_start" | "message_start" | "message_delta")
     ) {
-        return Ok(Vec::new());
+        return Ok(ResponseAffinityKeys::default());
     }
-    let keys = match extract_response_affinity_keys_from_sse_event(
+    let mut extracted = match extract_response_affinity_keys_from_sse_event(
         ProviderCapability::AnthropicMessages,
         event,
         principal_id,
     ) {
-        Ok(keys) => keys,
-        Err(UpstreamAffinityExtractionError::InvalidSseData) => return Ok(Vec::new()),
+        Ok(extracted) => extracted,
+        Err(UpstreamAffinityExtractionError::InvalidSseData) => {
+            return Ok(ResponseAffinityKeys::default());
+        }
         Err(error) => return Err(error),
     };
-    Ok(keys
-        .into_iter()
-        .filter(|key| !bound_keys.contains(key))
-        .collect())
+    extracted.keys.retain(|key| !bound_keys.contains(key));
+    Ok(extracted)
 }
 
 /// JSON key fragments every provider-state field the unsolicited Anthropic
@@ -473,13 +468,11 @@ pub(super) fn sse_bytes_may_carry_anthropic_provider_state(bytes: &[u8]) -> bool
         .any(|marker| bytes.windows(marker.len()).any(|window| window == *marker))
 }
 
-/// Whether an SSE frame carries user-visible streamed content for its wire
-/// protocol. This is deliberately provider-aware: relay/usage/terminal
-/// processing still sees every parsed frame, while telemetry counts only
-/// semantic text frames.
+/// Whether an SSE frame carries semantic streamed output for its wire protocol.
+/// This includes reasoning deltas, but not empty starts or signature metadata.
 pub(super) fn is_semantic_content_frame(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     let value = event.value().ok().flatten();
     let non_empty_string = |value: Option<&Value>| {
@@ -546,12 +539,8 @@ pub(super) fn is_semantic_content_frame(
                             .and_then(Value::as_array)
                             .is_some_and(|parts| {
                                 parts.iter().any(|part| {
-                                    !part
-                                        .get("thought")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                        && (non_empty_string(part.get("text"))
-                                            || part.get("functionCall").is_some())
+                                    non_empty_string(part.get("text"))
+                                        || part.get("functionCall").is_some_and(Value::is_object)
                                 })
                             })
                     })
@@ -567,7 +556,7 @@ pub(super) fn is_semantic_content_frame(
 /// are bound once the upstream stream completes cleanly.
 pub(crate) fn sse_event_completes_response(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     match capability.usage_shape() {
         crate::provider_capability::UsageShape::AnthropicMessages => {
@@ -604,13 +593,14 @@ pub(crate) fn sse_event_completes_response(
         | crate::provider_capability::UsageShape::OpenaiEmbeddings
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
+        | crate::provider_capability::UsageShape::XaiImages
         | crate::provider_capability::UsageShape::None => false,
     }
 }
 
 pub(crate) fn keepalive_event_reaches_upstream_terminal(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     if event.value().ok().flatten().is_some_and(|value| {
         if value.get("object").and_then(Value::as_str) == Some("response")
@@ -675,6 +665,7 @@ pub(super) fn keepalive_http_end_is_terminal(
                 | crate::provider_capability::UsageShape::OpenaiEmbeddings
                 | crate::provider_capability::UsageShape::OpenaiAudio
                 | crate::provider_capability::UsageShape::OpenaiImages
+                | crate::provider_capability::UsageShape::XaiImages
                 | crate::provider_capability::UsageShape::None
         )
 }
@@ -694,6 +685,7 @@ pub(super) const fn semantic_terminal_event_type(
         | crate::provider_capability::UsageShape::OpenaiEmbeddings
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
+        | crate::provider_capability::UsageShape::XaiImages
         | crate::provider_capability::UsageShape::GeminiGenerateContent
         | crate::provider_capability::UsageShape::GeminiEmbed
         | crate::provider_capability::UsageShape::None => None,
@@ -702,7 +694,7 @@ pub(super) const fn semantic_terminal_event_type(
 
 pub(super) fn observe_sse_terminal_event(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     usage_message_stop: bool,
     semantic_message_stop_seen: &mut bool,
     message_stop_at: &mut Option<Instant>,
@@ -785,7 +777,7 @@ pub(super) fn observe_sse_terminal_event(
 
 pub(super) fn observe_sse_lifecycle_markers(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     message_start_at: &mut Option<Instant>,
     content_block_start_at: &mut Option<Instant>,
     ping_count: &mut u64,
@@ -920,69 +912,225 @@ pub(super) async fn collect_error_response(response: Response<Body>) -> Collecte
 }
 
 fn xai_incorrect_api_key(body: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Error<'a> {
-        #[serde(borrow)]
-        code: std::borrow::Cow<'a, str>,
-        #[serde(borrow)]
-        error: std::borrow::Cow<'a, str>,
-    }
-    sonic_rs::from_slice::<Error<'_>>(body).is_ok_and(|body| {
-        body.code == "invalid-argument" && body.error.starts_with("Incorrect API key provided")
-    })
+    crate::error_envelope::is_xai_invalid_api_key_body(body)
 }
 
 pub(super) async fn collect_xai_bad_request(
     response: &mut Response<Body>,
     capability: ProviderCapability,
 ) -> Option<CollectedResponse> {
-    if capability.provider() != cc_lb_domain::Provider::Xai
-        || response.status() != StatusCode::BAD_REQUEST
-        || http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64
-    {
+    collect_xai_error_matching(
+        response,
+        capability,
+        StatusCode::BAD_REQUEST,
+        xai_incorrect_api_key,
+    )
+    .await
+}
+
+pub(super) async fn collect_xai_spending_limit(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+) -> Option<CollectedResponse> {
+    collect_xai_error_matching(
+        response,
+        capability,
+        StatusCode::FORBIDDEN,
+        crate::error_envelope::is_xai_spending_limit_body,
+    )
+    .await
+}
+
+async fn collect_xai_error_matching(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+    target_status: StatusCode,
+    predicate: fn(&[u8]) -> bool,
+) -> Option<CollectedResponse> {
+    if capability.provider() != cc_lb_domain::Provider::Xai || response.status() != target_status {
         return None;
     }
+    match collect_error_classified(response, false, |body| predicate(body).then_some(())).await {
+        ErrorInspection::Matched((), collected) => Some(collected),
+        _ => None,
+    }
+}
+
+/// Only a stored static key can be stopped: a WIF-minted credential is
+/// replaced by the next exchange, so its rejection proves nothing durable.
+pub(super) fn api_key_stop_applies(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
+    record.kind.credential_kind() == cc_lb_domain::CredentialKind::ApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::StoredSecret
+}
+
+/// 401 and xAI's invalid-key 400 already pass through the signer path.
+pub(super) fn is_api_key_stop_candidate(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    status: StatusCode,
+) -> bool {
+    use cc_lb_domain::Provider;
+    api_key_stop_applies(record)
+        && matches!(
+            (record.kind.provider(), status.as_u16()),
+            (Provider::Anthropic, 400 | 402 | 429)
+                | (Provider::Openai, 429)
+                | (Provider::Gemini, 400 | 402 | 403)
+                | (Provider::Xai, 403)
+        )
+}
+
+pub(super) enum ErrorInspection<T> {
+    Matched(T, CollectedResponse),
+    Unmatched,
+    /// Inspection yielded to a potential 429 failover. Resume if no peer exists.
+    Pending,
+    Incomplete,
+}
+
+pub(super) async fn collect_api_key_stop(
+    response: &mut Response<Body>,
+    record: &cc_lb_storage_api::UpstreamRecord,
+    nonblocking: bool,
+) -> ErrorInspection<cc_lb_storage_api::ApiKeyStopReason> {
+    let status = response.status();
+    let kind = record.kind;
+    collect_error_classified(response, nonblocking, |body| {
+        cc_lb_control::api_key_stop::classify(kind, status.as_u16(), body)
+    })
+    .await
+}
+
+/// Classifies an error body another path already collected, decoding any
+/// content encoding first.
+pub(super) fn classify_collected_api_key_stop(
+    record: &cc_lb_storage_api::UpstreamRecord,
+    collected: &CollectedResponse,
+) -> Option<cc_lb_storage_api::ApiKeyStopReason> {
+    if !api_key_stop_applies(record) {
+        return None;
+    }
+    let body = collected.body.as_deref()?;
+    let decoded = crate::usage_decoder::decode_full_body(
+        &collected.headers,
+        body,
+        ERROR_BODY_COLLECT_CAP_BYTES,
+    )
+    .ok()
+    .flatten()?;
+    cc_lb_control::api_key_stop::classify(record.kind, collected.status.as_u16(), &decoded)
+}
+
+/// Reads an error body within the collection bounds and hands the decoded
+/// bytes to `classify`. A match returns the collected response; otherwise the
+/// body is restored unchanged (an inconclusive read keeps streaming).
+async fn collect_error_classified<T>(
+    response: &mut Response<Body>,
+    nonblocking: bool,
+    classify: impl FnOnce(&[u8]) -> Option<T>,
+) -> ErrorInspection<T> {
+    let size = http_body::Body::size_hint(response.body());
+    if size.lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64 {
+        return ErrorInspection::Incomplete;
+    }
+    // The first non-whitespace byte, not the HTTP content type or packet
+    // boundaries, distinguishes a JSON object from an event stream.
+    let mut decoder = UsageDecoder::from_headers(response.headers(), ERROR_BODY_COLLECT_CAP_BYTES);
+    if !decoder.is_active() {
+        return ErrorInspection::Incomplete;
+    }
+    let encoded = !matches!(decoder, UsageDecoder::Identity);
+    let mut decoded = Vec::new();
+    let mut sniff = true;
+    let mut deferred = false;
     let mut body = std::mem::replace(response.body_mut(), Body::empty());
     let mut frames = Vec::new();
     let mut len = 0usize;
     let inspected = tokio::time::timeout(ERROR_BODY_COLLECT_DEADLINE, async {
-        while let Some(frame) = body.frame().await {
-            let frame = frame?;
+        loop {
+            let frame = if nonblocking {
+                tokio::select! {
+                    biased;
+                    frame = body.frame() => frame,
+                    () = std::future::ready(()) => {
+                        deferred = true;
+                        return false;
+                    },
+                }
+            } else {
+                body.frame().await
+            };
+            let Some(frame) = frame else { return true };
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(error) => {
+                    frames.push(Err(error));
+                    return false;
+                }
+            };
             if let Some(data) = frame.data_ref() {
                 if data.is_empty() {
                     continue;
                 }
                 len = len.saturating_add(data.len());
+                if len > ERROR_BODY_COLLECT_CAP_BYTES {
+                    frames.push(Ok(frame));
+                    return false;
+                }
+                // Inspect plaintext while retaining the exact compressed frames for relay.
+                let plaintext = if encoded {
+                    let Ok(chunk) = decoder.push(data) else {
+                        frames.push(Ok(frame));
+                        return false;
+                    };
+                    let offset = decoded.len();
+                    if offset == 0 {
+                        decoded = chunk;
+                    } else {
+                        decoded.extend_from_slice(&chunk);
+                    }
+                    &decoded[offset..]
+                } else {
+                    data.as_ref()
+                };
+                if sniff && let Some(first) = plaintext.iter().find(|b| !b.is_ascii_whitespace()) {
+                    if *first != b'{' {
+                        frames.push(Ok(frame));
+                        return false;
+                    }
+                    sniff = false;
+                }
             }
-            frames.push(frame);
-            if len > ERROR_BODY_COLLECT_CAP_BYTES {
-                break;
-            }
+            frames.push(Ok(frame));
         }
-        Ok::<(), axum::Error>(())
     })
     .await;
-    if matches!(inspected, Ok(Err(_))) {
-        *response = failed_buffered_error_response(capability);
-        return None;
-    }
-    if inspected.is_err() || len > ERROR_BODY_COLLECT_CAP_BYTES {
-        // An inconclusive inspection must not replace the upstream response.
+    if !matches!(inspected, Ok(true)) {
+        // Replay the exact frames, including transport errors, to the normal
+        // relay so streaming errors retain their original classification.
+        let outcome = if deferred {
+            ErrorInspection::Pending
+        } else {
+            ErrorInspection::Incomplete
+        };
+        if frames.is_empty() {
+            *response.body_mut() = body;
+            return outcome;
+        }
         let stream = async_stream::stream! {
             for frame in frames {
-                yield Ok(frame);
+                yield frame;
             }
             while let Some(frame) = body.frame().await {
                 yield frame;
             }
         };
         *response.body_mut() = Body::new(http_body_util::StreamBody::new(stream));
-        return None;
+        return outcome;
     }
 
     let mut chunks = frames
         .into_iter()
-        .filter_map(|frame| frame.into_data().ok());
+        .filter_map(|frame| frame.ok()?.into_data().ok());
     let first = chunks.next().unwrap_or_default();
     let bytes = if first.len() == len {
         first
@@ -995,24 +1143,26 @@ pub(super) async fn collect_xai_bad_request(
         joined.freeze()
     };
     strip_hop_by_hop(response.headers_mut());
-    let rejected = crate::usage_decoder::decode_full_body(
-        response.headers(),
-        &bytes,
-        ERROR_BODY_COLLECT_CAP_BYTES,
-    )
-    .ok()
-    .flatten()
-    .as_deref()
-    .is_some_and(xai_incorrect_api_key);
-    if !rejected {
+    let matched = if encoded {
+        decoder.finish().ok().and_then(|tail| {
+            decoded.extend_from_slice(&tail);
+            classify(&decoded)
+        })
+    } else {
+        classify(&bytes)
+    };
+    let Some(matched) = matched else {
         *response.body_mut() = Body::from(bytes);
-        return None;
-    }
-    Some(CollectedResponse {
-        status: response.status(),
-        headers: std::mem::take(response.headers_mut()),
-        body: Some(bytes),
-    })
+        return ErrorInspection::Unmatched;
+    };
+    ErrorInspection::Matched(
+        matched,
+        CollectedResponse {
+            status: response.status(),
+            headers: std::mem::take(response.headers_mut()),
+            body: Some(bytes),
+        },
+    )
 }
 
 pub(super) fn response_from_collected(
@@ -1075,9 +1225,9 @@ pub(super) fn classify_error_body(class: ErrorBodyClass, buffer: &[u8]) -> Error
             None => return ErrorBodyClass::Pending,
             Some(b'{' | b'[') => ErrorBodyClass::JsonCandidate,
             Some(byte) if !byte.is_ascii_whitespace() => return ErrorBodyClass::Sse,
-            Some(_) => match usage_parser::find_sse_event_end(buffer) {
+            Some(_) => match first_sse_block(buffer) {
                 // A completed blank event is split and passed through normally.
-                Some(end) if buffer[..end].iter().all(u8::is_ascii_whitespace) => {
+                Some(block) if block.raw().iter().all(u8::is_ascii_whitespace) => {
                     return ErrorBodyClass::Pending;
                 }
                 // Otherwise the first non-whitespace byte decides (` {`,
@@ -1104,6 +1254,13 @@ pub(super) fn classify_error_body(class: ErrorBodyClass, buffer: &[u8]) -> Error
     } else {
         ErrorBodyClass::Sse
     }
+}
+
+/// First terminated SSE block in `buffer`, if any.
+fn first_sse_block(buffer: &[u8]) -> Option<cc_lb_upstream::SseBlock> {
+    let mut decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
+    decoder.push(buffer);
+    decoder.next_block().ok().flatten()
 }
 
 /// Whether `buffer` is a prefix of some valid JSON document.
@@ -1200,6 +1357,145 @@ mod xai_bad_request_tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[tokio::test(start_paused = true)]
+    async fn event_stream_label_requires_complete_json_and_never_waits_for_eof() {
+        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind, UpstreamRecord};
+
+        let record = UpstreamRecord {
+            kind: UpstreamKind::OpenaiApiKey,
+            ..Default::default()
+        };
+        let payload = Bytes::from_static(br#"{"error":{"code":"credit_balance_exhausted"}}"#);
+        for open in [true, false] {
+            let chunk = payload.clone();
+            let stream = async_stream::stream! {
+                yield Ok::<_, Infallible>(chunk.slice(..12));
+                yield Ok(chunk.slice(12..));
+                if open {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let mut response = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap();
+            let start = tokio::time::Instant::now();
+            let result = collect_api_key_stop(&mut response, &record, true).await;
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            if open {
+                assert!(matches!(result, ErrorInspection::Pending));
+                let first = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                let second = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                assert_eq!([first, second].concat(), payload);
+            } else {
+                assert!(matches!(
+                    result,
+                    ErrorInspection::Matched(ApiKeyStopReason::Billing, _)
+                ));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn genuine_sse_error_replays_the_first_frame_without_waiting_for_eof() {
+        let chunk = Bytes::from_static(b"event: error\ndata: {}\n\n");
+        let first = chunk.clone();
+        let stream = async_stream::stream! {
+            tokio::task::yield_now().await;
+            yield Ok::<_, Infallible>(first);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let frame = response.body_mut().frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), chunk);
+    }
+
+    #[tokio::test]
+    async fn compressed_billing_error_classifies_across_packets_and_preserves_wire_bytes() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder
+            .write_all(br#"{"type":"error","error":{"type":"billing_error"}}"#)
+            .unwrap();
+        let compressed = Bytes::from(encoder.finish().unwrap());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            for part in chunk.chunks(7) {
+                yield Ok::<_, Infallible>(Bytes::copy_from_slice(part));
+            }
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::PAYMENT_REQUIRED)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let ErrorInspection::Matched(cc_lb_storage_api::ApiKeyStopReason::Billing, result) =
+            collect_api_key_stop(&mut response, &Default::default(), false).await
+        else {
+            panic!("compressed billing rejection not recognized")
+        };
+        assert_eq!(result.body.unwrap(), compressed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gzip_sse_error_replays_compressed_bytes_without_waiting_for_eof() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"event: error\ndata: {}\n\n").unwrap();
+        encoder.flush().unwrap();
+        let compressed = Bytes::copy_from_slice(encoder.get_ref());
+        let chunk = compressed.clone();
+        let stream = async_stream::stream! {
+            yield Ok::<_, Infallible>(chunk);
+            std::future::pending::<()>().await;
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .header(http::header::CONTENT_ENCODING, "gzip")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let result = collect_api_key_stop(&mut response, &Default::default(), false).await;
+        assert!(matches!(result, ErrorInspection::Incomplete));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(
+            response
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap(),
+            compressed
+        );
+    }
+
     #[tokio::test]
     async fn xai_bad_request_replays_chunked_validation_errors_after_the_inspection_cap() {
         let tail_ready = Arc::new(AtomicBool::new(false));
@@ -1291,7 +1587,7 @@ mod xai_bad_request_tests {
 
 #[cfg(test)]
 mod upstream_error_scrub_tests {
-    use cc_lb_signer_anthropic_key::AnthropicKeySigner;
+    use cc_lb_signers::AnthropicKeySigner;
 
     use super::*;
 
@@ -1411,7 +1707,8 @@ mod upstream_error_scrub_tests {
                 .map(|error| error.into_parts(&signer()))
                 .unwrap_or_default();
             let raw = format!("event: error\ndata: {body}\n\n");
-            let event = parse_sse_event(raw.as_bytes());
+            let event = crate::sse_frame::ParsedSseFrame::parse_raw_event(raw.as_bytes())
+                .expect("dispatched SSE event");
             let streamed = usage_parser::detect_mid_stream_error(&event, &signer())
                 .and_then(|error| error.error_message);
             for stored in [buffered, streamed] {
@@ -1425,12 +1722,74 @@ mod upstream_error_scrub_tests {
 }
 
 #[cfg(test)]
+mod gemini_thought_timing_tests {
+    use super::*;
+
+    #[test]
+    fn thought_text_counts_as_first_delta_like_anthropic_thinking() {
+        for (capability, frames) in [
+            (
+                ProviderCapability::AnthropicMessages,
+                [
+                    br#"{"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}"#.as_slice(),
+                    br#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"first"}}"#,
+                    br#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"second"}}"#,
+                ],
+            ),
+            (
+                ProviderCapability::GeminiGenerateContent,
+                [
+                    br#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"","thoughtSignature":"sig"}]}}]}"#.as_slice(),
+                    br#"{"response":{"candidates":[{"content":{"parts":[{"thought":true,"text":"first"}]}}]}}"#,
+                    br#"{"candidates":[{"content":{"parts":[{"text":"second"}]}}]}"#,
+                ],
+            ),
+        ] {
+            let mut message_start = None;
+            let mut block_start = None;
+            let mut first_delta = None;
+            let mut pings = 0;
+            let now = Instant::now();
+            for (index, raw) in frames.into_iter().enumerate() {
+                let name = match (capability, index) {
+                    (ProviderCapability::AnthropicMessages, 0) => "event: content_block_start\n",
+                    (ProviderCapability::AnthropicMessages, _) => "event: content_block_delta\n",
+                    _ => "",
+                };
+                let wire = format!("{name}data: {}\n\n", std::str::from_utf8(raw).expect("JSON"));
+                let event = crate::sse_frame::ParsedSseFrame::parse_raw_event(wire.as_bytes())
+                    .expect("dispatched SSE frame");
+                let at = now + Duration::from_millis(index as u64);
+                if is_semantic_content_frame(capability, &event) {
+                    first_delta.get_or_insert(at);
+                }
+                observe_sse_lifecycle_markers(
+                    capability,
+                    &event,
+                    &mut message_start,
+                    &mut block_start,
+                    &mut pings,
+                    None,
+                    at,
+                );
+            }
+            assert_eq!(block_start, Some(now));
+            assert_eq!(first_delta, Some(now + Duration::from_millis(1)));
+        }
+    }
+}
+
+#[cfg(test)]
 mod keepalive_terminal_proof_tests {
     use super::{
         ProviderCapability, StatusCode, keepalive_event_reaches_upstream_terminal,
         keepalive_http_end_is_terminal,
     };
-    use crate::usage_parser::parse_sse_event;
+    use crate::sse_frame::ParsedSseFrame;
+
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw).expect("dispatched SSE event")
+    }
 
     #[test]
     fn explicit_provider_failures_are_terminal_without_success() {

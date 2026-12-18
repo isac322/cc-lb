@@ -16,17 +16,18 @@ pub mod plugin_slot_kind;
 pub mod pool_quota_history;
 pub mod principal;
 pub mod prompt_cache_observation;
+pub mod rbac;
 pub mod request_event_list;
 pub mod request_event_projections;
 pub mod runtime_change_notifier;
 pub mod sparse_order;
 mod storage_types_common;
 mod storage_types_keys;
-pub mod thread_sticky_subagent;
 pub mod traits;
 pub mod upstream;
 pub mod upstream_affinity;
 pub mod upstream_api_key;
+pub mod upstream_health;
 pub mod upstream_rate_limit;
 pub mod upstream_subscription_metadata;
 pub mod upstream_subscription_quota;
@@ -55,13 +56,12 @@ pub use principal::*;
 pub use prompt_cache_observation::{
     PromptCacheObservationRecord, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
 };
+pub use rbac::*;
 pub use request_event_list::*;
 pub use request_event_projections::*;
 pub use runtime_change_notifier::*;
 pub use storage_types_common::*;
 pub use storage_types_keys::*;
-pub use thread_sticky_subagent::*;
-pub use traits::UsageTokenIntervalStore;
 pub use traits::{
     ApiKeyConcurrencyHoldStore, ApiKeyUsageBucketStore, AuditStore, CacheKeepaliveProjectionStore,
     ConfigStore, ManagedKeyStore, MetaStore, PriceCatalogCache, RequestEventStore, Storage,
@@ -70,6 +70,7 @@ pub use traits::{
 pub use upstream::*;
 pub use upstream_affinity::*;
 pub use upstream_api_key::*;
+pub use upstream_health::*;
 pub use upstream_rate_limit::*;
 pub use upstream_subscription_metadata::*;
 pub use upstream_subscription_quota::*;
@@ -80,7 +81,7 @@ pub use warmup_attempts::*;
 
 pub use cc_lb_domain::PrincipalKindLite;
 pub use cc_lb_request_log::{
-    FinalRequestEventUpdate, RequestCacheBreakpoint, RequestCacheBreakpointSource, RequestEvent,
-    RequestEventKind, RequestEventPartial, RequestEventPhase, RequestEventUpdate, RequestFunding,
-    RequestProtocol,
+    FinalRequestEventUpdate, HarnessIdentity, RequestCacheBreakpoint, RequestCacheBreakpointSource,
+    RequestEvent, RequestEventKind, RequestEventPartial, RequestEventPhase, RequestEventUpdate,
+    RequestFunding, RequestProtocol,
 };

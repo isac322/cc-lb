@@ -78,6 +78,35 @@ impl PriceCatalogCache for LocalPollStorage {
             }
         })
     }
+
+    fn put_price_overlay<'a, 'b, 'c, 'future>(
+        &'a self,
+        _source: &'b str,
+        _json_bytes: &'c [u8],
+        _fetched_at_ms: u64,
+    ) -> Pin<Box<dyn Future<Output = StorageResult<()>> + Send + 'future>>
+    where
+        'a: 'future,
+        'b: 'future,
+        'c: 'future,
+        Self: 'future,
+    {
+        Box::pin(async { panic!("local poll must not write an overlay payload") })
+    }
+
+    fn get_price_overlay_if_changed<'a, 'b, 'c, 'future>(
+        &'a self,
+        _source: &'b str,
+        _current_hash: &'c str,
+    ) -> Pin<Box<dyn Future<Output = StorageResult<PriceCatalogSnapshotFetch>> + Send + 'future>>
+    where
+        'a: 'future,
+        'b: 'future,
+        'c: 'future,
+        Self: 'future,
+    {
+        Box::pin(async { Ok(PriceCatalogSnapshotFetch::Missing) })
+    }
 }
 
 #[tokio::test]
@@ -204,6 +233,7 @@ async fn install_latest_local_does_not_fetch_or_replace_payload_when_unchanged()
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
     let before = catalog.current();
@@ -242,6 +272,7 @@ async fn install_latest_local_retains_snapshot_and_skips_disk_fallback_on_storag
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
     let before = catalog.current();
@@ -283,6 +314,7 @@ async fn install_latest_local_propagates_corruption_without_installing_payload()
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
     let before = catalog.current();

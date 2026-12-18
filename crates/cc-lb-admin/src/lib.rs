@@ -8,6 +8,7 @@ pub mod events_detail_route;
 pub mod events_routes;
 mod oauth_pkce;
 pub mod ports;
+pub mod rbac;
 mod response_cache;
 pub mod routes;
 pub mod settings;
@@ -166,7 +167,7 @@ pub struct AdminState {
     pub admin_auth: Arc<auth::AdminAuthenticator>,
     pub start_time: std::time::Instant,
     pub event_bus: Option<Arc<dyn RequestEventBus>>,
-    pub storage_tail: tokio::sync::broadcast::Sender<events::StorageTailUpdate>,
+    pub storage_tail: tokio::sync::broadcast::Sender<Arc<events::StorageTailUpdate>>,
     pub clock: ClockHandle,
     /// Org Admin API origin and probe bounds for API-key upstreams.
     pub anthropic_org_api: AnthropicOrgApi,

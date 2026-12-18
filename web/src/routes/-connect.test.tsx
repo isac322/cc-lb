@@ -48,6 +48,7 @@ vi.mock('../lib/queries', async () => {
     useFederationIssuers: vi.fn(),
     useFederationRules: vi.fn(),
     usePrincipals: vi.fn(),
+    useStatus: vi.fn(),
   };
 });
 
@@ -103,7 +104,6 @@ function renderConnect() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
   routeMocks.search = {};
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -126,11 +126,15 @@ beforeEach(() => {
     isPending: false,
     isLoading: false,
   } as never);
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: { uptime_secs: 120 },
+    isPending: false,
+    isLoading: false,
+  } as never);
 });
 
 afterEach(() => {
   cleanup();
-  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
 });
 
 test('defaults to Static when no enabled issuer+rule pair exists and warns on Federation tab', () => {
@@ -262,7 +266,9 @@ test('selects an enabled issuer with an active rule while keeping auto-matched r
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
 });
@@ -331,7 +337,9 @@ test('waits for rules to finish loading before choosing initial active issuer', 
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
   expect(promptPanel?.textContent).not.toContain('unmapped-issuer');
@@ -451,7 +459,9 @@ test('filters disabled issuers/rules out of selects, omits Any enabled issuer, a
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(panelAfter?.textContent).toContain('primary-google');
-  expect(panelAfter?.textContent).toContain('auto-matched server rule');
+  expect(panelAfter?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(panelAfter?.textContent).not.toContain('secondary-github');
   expect(panelAfter?.textContent).not.toContain('fdrl_secondary');
 });
@@ -549,4 +559,94 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
   expect(
     screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
   ).toBeNull();
+});
+
+test('uses server public_proxy_url as default Proxy origin and cfAppUrl without browser localStorage override', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      public_proxy_url: 'https://proxy.example.com/',
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  renderConnect();
+  const originWell = screen.getByTestId('connect-proxy-origin-inline');
+  expect(originWell.textContent).toContain('https://proxy.example.com');
+  const promptPanel = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(promptPanel?.textContent).toContain(
+    'https://proxy.example.com/anthropic',
+  );
+});
+
+test('defaults to Federation and blocks Static proxy key setup when proxy_keys_disabled is true', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      proxy_keys_disabled: true,
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  renderConnect();
+
+  const fedTab = screen.getByRole('radio', { name: 'Federation' });
+  const staticTab = screen.getByRole('radio', { name: 'Static proxy key' });
+  expect(fedTab.getAttribute('aria-checked')).toBe('true');
+  expect(staticTab.getAttribute('aria-checked')).toBe('false');
+
+  fireEvent.click(staticTab);
+  expect(screen.getByText('Static proxy keys are disabled')).toBeDefined();
+  expect(screen.queryByText('Claude Code prompt')).toBeNull();
+});
+
+test('does not flash Federation unconfigured while loading and surfaces query failures with Retry', () => {
+  routeMocks.search = { auth: 'federation' };
+  const refetchIssuers = vi.fn();
+  const refetchRules = vi.fn();
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: undefined,
+    isPending: true,
+    isLoading: true,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isPending: true,
+    isLoading: true,
+    isError: false,
+    refetch: refetchRules,
+  } as never);
+
+  const { unmount } = renderConnect();
+  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+  unmount();
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: undefined,
+    isPending: false,
+    isLoading: false,
+    isError: true,
+    refetch: refetchIssuers,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [] },
+    isPending: false,
+    isLoading: false,
+    isError: false,
+    refetch: refetchRules,
+  } as never);
+
+  renderConnect();
+  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+  expect(screen.getByText('Failed to load federation status')).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetchIssuers).toHaveBeenCalledTimes(1);
+  expect(refetchRules).toHaveBeenCalledTimes(1);
 });

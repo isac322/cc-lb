@@ -1,4 +1,9 @@
 import {
+  keepPreviousData,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
+import {
   act,
   cleanup,
   fireEvent,
@@ -9,6 +14,7 @@ import {
 import userEvent from '@testing-library/user-event';
 import type React from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { AuditCategory } from '../lib/api';
 import * as queries from '../lib/queries';
 import { Route as AuditRoute } from './audit';
 
@@ -63,7 +69,7 @@ beforeEach(() => {
     isFetching: true,
     isLoading: true,
     isPending: true,
-    refetch: vi.fn(),
+    restart: vi.fn(),
   } as never);
   vi.mocked(queries.usePrincipals).mockReturnValue({
     data: { principals: [] },
@@ -77,16 +83,26 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
-function mockEntries(entries: unknown[]) {
+function mockEntries(
+  entries: Array<{ category?: AuditCategory } & Record<string, unknown>>,
+) {
   vi.mocked(queries.useAudit).mockReturnValue({
-    data: { entries },
+    data: {
+      pages: [
+        {
+          entries: entries.map((entry) => ({ category: 'write', ...entry })),
+          next_cursor: null,
+        },
+      ],
+      pageParams: [null],
+    },
     isFetching: false,
-    isLoading: false,
     isPending: false,
-    refetch: vi.fn(),
+    restart: vi.fn(),
   } as never);
 }
 
@@ -108,8 +124,7 @@ test('audit loads admin entries with supported filters and no native select', ()
   renderAudit();
 
   expect(queries.useAudit).toHaveBeenLastCalledWith({
-    limit: '200',
-    admin_only: 'true',
+    category: 'write',
     principal_id: undefined,
     since: undefined,
     until: undefined,
@@ -136,8 +151,7 @@ test('audit sends principal and time filters and reset clears them together', ()
   });
 
   expect(queries.useAudit).toHaveBeenLastCalledWith({
-    limit: '200',
-    admin_only: 'true',
+    category: 'write',
     principal_id: 'example-principal',
     since: '100',
     until: '200',
@@ -171,55 +185,28 @@ test('audit offers the shared presets in order with All time last, and 6h sets s
   );
 });
 
-test('audit shows writes by default and one click switches to all actions', () => {
+test('All uses the server category in the table, phone card, and drawer', () => {
   mockEntries([
     {
-      request_id: 'w1',
-      ts: 961_286_400,
-      status: 201,
-      principal_id: '',
-      route: '/admin/v1/principals',
-      upstream: 'admin',
-      admin_action: 'principal_key_issue',
-    },
-    {
-      request_id: 'example-request-read',
-      ts: 961_286_401,
-      status: 200,
-      principal_id: '',
-      route: '/admin/v1/config/draft',
-      upstream: 'admin',
-      admin_action: 'config_draft_read',
-    },
-    {
-      request_id: 'example-request-auth-rejected',
+      request_id: 'server-auth-category',
       ts: 961_286_402,
-      status: 401,
-      principal_id: '',
-      route: '/admin/v1/status',
-      upstream: 'admin',
-      admin_action: 'auth_rejected',
+      status: 200,
+      admin_action: 'plugin_chain_update',
+      category: 'auth',
     },
   ]);
+  renderAudit({ type: 'all' });
+  const [row] = tableRows();
+  expect(row?.cells[1]?.textContent).toContain('Plugin chain updatedAuth');
+  expect(
+    screen.getByRole('button', { name: /Plugin chain updated.*Auth/ }),
+  ).toBeDefined();
 
-  const { rerender } = renderAudit();
-  expect(tableRows().map((row) => row.cells[1]?.textContent)).toEqual([
-    'Principal key issuedprincipal_key_issue',
-  ]);
-  expect(screen.getByTestId('audit-summary').textContent).toBe(
-    '1 write · 3 loaded',
-  );
+  fireEvent.click(row as HTMLElement);
+  const drawer = screen.getByRole('dialog');
+  expect(within(drawer).getByText('Auth').closest('dd')).not.toBeNull();
 
-  fireEvent.click(screen.getByRole('radio', { name: 'All' }));
-  expect(applyLastSearch({ principal_id: 'p' })).toEqual({
-    principal_id: 'p',
-    type: 'all',
-  });
-
-  Object.assign(AuditRoute, { useSearch: () => ({ type: 'all' }) });
-  rerender(<AuditComponent />);
-  expect(tableRows()).toHaveLength(3);
-
+  fireEvent.click(within(drawer).getByRole('button', { name: 'Close' }));
   fireEvent.click(screen.getByRole('radio', { name: 'Writes' }));
   expect(applyLastSearch({ type: 'all' })).toEqual({ type: undefined });
 });
@@ -297,6 +284,7 @@ test('audit details leave out the target and unbounded query limits', () => {
       upstream: 'admin',
       actor: 'static-token/example',
       admin_action: 'principal_keys_list',
+      category: 'read',
       payload: {
         principal_id: principalId,
         status: 'active',
@@ -371,11 +359,13 @@ test('audit preserves duplicate request-id events across filter result transitio
       if (principal_id != null) entries = principalRows;
       if (since != null || until != null) entries = timeRows;
       return {
-        data: { entries },
+        data: {
+          pages: [{ entries, next_cursor: null }],
+          pageParams: [null],
+        },
         isFetching: false,
-        isLoading: false,
         isPending: false,
-        refetch: vi.fn(),
+        restart: vi.fn(),
       } as never;
     },
   );
@@ -407,8 +397,7 @@ test('audit preserves duplicate request-id events across filter result transitio
   });
   rerender(<AuditComponent />);
   expect(queries.useAudit).toHaveBeenLastCalledWith({
-    limit: '200',
-    admin_only: 'true',
+    category: 'write',
     principal_id: 'example-principal-1',
     since: undefined,
     until: undefined,
@@ -430,8 +419,7 @@ test('audit preserves duplicate request-id events across filter result transitio
   });
   rerender(<AuditComponent />);
   expect(queries.useAudit).toHaveBeenLastCalledWith({
-    limit: '200',
-    admin_only: 'true',
+    category: 'write',
     principal_id: 'example-principal-1',
     since: '100',
     until: '200',
@@ -447,51 +435,12 @@ test('audit preserves duplicate request-id events across filter result transitio
   }
 });
 
-test('manual audit refresh blocks same-tick duplicates and clears progress after settling', async () => {
-  let resolveRefetch!: () => void;
-  const refetchPromise = new Promise<void>((resolve) => {
-    resolveRefetch = resolve;
-  });
-  const refetch = vi.fn(() => refetchPromise);
-  vi.mocked(queries.useAudit).mockReturnValue({
-    data: { entries: [] },
-    isFetching: false,
-    isLoading: false,
-    isPending: false,
-    refetch,
-  } as never);
-
-  renderAudit();
-  const refresh = screen.getByRole('button', { name: 'Refresh' });
-  act(() => {
-    refresh.click();
-    refresh.click();
-  });
-
-  expect(refetch).toHaveBeenCalledTimes(1);
-  const refreshing = screen.getByRole('button', { name: 'Refreshing...' });
-  expect(refreshing).toBe(screen.getByTestId('audit-refresh'));
-  expect(refreshing.hasAttribute('disabled')).toBe(true);
-  expect(refreshing.getAttribute('aria-busy')).toBe('true');
-  expect(refreshing.querySelector('svg.animate-spin')).not.toBeNull();
-
-  await act(async () => {
-    resolveRefetch();
-    await refetchPromise;
-  });
-
-  const settled = screen.getByRole('button', { name: 'Refresh' });
-  expect(settled.hasAttribute('disabled')).toBe(false);
-  expect(settled.hasAttribute('aria-busy')).toBe(false);
-});
-
 test('background audit fetching leaves manual Refresh idle and enabled', () => {
   vi.mocked(queries.useAudit).mockReturnValue({
-    data: { entries: [] },
+    data: { pages: [{ entries: [], next_cursor: null }], pageParams: [null] },
     isFetching: true,
-    isLoading: false,
     isPending: false,
-    refetch: vi.fn(),
+    restart: vi.fn(),
   } as never);
 
   renderAudit();
@@ -501,4 +450,295 @@ test('background audit fetching leaves manual Refresh idle and enabled', () => {
   expect(refresh.hasAttribute('disabled')).toBe(false);
   expect(refresh.hasAttribute('aria-busy')).toBe(false);
   expect(refresh.textContent).toBe('Refresh');
+});
+
+test('a shadow decision row shows no response status', () => {
+  mockEntries([
+    {
+      request_id: 'shadow-1',
+      ts: 961_286_400,
+      status: 200,
+      principal_id: '',
+      route: '/admin/v1/upstreams',
+      upstream: 'admin',
+      admin_action: 'shadow_would_deny',
+      category: 'write',
+    },
+  ]);
+  Object.assign(AuditRoute, { useSearch: () => ({ type: 'all' }) });
+  render(<AuditComponent />);
+  const [row] = tableRows();
+  expect(row?.textContent).toContain('/upstreams');
+  expect(within(row as HTMLElement).queryByText('200')).toBeNull();
+});
+
+type AuditSearch = Parameters<typeof renderAudit>[0];
+
+async function renderPagedAudit(search: AuditSearch = {}) {
+  const actual = await vi.importActual<typeof queries>('../lib/queries');
+  vi.mocked(queries.useAudit).mockImplementation(actual.useAudit);
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, placeholderData: keepPreviousData },
+    },
+  });
+  const view = () => (
+    <QueryClientProvider client={client}>
+      <AuditComponent />
+    </QueryClientProvider>
+  );
+  Object.assign(AuditRoute, { useSearch: () => search });
+  const { rerender } = render(view());
+  return {
+    changeSearch(next: AuditSearch) {
+      Object.assign(AuditRoute, { useSearch: () => next });
+      rerender(view());
+    },
+  };
+}
+
+function auditPage(
+  entries: Array<{ id: string; action: string; category?: AuditCategory }>,
+  nextCursor: string | null = null,
+) {
+  return Response.json({
+    entries: entries.map(({ id, action, category = 'write' }) => ({
+      request_id: id,
+      ts: 961_286_400,
+      status: 200,
+      category,
+      admin_action: action,
+    })),
+    next_cursor: nextCursor,
+  });
+}
+
+function stubAuditFetch() {
+  const fetchMock = vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch', fetchMock);
+  return {
+    fetchMock,
+    request(index: number) {
+      const call = fetchMock.mock.calls[index];
+      if (!call) throw new Error(`Audit request ${index + 1} was not sent`);
+      const [input, init] = call;
+      return {
+        url: new URL(String(input), 'https://audit.test'),
+        signal: init?.signal,
+      };
+    },
+  };
+}
+
+test('scroll loads the next opaque cursor once, retains rows on failure, and retries in server order', async () => {
+  const cursor = 'page /+=?&';
+  const duplicate = { id: 'duplicate-id', action: 'principal_key_issue' };
+  const pending = Promise.withResolvers<Response>();
+  const { fetchMock, request } = stubAuditFetch();
+  fetchMock
+    .mockResolvedValueOnce(
+      auditPage(
+        [{ id: 'newest', action: 'config_draft_put' }, duplicate],
+        cursor,
+      ),
+    )
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce(
+      auditPage([duplicate, { id: 'older', action: 'upstream_delete' }]),
+    );
+
+  let intersect: (() => void) | undefined;
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      constructor(callback: IntersectionObserverCallback) {
+        intersect = () =>
+          callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver,
+          );
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+
+  await renderPagedAudit({ principal_id: 'p1', since: 4, until: 21 });
+  const fallback = await screen.findByRole('button', {
+    name: 'Load older entries',
+  });
+  expect(request(0).url.pathname).toBe('/admin/v1/audit');
+  expect(Object.fromEntries(request(0).url.searchParams)).toEqual({
+    category: 'write',
+    admin_only: 'true',
+    limit: '200',
+    principal_id: 'p1',
+    since: '4',
+    until: '21',
+  });
+  const previousRows = tableRows();
+
+  expect(intersect).toBeDefined();
+  act(() => {
+    intersect?.();
+    intersect?.();
+    fallback.click();
+  });
+
+  expect(await screen.findByText('Loading older entries…')).toBeDefined();
+  expect(tableRows()).toEqual(previousRows);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(Object.fromEntries(request(1).url.searchParams)).toEqual({
+    ...Object.fromEntries(request(0).url.searchParams),
+    before: cursor,
+  });
+
+  await act(async () => {
+    pending.resolve(Response.json({ error: 'unavailable' }, { status: 503 }));
+  });
+  const retry = await screen.findByRole('button', {
+    name: 'Retry loading older entries',
+  });
+  expect(screen.getByText("Couldn't load older entries.")).toBeDefined();
+  expect(tableRows()).toEqual(previousRows);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+
+  retry.focus();
+  await userEvent.keyboard('{Enter}');
+
+  expect(await screen.findByText('No more entries')).toBeDefined();
+  expect(request(2).url.href).toBe(request(1).url.href);
+  expect(tableRows().slice(0, 2)).toEqual(previousRows);
+  expect(
+    tableRows().map(
+      (row) => row.cells[1]?.querySelector('.font-mono')?.textContent,
+    ),
+  ).toEqual([
+    'config_draft_put',
+    'principal_key_issue',
+    'principal_key_issue',
+    'upstream_delete',
+  ]);
+  expect(
+    screen.queryByRole('button', { name: 'Load older entries' }),
+  ).toBeNull();
+});
+
+test('new filters abort stale pages, and returning to a filter starts at the top', async () => {
+  const pending = Promise.withResolvers<Response>();
+  const write = { id: 'write', action: 'upstream_update' };
+  const { fetchMock, request } = stubAuditFetch();
+  fetchMock
+    .mockResolvedValueOnce(auditPage([write], 'older-write'))
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce(
+      auditPage([{ id: 'auth', category: 'auth', action: 'auth_rejected' }]),
+    )
+    .mockResolvedValueOnce(auditPage([write]));
+
+  const { changeSearch } = await renderPagedAudit();
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Load older entries' }),
+  );
+  expect(request(1).url.searchParams.get('before')).toBe('older-write');
+  expect(request(1).signal?.aborted).toBe(false);
+
+  fireEvent.click(screen.getByRole('radio', { name: 'All' }));
+  expect(applyLastSearch({})).toEqual({ type: 'all' });
+  changeSearch({ type: 'all' });
+
+  await within(screen.getByRole('table')).findByText('auth_rejected');
+  expect(request(1).signal?.aborted).toBe(true);
+  expect(request(2).url.searchParams.has('category')).toBe(false);
+  expect(request(2).url.searchParams.has('before')).toBe(false);
+  await act(async () => {
+    pending.resolve(auditPage([write]));
+  });
+  expect(tableRows()).toHaveLength(1);
+  expect(tableRows()[0]?.textContent).toContain('auth_rejected');
+
+  changeSearch({});
+  await within(screen.getByRole('table')).findByText('upstream_update');
+  expect(request(3).url.href).toBe(request(0).url.href);
+  expect(
+    screen.queryByRole('button', { name: 'Load older entries' }),
+  ).toBeNull();
+});
+
+test('Refresh aborts an append, loads the newest entries once, and discards the old trail', async () => {
+  const pending = Promise.withResolvers<Response>();
+  const reloaded = Promise.withResolvers<Response>();
+  const { fetchMock, request } = stubAuditFetch();
+  fetchMock
+    .mockResolvedValueOnce(
+      auditPage(
+        [{ id: 'old', action: 'upstream_update', category: 'read' }],
+        'old-cursor',
+      ),
+    )
+    .mockReturnValueOnce(pending.promise)
+    .mockReturnValueOnce(reloaded.promise);
+
+  await renderPagedAudit({ type: 'read', since: 100 });
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Load older entries' }),
+  );
+  const refresh = screen.getByRole('button', { name: 'Refresh' });
+  act(() => {
+    refresh.click();
+    refresh.click();
+  });
+
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(request(1).signal?.aborted).toBe(true);
+  expect(request(2).url.href).toBe(request(0).url.href);
+  expect(request(2).url.searchParams.get('category')).toBe('read');
+  const refreshing = screen.getByRole('button', { name: 'Refreshing...' });
+  expect(refreshing.getAttribute('aria-busy')).toBe('true');
+  expect(refreshing.querySelector('svg.animate-spin')).not.toBeNull();
+  expect(
+    within(screen.getByRole('table')).queryByText('upstream_update'),
+  ).toBeNull();
+
+  await act(async () => {
+    reloaded.resolve(
+      auditPage([
+        { id: 'inserted', action: 'principal_keys_list', category: 'read' },
+      ]),
+    );
+    pending.resolve(
+      auditPage([
+        { id: 'stale', action: 'config_draft_read', category: 'read' },
+      ]),
+    );
+  });
+  await within(screen.getByRole('table')).findByText('principal_keys_list');
+  expect(tableRows()).toHaveLength(1);
+  expect(
+    screen.getByRole('button', { name: 'Refresh' }).hasAttribute('disabled'),
+  ).toBe(false);
+});
+
+test('initial failure can be retried and an empty filtered trail has no pagination footer', async () => {
+  const { fetchMock, request } = stubAuditFetch();
+  fetchMock
+    .mockResolvedValueOnce(
+      Response.json({ error: 'unavailable' }, { status: 503 }),
+    )
+    .mockResolvedValueOnce(auditPage([]));
+
+  await renderPagedAudit({ type: 'auth' });
+  const desktop = within(screen.getByRole('table'));
+  expect(
+    await desktop.findByText("Couldn't load the audit trail"),
+  ).toBeDefined();
+  fireEvent.click(desktop.getByRole('button', { name: 'Retry' }));
+
+  expect(await desktop.findByText('No auth events')).toBeDefined();
+  expect(request(0).url.searchParams.get('category')).toBe('auth');
+  expect(request(1).url.href).toBe(request(0).url.href);
+  expect(screen.queryByText('No more entries')).toBeNull();
+  expect(
+    screen.queryByRole('button', { name: 'Load older entries' }),
+  ).toBeNull();
 });

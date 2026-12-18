@@ -24,6 +24,382 @@ use uuid::Uuid;
 
 const PRINCIPAL_CHANNEL: &str = "cclb_principal_changed";
 
+#[test]
+fn codex_catalog_commit_notifies_reader_without_document() {
+    let Some(url) = get_postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL not set");
+        return;
+    };
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime")
+        .block_on(async {
+            use cc_lb_storage_api::AnthropicCompatibilityKvStore as _;
+
+            let fixture = Fixture::create(&url).await?;
+            let storage = PostgresStorage::new(
+                fixture.pool.clone(),
+                std::sync::Arc::new(cc_lb_clock::SystemClock),
+            );
+            storage.initialize().await?;
+            let mut reader = PgListener::connect_with(&fixture.pool).await?;
+            let channel = "cclb_codex_model_catalog_changed";
+            reader.listen(channel).await?;
+            let id = Uuid::new_v4();
+            let key = format!("codex_model_catalog_v1:{id}");
+            let document = r#"{"models":[{"slug":"catalog-only-model"}]}"#;
+            storage
+                .put_compatibility_kv_value(&key, document, 100, None)
+                .await?;
+            sqlx::query("SELECT pg_notify($1, 'sentinel')")
+                .bind(channel)
+                .execute(&fixture.pool)
+                .await?;
+            let notice = tokio::time::timeout(Duration::from_secs(2), reader.recv()).await??;
+            let body = storage.get_compatibility_kv(&key).await?;
+            let sentinel = if notice.payload() == id.to_string() {
+                tokio::time::timeout(Duration::from_secs(2), reader.recv())
+                    .await??
+                    .payload()
+                    .to_owned()
+            } else {
+                notice.payload().to_owned()
+            };
+            drop(reader);
+            fixture.drop().await?;
+            ensure!(
+                notice.payload() == id.to_string(),
+                "catalog commit emitted no UUID-only invalidation"
+            );
+            ensure!(
+                sentinel == "sentinel",
+                "catalog commit emitted extra notifications"
+            );
+            ensure!(body.is_some_and(|record| record.value == document));
+            Ok::<_, anyhow::Error>(())
+        })
+        .expect("catalog commit notification");
+}
+
+#[test]
+fn codex_catalog_fenced_commit_and_legacy_recovery() {
+    let Some(url) = get_postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL not set");
+        return;
+    };
+    tokio::runtime::Runtime::new()
+        .expect("tokio runtime")
+        .block_on(async {
+            let fixture = Fixture::create(&url).await?;
+            let result = codex_catalog_fenced_roundtrip(&fixture).await;
+            fixture.drop().await?;
+            result
+        })
+        .expect("fenced catalog roundtrip");
+}
+
+async fn codex_catalog_fenced_roundtrip(fixture: &Fixture) -> Result<()> {
+    use cc_lb_storage_api::{
+        AnthropicCompatibilityKvStore as _, ChangeChannel, CodexCatalogWrite,
+        codex_model_catalog_meta_key,
+    };
+
+    let clock = std::sync::Arc::new(cc_lb_clock::SystemClock);
+    let writer = PostgresStorage::new(fixture.pool.clone(), clock.clone());
+    writer.initialize().await?;
+    let read_pool = fixture.fresh_pool().await?;
+    let reader = PostgresStorage::new(read_pool.clone(), clock.clone());
+    let mut listener = PgListener::connect_with(&fixture.pool).await?;
+    let channel = ChangeChannel::CodexModelCatalog.postgres_channel();
+    listener.listen(channel).await?;
+    ensure!(ChangeChannel::from_postgres_channel("other") == None);
+
+    let first = UpstreamStore::create(
+        &writer,
+        UpstreamCreate {
+            kind: UpstreamKind::OpenaiOauth,
+            ..oauth_upstream("catalog-first")
+        },
+    )
+    .await?;
+    let second = UpstreamStore::create(
+        &writer,
+        UpstreamCreate {
+            kind: UpstreamKind::OpenaiOauth,
+            ..oauth_upstream("catalog-second")
+        },
+    )
+    .await?;
+    let endpoint = "https://chatgpt.com/backend-api/codex";
+    let key = codex_model_catalog_meta_key(first.id);
+    let epoch_key = format!("openai_limit_reset_epoch:{}", first.id);
+    let original = serde_json::json!({"account_id":"one","base_url":endpoint,"models":["a"],"observed_at_unix_millis":100000}).to_string();
+    let same_second = serde_json::json!({"account_id":"one","base_url":endpoint,"models":["b"],"observed_at_unix_millis":100030}).to_string();
+    let legacy = serde_json::json!({
+        "account_id": "\tone\n\u{a0}",
+        "base_url": format!("\u{2003}{endpoint}/\r\n"),
+        "models": ["c"],
+    })
+    .to_string();
+    let write = CodexCatalogWrite {
+        upstream: &first,
+        reset_epoch_key: &epoch_key,
+        reset_epoch: None,
+        account_id: Some("one"),
+        source_url: endpoint,
+        observed_at_unix_millis: 100_000,
+        value: &original,
+    };
+    // Pin snapshot xmin below both committed catalog tuple XIDs. The
+    // unrelated transaction never touches the catalog and must not cause
+    // replicas to reload unchanged bodies.
+    let mut unrelated = fixture.pool.begin().await?;
+    sqlx::query("INSERT INTO meta (key, value) VALUES ('catalog-test-unrelated', 'pending')")
+        .execute(&mut *unrelated)
+        .await?;
+    ensure!(writer.put_codex_catalog(&write).await?);
+    let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+    ensure!(notice.payload() == first.id.to_string());
+
+    let second_key = codex_model_catalog_meta_key(second.id);
+    writer
+        .put_compatibility_kv_value(&second_key, "other", 100, None)
+        .await?;
+    let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+    ensure!(notice.payload() == second.id.to_string());
+    let initial = reader
+        .read_codex_catalog_changes(&[(first.id, None), (second.id, None)])
+        .await?;
+    ensure!(initial.len() == 2);
+    let first_initial = initial
+        .iter()
+        .find(|change| change.upstream_id == first.id)
+        .context("first slot")?;
+    ensure!(first_initial.value.as_deref() == Some(original.as_str()));
+    let known: Vec<_> = initial
+        .iter()
+        .map(|change| (change.upstream_id, change.revision.clone()))
+        .collect();
+    ensure!(reader.read_codex_catalog_changes(&known).await?.is_empty());
+
+    let (tag, full_xid) = first_initial
+        .revision
+        .as_deref()
+        .and_then(|revision| revision.split_once('@'))
+        .context("PG revision")?;
+    // Simulate a cached tuple with the same physical identity from the
+    // previous XID epoch. It must not pass as unchanged across wrap.
+    let (full_xid, _) = full_xid.split_once('@').context("full tuple xid")?;
+    let previous_epoch = full_xid.parse::<i64>()? - (1_i64 << 32);
+    let possible_reuse = format!("{tag}@{previous_epoch}@settled");
+    ensure!(
+        reader
+            .read_codex_catalog_changes(&[(first.id, Some(possible_reuse))])
+            .await?
+            .len()
+            == 1
+    );
+
+    ensure!(reader.read_codex_catalog_changes(&known).await?.is_empty());
+    unrelated.rollback().await?;
+    ensure!(reader.read_codex_catalog_changes(&known).await?.is_empty());
+
+    ensure!(!writer.put_codex_catalog(&write).await?);
+    ensure!(
+        writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 100_030,
+                value: &same_second,
+                ..write
+            })
+            .await?
+    );
+    let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+    ensure!(notice.payload() == first.id.to_string());
+    ensure!(!writer.put_codex_catalog(&write).await?);
+    let updated = reader.read_codex_catalog_changes(&known).await?;
+    let [updated] = updated.as_slice() else {
+        anyhow::bail!("one same-second live change");
+    };
+    ensure!(updated.value.as_deref() == Some(same_second.as_str()));
+    let mut known = known;
+    known
+        .iter_mut()
+        .filter(|(id, _)| *id == first.id)
+        .for_each(|(_, revision)| revision.clone_from(&updated.revision));
+
+    // A legacy binary updates the value in place at the same epoch second,
+    // with no notification or new side metadata.
+    sqlx::query("UPDATE anthropic_compatibility_kv_v1 SET value = $1 WHERE key = $2")
+        .bind(&legacy)
+        .bind(&key)
+        .execute(&fixture.pool)
+        .await?;
+    let changed = reader.read_codex_catalog_changes(&known).await?;
+    let [changed] = changed.as_slice() else {
+        anyhow::bail!("must read only the changed slot");
+    };
+    ensure!(changed.upstream_id == first.id && changed.value.as_deref() == Some(legacy.as_str()));
+    ensure!(
+        reader
+            .read_codex_catalog_changes(&[(first.id, changed.revision.clone())])
+            .await?
+            .is_empty()
+    );
+    ensure!(
+        !writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 99_999,
+                ..write
+            })
+            .await?,
+        "legacy whitespace does not create a different account or endpoint fence"
+    );
+    ensure!(
+        writer
+            .get_compatibility_kv(&key)
+            .await?
+            .is_some_and(|row| row.value == legacy),
+        "the rejected observation leaves the committed legacy catalog unchanged"
+    );
+
+    execute(
+        &fixture.pool,
+        "CREATE FUNCTION pg_notify(text, text) RETURNS void LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'notify unavailable'; END $$",
+    )
+    .await?;
+    let failing_pool = fixture.fresh_pool().await?;
+    let failing_writer = PostgresStorage::new(failing_pool.clone(), clock);
+    let failed = failing_writer
+        .put_codex_catalog(&CodexCatalogWrite {
+            observed_at_unix_millis: 101_000,
+            ..write
+        })
+        .await;
+    failing_pool.close().await;
+    execute(&fixture.pool, "DROP FUNCTION pg_notify(text, text)").await?;
+    ensure!(failed.is_err());
+    ensure!(
+        reader
+            .read_codex_catalog_changes(&[(first.id, changed.revision.clone())])
+            .await?
+            .is_empty()
+    );
+
+    let epoch = Uuid::new_v4();
+    writer
+        .put_meta_value(&epoch_key, &epoch.to_string())
+        .await?;
+    ensure!(
+        !writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 101_000,
+                ..write
+            })
+            .await?
+    );
+    let updated = UpstreamStore::update(
+        &writer,
+        first.id,
+        first.revision,
+        UpstreamUpdate {
+            base_url: Some(Some(Url::parse("https://catalog.example.test/")?)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    ensure!(
+        !writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 101_000,
+                reset_epoch: Some(epoch),
+                ..write
+            })
+            .await?
+    );
+    let rotated = UpstreamStore::store_oauth_tokens(
+        &writer,
+        first.id,
+        updated.revision,
+        tokens(b"after"),
+        false,
+    )
+    .await?;
+    ensure!(
+        !writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                upstream: &updated,
+                observed_at_unix_millis: 101_000,
+                reset_epoch: Some(epoch),
+                ..write
+            })
+            .await?
+    );
+    let rotated_endpoint = "https://catalog.example.test/";
+    let replacement = serde_json::json!({
+        "account_id": "two", "base_url": rotated_endpoint, "models": ["new-fence"],
+        "observed_at_unix_millis": 99_999,
+    })
+    .to_string();
+    let replacement = CodexCatalogWrite {
+        upstream: &rotated,
+        reset_epoch: Some(epoch),
+        account_id: Some("two"),
+        source_url: rotated_endpoint,
+        observed_at_unix_millis: 99_999,
+        value: &replacement,
+        ..write
+    };
+    ensure!(writer.put_codex_catalog(&replacement).await?);
+    let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+    ensure!(notice.payload() == first.id.to_string());
+    let changed = reader
+        .read_codex_catalog_changes(&[(first.id, changed.revision.clone())])
+        .await?;
+    let [changed] = changed.as_slice() else {
+        anyhow::bail!("one account replacement");
+    };
+    ensure!(changed.value.as_deref() == Some(replacement.value));
+    UpstreamStore::soft_delete(&writer, first.id, rotated.revision).await?;
+    ensure!(
+        !writer
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 101_000,
+                ..replacement
+            })
+            .await?
+    );
+    ensure!(
+        reader
+            .read_codex_catalog_changes(&[(first.id, changed.revision.clone())])
+            .await?
+            .is_empty()
+    );
+
+    sqlx::query("DELETE FROM anthropic_compatibility_kv_v1 WHERE key = $1")
+        .bind(&key)
+        .execute(&fixture.pool)
+        .await?;
+    let removed = reader
+        .read_codex_catalog_changes(&[(first.id, changed.revision.clone())])
+        .await?;
+    ensure!(
+        matches!(removed.as_slice(), [slot] if slot.upstream_id == first.id && slot.revision.is_none() && slot.value.is_none())
+    );
+
+    sqlx::query("SELECT pg_notify($1, 'sentinel')")
+        .bind(channel)
+        .execute(&fixture.pool)
+        .await?;
+    let notice = tokio::time::timeout(Duration::from_secs(2), listener.recv()).await??;
+    ensure!(
+        notice.payload() == "sentinel",
+        "aborted or legacy write emitted an invalidation"
+    );
+    read_pool.close().await;
+    Ok(())
+}
+
 fn get_postgres_url() -> Option<String> {
     std::env::var("CI_POSTGRES_URL").ok()
 }
@@ -61,7 +437,7 @@ async fn run_test(url: &str) -> Result<()> {
     upstream_and_plan_metadata_emit_notifications(&fixture.pool, &storage).await?;
     concurrent_principal_updates_return_conflict_not_fatal(&storage).await?;
 
-    fixture.drop_schema().await
+    fixture.drop().await
 }
 
 async fn upstream_mutations_return_committed_row(storage: &PostgresStorage) -> Result<()> {
@@ -758,10 +1134,19 @@ struct Fixture {
 
 impl Fixture {
     async fn create(url: &str) -> Result<Self> {
-        let isolated = crate::pg_test_support::IsolatedPg::create_templated(url).await?;
+        let shared_options: PgConnectOptions = url.parse()?;
+        let isolated =
+            crate::pg_test_support::IsolatedPg::create_templated_or_empty_db(url).await?;
         // `pg_catalog` follows the test schema so a schema-local function can
         // deterministically shadow `pg_notify` for the rollback case.
         let options = isolated.connect_options_with_pg_catalog();
+        // LISTEN/NOTIFY channels are database-wide; a schema fallback leaks events.
+        if options.get_database() == shared_options.get_database() {
+            isolated.drop().await?;
+            anyhow::bail!(
+                "notification tests require CI_POSTGRES_URL to allow creating a database"
+            );
+        }
         let pool = match PgPoolOptions::new()
             .max_connections(4)
             .connect_with(options.clone())
@@ -788,7 +1173,7 @@ impl Fixture {
             .await?)
     }
 
-    async fn drop_schema(self) -> Result<()> {
+    async fn drop(self) -> Result<()> {
         self.pool.close().await;
         self.isolated.drop().await
     }

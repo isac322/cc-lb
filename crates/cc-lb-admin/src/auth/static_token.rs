@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use cc_lb_storage_api::RBAC_BREAK_GLASS_AUTHORITY;
 use http::{HeaderMap, header};
 use subtle::ConstantTimeEq;
 
@@ -42,7 +43,7 @@ impl AdminAuthProvider for StaticTokenProvider {
         }
 
         ProviderOutcome::Verified(AdminIdentity {
-            authority: "static-token".to_owned(),
+            authority: RBAC_BREAK_GLASS_AUTHORITY.to_owned(),
             subject: self.id.clone(),
             kind: AdminActorKind::BreakGlass,
             provider_id: self.id.clone(),
@@ -50,6 +51,7 @@ impl AdminAuthProvider for StaticTokenProvider {
             display_name: Some("Shared admin token".to_owned()),
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         })
     }
 }

@@ -26,6 +26,39 @@ Administrative operations use the providers configured in `admin.auth.providers`
 
 The default admin listener is `[::1]:9090`; use `http://[::1]:9090` for the examples below. Proxy traffic uses a separate listener on port 8080 (`http://localhost:8080/v1/messages`).
 
+### Admin access control (RBAC)
+
+Admin RBAC governs the admin API, not proxy principals or proxy keys. Authentication remains required in all three modes:
+
+| Mode | Ordinary admin routes |
+|---|---|
+| `off` (initial mode) | Allow eligible authenticated actors without checking their route grants. |
+| `shadow` | Allow the same requests and record `shadow_would_deny` on a best-effort basis when a grant is missing. |
+| `enforce` | Require the route's permission. Missing grants return `403`. |
+
+RBAC management routes check permissions in every mode. Disabled actors and identity kind mismatches are denied even in off and shadow. `GET /admin/v1/auth/session` reports the current identity, grants, and mode without requiring a route grant.
+
+#### Assign roles and enable enforcement
+
+1. Have the first administrator sign in through the intended provider. cc-lb enrolls verified identities by issuer and subject, not email. Use a verified static bearer on a trusted bearer-only path to bind the built-in **Admin** role to that actor. First sign-in does not promote anyone.
+2. In Access, assign a built-in role to each operator who needs one, then add custom roles for narrower duties. An actor can hold one built-in role plus custom roles; grants from all active bindings are combined. Replacing a built-in leaves custom bindings in place. Check all bindings when revoking a permission.
+3. Leave the default unset or select any live built-in or custom role. It applies only when a new human is first enrolled. Changing the default does not backfill existing actors or change their assignments. In the admin UI, selecting a role that includes write, export, higher-risk (`★`), or RBAC management permissions prompts for confirmation with a breakdown of those permissions.
+4. Move from `off` to `shadow`, exercise normal operator workflows, and review `shadow_would_deny` in the audit log. Correct missing grants or remove unneeded access, then move to `enforce`. Before enforcing, drain older admin replicas that do not enforce the policy.
+
+**Viewer** can read dashboards and upstream usage, normalized quotas, status, redacted upstream and warmup metadata, principal metadata and allowed models, plugin registry metadata and references, and the recent-event list and histogram. The event list includes session linkage and upstream error summaries but not request or response bodies. Viewer has no write grants and cannot read event detail, delta or streams, account metadata, principal keys, the config editor or audit logs.
+
+**Admin** receives the full catalog when initialized. After an upgrade, review each pending built-in proposal and select **Apply** to adopt its additions and removals for every holder. Until Apply, even a newly assigned Admin receives only the adopted list and may get `403` on a new action. Applying a proposal to a role that is currently set as the default updates grants for both existing holders and future enrollments immediately.
+
+A standing manager is an enabled human admitted by the shared profile who has `admin_roles:write`, `admin_role_bindings:write`, and `admin_roles:escalate`. In a human-enabled profile, keep at least one standing manager after bootstrap; enforce requires one. A standing manager or verified break-glass can advance one mode at a time.
+
+#### Break-glass, admission changes, and rollback
+
+A verified static bearer such as `CC_LB_ADMIN_TOKEN` has every permission known to the binary. This break-glass identity has no actor row or assignments and never counts as a standing manager. Use it to bootstrap or restore a manager binding and, if necessary, lower the mode. Only break-glass can downgrade. Downgrading reopens ordinary routes to eligible authenticated actors across the admin fleet; drain ordinary ingress first. A deliberately adopted static-only profile can enforce without a human manager.
+
+All admin replicas serving the same policy database must load the same admission profile. Its fingerprint covers provider configuration, including a static token's environment variable name, but excludes the token value. A mismatch blocks admin readiness and authorization. Change the deployment config, then inspect it with `cc-lb admin-profile show --config PATH`. With ordinary ingress and admin replicas and streams drained, use `cc-lb admin-profile replace --config PATH --expected-fingerprint HEX --expected-settings-etag N` with the stored values and the required credential preflight. See [ADR 0018 §5](https://github.com/isac322/cc-lb/blob/master/docs/adr/0018-admin-rbac-authorization.md#5-break-glass-and-the-admission-profile) for preflight, isolated handoff, and bearer rotation. Rotating the value of the same environment variable requires restarting replicas, not replacing the profile.
+
+Lowering the mode retains role assignments. There is no automatic rollback of an applied built-in: adopt a corrected release proposal or restore a custom role through a fresh edit. An older RBAC binary cannot write at a newer catalog epoch, and a pre-RBAC binary ignores the policy. Keep incompatible binaries off admin ingress and use a compatible writer for recovery. See the [consistency contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md#admin-rbac-policy) for when policy changes take effect.
+
 ### Current-mode client acceptance
 
 The proxy route tables below describe shipped operations and upstream credential eligibility. The agy 1.5.9 Gemini API-key mode has feature-specific client evidence through a clean-master cc-lb build for multi-turn coding tools, thought-signature continuity, conversation resume and native-part preservation. The A01 file-inspection result uses the corrected criterion applied to every run: any actual client file inspection counts, including `run_command(cat)`. The agy Code Assist/OAuth mode remains unverified because no healthy entitled subscription account was available. These observations do not establish full agy subscription compatibility.
@@ -55,15 +88,16 @@ These boundaries preserve the supported operations and credential classes below.
 
 ### Proxy capability boundary
 
-Provider-prefixed routes select the provider explicitly: `/anthropic/v1/...`, `/openai/v1/...`, `/openai/backend-api/codex/...`, and `/gemini/v1beta/...` (plus Gemini `/gemini/v1/...` model catalogs). The tables below list supported operations and eligible credentials. Shared unprefixed routes are kept for backward compatibility and retain their existing operation set only: `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages), `POST /v1/responses` (OpenAI Responses, plus the `GET /v1/responses` WebSocket upgrade), and Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` / `:countTokens`. Every other unprefixed operation returns `404 operation_not_supported`; new operations require a matching provider prefix.
+Provider-prefixed routes select the provider explicitly: `/anthropic/v1/...`, `/openai/v1/...`, `/openai/backend-api/codex/...`, and `/gemini/v1beta/...` or `/gemini/v1/...` (Gemini model catalogs and model actions such as `generateContent` work under both API versions; other Gemini operations are `v1beta` only). The tables below list supported operations and eligible credentials. Shared unprefixed routes are kept for backward compatibility and retain their existing operation set only: `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages), `POST /v1/responses` (OpenAI Responses, plus the `GET /v1/responses` WebSocket upgrade), and Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` / `:countTokens` (also under `/v1/models/{model}`). Every other unprefixed operation returns `404 operation_not_supported`; new operations require a matching provider prefix.
 
 Provider-owned state referenced inside a supported HTTP generation request is forwarded unchanged and kept on its owning upstream through upstream affinity. cc-lb records a SHA-256 digest of each state id together with the upstream that created it, and routes later requests that reference the id only to that upstream:
 
 - Anthropic Messages: web-search `encrypted_content`, file ids in `file` / `container_upload` blocks, and container ids.
 - OpenAI HTTP Responses also records typed `reasoning`, `compaction`, and `compaction_summary` items when they carry `encrypted_content`; nested tool-schema annotations are request data, not provider-owned state. When a request contains unknown `reasoning.encrypted_content` (and no `previous_response_id` or `conversation`, and no `compaction`/`compaction_summary` encrypted items), `[upstream_affinity] unknown_openai_reasoning` defaults to `hybrid`: multiple eligible OpenAI upstreams strip unknown `reasoning` items upfront, while a single eligible upstream (or a resolved owner with additional unmatched `reasoning` items) tries verbatim first and retries once on the same upstream with only unowned `reasoning` items stripped on `400 invalid_encrypted_content` before any response frame is emitted; `compaction`/`compaction_summary` remain fail-closed (`409`), and `fail_closed` restores `409` for unknown reasoning items. Similarly, when a request's only OpenAI affinity state is `reasoning.encrypted_content` whose recorded owner upstream is disabled, quota-exhausted (`subscription_hard_blocked`), or fails pre-processing (`429`, `401` after refresh, signer/sign failure, or open circuit breaker) before any response starts—with `previous_response_id`, `conversation`, `prompt`, `compaction`, `compaction_summary`, and account-owned file/container/vector-store/item references absent—`[upstream_affinity] unavailable_openai_reasoning_owner` defaults to `strip_and_failover`, stripping `reasoning` items and failing over onto another healthy non-exhausted eligible OpenAI upstream when one exists (never downgrading API-key-only public `/v1/responses` requests onto OAuth, never masking `429` as `409` when all replacements are exhausted, and failing closed with `409` when the owner itself is disabled and no replacement remains); `fail_closed` rejects unroutable owners with `409 upstream_affinity_unavailable` and relays upstream `429` without failover. On Codex backend WebSocket chained `previous_response_id` turns (`store != true`, with `conversation`, `compaction`, and account-owned references absent), when the owner is quota-exhausted or hits a pre-`response.created` `429`/availability failure and a healthy replacement OAuth upstream exists, `strip_and_failover` evicts the owner's in-session response affinity and returns `400 previous_response_not_found` so Codex replays full history onto the replacement upstream; public `/v1/responses` never synthesizes `previous_response_not_found` on `429`. Affinity storage or persistence failures remain `503`.
-- Gemini generateContent / countTokens: `cachedContent` references (including nested `generateContentRequest.cachedContent`). `thoughtSignature` is forwarded but is not treated as affinity state.
+- The stripping and `compaction` rejection described above apply when the owner or the replacement is not an `openai_oauth` upstream. Between ChatGPT-subscription (`openai_oauth`) upstreams, encrypted conversation state is portable. In a December 2026 test, two ChatGPT Pro accounts accepted each other's `reasoning`, `compaction`, and `compaction_summary` items, and one account answered from a transcript the other had compacted. When the owner and the replacement are both `openai_oauth`, cc-lb therefore forwards these items unchanged instead of stripping them, `compaction` and `compaction_summary` no longer block the failover, mixed OAuth history goes to the latest healthy owner with every item kept, and `hybrid` sends unknown reasoning unchanged when every candidate is `openai_oauth`. If the replacement rejects the state with `400 invalid_encrypted_content`, cc-lb retries once with removable reasoning items stripped and otherwise relays the provider error. API-key destinations, explicit `store: true`, `previous_response_id`, `conversation`, account-owned references, and `fail_closed` keep the rules above. Accounts in different ChatGPT organizations were not tested.
+- Gemini generateContent / countTokens: `cachedContent` references (including nested `generateContentRequest.cachedContent`), and `extra_body.google.cached_content` on the OpenAI-compatible chat completions route. `thoughtSignature` is forwarded but is not treated as affinity state.
 
-- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
+- Gemini cachedContents creation: the exact `POST /gemini/v1beta/cachedContents` operation is available only with Gemini API-key and regional `vertex_credential` upstreams and explicit-caching Gemini 2.5 and Gemini 3 family models. Gemini 4+ explicit caching, other models, and non-create `cachedContents` API surfaces remain HTTP `404 operation_not_supported`. cc-lb forwards the request body unchanged and binds a successful canonical response `name` in the form `cachedContents/<id>` to the selected upstream before returning success; later `generateContent` and `countTokens` requests that reference that name remain pinned to its owner.
 
   Provider `4xx` and `5xx` responses retain their original status and create no owner binding. An unbound reference returns HTTP `409` with `api_error`; an unavailable owner returns HTTP `409 upstream_affinity_unavailable`, without cross-credential failover. Each cached-content binding is checked against its owner upstream's identity epoch. Replacing the API key or changing the base URL or project invalidates it; re-saving the same URL or project and refreshing access metadata preserve it. API-key replacement conservatively invalidates bindings even when the same key is entered again. Later reuse of an invalidated binding fails closed with HTTP `409` until a new resource is created, and a stale create response cannot rebind after an owner identity change. Affinity storage read/persistence failures (as well as malformed, non-JSON, or noncanonical create responses, and missing, invalid, or expired `expireTime`) return HTTP `503` without a success body.
 - Prompt-cache analysis and cache-aware routing apply to Anthropic breakpoints and scoped older-model OpenAI Responses observations. Native pricing is exposed when catalog data exists. GPT-5.6+ accounting keys, Gemini implicit cache evidence, unknown scopes, and missing rates remain neutral; explicit Gemini `cachedContent` remains hard affinity.
@@ -114,7 +148,7 @@ Not supported: realtime client secrets and provider operations with no safe tran
 | GET | `/openai/v1/models`, `/openai/v1/models/{id}` | API key, OAuth |
 | POST | `/openai/v1/images/generations`, `/openai/v1/images/edits` | API key, OAuth |
 | POST | `/openai/v1/audio/transcriptions` | API key; OAuth when enabled |
-| POST / GET WebSocket | `/openai/v1/realtime/calls`; hangup, sideband, `/openai/v1/realtime`, `/openai/v1/live`, `/openai/v1/live/{call_id}` | OAuth (calls converted; public API origin) |
+| POST / GET WebSocket | `/openai/v1/realtime/calls`; hangup, sideband, `/openai/v1/realtime`, `/openai/v1/live`, `/openai/v1/live/{call_id}` | API key, OAuth (OAuth calls converted; public API origin) |
 | POST | `/openai/v1/embeddings`, `/openai/v1/moderations`, `/openai/v1/audio/speech`, `/openai/v1/audio/translations`, `/openai/v1/images/variations` | API key |
 | Any | `/openai/v1/responses/{id}`, `/openai/v1/responses/{id}/cancel`, `/openai/v1/responses/{id}/input_items` | API key (recorded owner, else single owner) |
 | Any | `/openai/v1/files`, `/uploads`, `/batches`, `/vector_stores`, `/conversations`, `/containers`, `/evals`, `/fine_tuning`, `/assistants`, `/threads`, `/skills`, `/chatkit`, `/videos`, `/audio/voices`, stored `/chat/completions` | API key (single owner) |
@@ -127,9 +161,9 @@ Account-owned resources live in one API account. A response created through cc-l
 
 | Method | Client path | Credentials |
 |---|---|---|
-| POST | `/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` | API key, OAuth |
-| POST | `/gemini/v1beta/cachedContents` (create only) | API key |
-| POST | `/gemini/v1beta/models/{model}:embedContent`, `:batchEmbedContents`, `:predict` | API key |
+| POST | `/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` (also `/gemini/v1/models/{model}:...`) | API key, OAuth |
+| POST | `/gemini/v1beta/cachedContents` (create only) | API key, `vertex_credential` |
+| POST | `/gemini/v1beta/models/{model}:embedContent`, `:batchEmbedContents`, `:predict` (also `/gemini/v1/models/{model}:...`) | API key |
 | GET | `/gemini/v1beta/models`, `/gemini/v1/models` | API key, OAuth |
 | GET | `/gemini/v1beta/models/{model}`, `/gemini/v1/models/{model}` | API key |
 | POST | `/gemini/v1beta/openai/chat/completions`, `/gemini/v1beta/openai/embeddings`, `/gemini/v1beta/openai/images/generations` | API key |
@@ -173,8 +207,15 @@ Not yet supported: cachedContents operations other than create, file upload/down
 | GET (WebSocket upgrade) | `/xai/v1/responses` |
 | POST | `/xai/v1/responses/compact` |
 | POST | `/xai/v1/chat/completions` |
+| POST | `/xai/v1/images/generations` (sync only) |
+| POST | `/xai/v1/images/edits` (sync only, JSON or multipart) |
+| POST | `/xai/v1/videos/generations` |
+| GET | `/xai/v1/videos/{id}` |
+| POST | `/xai/v1/tts` |
 | GET | `/xai/v1/models` |
 | GET | `/xai/v1/models/{id}` |
+| GET | `/xai/v1/image-generation-models` |
+| GET | `/xai/v1/image-generation-models/{id}` |
 
 These routes require proxy authentication and select only xAI upstreams. Requests pinned to the upstream that owns their state cannot fail over. Other authenticated `/xai/*` operations return an OpenAI-shaped `404 operation_not_supported` and produce one request event. Unscoped `/v1/responses` and its WebSocket upgrade remain OpenAI-only.
 
@@ -183,27 +224,29 @@ These routes require proxy authentication and select only xAI upstreams. Request
 | `xai_api_key` | xAI API key | `https://api.x.ai/` |
 | `xai_oauth` | Grok subscription sign-in or imported OAuth bundle | `https://cli-chat-proxy.grok.com/` |
 
-Both kinds attach the stored credential with `Authorization: Bearer` and forward the corresponding `/v1/...` path without rewriting the body. OAuth defaults to the Grok CLI subscription inference host. Override `base_url` to `https://api.x.ai/` if your OAuth account can use that host and needs its stateful operations. The billing pool used by each host is unverified.
+Both kinds attach the stored credential with `Authorization: Bearer` and forward the corresponding `/v1/...` path without rewriting the body. OAuth defaults inference (`POST /v1/responses` with `store` unset/`false` and no `previous_response_id`, `POST /v1/chat/completions`, `POST /v1/images/generations`, `POST /v1/images/edits`, `POST /v1/videos/generations`, `GET /v1/videos/{id}`, `GET /v1/models`) to `https://cli-chat-proxy.grok.com/`. For operations that `cli-chat-proxy.grok.com` does not serve — `/v1/responses/compact`, Responses WebSocket upgrades (`GET /xai/v1/responses`), `/v1/tts`, `/v1/image-generation-models`, `store: true`, and `previous_response_id` continuation — `xai_oauth` automatically routes to `https://api.x.ai/` without requiring a manual `base_url` override (while preserving any explicit non-default custom `base_url` such as `*.api.x.ai`).
 
-The Grok CLI proxy enforces zero data retention (ZDR): it treats `store: true` as `store: false`, so `previous_response_id`, response retrieval, and compaction do not work there. Clients can replay encrypted reasoning items with `store: false`. cc-lb does not expose response retrieval on either host. The scoped model-detail and compaction routes forward upstream, which can return `404`.
+The Grok CLI proxy enforces zero data retention (ZDR): it treats `store: true` as `store: false`, so `previous_response_id`, response retrieval, and compaction do not work there. Clients can replay encrypted reasoning items with `store: false`. Because `xai_oauth` auto-routes `ApiHost` operations (`store: true`, `previous_response_id`, compaction, TTS, image-generation models, and WebSockets) to `api.x.ai`, both `xai_api_key` and default `xai_oauth` are eligible unless `xai_api_key` is explicitly pinned to `cli-chat-proxy.grok.com` (`503 route_no_upstream_after_filter`). Requests referencing account-owned external resources (`collections_search` / `collection_ids`, `attachment_search`, typed `input_file` / `file_id` references, and Files API inputs in image and video requests (`image.file_id`, `images[].file_id`, `video.file_id`, `last_frame.file_id`, `reference_images[].file_id`, `keyframes[].image.file_id`)) without a prior `previous_response_id` binding do not auto-route default `xai_oauth` onto `api.x.ai`; they evaluate `single_owner` across configured, principal-authorized, explicitly `api.x.ai`-eligible xAI upstreams before temporary credential availability or soft hints: 1 eligible owner pins with failover disabled, >1 returns `409 upstream_affinity_unavailable`, and 0 returns `503 route_no_upstream_after_filter`. Stateless built-in tools (`web_search`, `x_search`, `code_execution`, `mcp`) and `agent_count` with `store: false` keep soft session hints and normal failover. Synchronous image generation and edits (`POST /xai/v1/images/generations` and `POST /xai/v1/images/edits`, JSON or multipart) enforce image rate limits and reject `"deferred": true` pre-dispatch with `400 invalid_request_error` and one request event; `/xai/v1/images/{id}` remains `404 operation_not_supported`. `POST /xai/v1/videos/generations` records `xai_video_request` upstream affinity (`request_id`), and `GET /xai/v1/videos/{id}` polls fail-closed on the owning upstream (`UsageShape::None`, failover disabled). `POST /xai/v1/tts` (`audio` event kind) streams binary audio downstream without SSE parsing. Async media and audio operations (`POST /xai/v1/videos/generations`, `POST /xai/v1/tts`) fail closed under `cost_usd` principal limits when per-request pricing is unavailable. cc-lb does not expose response retrieval on either host. The scoped model-detail and compaction routes forward upstream, which can return `404`.
 
-WebSocket mode uses `api.x.ai` by default for `xai_api_key`. An API-key `base_url` override must support the same WebSocket protocol. For `xai_oauth`, set `base_url` to `https://api.x.ai/`. The Grok subscription host cannot upgrade. If the caller has no eligible upstream, cc-lb returns `503 route_no_upstream_after_filter` before upgrading.
+WebSocket mode routes both `xai_api_key` and default `xai_oauth` to `api.x.ai` (or configured custom `*.api.x.ai` hosts; explicit `cli-chat-proxy.grok.com` on `xai_api_key` is excluded). If the caller has no eligible upstream, cc-lb returns `503 route_no_upstream_after_filter` before upgrading.
 
-Send `response.create` text frames on the upgraded socket. cc-lb relays provider frames unchanged and sends one turn at a time on the same upstream connection. Each `previous_response_id` must resolve to an upstream that owns it for the authenticated principal. In tests on 2026-12-04, `api.x.ai` rejected a same-socket `previous_response_id` continuation sent with `store: false`. It returned an untyped `{"error":{...}}` frame, which cc-lb relays unchanged. Use `store: true` to continue a response on the same socket, after reconnecting, or over HTTP.
+Send `response.create` text frames on the upgraded socket. cc-lb runs any installed xAI plugin `shape` and `transform_sse_event` hooks (relaying provider frames unchanged when no hooks are installed) and sends one turn at a time on the same upstream connection. Native xAI WebSocket errors (`"code"` values `unavailable`, `resource-exhausted` / `too-many-requests`, `spending-limit` / `personal-team-blocked:spending-limit`, and `invalid-argument`) map to `503`, `429`, `403`, and `400` status/cooldown handling, and flat typeless error frames (`{"code","error"}`) are normalized onto the `"error"` event name for SSE transform hooks. Each `previous_response_id` must resolve to an upstream that owns it for the authenticated principal. In tests on 2026-12-04, `api.x.ai` rejected a same-socket `previous_response_id` continuation sent with `store: false`. It returned an untyped `{"error":{...}}` frame, which cc-lb relays unchanged. Use `store: true` to continue a response on the same socket, after reconnecting, or over HTTP.
 
 For `xai_oauth`, cc-lb adds `x-grok-client-version: 1.0.100` only if the client omitted it. It adds no other Grok CLI identification headers. The proxy may return `426` for an outdated version; cc-lb relays it unchanged.
 
-For HTTP requests, a provider `401` counts as credential rejection. A `400` counts only when its top-level `code` is `"invalid-argument"` and its top-level string `error` starts with `Incorrect API key provided`. Other `400` responses pass through without failover or credential state changes. Rejected OAuth credentials are excluded from routing until reconnected.
+For HTTP Responses with `store: false`, cc-lb can replay encrypted reasoning and tool results unchanged on another Grok CLI subscription. With `subscription-preference` enabled, a full meter yields to an available subscription. When all eligible subscriptions in the team report 100%, the current account stays preferred and Grok decides whether to allow additional usage. A spending-limit `403` or `429` before streaming can trigger a retry on another eligible subscription. Each reasoning item keeps its original binding, and the last item selects the preferred account. Stored responses, conversations, compaction, account-owned resources, and WebSocket connections stay pinned. If an operator disables the original subscription, cc-lb can send the unchanged stateless history to an active Grok CLI subscription on the same team. Both accounts must be allowed for the principal. If no eligible replacement exists, the disabled owner cannot serve the request. Replay requires a matching Grok team ID from the current credentials of all owners and the destination. A team change invalidates earlier team-bound history. Bindings created before cc-lb recorded teams count as part of the original account's current team. [xAI documents](https://docs.x.ai/developers/model-capabilities/text/reasoning#when-encrypted-reasoning-is-dropped) that encrypted reasoning belongs to the team that created it and that another team's reasoning is ignored, not rejected. If team metadata is missing, only the original upstream can serve the request. A confirmed team mismatch or unverifiable mixed history returns HTTP 409.
+
+For HTTP requests, a provider `401` counts as credential rejection, and a `403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"` fails over to another eligible xAI upstream when failover is enabled (requests pinned by owner affinity keep failover disabled and relay the `403` without collecting or retrying). A `400` counts only when its top-level `code` is `"invalid-argument"` and its top-level string `error` starts with `Incorrect API key provided`. Other `400` responses pass through without failover or credential state changes. Rejected OAuth credentials are excluded from routing until reconnected.
 
 Responses WebSocket handshakes follow the same policy as OpenAI WebSockets. cc-lb treats a handshake `401` or `403` as a failed connection attempt and may try another eligible upstream. Those responses do not trigger an OAuth refresh or mark the credential as rejected. An expired token can still refresh before signing the handshake.
 
 API-key preflight and recheck probe `/v1/models`, then send a minimal `/v1/responses` request with `store: false`. A spending-limit `403` or a `429` reporting zero requests per minute on `api.x.ai` means the key is not funded there.
 
-Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. For cost calculation, cc-lb resolves xAI models against the LiteLLM price catalog (`xai/<model>` or bare model name) for API-equivalent virtual cost and component breakdowns, and falls back to `usage.cost_in_usd_ticks` (`1e-10` USD per tick) as a total-only cost when a model (such as `grok-4.7-build-fast`) is absent from the catalog.
+Metrics and dashboard filters label this provider `xai`, and OpenTelemetry spans record scoped requests under `cc_lb.provider_scope` while preserving `http.route`. Session attribution checks shared session headers, `conversation`, and `x-grok-conv-id`, and both HTTP and Responses WebSocket routes record and reuse ephemeral session hints (`prompt_cache_key`, `x-grok-conv-id`, and `observed_session_id`) so active sessions stay sticky when multiple xAI upstreams are configured (subordinate to mandatory owner affinity). cc-lb records standard and `x-ratelimit-*` / `ratelimit-*` headers when present. For cost calculation, cc-lb refreshes live model pricing overlays from `api.x.ai` using `xai_api_key` upstreams first and falls back read-only to `xai_oauth` upstreams when no API key is configured (without disabling OAuth credentials on `401`/`403`/`429`), resolves xAI models against the LiteLLM + overlay catalog (`xai/<model>` or bare model name, `cost_source = "catalog"`) for API-equivalent virtual cost and component breakdowns, derives documented Grok Build subscription fast variants (such as `grok-4.7-build-fast`: `2x` base `grok-4.7` rates under 200k prompt tokens and `1.5x` long-context rates at or above 200k, `cost_source = "catalog"`) when no direct catalog entry exists (falling back to `provider_total` if `usage.cost_in_usd_ticks` diverges beyond tolerance, while preferring any direct catalog entry if present), and falls back to `usage.cost_in_usd_ticks` (`1e-10` USD per tick, `cost_source = "provider_total"`) when an unlisted model is absent from the catalog. When xAI server-side tools ran (`usage.num_server_side_tools_used > 0` or a positive `server_side_tool_usage` entry) or for synchronous image generation/edits (`/xai/v1/images/generations`, `/xai/v1/images/edits`), cc-lb uses `usage.cost_in_usd_ticks` exclusively (`cost_source = "provider_total"`, including explicit `0`) instead of token-only catalog rates, persists `server_side_tool_usage` and `cost_source` on request events, and fails closed to unknown cost when `cost_in_usd_ticks` is absent.
 
-For `xai_oauth`, cc-lb reads the Grok subscription plan, account, team, and billing data when you connect or reconnect an account and on the OAuth usage poll schedule (every 60 seconds by default). These reads use the Grok CLI auxiliary host even when inference uses `api.x.ai`. An upstream with another custom host uses that host for the auxiliary reads. The requests run outside the proxy request path.
+For `xai_oauth`, cc-lb reads the Grok subscription plan, account, team, and billing data when you connect or reconnect an account and on the OAuth usage poll schedule (every 60 seconds by default). These reads use the Grok CLI auxiliary host even when inference uses `api.x.ai`, perform a single non-disabling OAuth refresh retry on `401`, and treat protobuf-omitted `creditUsagePercent` in valid billing responses as `0.0` (while refusing `null`/non-finite values). An upstream with another custom host uses that host for the auxiliary reads. The requests run outside the proxy request path.
 
-The admin web displays the reported **7d** or **1mo** window and its next reset. The weekly window shares the same display as OpenAI's 7d window. xAI has no 5h quota window. Prepaid credit and pay-as-you-go amounts appear only when reported and relevant. Pool graphs average the reported percentages across contributing accounts. These meters do not affect routing. Failed auxiliary reads retain the last bound observation and cannot disable inference. Replacing an imported OAuth bundle clears the upstream's current quota readings and leaves a gap in its history until the replacement reports usage. Ordinary token refresh preserves readings. `xai_api_key` has no subscription quota. Neither xAI credential kind supports warm-up, cache keepalive, or limit reset claims.
+The admin web displays the reported **7d** or **1mo** window and its next reset. The weekly window shares the same display as OpenAI's 7d window. xAI has no 5h quota window. Prepaid credit and pay-as-you-go amounts appear only when reported and relevant. Pool graphs average the reported percentages across contributing accounts. When `subscription-preference` is active, it ranks `xai_oauth` candidates using the reported `7d` (`604,800s`) or `1mo` (`30d` nominal) pacing pressure with `xai_api_key` as fallback; a fresh `100%` auxiliary meter soft-demotes the OAuth candidate below `UnknownProbe` without hard-blocking it or claiming unproved overage, and this lower priority persists until reset or a newer reading shows capacity (HTTP session hints apply within the selected tier, while WebSocket hints can still prefer a warm connection). Failed auxiliary reads retain the last bound observation and cannot disable inference. Replacing an imported OAuth bundle clears the upstream's current quota readings and leaves a gap in its history until the replacement reports usage. Ordinary token refresh preserves readings. `xai_api_key` has no subscription quota. Neither xAI credential kind supports warm-up, cache keepalive, or limit reset claims.
 
 Client compatibility, measured on 2026-12-04 with real coding-agent sessions through cc-lb:
 
@@ -288,6 +331,10 @@ The authenticated request-event endpoints accept the same filters:
 - `GET /admin/v1/events/delta`
 - `GET /admin/v1/events/stream`
 
+Use `harness` to select a client family and `harness_session_id` to follow its logical session. Include `principal_id` and `harness` when following a session to avoid collisions across callers or clients. `thread_id` still matches the complete request thread exactly. `request_kind` matches the observed task, falling back to the stored kind on older rows. Use `missing_identity=harness`, `session`, or `kind` to investigate gaps. The harness filter for missing data includes ambiguous and historical requests.
+
+The optional `harness_identity` object records the detection outcome (`identified`, `ambiguous`, or `unknown`), available client name and version, logical session, thread and parent thread, API conversation, session role, task kind, and evidence sources. A side session can issue a title or recap request. The session role and task kind describe those two facts independently. Routing uses the original request identity. [Cache renewal](https://github.com/isac322/cc-lb/blob/master/docs/cache-keepalive-operator.md) follows the individual task or agent. Kind reflects the current request, so a later turn without a delegation marker can appear as main or unknown after compaction. Historical rows retain their recorded classifications.
+
 `event_kind` selects one or more effective event kinds. The HTTP query accepts either a comma-separated value or repeated keys; both forms combine into one set:
 
 ```text
@@ -305,7 +352,7 @@ passed current client-key, principal, model, operation, owner-affinity, and quot
 checks. A revoked key or disabled principal can therefore block a later turn on
 an already-open client connection. Provider connection failures after `101`
 arrive as WebSocket errors or connection closure, not a new HTTP response.
-Responses WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker, with the same failure policy as HTTP requests. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a response (after `response.queued`, `response.created`, or `response.in_progress` is emitted), failures close it without reconnecting or failing over. Before a response begins on a healthy replacement path: pre-dispatch recovery (`fail_dispatch_with_recovery`) handles `429` (excluding local `limit_rejected`), `401` (excluding client `authentication_error`), signing failures (`upstream_signing_failed`), open circuit breakers, and connect/preparation failures — evicting Codex backend `previous_response_id` owners (`store != true`, with `conversation`, `compaction`, and account-owned references absent) with `400 previous_response_not_found` when a healthy OAuth replacement exists, or stripping unavailable `reasoning.encrypted_content` under `[upstream_affinity] unavailable_openai_reasoning_owner = "strip_and_failover"` (default) when slot capacity or a reusable/coalescable socket permits. Separately, on an already-open provider socket before `response.queued`, `response.created`, `response.in_progress`, or any forwarded provider frame, provider rate/usage-limit `error` frames (`429`) can retire an idle failed socket and re-dispatch eligible unchained turns (including `reasoning.encrypted_content`-only turns under `strip_and_failover` and ordinary unpinned turns without account-owned references) when slot capacity or a reusable/coalescable socket permits, or evict Codex backend `previous_response_id` owners with `400 previous_response_not_found` when a healthy OAuth replacement exists; otherwise the original provider `429` is relayed unchanged. Under `"fail_closed"`, when no slot or replacement exists, or on public `/v1/responses` continuations, failures remain pinned without failing over. If all provider connections, active turns, and live response owners on an OAuth session upstream close, subsequent independent full-history turns on the downstream socket can select another eligible upstream, while continuations referencing an unavailable `previous_response_id` continue to return `400 previous_response_not_found`.
+Responses WebSocket admission uses an upstream-scoped circuit breaker keyed by the stable upstream UUID, independent of HTTP's upstream-scoped breaker, with the same failure policy as HTTP requests. Provider `5xx` responses, transport failures, and timeouts count toward that WebSocket breaker; `4xx` and other non-`5xx` handshake responses do not. Handshake errors use a generic `upstream_unavailable` error code while preserving the provider HTTP status. Before upgrade, that status and safe allowlisted `Retry-After`, `x-ratelimit-*`, `anthropic-ratelimit-*`, and `ratelimit-*` headers are returned as HTTP response status and headers; after upgrade, the status is preserved in the WebSocket error, with any non-empty allowlisted headers under a top-level JSON `headers` object. An open local breaker returns a generic `502 upstream_unavailable` error. Once a provider connection owns a response (after `response.queued`, `response.created`, or `response.in_progress` is emitted), failures close it without reconnecting or failing over. Local admission rejections do not trigger pre-dispatch recovery. Before a response begins on a healthy replacement path: pre-dispatch recovery (`fail_dispatch_with_recovery`) handles upstream `429` and `401` errors, signing failures (`upstream_signing_failed`), open circuit breakers, and connect/preparation failures — evicting Codex backend `previous_response_id` owners (`store != true`, with `conversation`, `compaction`, and account-owned references absent) with `400 previous_response_not_found` when a healthy OAuth replacement exists, or stripping unavailable `reasoning.encrypted_content` under `[upstream_affinity] unavailable_openai_reasoning_owner = "strip_and_failover"` (default) when slot capacity or a reusable/coalescable socket permits. Separately, on an already-open provider socket before `response.queued`, `response.created`, `response.in_progress`, or any forwarded provider frame, provider rate/usage-limit `error` frames (`429`) can retire an idle failed socket and re-dispatch eligible unchained turns (including `reasoning.encrypted_content`-only turns under `strip_and_failover` and ordinary unpinned turns without account-owned references) when slot capacity or a reusable/coalescable socket permits, or evict Codex backend `previous_response_id` owners with `400 previous_response_not_found` when a healthy OAuth replacement exists; otherwise the original provider `429` is relayed unchanged. Under `"fail_closed"`, when no slot or replacement exists, or on public `/v1/responses` continuations, failures remain pinned without failing over. If all provider connections, active turns, and live response owners on an OAuth session upstream close, subsequent independent full-history turns on the downstream socket can select another eligible upstream, while continuations referencing an unavailable `previous_response_id` continue to return `400 previous_response_not_found`.
 
 Pre-dispatch Responses WebSocket candidate failover tries at most 3 distinct upstream attempts within a 30 s total connect budget (15 s per-attempt timeout covering setup, lazy OAuth refresh cancellation-safety waits, and the upstream handshake; OpenAI Realtime and Gemini Live keep their 30 s connect timeout). Candidates whose upstream-scoped local WebSocket circuit breaker is already open or whose unpinned fallback subscription quota is freshly exhausted are skipped immediately without consuming a connect attempt slot, and on public `/v1/responses` the final attempt is reserved for an eligible API-key candidate when one remains (while native Codex remains OAuth-only).
 
@@ -507,6 +554,17 @@ the price band uses the request's input counted once. No warm hit is assumed.
 The existing opaque-cache worst-case allowance applies only when no local
 breakpoint resolves, including the existing fallback for unresolved markers.
 Resolved local breakpoints keep precedence even when an opaque marker is present.
+Only references to provider-held content outside the body are opaque:
+`previous_response_id`, `conversation`, `container`, and Gemini `cachedContent`.
+Request-level hints (`prompt_cache_key`, `prompt_cache_options`, and
+`prompt_cache_retention`) cache part of the request's own input. Without a
+resolved local breakpoint, the body input estimate is priced at the highest
+rate a body token can settle at: the image-aware input rate, the 5-minute write
+and cache-read rates, and, outside ChatGPT subscription upstreams, the 12-hour
+write rate (2.5 times input), instead of the opaque bound. A hint next to
+provider-held input that the body cannot size, such as a stored `prompt`,
+`item_reference`, `file_id`, `comparison_response_id`, or a container or
+vector-store reference, keeps the opaque bound.
 
 Native OpenAI Responses `input_image`, Chat Completions `image_url`, and Gemini
 image `inlineData`/`fileData` parts use provider-specific image quantities
@@ -593,11 +651,16 @@ If an operator keeps a local proxy client key file such as a local file, treat i
 
 | Method | Path | Auth | Request Body | Response Body | Error Codes |
 |---|---|---|---|---|---|
-| POST | `/admin/v1/upstreams` | Bearer | UpstreamCreateBody | UpstreamResponse | `conflict`, `invalid_location`, `invalid_input`, `missing_api_key`, remediation codes |
+| POST | `/admin/v1/upstreams` | Bearer | UpstreamCreateBody | UpstreamResponse | `conflict`, `invalid_location`, `invalid_input` |
 | GET | `/admin/v1/upstreams` | Bearer | None | List of UpstreamResponse | None |
 | GET | `/admin/v1/upstreams/{id}` | Bearer | None | UpstreamResponse | `upstream_not_found` |
 | PUT | `/admin/v1/upstreams/{id}` | Bearer | UpstreamUpdateBody | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
 | PATCH | `/admin/v1/upstreams/{id}` | Bearer | UpstreamPatchBody (`enabled`, `warmup_enabled`, `name`, ...) | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
+| PUT | `/admin/v1/upstreams/{id}/api-key` | Bearer + `If-Match` | PutApiKeyBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_api_key_upstream`, `invalid_input`, remediation codes |
+| PUT | `/admin/v1/upstreams/{id}/google-credential` | Bearer + `If-Match` | PutGoogleCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_vertex_credential_upstream`, `invalid_input` |
+| PUT | `/admin/v1/upstreams/{id}/oauth-credential` | Bearer + `If-Match` | PutOAuthCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `unexpected_oauth_tokens`, `invalid_oauth_tokens` |
+| PUT | `/admin/v1/upstreams/{id}/destination` | Bearer + `If-Match` | `{"base_url":"…"}` or `{"clear_base_url":true}` | UpstreamResponse | `if_match_required`, `stale_revision`, `conflicting_base_url`, `invalid_input`, provider check errors |
+| POST | `/admin/v1/upstreams/{id}/subscription-metadata/refresh` | Bearer | None | SubscriptionMetadataResponse | `not_oauth_upstream`, `stale_oauth_credential`, `metadata_refresh_timeout`, `oauth_refresh_failed` |
 | DELETE | `/admin/v1/upstreams/{id}` | Bearer | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/upstreams/preflight` | Bearer | PreflightRequest | PreflightResponse | `missing_api_key`, `invalid_input` |
 | POST | `/admin/v1/upstreams/{id}/preflight` | Bearer | None | PreflightResponse | `not_api_key_upstream`, `upstream_not_found`, `api_key_credential_decrypt_failed` |
@@ -616,88 +679,93 @@ Anthropic grants retain the provider's label, raw `type`, `gives_back_weekly`, `
 
 The confirmation dialog shows each relevant allowance's current usage, expected effect, and next-refresh behavior for the selected coupon. Missing or stale usage remains unknown. Fable giveback is qualitative: the UI never subtracts independent quota percentages to predict the remaining weekly usage. Undocumented provider scope fields remain in Details. Expiry uses relative time with the exact timestamp available in a tooltip. The browser's local pending marker suppresses resubmission after a pending or uncertain claim; this is separate from the server's in-flight claim fence.
 
-Guidance above Use considers the selected coupon's current usage, natural resets, elapsed-period pace and expiry. For Fable grants, a fresh exhausted `Weekly` limit with positive `Weekly (Fable) > 0%` produces an informational `useful_now` notice (and triggers limit nudges and selection priority behind direct full resets); `Weekly = 100%` with `Weekly (Fable) = 0%` warns about `scope`; `Weekly < 100%` with `Weekly (Fable) = 0%` (and no 5h usage) yields `nothing_to_restore`; and sub-full positive Fable usage follows the standard `wait`, `save` (requiring both `Weekly` and `Weekly (Fable)` to satisfy the pace margin), and `expiry` rules while otherwise staying quiet without an uncertain warning. Only stale or missing runtime usage, reset, or expiry data produces an `unknown` warning. Cautions are warnings; a useful-now recommendation is informational. Guidance never disables Use or overrides provider restrictions.
+Anthropic guidance above Use considers the selected grant's current usage, natural resets, elapsed-period pace and expiry. For Fable grants, a fresh exhausted `Weekly` limit with positive `Weekly (Fable) > 0%` stays quiet unless the coupon expires on or before the natural reset; it still ranks behind direct full resets during initial grant selection. `Weekly = 100%` with `Weekly (Fable) = 0%` warns about `scope`. `Weekly < 100%` with `Weekly (Fable) = 0%` and no 5h usage yields `nothing_to_restore`. Sub-full positive Fable usage follows the standard `wait`, `save` (both weekly windows must satisfy the pace margin), and `expiry` rules and otherwise stays quiet. Only stale or missing runtime usage, reset, or expiry data produces an `unknown` warning. Guidance never disables Use or overrides provider restrictions.
 
 OpenAI subscriptions expose banked reset-credit inventory and explicit credit consumption. These one-time resets are separate from usage-credit balances, automatic promotional resets, and paid instant-reset purchases. Preserve the provider's `available_count`, `applicable_available_count`, and each credit's `is_supported_by_plan` as distinct inventory and eligibility facts; the returned list may be capped. Unknown `reset_type` and status values remain provider values; titles and descriptions do not establish scope or eligibility. cc-lb does not offer a Gemini coupon claim without a verified provider contract.
 
 The OpenAI confirmation dialog preserves `reset_type` and reports plan support as supported, not supported, or not reported. For `codex_rate_limits`, it describes the main Codex allowance; it does not map a credit title or support flag to specific plan windows. [OpenAI's reset guidance](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex) explains full banked resets by plan: monthly for Go, five-hour and weekly for Plus and Business Standard, and weekly for Pro 100, Pro 200, and Pro 500. That guidance does not establish an individual credit's availability. A reset can change the affected allowance's next refresh time without changing the billing date; use refreshed usage instead of preserving the old countdown.
 
-Manual OpenAI banked resets require at least one covered main allowance to have less than 80% remaining: more than 20% used, strictly. This is separate from the desktop assistant's automatic-use setting. cc-lb derives the manual condition from the account's native primary usage windows, excluding additional model limits and usage credits. The cached dialog observation controls the button; the server checks fresh provider usage before consumption. Unknown eligibility does not authorize redemption. Covered allowances with usage are restored; an allowance already at 100% remaining is not restarted. The new refresh time is confirmed from usage after the reset, not calculated from the click time.
+OpenAI decides whether to redeem a banked reset credit. cc-lb verifies the current account and the selected `codex_rate_limits` credit against live inventory. The credit must be available and explicitly supported by the plan. If it reports an expiry, that timestamp must be valid and in the future. cc-lb neither applies a usage threshold nor fetches usage as a precondition for consumption. Usage of 20% or less, or a missing or stale usage reading, does not block Use.
+
+The optional `openai.manual_redemption` snapshot contains only `windows`. It reports observed main Codex allowances for display and expiry guidance, excluding additional model limits and usage-credit balances. Legacy `eligible` and `reason` fields are ignored. The confirmation shows a window with a fresh `0% used` reading as unchanged; the actual post-reset schedule comes from refreshed usage.
+
+Coupon buttons highlight expiry risk within 24 hours or on or before a covered window's next natural reset. For OpenAI, the warning uses the earliest at-risk expiry among available, plan-supported Codex credits, regardless of usage percentage. The confirmation applies the same rule to the selected credit.
 
 [Claude's reset guidance](https://support.claude.com/en/articles/17007452-what-is-a-limit-reset) and [Fable launch offer](https://support.claude.com/en/articles/17506494-claude-fable-5-2-launch-offers) explain that a Fable reset returns only the Fable portion of shared weekly consumption; usage spent on other models remains. It also refills the whole five-hour window when the account has one and clears `7d_overage_included` (`7d_fable`). Weekly limits keep their usual reset day and time. These documented effects do not reveal the account's numeric rebate on the shared `7d` window.
 
-`POST /admin/v1/upstreams/{id}/limit-resets/claim` verifies the current provider account and submits the explicitly selected grant or credit with one provider POST. Authentication and authorization precede provider calls. A durable claim fence prevents overlapping redemption while the claim is in flight. Settlement advances the epoch after every outcome, including an unknown outcome, so older snapshots cannot become usable again. The fence remains pending only while work is in flight or settlement fails. A timeout, lost reply, or uncertain outcome is never replayed automatically.
+`POST /admin/v1/upstreams/{id}/limit-resets/claim` verifies the current provider account and submits the explicitly selected grant or credit with one provider POST. Authentication and authorization precede provider calls. A durable claim fence prevents overlapping redemption while the claim is in flight. Settlement advances the epoch after every outcome, including an unknown outcome, so older snapshots cannot become usable again. The fence remains pending only while work is in flight or settlement fails.
+
+An HTTP `4xx` from OpenAI's credit consumption endpoint returns HTTP `422` with `error: "provider_rejected"`, numeric `provider_status`, and an optional safe `reason`. The dialog shows the reason when available and the provider's HTTP status otherwise. OpenAI's `nothing_to_reset` and `no_credit` result codes map to `not_limited` and `unavailable`, respectively, and may also include a safe `reason` in the claim result. The API never forwards the raw OpenAI response body. Anthropic claim responses are unchanged.
+
+An uncertain claim, such as a timeout or lost reply after submission, returns HTTP `504` with `error: "claim_outcome_unknown"` rather than a definite rejection. Check the result before trying again. cc-lb never automatically resubmits a claim.
 
 The response keeps the successful terminal `reset` or `already_used` result separate from `usage_refresh` and nullable `windows_reset`. An unknown reset-window count remains `null`, not zero. After either result, the handler awaits an immediate usage read, a fenced quota transaction, and publication to the serving replica's routing cache before returning `usage_refresh: "refreshed"`. For Anthropic OAuth upstreams, when `/api/oauth/usage` responds with HTTP `429`, cc-lb records `429` in `oauth_usage_poll_cursors` and falls back to a lightweight `/v1/messages` probe, publishing real `anthropic-ratelimit-unified-*` response headers under the same generation and reset-epoch fence only when at least one main quota window (`5h`, `7d`, `7d_fable`) is observed. `"failed"` preserves the reset result but reports that affected main quota freshness was not established, including when the refresh integration is unavailable or the fallback probe receives no main quota observations; it never triggers another redemption or replaces usage with optimistic zeroes. `"not_applicable"` means the upstream is no longer eligible for usage polling. Post-commit work retains the cancellation guarantee described in the [consistency contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md#admin-mutations-and-audit-records).
 
 For Anthropic and OpenAI polls, the quota transaction checks the captured OAuth generation and reset epoch before writing latest observations and checkpoints. Epoch settlement and quota publication serialize in storage, so a delayed pre-reset poll cannot commit stale quota after the reset. Cache publication then rejects older request sequences after a newer poll has published. Fenced observations are written directly rather than left in the asynchronous sample queue, and provider requests run outside cache synchronization. This guarantees the serving replica's publication boundary; peer replicas still converge asynchronously through their notification and hydration paths. No schema or migration is added.
 
-Coupon inventory remains usable independently of routing-window support. OpenAI monthly main usage still supplies inventory and manual-redemption eligibility when ordinary usage credits are absent. Because monthly routing quota is not represented, a monthly-only observation does not report `usage_refresh: "refreshed"`. Publishing inventory, ordinary usage credits, or an additional model allowance alone is insufficient; the reset result remains successful while `usage_refresh` reports `"failed"`.
+OpenAI banked reset inventory is independent of routing-window support and ordinary usage credits. Monthly main usage can appear in the confirmation even though monthly routing quota is not represented. A monthly-only observation does not report `usage_refresh: "refreshed"`. Publishing inventory, ordinary usage credits, or an additional model allowance alone is insufficient; the reset result remains successful while `usage_refresh` reports `"failed"`.
 
 Valid monthly observations remain normal successful scheduled polls and record a `200` attempt cursor. The scheduler's provider-success classification is separate from the post-reset refresh guarantee: without supported main quota publication, `usage_refresh` remains `"failed"`.
 
-`GET /admin/v1/upstreams/{id}/limit-resets/history?limit=100` requires the same sensitive-read permission as the audit endpoint. It returns `{items, has_more, limit}` for recent claim attempts recorded by cc-lb, filtered by the exact claim action and upstream UUID route before the database limit. Upstream renames do not change that identity. The limit defaults to 100 and accepts 1–1000; `has_more` marks a bounded recent view, not a complete ledger.
+`GET /admin/v1/upstreams/{id}/limit-resets/history?limit=100` requires `upstreams:read_account`. It returns `{items, has_more, limit}` for recent claim attempts recorded by cc-lb, filtered by the exact claim action and upstream UUID route before the database limit. Upstream renames do not change that identity. The limit defaults to 100 and accepts 1–1000; `has_more` marks a bounded recent view, not a complete ledger.
 
-Each item reports cc-lb's audit-write time as `recorded_at_unix_millis`, the normalized provider result, and any recorded provider type, weekly-return flag, actor, request ID, cleared windows, reset-window count, and usage-refresh outcome. Missing metadata stays `null`. Errors without a known provider result and older HTTP-success rows without a normalized result remain `unknown`; neither proves that a reset was used or unused. Inventory, grant dates, and disappeared credits do not establish reset history or provider redemption time.
+Each item reports cc-lb's audit-write time as `recorded_at_unix_millis`, the normalized provider result, and any recorded provider type, weekly-return flag, request ID, cleared windows, reset-window count, and usage-refresh outcome. Actor attribution is only available on the audit route. Missing metadata stays `null`. Errors without a known provider result and older HTTP-success rows without a normalized result remain `unknown`; neither proves that a reset was used or unused. Inventory, grant dates, and disappeared credits do not establish reset history or provider redemption time.
 
 #### UpstreamCreateBody
+
+Create the upstream without a credential. `POST /admin/v1/upstreams` returns `201` with its ID and an `ETag`. Use that `ETag` as `If-Match` when installing the credential.
 
 ```json
 {
   "name": "upstream-name",
-  "kind": "anthropic_api_key",
-  "base_url": "https://api.anthropic.com",
-  "api_key_value": "sk-ant-..."
+  "kind": "anthropic_api_key"
 }
 ```
 
-Vertex upstreams use the same `UpstreamCreateBody` shape with these additional
-fields:
+For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` or `v1beta1`. Use `express: true` only for the `vertex_api_key` Express target, which has no project or location. A `vertex_credential` upstream requires `vertex_credential_type`: `service_account`, `authorized_user`, or `impersonated_service_account`.
 
 ```json
 {
   "name": "vertex-regional",
-  "kind": "vertex_api_key",
-  "api_key_value": "<GOOGLE_API_KEY>",
+  "kind": "vertex_credential",
   "project_id": "my-project",
   "location": "us-central1",
-  "express": false,
-  "api_version": "v1"
+  "api_version": "v1",
+  "vertex_credential_type": "service_account"
 }
 ```
 
-`location`, `express`, `google_credential`, `api_version`, and `project_id`
-are optional on create. They are meaningful only for `vertex_api_key` and
-`vertex_credential`. `google_credential` contains the JSON credential string
-for a regional `vertex_credential` upstream and is never returned. `express`
-selects the Vertex Express API-key target; regional targets require
-`project_id` and `location`. `api_version` is `v1` or `v1beta1`.
+#### Install or replace upstream credentials
 
-`api_key_value` carries the literal API key. The API encrypts the credential for database storage and never returns the key; responses carry a masked `key_hint` instead. Keep literal credentials out of saved commands, shell history, and source control.
+Credential writers require a current `If-Match` and map to `upstream_credentials:update` in RBAC. The ordinary create, PUT, and PATCH endpoints reject credential and destination fields (`base_url`, `clear_base_url`) with `400 invalid_input`, even when their values are `null`.
 
-`anthropic_api_key` creates also accept:
+- `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
+- `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching the supplied credential. This route only accepts `vertex_credential` upstreams. It can change the stored type and credential in one write.
+- `PUT /admin/v1/upstreams/{id}/wif-credential`: send `{"wif_config":...}` to bind or update workload identity federation (atomically replacing any stored secret, clearing stale `vertex.credential_type`, and syncing `vertex.quota_project_id` on Vertex upstreams).
+- `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, or xAI OAuth upstream.
 
-- `workspace_id`: the `wrkspc_…` workspace an org-scoped key acts in. cc-lb sends it as `anthropic-workspace-id` on every proxied request for the upstream. It must be `wrkspc_` followed by 1–120 letters or digits. A key bound to one workspace rejects it with `400 invalid_input` (`field: "workspace_id"`).
-- `skip_preflight`: `true` stores the key without contacting the provider. The upstream is saved unverified and reports `usage_never_checked` until it is re-checked.
+All four install routes accept optional `base_url` to set a custom destination or `clear_base_url: true` to switch to the provider default. Omit both to keep the current destination. cc-lb checks the proposed credential against the requested destination before committing both in one write. An OAuth import without a destination change retains its existing local bundle validation. The API-key, Google, and WIF writers accept `skip_preflight: true` to store a locally valid configuration without a provider check.
 
-Create normalizes the key, applies the local prefix checks, and runs preflight before anything is stored (see [API-key upstreams](#api-key-upstreams)). A rejected key answers with a nested remediation body, `{"error":{"code":"key_admin","message":"…"}}`, and stores nothing. A key that passes answers `201` with `api_key_access` and `key_hint`.
+A successful write returns `200` with the updated upstream and a new `ETag`. A failed preflight leaves the previous credential and destination unchanged. An error after commit can still leave the change in place; see the [consistency contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md#admin-mutations-and-audit-records). cc-lb encrypts credentials at rest and never returns them. Keep credential values out of shell history, logs, and source control.
+
+#### Change the destination without replacing credentials
+
+Send `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in `If-Match` and either `{"base_url":"https://gateway.example.com"}` or `{"clear_base_url":true}`. This route maps to `upstream_credentials:update`. It returns the updated upstream and `ETag`; a changed destination advances `spec_revision`. Sending a URL and the clear flag together returns `400 conflicting_base_url`. Use an absolute HTTP or HTTPS URL without userinfo. Vertex uses only the override's origin (scheme, host, and port).
+
+For an upstream with a credential, cc-lb preflights a changed destination with the stored credential against that destination. There is no skip flag on this route. For Anthropic, OpenAI, Gemini, and xAI API keys, a failed destination check is recorded in `api_key_access` without preventing the destination change. Vertex and OAuth checks must pass before the change is saved. OAuth uses the current access token and never refreshes it during the check. An empty upstream has nothing to probe. The audit records the old and new custom origins, not the credential.
 
 #### UpstreamUpdateBody
 
 ```json
 {
-  "base_url": "https://api.anthropic.com",
-  "api_key_value": "sk-ant-...",
   "workspace_id": "wrkspc_...",
   "enabled": true
 }
 ```
 
-Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `base_url` keeps the override and `clear_base_url: true` removes it; sending both is `400 conflicting_base_url`. `workspace_id` works the same way with `clear_workspace_id: true`, except that sending both is `400 invalid_input` with `field: "workspace_id"`. `skip_preflight` applies as on create.
+Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `workspace_id` keeps the stored value, and `clear_workspace_id: true` removes it. Sending a non-null workspace and the clear flag together returns `400 invalid_input` with `field: "workspace_id"`.
 
-On an API-key upstream, changing the key, workspace, or `base_url` re-runs preflight before the write. A `base_url`-only change never fails on the probe result; the stored access snapshot reflects the new host. The key does not have to be re-entered: an admin who can edit an upstream can direct its stored key to any host they set as `base_url`. The change is audited with the old and new hosts, never the key, and the key is re-probed at the new host. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
-
-Any upstream `base_url` must use `http` or `https` and must not contain userinfo; other values are rejected on write.
+Workspace, project, and Vertex location or API-version changes can recheck the stored credential against the already authorized destination. Set `skip_preflight: true` to skip that check, for example before a separate credential replacement that checks the new key. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
 
 #### UpstreamResponse
 
@@ -740,19 +808,20 @@ For Vertex responses, `vertex` is present for `vertex_api_key` and
   "api_version": "v1",
   "express": false,
   "credential_type": "service_account",
-  "principal_hint": null,
   "quota_project_id": null
 }
 ```
 
-The response object contains exactly `project_id`, `location`, optional
-`api_version`, `express`, `credential_type`, `principal_hint`, and
-`quota_project_id`. Credential and principal values are metadata; the
-credential secret is never returned.
+The response object contains `project_id`, `location`, optional `api_version`,
+`express`, `credential_type`, and `quota_project_id`. It omits both the
+credential and the credential's principal identifiers. When present, the
+`warmup_dialect_plugin` object exposes `wasm_registry_id`, optional
+`wire_version`, and `config_set`, without the configuration body. Warmup
+history reports the outcome without raw provider error detail.
 
 `spec_revision` is the user-managed optimistic-lock counter used by `If-Match` and `ETag`. Background controller writes (status/lease/secret/token) never bump it. The nested `status` object holds system-managed operational state: only the apply daemon and warmup observer write here. `status.last_warmup_at_unix_secs` is the time any warm-up lane last succeeded. `warmup_enabled` defaults to `true` for `anthropic_oauth`, `openai_oauth`, and `gemini_oauth` upstreams created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. For API-key upstreams, omitted or `false` remains disabled and explicit `true` is rejected; see [docs/upstream-warmup.md](https://github.com/isac322/cc-lb/blob/master/docs/upstream-warmup.md).
 
-`key_hint` and `api_key_access` appear only on `anthropic_api_key` upstreams that have been checked. `key_hint` is the key's `sk-ant-<family>-` prefix, plus `...` and the last four characters when the key is at least 20 characters long. `api_key_access` is the last stored capability snapshot. `verified` is `false` until a probe succeeds. `key_class` is `workspace_bound`, `org_scoped`, or `unknown`. `workspace.mode` is `bound` when a check found the key works without a workspace header (`id` is set when Anthropic named the workspace), `selected` when cc-lb sends a chosen workspace `id`, and `required` with no `id` otherwise: the key was never checked, was rejected locally or by the endpoint, was unreachable, or still needs a workspace. `workspace_list` and `usage_report` are `ok`, `denied`, `error`, or `not_applicable`. `key_type` is `personal`, `service_account`, `workspace`, or `null` when Anthropic did not say.
+When present, `key_hint` is a masked fragment, never the full key. For Anthropic, the hint can include the `sk-ant-<family>-` prefix and last four characters. `api_key_access` is the last stored capability snapshot; its `last_error` exposes only a remediation code. `verified` is `false` until a probe succeeds. For Anthropic, `key_class` is `workspace_bound`, `org_scoped`, or `unknown`. `workspace.mode` is `bound` when a check found the key works without a workspace header (`id` is set when Anthropic named the workspace), `selected` when cc-lb sends a chosen workspace `id`, and `required` with no `id` otherwise. `workspace_list` and `usage_report` are `ok`, `denied`, `error`, or `not_applicable`. `key_type` is `personal`, `service_account`, `workspace`, or `null` when Anthropic did not say.
 
 #### API-key upstreams
 
@@ -769,6 +838,8 @@ Other prefixes, including unknown ones, go to the probes. Preflight always answe
 The inference probe sends `GET /v1/models`, then `POST /v1/messages/count_tokens`, to the same URLs proxied traffic uses: the scheme, host, and port of the configured `base_url`, with any path on `base_url` replaced by the request path. A `2xx` response that carries `anthropic-workspace-id` marks the key `workspace_bound`. A key whose account can act in several workspaces gets a `400` saying the request must include the `anthropic-workspace-id` header, so preflight reports `needs_workspace` with `workspace_required`. When a supplied workspace id is rejected by Anthropic (`400` "must be a valid workspace ID" or `404`), preflight reports `workspace_not_found`. A `2xx` with neither signal is classified `unknown` and accepted.
 
 The org Admin API probes (workspace list, usage report, and per-key attribution) run only for an `org_scoped` key whose `base_url` is exactly `https://api.anthropic.com`: same scheme, host, and port, a root path, and no userinfo, query, or fragment. Any other host reports these capabilities as `not_applicable` with `non_anthropic_base_url`, and usage stays estimated. Probes never follow redirects, have bounded time and body size, and scrub the key from every stored or returned provider message.
+
+For WIF candidate checks, `POST /admin/v1/upstreams/wif/preflight` takes top-level `kind`, `wif_config`, optional `base_url` / `workspace_id`, and (when `kind` is `vertex_credential`) flat top-level Vertex target fields (`project_id`, `location`, optional `express`, optional `api_version`) with `deny_unknown_fields`. It verifies Stage 1 mint, Stage 2 exchange, and Stage 3 live provider probe, reporting each stage as `passed`, `failed`, `skipped`, or (for non-fatal 404 / inconclusive Vertex 400 probe status where Stages 1 and 2 succeeded) `unverified`.
 
 The response's `remediation[].code`, the nested failure `error.code`, and `/usage` `fix.code` use one vocabulary:
 
@@ -791,13 +862,25 @@ The response's `remediation[].code`, the nested failure `error.code`, and `/usag
 | `usage_never_checked` | – | Saved without a check, or created before checks existed | Re-check the key |
 | `usage_poll_failed` | – | Usage reports stopped arriving | Fix the role or key; the poller retries |
 
-Codes with a status are failure responses on create, update, and the workspace list. The rest appear only as data. Re-check, the workspace list, and any update that re-probes the stored key answer `500 {"error":"api_key_credential_decrypt_failed"}` when the stored credential cannot be decrypted; send a new `api_key_value` to replace it.
+Codes with a status are failure responses on key installation, applicable connection edits, and the workspace list. A rejected key installation can return a nested remediation body such as `{"error":{"code":"key_admin","message":"…"}}`. Re-check, the workspace list, and an update that rechecks the stored key return `500 {"error":"api_key_credential_decrypt_failed"}` if the credential cannot be decrypted. Replace it through `PUT /admin/v1/upstreams/{id}/api-key`.
 
 `GET /admin/v1/upstreams/{id}/usage` reads storage only and makes no outbound call. It accepts the dashboard `range` (`15m`, `1h`, `6h`, `24h`, `7d`) and `step` (`minute`, `hour`) parameters. Anthropic's reports are hourly, so a `real` response to `step=minute` returns hourly buckets and echoes `"step":"hour"`; an `estimated` response keeps the requested step. `source` is `real` when the series comes from Anthropic's usage report and `estimated` when it comes from cc-lb's own request log. `attribution` is `api_key`, or `workspace` when Anthropic can't attribute usage to the key; `attribution_workspace_id` names the workspace a `workspace` attribution sums and is `null` otherwise. `stale` is `true` while the last report is kept after polling failed. `last_reported_unix_secs` is when the poller last received a usable report, independent of `range`, or `null` when no poll has succeeded. `totals.cost_usd_micros` is always an estimate at list price (`cost_is_estimate: true`), because Anthropic reports tokens per key, not cost. `fix` carries the single remediation code that explains a degraded mode, or `null`.
 
 Reported usage comes from the `api_key_usage_poll` scheduler job, which polls each eligible upstream every 300 seconds by default; see [docs/scheduler.md](https://github.com/isac322/cc-lb/blob/master/docs/scheduler.md#api-key-usage-polling).
 
-`month` covers the current UTC calendar month. Its `billing_stop` is classified from the upstream's latest finished proxied request. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). Any other outcome, including a later success, clears it. The admin usage card links each stop to the provider's remediation guidance; Anthropic billing remains in Console Billing.
+`month` covers the current UTC calendar month. Its `billing_stop` is classified from the upstream's latest finished proxied request. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). xAI API-key upstreams use `xai_spending_limit` (`403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"`) and `xai_zero_rpm` (`429` with a zero-RPM error message; preflight also checks `x-ratelimit-limit-requests: 0`). Any other outcome, including a later success, clears it. The admin usage card links each stop to the provider's remediation guidance; Anthropic billing remains in Console Billing.
+
+#### API-key routing after a provider rejection
+
+Vertex AI can return `401 CREDENTIALS_MISSING` for both a missing header and a rejected API key. When Google explicitly rejects API-key authentication for `generateContent` or `streamGenerateContent`, cc-lb excludes that Vertex upstream. Check the key and target together. Replacing the key, completing a successful **Re-check**, or changing the endpoint, project, location or API version restores eligibility. A missing header or a `countTokens` rejection alone does not trigger this exclusion.
+
+cc-lb excludes a key as soon as the provider explicitly rejects the credential or reports a billing stop. If the operation can safely move, the proxy tries another eligible upstream within the request's attempt limit. A malformed request keeps its original error. When an Anthropic credit-balance `400` exhausts the available choices, the client receives `429` with `Retry-After`. Later requests with no eligible upstream fail locally. A continuation tied to one account cannot move to a different owner.
+
+Routing evaluates each attempt, including a failed attempt hidden by a successful fallback. The usage card describes the last finished request. For example, a generic Gemini `FAILED_PRECONDITION` can appear there without excluding a key. The proxy requires evidence specific to billing or credentials. A rate limit, a permission error, or a missing balance alone does not establish that the key has run out of credit.
+
+- **Invalid key.** Replace the credential or run **Re-check** after restoring access. A verified authentication check can lift this exclusion. Workers never send scheduled inference requests to invalid or disabled keys.
+- **Billing stop.** A worker checks the affected key after five minutes. If Anthropic reports a future reset time during the check, the worker waits for that reset. Otherwise, repeated billing rejections space checks about 30 minutes, two hours, then six hours apart, with jitter. A database lease lets one worker check each key. Run **Re-check** to bring the next check forward after a top-up. Deployments with separate proxy and worker processes need a running worker.
+- **Cost and recovery.** A successful model listing or token count cannot prove that a billable request will work. The worker sends a short synthetic prompt with a small output limit to the affected model. The provider may charge for this check. A successful inference with provider usage restores routing and stops the checks. It proves access to that model, which may include free-tier access, without establishing a particular cash balance. Timeouts and unrelated errors keep the key excluded.
 
 The proxy strips any client-supplied `anthropic-workspace-id` header from every upstream request. API-key upstreams send their configured workspace instead.
 
@@ -813,6 +896,7 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 | POST | `/admin/v1/principals/{id}/enable` | Bearer | None | PrincipalResponse | `stale_revision` |
 | POST | `/admin/v1/principals/{id}/disable` | Bearer | None | PrincipalResponse | `stale_revision` |
 | PUT | `/admin/v1/principals/{id}/allowed_models` | Bearer | AllowedModelsBody | PrincipalResponse | `stale_revision` |
+| PUT | `/admin/v1/principals/{id}/cache-keepalive` | Bearer + `If-Match` | CacheKeepaliveBody | PrincipalResponse | `if_match_required`, `stale_revision` |
 
 #### CreatePrincipalBody
 
@@ -821,7 +905,18 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
   "name": "principal-name",
   "kind": "machine",
   "allowed_models": ["claude-sonnet-4-5-20250929"],
-  "default_limits": [],
+  "default_limits": []
+}
+```
+
+#### CacheKeepaliveBody
+
+Send this body to `PUT /admin/v1/principals/{id}/cache-keepalive` with the
+current principal `ETag` in `If-Match`. The route requires `cache_keepalive:update`.
+Principal create and PATCH reject the `cache_keepalive` field.
+
+```json
+{
   "cache_keepalive": {
     "enabled": true,
     "refresh_lead_time_5m_secs": 10,
@@ -838,11 +933,10 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 }
 ```
 
-`cache_keepalive` is an optional object. Omit it (or pass `null`) to
-disable the prompt-cache keep-alive feature for this principal. When
-present, `enabled` is required. Full field semantics, defaults, and
-provider-gating rules are documented in
-[docs/cache-keepalive-operator.md](https://github.com/isac322/cc-lb/blob/master/docs/cache-keepalive-operator.md).
+The field is required. Send `{"cache_keepalive":null}` to clear the configuration,
+or set `enabled: false` to disable keepalive while storing settings. An object
+must include `enabled`. See the [keepalive runbook](https://github.com/isac322/cc-lb/blob/master/docs/cache-keepalive-operator.md)
+for defaults and provider eligibility.
 
 For OpenAI Responses keep-alive with a selected `openai_api_key` upstream,
 snapshots preserve client-supplied `OpenAI-Organization`, `OpenAI-Project`, and
@@ -867,9 +961,7 @@ that were not stored.
 }
 ```
 
-The `cache_keepalive` field mirrors whatever was persisted on the
-principal, or `null` when unset. `PATCH /admin/v1/principals/{id}` with
-`"cache_keepalive": null` clears the config.
+`cache_keepalive` is the stored configuration, or `null` when unset.
 
 By default, newly created principals (both manual admin creation and Federation
 JIT provisioning) copy the configured template from
@@ -910,7 +1002,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
 | PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
-| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
+| POST | `/admin/v1/plugins/registry/{id}/delete-with-references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict` |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
@@ -982,7 +1074,7 @@ When replacing or clearing an occupied default Shape slot, supply both `expected
 
 Database migrations in `cc-lb` are forward-only (see [request diagnostics runbook](https://github.com/isac322/cc-lb/blob/master/docs/runbook/request-diagnostics.md)): once an upgraded replica applies PostgreSQL migration `0185`, older binaries fail embedded SQLx migration verification with `VersionMissing` if restarted or rolled back against that database. Upgrade all replicas forward-only to `0185+` before editing default principal chains on a shared PostgreSQL deployment.
 
-`GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
+`GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` and the current chain and warmup references. To remove the plugin and those references, send that value as `X-Reference-Fingerprint` and the plugin's current `ETag` as `If-Match` to `POST /admin/v1/plugins/registry/{id}/delete-with-references`. The route requires `plugin_chains:update` and rejects stale fingerprints with `409 references_changed`. Plain DELETE requires `plugins:delete` and rejects `?cascade=references` with `400 invalid_cascade`.
 
 ### Status and Export API
 
@@ -995,29 +1087,43 @@ The proxy listener's `/readyz` returns `200` once the server has started, at lea
 
 ### CLI/API OAuth bundle import
 
-The authenticated Admin v1 upstream create and update endpoints also accept a
-non-interactive OAuth token bundle for `openai_oauth`, `gemini_oauth`, and `xai_oauth`.
-`oauth_tokens` is the canonical request field; `oauth_token_bundle` is accepted
-as an alias. This path is additive: it does not change the Admin Web flow or
-the Anthropic PKCE flow documented below.
+Import tokens for `openai_oauth`, `gemini_oauth`, and `xai_oauth` with
+`PUT /admin/v1/upstreams/{id}/oauth-credential`. Use the upstream's `ETag`
+in `If-Match`. The body accepts `oauth_tokens` (or its alias
+`oauth_token_bundle`), an optional top-level `project_id` for Gemini only,
+and optional `base_url` or `clear_base_url: true` to bind the destination to
+the imported bundle. For a new upstream, first create it without a credential using
+`POST /admin/v1/upstreams`. Do not send `name`, `kind`, or other upstream
+settings in the credential PUT.
 
-The CLI sends the same request body through the Admin v1 API. It reads the
-Bearer token from `CC_LB_ADMIN_TOKEN`, never from the JSON input:
+The `credential` command (alias `import`) reads the admin Bearer token from
+`CC_LB_ADMIN_TOKEN`. To create an upstream, include `name`, `kind`, and the
+credential fields in the input file, as in the examples below. Replace the
+example token values and expiry timestamps with those from your provider.
 
 ```bash
 # Supply CC_LB_ADMIN_TOKEN through a secret manager or process environment.
-cc-lb admin --base-url http://[::1]:9090 \
+cc-lb admin --base-url "http://[::1]:9090" \
   upstreams credential --input ./openai-oauth.json
 ```
 
-Omit `--id` to create an upstream (`POST /admin/v1/upstreams`). To replace
-credentials on an existing upstream, pass `--id <UPSTREAM_ID>` and
-`--revision <SPEC_REVISION>`; the CLI sends `PUT
-/admin/v1/upstreams/<UPSTREAM_ID>` with `If-Match`.
+Without `--id`, the CLI creates the upstream before installing the bundle
+with the returned revision. To replace credentials, pass
+`--id <UPSTREAM_ID>` and `--revision <SPEC_REVISION>`. Include only
+credential fields to leave settings unchanged. The CLI sends `base_url` or
+`clear_base_url: true` with the credential, or to `/destination` if no
+credential was supplied. It sends other settings in a separate upstream
+write and enables OAuth warmup after credential installation when requested
+on an existing upstream.
+
+The create and install requests commit separately. If a later request fails
+after an earlier write succeeded, the CLI reports the upstream ID. Read the
+current state and revision before retrying with `--id` and `--revision`.
 
 #### OpenAI OAuth
 
-Use `kind: "openai_oauth"`:
+Create as `openai_oauth`. For the direct credential PUT using the default
+destination, send only `oauth_tokens` from this CLI create file:
 
 ```json
 {
@@ -1071,7 +1177,7 @@ The existing Gemini CLI profile behavior is unchanged: enterprise grants retain 
 }
 ```
 
-The same refreshing-mode token and expiry rules apply. A project-id mismatch is rejected, and a blank project id cannot be imported. Set `oauth_profile` to `gemini_cli` for an existing enterprise grant; omitting it preserves that legacy default.
+The same refreshing-mode token and expiry rules apply. Supply a non-empty `project_id` at the top level or inside `oauth_tokens`; if both are present, they must match. Set `oauth_profile` to `gemini_cli` for an existing enterprise grant; omitting it uses that default.
 
 For an interactive Gemini subscription sign-in, open the returned Google authorization URL in a browser. After approval, the browser lands on `http://localhost:51121/oauth-callback`; the page does not need to load. Copy the full URL from the address bar and paste it into the completion form. A bare authorization code also works. cc-lb validates the state token before exchanging the code.
 
@@ -1079,7 +1185,7 @@ Without an explicit upstream base override, Antigravity content requests use the
 
 `retrieveUserQuota` and unlabeled summary buckets retain period-unknown raw meters, exposed as `period_unknown_meters` on `GET /admin/v1/subscription-quotas/latest`. Polling keeps the provider's remaining fraction and reset time without inferring a `5h` or `7d` period from reset distance. A labeled bucket that reports exactly `remainingFraction: 1.0` and no `resetTime` is a window that has not started: it maps to its canonical window at 0% with no reset, and the admin web shows it as **Not started**. A labeled bucket with partial usage and no reset, or with a malformed reset, stays a raw meter. A listed bucket whose remaining fraction cannot be read is neither a reading nor proof of absence, so its window keeps its previous reading. Each poll makes at most one fallback fetch, preserves `429` throttling, and leaves prior observations intact when the fallback fails instead of writing false `Absent` records.
 
-Gemini OAuth quota polls retain successful summary and fallback response bodies, including unknown provider fields, without deriving prices or quota periods from them. After credential-fenced publication, `GET /admin/v1/subscription-quotas/latest` exposes optional `upstreams[].raw_summary` and `upstreams[].raw_fallback` objects containing `observed_at_unix_millis` and `body`, subject to the current account/project binding, applicable credential generation, OAuth profile, and source/window filters; each side retains its own successful timestamp, and a failed side preserves its previous observation within the same binding and profile. Canonical Gemini window samples and each group's period-unknown meters likewise carry the receipt time of the summary or fallback response that supplied them, so readings from one response share one time and a poll that waited on its second request cannot replace a newer poll's reading with an older response.
+Gemini OAuth quota polls retain successful summary and fallback bodies in storage. `GET /admin/v1/subscription-quotas/latest` returns canonical windows and period-unknown meters; it never includes `raw_summary` or `raw_fallback`, regardless of the caller's role. Each stored body retains its own receipt time. If one request fails, the poll preserves that side's previous observation within the same binding and OAuth profile. Canonical windows and period-unknown meters carry the receipt time of the response that supplied them, so a slower poll cannot overwrite a newer reading with an older one.
 
 OpenAI OAuth credit balances are retained as raw decimal strings in quota
 observations. `GET /admin/v1/subscription-quotas/credit-history` returns
@@ -1094,11 +1200,23 @@ distinguishable. The pool sum is exact before clients truncate it for display.
 
 #### Subscription account metadata
 
+`GET /admin/v1/upstreams` returns `subscription_plan` on subscription rows
+when the caller has `upstreams:read_account`. A `null` value means the plan
+is unavailable. The list reads stored data without contacting the provider.
+Use the account detail endpoint for identity, organization and billing data.
+
 `GET /admin/v1/upstreams/{id}/subscription-metadata` and OAuth status responses
 include nullable `account_email`, `account_name`, `account_id`, `plan`,
 `plan_name`, and `project_id` fields for OpenAI and Gemini subscriptions.
 `plan` retains the provider's identifier; `plan_name` is a provider-supplied
 display name when available.
+
+For Anthropic OAuth, `POST /admin/v1/upstreams/{id}/subscription-metadata/refresh`
+requires `upstreams:probe_stored` and uses the stored access token. If it has
+expired or will expire within 60 seconds, the route returns
+`409 stale_oauth_credential` without calling the provider or refreshing the
+token. Reconnect the upstream if its credentials need replacement. The
+metadata GET reads storage without contacting the provider.
 
 OpenAI sign-in reads the account name and identity from display-only token
 claims. Background usage polling updates the plan and email from the existing
@@ -1130,9 +1248,9 @@ proxy request path.
 
 #### Access-only OAuth
 
-For `openai_oauth`, `gemini_oauth`, or `xai_oauth`, set `never_refresh: true` to import
-an access token without granting cc-lb refresh access. Use the same `oauth_tokens`
-body on create and update:
+For `openai_oauth`, `gemini_oauth`, or `xai_oauth`, set `never_refresh: true` to
+import an access token without granting cc-lb refresh access. Use this
+`oauth_tokens` object to install or replace the credential:
 
 ```json
 {
@@ -1153,7 +1271,8 @@ Gemini still requires the project id described above. OpenAI and xAI reject
 `project_id`; OpenAI accepts an optional `account_id`.
 
 For xAI, cc-lb infers `never_refresh: true` if `refresh_token` is omitted or
-empty. To create an upstream with an access-only xAI bundle, send:
+empty. For example, create an upstream with an access-only xAI bundle using
+this CLI input file:
 
 ```json
 {
@@ -1182,11 +1301,11 @@ using a token supplied by its external owner. Do not copy or refresh a shared
 OAuth grant. Existing refreshing credentials and Anthropic's long-lived
 credentials, including their retained but unused refresh token, are unchanged.
 
-On successful create or update, cc-lb encrypts the bundle with AEAD storage
-and seeds an `OAuthRefreshJob`. The response never contains the access token,
-refresh token, or full bundle; inspect only the returned upstream metadata.
-Anthropic OAuth upstreams use the Admin Web/PKCE connect and reconnect flow
-below. API-key upstreams use API-key fields and preflight.
+On import, cc-lb encrypts the complete bundle. With a scheduler configured,
+it seeds usage polling and any eligible warmup jobs; it skips the refresh job
+for access-only credentials. The writer returns `200` with the updated
+upstream, a new `ETag`, and `Cache-Control: no-store`. It returns no token
+values. For Anthropic OAuth, use the interactive connect and reconnect flow below.
 
 Treat the JSON input as a secret-bearing file. Prefer stdin or a temporary
 file with mode `0600`, keep it out of shell history and source control, do not
@@ -1206,3 +1325,20 @@ The federation REST endpoints are mounted under `/admin/v1/federation`:
 - `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
 
 All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints, or authenticate directly on proxy routes when an enabled issuer specifies an IAP `proxy_header`; see [Federated Proxy Authentication](https://github.com/isac322/cc-lb/blob/master/docs/federation.md) and [Consistency Contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md).
+
+## Editing startup configuration
+
+`GET /admin/v1/config/editor` and `PUT /admin/v1/config/draft` use the marker
+`__CC_LB_STORAGE_URL_UNCHANGED__` instead of non-empty values for
+`oauth.antigravity.client_secret`. The editor keeps empty secrets empty. The
+marker also hides `storage.url` and `storage.pool.listener_url`.
+
+Validation, download, and save resolve the marker from the current file.
+`GET /admin/v1/config/history` returns only revision numbers and timestamps.
+To change the Antigravity client secret, send
+`antigravity_client_secret_replacement` with `POST /admin/v1/config/draft/validate`,
+then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
+The replacement takes precedence over the file value and is never stored in the draft. Download requires `config:export` and returns TOML with
+secrets restored. Handle the file as a credential. The editor cannot publish
+changes to admin admission, the admin listener address, or the policy database
+target. Manage those settings in the deployment configuration.

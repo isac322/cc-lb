@@ -205,63 +205,110 @@ async fn save_creates_missing_file_when_parent_supports_atomic_replace() {
 }
 
 #[tokio::test]
-async fn save_requires_confirmation_when_active_admin_provider_changes() {
+async fn m_cfg_save_refuses_deployment_owned_fields_in_every_rbac_mode() {
+    use cc_lb_storage_api::RbacStore;
+    use config_admin_common::authed_bytes_with_headers;
+
     let (dir, storage) = temp_storage().await;
-    let mut config = config_admin_common::minimal_config();
-    config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
-        id: "test-static-token".to_owned(),
+    let mut file_config = config_admin_common::minimal_config();
+    file_config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
+        id: "file-token-masked-by-loaded-profile".to_owned(),
         token_env: "CC_LB_ADMIN_TOKEN".to_owned(),
     }];
-    let path = write_config_file(dir.path(), &config);
-    let app = app(test_state_with_config_path(
-        config.clone(),
-        Some(storage),
-        path,
-    ));
-    let (_, _, editor, _) = authed_json(app.clone(), "GET", "/admin/v1/config/editor", None).await;
-    let mut draft = serde_json::to_value(config).unwrap();
-    draft["admin"]["auth"]["providers"] = json!([]);
-    let _ = authed_json(
-        app.clone(),
-        "PUT",
-        "/admin/v1/config/draft",
-        Some(put_body(draft, 0)),
-    )
-    .await;
-    let _ = authed_json(
-        app.clone(),
-        "POST",
-        "/admin/v1/config/draft/validate",
-        Some(json!({ "expected_revision": 1 })),
-    )
-    .await;
-
-    let (status, _, response, _) = authed_json(
-        app.clone(),
-        "POST",
-        "/admin/v1/config/save",
-        Some(json!({
-            "expected_revision": 1,
-            "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": false,
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(response["error"], "self_lockout_confirmation_required");
-
-    let (status, _, _, _) = authed_json(
-        app,
-        "POST",
-        "/admin/v1/config/save",
-        Some(json!({
-            "expected_revision": 1,
-            "expected_fingerprint": editor["file"]["fingerprint"],
-            "confirm_self_lockout": true,
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    let path = write_config_file(dir.path(), &file_config);
+    let original = fs::read(&path).unwrap();
+    let state = test_state_with_config_path(
+        config_admin_common::minimal_config(),
+        Some(storage.clone()),
+        path.clone(),
+    );
+    let app = app(state);
+    let expected_fingerprint = storage
+        .rbac_snapshot()
+        .await
+        .unwrap()
+        .settings
+        .admission_profile_fingerprint;
+    let draft = serde_json::to_value(file_config).unwrap();
+    let mut previous_mode = "off";
+    for mode in ["off", "shadow", "enforce"] {
+        if mode != previous_mode {
+            let (_, _, session, _) =
+                authed_json(app.clone(), "GET", "/admin/v1/auth/session", None).await;
+            let if_match = format!("W/\"{}\"", session["settings_etag"]);
+            let (status, _, _) = authed_bytes_with_headers(
+                app.clone(),
+                "POST",
+                "/admin/v1/rbac/settings/mode",
+                Some(json!({"from": previous_mode, "to": mode})),
+                &[("if-match", &if_match)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            previous_mode = mode;
+        }
+        for protected in ["admin.auth", "storage.path", "upstream_wif"] {
+            let mut modified = draft.clone();
+            match protected {
+                "admin.auth" => {
+                    modified["admin"]["auth"]["providers"][0]["id"] = json!("new-provider")
+                }
+                "storage.path" => {
+                    modified["storage"]["path"] = json!(dir.path().join("other.sqlite"))
+                }
+                "upstream_wif" => {
+                    modified["upstream_wif"]["enabled"] = json!(true);
+                }
+                _ => unreachable!(),
+            }
+            let (_, _, editor, _) =
+                authed_json(app.clone(), "GET", "/admin/v1/config/editor", None).await;
+            assert_ne!(
+                editor["file_config"]["admin"]["auth"],
+                editor["effective_config"]["admin"]["auth"]
+            );
+            let (status, _, saved, _) = authed_json(
+                app.clone(),
+                "PUT",
+                "/admin/v1/config/draft",
+                Some(put_body(modified, editor["revision"].as_u64().unwrap())),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, _, report, _) = authed_json(
+                app.clone(),
+                "POST",
+                "/admin/v1/config/draft/validate",
+                Some(json!({"expected_revision": saved["revision"]})),
+            )
+            .await;
+            assert_eq!(report["file"]["valid"], true, "{report}");
+            let (status, _, response, _) = authed_json(
+                app.clone(),
+                "POST",
+                "/admin/v1/config/save",
+                Some(json!({
+                    "expected_revision": saved["revision"],
+                    "expected_fingerprint": editor["file"]["fingerprint"],
+                    "confirm_self_lockout": true,
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{mode} {response}");
+            assert_eq!(response["error"], "deployment_owned_config");
+            assert_eq!(response["field"], protected);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(
+                storage
+                    .rbac_snapshot()
+                    .await
+                    .unwrap()
+                    .settings
+                    .admission_profile_fingerprint,
+                expected_fingerprint
+            );
+        }
+    }
 }
 
 #[tokio::test]

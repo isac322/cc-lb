@@ -33,7 +33,9 @@ BEGIN {
   # PACKAGE -> minimum line coverage %. Mirrors the previous per-package gates.
   set("cc-lb-engine", 60)
   set("cc-lb-admin", 60);                  set("cc-lb-config", 60)
-  set("cc-lb-observability", 60);          set("cc-lb-signer-anthropic-key", 60)
+  set("cc-lb-observability", 60);          set("cc-lb-signers", 60)
+  set("cc-lb-credential-runtime", 60);     set("cc-lb-vertex-rewrite", 60)
+  set("cc-lb-wif", 60);                    set("cc-lb-wif-runtime", 60)
   set("cc-lb-signer-anthropic-oauth", 60); set("cc-lb-server", 60)
   set("cc-lb-storage-sqlite", 60);         set("cc-lb-storage-postgres", 60)
   set("cc-lb-scheduler", 60)

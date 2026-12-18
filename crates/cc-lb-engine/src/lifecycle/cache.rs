@@ -202,7 +202,7 @@ pub(super) async fn fetch_provider_native_cache_scores(
             mode,
             scope,
             identity_hash,
-            Some(retention_secs),
+            retention_secs,
             now_unix_secs,
         )
         .instrument(lookup_span.clone())
@@ -227,7 +227,7 @@ pub(super) async fn fetch_provider_native_cache_scores(
             || record.mode != mode
             || record.isolation_scope != scope
             || record.identity_hash != identity_hash
-            || record.retention_secs != Some(retention_secs)
+            || record.retention_secs != retention_secs
             || !record
                 .expires_at_unix_secs
                 .is_some_and(|expires| expires > now_unix_secs)
@@ -264,30 +264,67 @@ pub(super) fn provider_native_lookup_params<'a>(
     native_cache: Option<&'a cc_lb_request_log::RequestNativeCacheObservation>,
     canonical_model: &str,
     request_kind: RequestKind,
-) -> Option<(&'a str, &'a str, &'a str, &'a str, u64)> {
+) -> Option<(&'a str, &'a str, &'a str, &'a str, Option<u64>)> {
     let native = native_cache?;
-    if native.provider == "openai" && provider_cache::supports_modern_openai_cache(canonical_model)
-    {
+    if canonical_model.is_empty() || native.mode.is_empty() {
         return None;
     }
-    let scope = native_cache_scope(native.scope.as_deref())?;
     let identity_hash = native
         .identity_hash
         .as_deref()
         .filter(|identity| is_provider_native_identity(identity))?;
-    let retention_secs = native.retention_secs?;
-    (native.provider == "openai"
-        && !native.mode.is_empty()
-        && !canonical_model.is_empty()
-        && (request_kind.matches_upstream(StorageUpstreamKind::OpenaiApiKey)
-            || request_kind.matches_upstream(StorageUpstreamKind::OpenaiOauth)))
-    .then_some((
+    let (scope, retention_secs) = match native.provider.as_str() {
+        "gemini"
+            if gemini_has_implicit_affinity(native)
+                && matches!(request_kind, RequestKind::GeminiGenerateContent) =>
+        {
+            ("", None)
+        }
+        "openai"
+            if !provider_cache::supports_modern_openai_cache(canonical_model)
+                && (request_kind.matches_upstream(StorageUpstreamKind::OpenaiApiKey)
+                    || request_kind.matches_upstream(StorageUpstreamKind::OpenaiOauth)) =>
+        {
+            (
+                native_cache_scope(native.scope.as_deref())?,
+                Some(native.retention_secs?),
+            )
+        }
+        _ => return None,
+    };
+    Some((
         native.provider.as_str(),
         native.mode.as_str(),
         scope,
         identity_hash,
         retention_secs,
     ))
+}
+
+fn gemini_has_implicit_affinity(native: &cc_lb_request_log::RequestNativeCacheObservation) -> bool {
+    native.provider == "gemini"
+        && native.mode == "implicit"
+        && native.scope.is_none()
+        && native.retention_secs.is_none()
+        && native.evidence_source.as_deref() == Some("provider_usage_metadata")
+        && native.identity_hash.is_some()
+}
+
+fn native_observation_expiry(
+    native: &cc_lb_request_log::RequestNativeCacheObservation,
+    observed_cached_tokens: Option<u64>,
+    now_unix_secs: u64,
+) -> Option<u64> {
+    if gemini_has_implicit_affinity(native) && observed_cached_tokens.is_some_and(|read| read > 0) {
+        // Local routing freshness, not a provider TTL. A hit is evidence
+        // that the prefix was warm, not a guarantee that it remains warm.
+        return Some(now_unix_secs.saturating_add(prompt_cache_ttl_secs(TtlClass::Ephemeral5m)));
+    }
+    native.expires_at_unix_secs.or_else(|| {
+        native
+            .retention_secs
+            .map(|ttl| now_unix_secs.saturating_add(ttl))
+    })
 }
 
 pub(super) fn is_provider_native_identity(identity_hash: &str) -> bool {
@@ -446,12 +483,14 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
                 });
 
             let plan_info = view.plan_info_by_upstream.get(&upstream.id);
+            let domain_kind = upstream_kind_for_candidate(upstream.kind);
             candidates.push(UpstreamCandidate {
                 upstream_id: upstream.id,
                 name: upstream.name.clone(),
-                kind: upstream_kind_for_candidate(upstream.kind),
-                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream(
+                kind: domain_kind,
+                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream_kind(
                     upstream.id,
+                    domain_kind,
                     now_unix_millis,
                     view.subscription_quota_routing_max_staleness_secs,
                 ),
@@ -472,6 +511,9 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
 /// Excludes upstreams whose credentials are known dead: OAuth accounts that
 /// need an operator reconnect and any upstream whose last apply failed.
 pub(super) fn upstream_credentials_routable(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
+    if view.api_key_stops.is_blocked(upstream) {
+        return false;
+    }
     if matches!(
         upstream.kind,
         StorageUpstreamKind::AnthropicOauth
@@ -704,15 +746,39 @@ pub(super) fn cache_pricing_summary_for_model(
     service_tier: Option<&str>,
     gross_input_tokens: Option<u64>,
 ) -> CachePricingSummary {
-    cache_pricing_summary_for_model_with_estimator(catalog, model, service_tier, || {
-        gross_input_tokens
-    })
+    cache_pricing_summary_for_model_for_context_with_estimator(
+        catalog,
+        model,
+        service_tier,
+        cc_lb_pricing::PricingContext::Api,
+        || gross_input_tokens,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn cache_pricing_summary_for_model_with_estimator<F>(
     catalog: &cc_lb_pricing::PriceCatalog,
     model: &str,
     service_tier: Option<&str>,
+    estimate_gross_input_tokens: F,
+) -> CachePricingSummary
+where
+    F: FnOnce() -> Option<u64>,
+{
+    cache_pricing_summary_for_model_for_context_with_estimator(
+        catalog,
+        model,
+        service_tier,
+        cc_lb_pricing::PricingContext::Api,
+        estimate_gross_input_tokens,
+    )
+}
+
+pub(super) fn cache_pricing_summary_for_model_for_context_with_estimator<F>(
+    catalog: &cc_lb_pricing::PriceCatalog,
+    model: &str,
+    service_tier: Option<&str>,
+    pricing_context: cc_lb_pricing::PricingContext,
     estimate_gross_input_tokens: F,
 ) -> CachePricingSummary
 where
@@ -731,26 +797,58 @@ where
 
     let snapshot = catalog.current();
     let normalized = cc_lb_pricing::normalize_model_id(model);
-    let native = snapshot
-        .native_pricing(model, service_tier)
-        .map(native_cache_pricing_from_catalog);
+    let catalog_native = snapshot.native_pricing_for_context(model, service_tier, pricing_context);
+    let native_provider = catalog_native.as_ref().map(|pricing| pricing.provider);
     if matches!(
-        native.as_ref().map(|pricing| pricing.provider),
-        Some(NativeCachePricingProvider::OpenAi | NativeCachePricingProvider::Gemini)
+        native_provider,
+        Some(
+            cc_lb_pricing::NativePricingProvider::OpenAi
+                | cc_lb_pricing::NativePricingProvider::Gemini
+        )
     ) {
+        let native = catalog_native.map(native_cache_pricing_from_catalog);
         return CachePricingSummary {
             native,
             ..CachePricingSummary::default()
         };
     }
-    let catalog_needs_prompt_tokens =
-        snapshot.has_routing_cache_threshold_bands(model, service_tier);
+    if native_provider == Some(cc_lb_pricing::NativePricingProvider::Xai) {
+        let resolved_native =
+            if snapshot.xai_native_threshold_needs_estimate(model, service_tier, pricing_context) {
+                let gross_input_tokens = estimate_gross_input_tokens();
+                snapshot
+                    .resolve_xai_native_pricing_for_prompt_tokens(
+                        model,
+                        service_tier,
+                        pricing_context,
+                        gross_input_tokens,
+                    )
+                    .or(catalog_native)
+            } else {
+                catalog_native
+            };
+        let native = resolved_native.map(native_cache_pricing_from_catalog);
+        return CachePricingSummary {
+            native,
+            ..CachePricingSummary::default()
+        };
+    }
+    let native = catalog_native.map(native_cache_pricing_from_catalog);
+    let catalog_needs_prompt_tokens = snapshot.has_routing_cache_threshold_bands_for_context(
+        model,
+        service_tier,
+        pricing_context,
+    );
     let mut estimator = Some(estimate_gross_input_tokens);
     let mut gross_input_tokens = catalog_needs_prompt_tokens
         .then(|| estimator.take().and_then(|estimate| estimate()))
         .flatten();
-    let pricing =
-        snapshot.routing_cache_pricing_for_prompt_tokens(model, service_tier, gross_input_tokens);
+    let pricing = snapshot.routing_cache_pricing_for_prompt_tokens_with_context(
+        model,
+        service_tier,
+        pricing_context,
+        gross_input_tokens,
+    );
     let input = pricing.map(|rates| rates.input_per_million_usd.as_micros_usd());
     let cache_creation_5m = pricing.and_then(|rates| {
         rates
@@ -799,38 +897,45 @@ where
 pub(super) fn native_cache_pricing_from_catalog(
     pricing: cc_lb_pricing::ProviderNativePricing,
 ) -> NativeCachePricing {
+    let allow_known_zero = pricing.provider == cc_lb_pricing::NativePricingProvider::Xai;
     let mut rates = Vec::with_capacity(5 + pricing.total_write.len());
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::OrdinaryInput,
         None,
         pricing.ordinary_input,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::CachedInputRead,
         None,
         pricing.cached_input_read,
+        allow_known_zero,
     ));
     for (lifetime, rate) in pricing.total_write {
         rates.push(native_cache_pricing_rate(
             NativeCachePricingComponent::TotalWrite,
             Some(native_cache_pricing_lifetime(lifetime)),
             rate,
+            allow_known_zero,
         ));
     }
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceToken,
         None,
         pricing.explicit_resource.token,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceStorage,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.storage,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceTtl,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.ttl,
+        allow_known_zero,
     ));
     NativeCachePricing {
         version: 1,
@@ -846,6 +951,7 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::Anthropic => NativeCachePricingProvider::Anthropic,
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
+        cc_lb_pricing::NativePricingProvider::Xai => NativeCachePricingProvider::Xai,
         cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }
@@ -874,13 +980,15 @@ pub(super) fn native_cache_pricing_rate(
     component: NativeCachePricingComponent,
     lifetime: Option<NativeCachePricingLifetime>,
     rate: cc_lb_pricing::NativePricingRate,
+    allow_known_zero: bool,
 ) -> NativeCachePricingRate {
     let status = match rate.status {
         cc_lb_pricing::NativePricingStatus::Known
-            if rate
-                .price_per_million_usd
-                .map(|price| price.as_micros_usd())
-                != Some(0) =>
+            if allow_known_zero
+                || rate
+                    .price_per_million_usd
+                    .map(|price| price.as_micros_usd())
+                    != Some(0) =>
         {
             NativeCachePricingStatus::Known
         }
@@ -1318,11 +1426,11 @@ pub(super) fn publish_provider_cache_observation(
         observed_cached_tokens,
         observed_write_tokens,
         retention_secs: native.retention_secs,
-        expires_at_unix_secs: native.expires_at_unix_secs.or_else(|| {
-            native
-                .retention_secs
-                .map(|ttl| now_unix_secs.saturating_add(ttl))
-        }),
+        expires_at_unix_secs: native_observation_expiry(
+            native,
+            observed_cached_tokens,
+            now_unix_secs,
+        ),
         last_observed_at_unix_secs: now_unix_secs,
     };
     if let Err(error) = context.sink.enqueue_provider(record) {
@@ -1463,13 +1571,6 @@ pub(super) fn is_official_anthropic_base_url(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-pub(super) fn prompt_cache_bundle_from_analysis(
-    analysis: &V3PromptCacheAnalysis,
-    cacheable_prefix_keys: HashSet<String>,
-) -> PromptCacheBundle {
-    prompt_cache_bundle_from_breakpoints(&analysis.breakpoints, cacheable_prefix_keys)
-}
-
 pub(super) fn prompt_cache_bundle_from_breakpoints(
     breakpoints: &[crate::prompt_cache_simulator::V3PromptCacheBreakpoint],
     cacheable_prefix_keys: HashSet<String>,
@@ -1541,9 +1642,22 @@ pub(super) fn plugin_cache_breakpoint_from_v3(
     }
 }
 
+/// Cache ownership is fixed before ParseCompleted moves the display metadata
+/// into the event bus. Routing always uses the original request thread.
+#[derive(Clone, Default)]
+pub(crate) enum KeepaliveScope {
+    #[default]
+    Shared,
+    Hermes,
+    Independent,
+    CodexThread(String),
+    Unresolved,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct RequestCacheMetadata {
-    pub(crate) request_json: Option<Value>,
+    pub(super) harness_identity: Option<Box<cc_lb_request_log::HarnessIdentity>>,
+    pub(crate) keepalive_scope: KeepaliveScope,
     pub(crate) thread_id: Option<String>,
     pub(crate) observed_session_id: Option<String>,
     pub(crate) request_kind: Option<String>,
@@ -1689,46 +1803,29 @@ pub(super) fn request_reasoning_metadata(
             .filter(|effort| !effort.is_empty() && effort.len() <= 64)
             .map(str::to_owned)
     };
-    match capability {
+    match capability.map(ProviderCapability::wire) {
         // Callers without a capability retain the historical Anthropic-shaped
         // extraction used by cache and preview metadata.
-        None | Some(ProviderCapability::AnthropicMessages) => {
+        None | Some(crate::provider_capability::WireFamily::AnthropicMessages) => {
             (anthropic_thinking_budget(), anthropic_reasoning_effort())
         }
+        Some(crate::provider_capability::WireFamily::ChatCompletions) => (
+            None,
+            crate::responses_wire::reasoning_effort_from_chat_body(value),
+        ),
+        Some(crate::provider_capability::WireFamily::Responses) => (
+            None,
+            crate::responses_wire::reasoning_effort_from_responses_body(value),
+        ),
+        Some(crate::provider_capability::WireFamily::GeminiNative) => (
+            gemini_thinking_budget(request_gemini_thinking_config(value)),
+            None,
+        ),
         Some(
-            ProviderCapability::OpenaiChatCompletions
-            | ProviderCapability::GeminiOpenaiChatCompletions,
-        ) => (
-            None,
-            value
-                .get("reasoning_effort")
-                .and_then(Value::as_str)
-                .filter(|effort| !effort.is_empty() && effort.len() <= 64)
-                .map(str::to_owned),
-        ),
-        Some(ProviderCapability::OpenaiResponses) => (
-            None,
-            value
-                .get("reasoning")
-                .and_then(|reasoning| reasoning.get("effort"))
-                .and_then(Value::as_str)
-                .filter(|effort| !effort.is_empty() && effort.len() <= 64)
-                .map(str::to_owned),
-        ),
-        Some(ProviderCapability::GeminiGenerateContent) => (
-            value
-                .get("generationConfig")
-                .and_then(|config| config.get("thinkingConfig"))
-                .and_then(|thinking| {
-                    thinking
-                        .get("thinkingBudget")
-                        .or_else(|| thinking.get("thinking_budget"))
-                })
-                .and_then(Value::as_u64)
-                .filter(|budget| *budget <= 9_007_199_254_740_991),
-            None,
-        ),
-        _ => (None, None),
+            crate::provider_capability::WireFamily::AnthropicLegacy
+            | crate::provider_capability::WireFamily::OpenaiLegacy
+            | crate::provider_capability::WireFamily::None,
+        ) => (None, None),
     }
 }
 
@@ -1771,24 +1868,46 @@ pub(super) fn request_service_tier(
     Some(tier)
 }
 
-pub(super) fn request_thinking_level(
-    value: &Value,
-    capability: Option<ProviderCapability>,
-) -> Option<String> {
-    if capability != Some(ProviderCapability::GeminiGenerateContent) {
-        return None;
-    }
+pub(super) fn gemini_generation_config(value: &Value) -> Option<&Value> {
     value
         .get("generationConfig")
-        .and_then(|config| config.get("thinkingConfig"))
-        .and_then(|thinking| {
-            thinking
-                .get("thinkingLevel")
-                .or_else(|| thinking.get("thinking_level"))
+        .or_else(|| value.get("generation_config"))
+}
+
+pub(super) fn gemini_thinking_config(value: &Value) -> Option<&Value> {
+    let config = gemini_generation_config(value)?;
+    config
+        .get("thinkingConfig")
+        .or_else(|| config.get("thinking_config"))
+}
+
+fn request_gemini_thinking_config(value: &Value) -> Option<&Value> {
+    gemini_thinking_config(value)
+        .or_else(|| value.get("request").and_then(gemini_thinking_config))
+        .or_else(|| {
+            value
+                .get("generateContentRequest")
+                .and_then(gemini_thinking_config)
         })
+}
+
+pub(super) fn gemini_thinking_budget(thinking: Option<&Value>) -> Option<u64> {
+    let thinking = thinking?;
+    thinking
+        .get("thinkingBudget")
+        .or_else(|| thinking.get("thinking_budget"))
+        .and_then(Value::as_u64)
+        .filter(|budget| *budget <= 9_007_199_254_740_991)
+}
+
+pub(super) fn gemini_thinking_level(thinking: Option<&Value>) -> Option<String> {
+    let thinking = thinking?;
+    thinking
+        .get("thinkingLevel")
+        .or_else(|| thinking.get("thinking_level"))
         .and_then(Value::as_str)
         .filter(|level| !level.is_empty() && level.len() <= 64)
-        .map(str::to_owned)
+        .map(str::to_ascii_lowercase)
 }
 
 pub(super) fn bounded_openai_replay_component(raw: &str) -> String {
@@ -1914,20 +2033,42 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     capability: Option<ProviderCapability>,
     path_model: Option<&str>,
 ) -> RequestCacheMetadata {
+    request_cache_metadata_from_value_with_routing_analysis(
+        headers,
+        value,
+        analysis.map(Into::into),
+        capability,
+        path_model,
+    )
+}
+
+pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
+    headers: &HeaderMap,
+    value: Option<&Value>,
+    analysis: Option<RoutingPromptCacheAnalysisOutput>,
+    capability: Option<ProviderCapability>,
+    path_model: Option<&str>,
+) -> RequestCacheMetadata {
     let identity = request_identity_metadata(headers, value, capability);
-    let thread_id = identity.thread_id.clone();
-    let observed_session_id = identity.observed_session_id.clone();
-    let request_kind = identity.request_kind.clone();
-    let explicit_request_class = identity.explicit_request_class.clone();
-    let explicit_auxiliary = identity.explicit_auxiliary;
-    let claude_agent_id = identity.claude_agent_id.clone();
-    let claude_parent_agent_id = identity.claude_parent_agent_id.clone();
-    let parent_session_id = identity.parent_session_id.clone();
-    let client_app = identity.client_app.clone();
-    let session_id_source = identity.session_id_source.clone();
+    let super::identity::RequestIdentityMetadata {
+        harness_identity,
+        keepalive_scope,
+        thread_id,
+        observed_session_id,
+        request_kind,
+        explicit_request_class,
+        explicit_auxiliary,
+        claude_agent_id,
+        claude_parent_agent_id,
+        parent_session_id,
+        client_app,
+        session_id_source,
+    } = identity;
 
     let Some(value) = value else {
         return RequestCacheMetadata {
+            harness_identity,
+            keepalive_scope,
             thread_id,
             observed_session_id,
             request_kind,
@@ -1976,7 +2117,18 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
     let requested_service_tier = request_service_tier(value, capability).map(str::to_owned);
 
     let messages = value.get("messages").and_then(Value::as_array);
-    let message_count = messages.map(|items| items.len() as u64);
+    let message_count = messages
+        .or_else(|| {
+            if capability?.wire() != crate::provider_capability::WireFamily::GeminiNative {
+                return None;
+            }
+            value
+                .get("contents")
+                .or_else(|| value.pointer("/request/contents"))
+                .or_else(|| value.pointer("/generateContentRequest/contents"))
+                .and_then(Value::as_array)
+        })
+        .map(|items| items.len() as u64);
     let message_index = message_count.and_then(|count| count.checked_sub(1));
     let message_id = messages
         .and_then(|items| items.last())
@@ -1984,38 +2136,29 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let output = analysis.unwrap_or_else(|| PromptCacheAnalysisOutput {
-        analysis: analyze_v3_prompt_cache(value, &canonical_model_id),
-        cacheable_breakpoint_prefix_keys: Vec::new(),
-        literal_cacheable_breakpoint_prefix_keys: Vec::new(),
-        timings: PromptCacheAnalysisTimings::default(),
+    let output = analysis.unwrap_or_else(|| {
+        PromptCacheAnalysisOutput {
+            analysis: analyze_v3_prompt_cache(value, &canonical_model_id),
+            cacheable_breakpoint_prefix_keys: Vec::new(),
+            literal_cacheable_breakpoint_prefix_keys: Vec::new(),
+            timings: PromptCacheAnalysisTimings::default(),
+        }
+        .into()
     });
-    let literal_cacheable_prefix_keys = output
-        .literal_cacheable_breakpoint_prefix_keys
-        .into_iter()
-        .collect::<HashSet<_>>();
-    let official_cacheable_prefix_keys = output
-        .cacheable_breakpoint_prefix_keys
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-    let analysis = output.analysis;
-    let official_bundle =
-        prompt_cache_bundle_from_analysis(&analysis, official_cacheable_prefix_keys.clone());
-    let has_billing_header = analysis.blocks.iter().any(|block| {
-        block.source == V3PromptCacheBlockSource::System
-            && block.path == "system[0]"
-            && block.value.get("type").and_then(Value::as_str) == Some("text")
-            && block
-                .value
-                .get("text")
-                .and_then(Value::as_str)
-                .is_some_and(|text| text.starts_with("x-anthropic-billing-header:"))
-    });
-    let literal_bundle = if has_billing_header {
+    let official_bundle = prompt_cache_bundle_from_breakpoints(
+        &output.breakpoints,
+        output
+            .cacheable_breakpoint_prefix_keys
+            .into_iter()
+            .collect(),
+    );
+    let literal_bundle = if output.has_billing_header {
         prompt_cache_bundle_from_breakpoints(
-            &analysis.literal_breakpoints,
-            literal_cacheable_prefix_keys,
+            &output.literal_breakpoints,
+            output
+                .literal_cacheable_breakpoint_prefix_keys
+                .into_iter()
+                .collect(),
         )
     } else {
         official_bundle.clone()
@@ -2082,7 +2225,8 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         })
         .flatten();
     RequestCacheMetadata {
-        request_json: None,
+        harness_identity,
+        keepalive_scope,
         thread_id,
         observed_session_id,
         request_kind,
@@ -2103,7 +2247,11 @@ pub(super) fn request_cache_metadata_from_value_with_analysis_for_capability(
         message_count,
         thinking_budget_tokens,
         reasoning_effort,
-        thinking_level: request_thinking_level(value, capability),
+        thinking_level: if capability == Some(ProviderCapability::GeminiGenerateContent) {
+            gemini_thinking_level(request_gemini_thinking_config(value))
+        } else {
+            None
+        },
         cache_control_message_indices,
         cache_breakpoints,
         cache_prefix_hash,
@@ -2422,7 +2570,7 @@ mod cache_score_tests {
     #[test]
     fn cache_pricing_summary_uses_requested_service_tier() {
         // Given a catalog whose priority tier differs from every base cache rate.
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2441,6 +2589,7 @@ mod cache_score_tests {
                 )]),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
             },
         );
         snapshot
@@ -2523,7 +2672,7 @@ mod cache_score_tests {
 
     #[test]
     fn native_cache_pricing_context_maps_rates_without_legacy_fallback() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2548,6 +2697,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2600,7 +2750,7 @@ mod cache_score_tests {
 
     #[test]
     fn native_zero_rate_is_not_emitted_as_known_zero() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2620,6 +2770,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2642,7 +2793,7 @@ mod cache_score_tests {
 
     #[test]
     fn cache_pricing_summary_applies_threshold_band_to_routing_diagnostics() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2654,6 +2805,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2792,7 +2944,7 @@ mod cache_score_tests {
     fn cache_pricing_summary_defers_prompt_estimation_until_needed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2804,6 +2956,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2834,6 +2987,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2846,6 +3000,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2955,7 +3110,7 @@ mod cache_score_tests {
             "inline image should use Anthropic allowance (~4,784), got {gross_tokens}"
         );
 
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let summary = super::cache_pricing_summary_for_model_with_estimator(
             catalog.as_ref(),
             "claude-haiku-5-5",
@@ -2985,6 +3140,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -3069,6 +3225,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -3155,6 +3312,7 @@ mod cache_score_tests {
                         output_per_million_usd: UsdPerMillion::from_whole_usd(45),
                         input_image_per_million_usd: None,
                         output_image_per_million_usd: None,
+                        image_price_micros_usd: None,
                         by_tier: BTreeMap::new(),
                     },
                 );
@@ -3565,10 +3723,46 @@ mod cache_score_tests {
 }
 
 #[cfg(test)]
+#[test]
+fn gemini_contents_and_snake_case_thinking_are_observed_without_rewriting() {
+    use serde_json::json;
+
+    let capability = Some(ProviderCapability::GeminiGenerateContent);
+    for (wire, normalized) in [
+        ("HIGH", "high"),
+        ("LOW", "low"),
+        ("MEDIUM", "medium"),
+        ("MINIMAL", "minimal"),
+    ] {
+        let body = json!({
+            "contents": [{"parts": [{"text":"question"}]}, {"role":"model","parts":[]}],
+            "generation_config": {"thinking_config": {
+                "thinking_budget": 1024,
+                "thinking_level": wire,
+                "include_thoughts": true
+            }}
+        });
+        let metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+            &HeaderMap::new(),
+            Some(&body),
+            None,
+            capability,
+            Some("gemini-4"),
+        );
+        assert_eq!(metadata.message_count, Some(2));
+        assert_eq!(metadata.message_index, Some(1));
+        assert_eq!(metadata.message_id, None);
+        assert_eq!(metadata.thinking_budget_tokens, Some(1024));
+        assert_eq!(metadata.thinking_level.as_deref(), Some(normalized));
+        assert_eq!(metadata.reasoning_effort, None);
+    }
+}
+
+#[cfg(test)]
 mod provider_native_cache_tests {
     use super::{
         RequestKind, extract_request_affinity_keys, native_cache_score_from_record,
-        provider_native_lookup_params,
+        native_observation_expiry, provider_native_lookup_params,
     };
     use cc_lb_request_log::{RequestCacheEvidence, RequestNativeCacheObservation};
     use cc_lb_storage_api::ProviderPromptCacheObservationRecord;
@@ -3670,7 +3864,7 @@ mod provider_native_cache_tests {
                 "gpt-5",
                 RequestKind::OpenaiResponsesInputTokens,
             )
-            .map(|(_, _, _, _, retention_secs)| retention_secs),
+            .and_then(|(_, _, _, _, retention_secs)| retention_secs),
             Some(86_400)
         );
     }
@@ -3701,7 +3895,7 @@ mod provider_native_cache_tests {
         );
         assert_eq!(
             provider_native_lookup_params(Some(&request), "gpt-4o", RequestKind::OpenaiResponses,)
-                .map(|(_, _, _, _, retention_secs)| retention_secs),
+                .and_then(|(_, _, _, _, retention_secs)| retention_secs),
             Some(0)
         );
     }
@@ -3737,7 +3931,32 @@ mod provider_native_cache_tests {
     }
 
     #[test]
-    fn gemini_native_evidence_never_becomes_soft_score_but_cached_content_stays_affine() {
+    fn gemini_native_affinity_requires_an_implicit_prefix_and_keeps_explicit_ownership() {
+        let implicit = crate::provider_cache::analyze(
+            super::ProviderCapability::GeminiGenerateContent,
+            &json!({"systemInstruction": {"parts": [{"text": "system"}]}}),
+            "gemini-4",
+            &super::HeaderMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            provider_native_lookup_params(
+                Some(&implicit),
+                "gemini-4",
+                RequestKind::GeminiGenerateContent
+            ),
+            implicit
+                .identity_hash
+                .as_deref()
+                .map(|hash| ("gemini", "implicit", "", hash, None))
+        );
+        assert!(implicit.identity_hash.is_some());
+        assert_eq!(
+            native_observation_expiry(&implicit, Some(1024), 1000),
+            Some(1300)
+        );
+        assert_eq!(native_observation_expiry(&implicit, Some(0), 1000), None);
+        assert_eq!(native_observation_expiry(&implicit, None, 1000), None);
         for mode in ["implicit", "explicit"] {
             let request = native(
                 "gemini",
@@ -3919,15 +4138,15 @@ mod prompt_cache_policy_tests {
         });
         let canonical_model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
         let output = PromptCacheAnalysisExecutor::default()
-            .analyze(
+            .analyze_for_routing(
                 Arc::new(request.clone()),
                 canonical_model.to_owned(),
                 [0; 32],
                 Some(cache_threshold_tokens(canonical_model)),
             )
             .await;
-        assert!(output.analysis.breakpoints.is_empty());
-        let metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+        assert!(output.breakpoints.is_empty());
+        let metadata = request_cache_metadata_from_value_with_routing_analysis(
             &HeaderMap::new(),
             Some(&request),
             Some(output),
@@ -4080,5 +4299,243 @@ mod openai_input_digest_tests {
             openai_input_digest_and_visible_tokens(&missing),
             (String::new(), 0)
         );
+    }
+
+    #[test]
+    fn xai_native_cache_pricing_estimates_lazily_only_for_threshold_models() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        let overlay = cc_lb_pricing::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-4-tiered",
+                        "prompt_text_token_price": 30000,
+                        "cached_prompt_text_token_price": 7500,
+                        "completion_text_token_price": 150000,
+                        "prompt_text_token_price_long_context": 60000,
+                        "cached_prompt_text_token_price_long_context": 15000,
+                        "completion_text_token_price_long_context": 300000,
+                        "long_context_threshold": 200000
+                    },
+                    {
+                        "id": "grok-4-inherit-cache",
+                        "prompt_text_token_price": 20000,
+                        "cached_prompt_text_token_price": 5000,
+                        "completion_text_token_price": 80000,
+                        "prompt_text_token_price_long_context": 40000,
+                        "cached_prompt_text_token_price_long_context": 0,
+                        "completion_text_token_price_long_context": 160000,
+                        "long_context_threshold": 200000
+                    },
+                    {
+                        "id": "grok-3-flat",
+                        "prompt_text_token_price": 30000,
+                        "cached_prompt_text_token_price": 7500,
+                        "completion_text_token_price": 150000,
+                        "long_context_threshold": 0
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("parse xai overlay");
+        catalog.install_xai_overlay(overlay);
+
+        let rate_of = |summary: &CachePricingSummary,
+                       component: cc_lb_domain::NativeCachePricingComponent| {
+            summary
+                .native
+                .as_ref()
+                .expect("native pricing")
+                .rates
+                .iter()
+                .find(|r| r.component == component)
+                .expect("component present")
+                .clone()
+        };
+
+        // 1. Flat xAI model (no threshold bands): zero estimator calls, returns base rates.
+        let flat_calls = AtomicUsize::new(0);
+        let flat_summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-3-flat",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || {
+                flat_calls.fetch_add(1, Ordering::Relaxed);
+                Some(250_000)
+            },
+        );
+        assert_eq!(flat_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rate_of(
+                &flat_summary,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .micros_per_million,
+            Some(3_000_000)
+        );
+        assert_eq!(
+            rate_of(
+                &flat_summary,
+                cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+            )
+            .micros_per_million,
+            Some(750_000)
+        );
+
+        // 2. Tiered xAI model at T-1 (199_999), T (200_000), T+1 (200_001).
+        for (gross, expected_in, expected_cached) in [
+            (199_999_u64, 3_000_000_u64, 750_000_u64),
+            (200_000, 6_000_000, 1_500_000),
+            (200_001, 6_000_000, 1_500_000),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+                &catalog,
+                "grok-4-tiered",
+                None,
+                cc_lb_pricing::PricingContext::Xai,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(gross)
+                },
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                rate_of(
+                    &summary,
+                    cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+                )
+                .micros_per_million,
+                Some(expected_in),
+                "gross={gross}"
+            );
+            assert_eq!(
+                rate_of(
+                    &summary,
+                    cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+                )
+                .micros_per_million,
+                Some(expected_cached),
+                "gross={gross}"
+            );
+        }
+
+        // 3. Unavailable gross input estimate -> affected rates become Unknown,
+        //    unaffected rates (inherited cached read when lc_cached=0) stay Known.
+        let none_calls = AtomicUsize::new(0);
+        let tiered_unknown = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-4-tiered",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || {
+                none_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(none_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rate_of(
+                &tiered_unknown,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        assert_eq!(
+            rate_of(
+                &tiered_unknown,
+                cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+
+        let inherit_unknown = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-4-inherit-cache",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || None,
+        );
+        assert_eq!(
+            rate_of(
+                &inherit_unknown,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        let inherit_cached = rate_of(
+            &inherit_unknown,
+            cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+        );
+        assert_eq!(
+            inherit_cached.status,
+            cc_lb_domain::NativeCachePricingStatus::Known
+        );
+        assert_eq!(inherit_cached.micros_per_million, Some(500_000));
+    }
+
+    #[test]
+    fn xai_known_zero_cached_input_read_stays_known_while_non_xai_zero_stays_unknown() {
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        let overlay = cc_lb_pricing::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-3-mini-zero-cache",
+                        "prompt_text_token_price": 3000,
+                        "cached_prompt_text_token_price": 0,
+                        "completion_text_token_price": 5000
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("parse xai overlay");
+        catalog.install_xai_overlay(overlay);
+
+        let summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-3-mini-zero-cache",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || None,
+        );
+        let native = summary.native.expect("xai native pricing");
+        assert_eq!(
+            native.provider,
+            cc_lb_domain::NativeCachePricingProvider::Xai
+        );
+        let cached_read = native
+            .rates
+            .iter()
+            .find(|r| r.component == cc_lb_domain::NativeCachePricingComponent::CachedInputRead)
+            .expect("cached read rate");
+        assert_eq!(
+            cached_read.status,
+            cc_lb_domain::NativeCachePricingStatus::Known
+        );
+        assert_eq!(cached_read.micros_per_million, Some(0));
+
+        // Non-xAI providers keep existing behavior: Known(0) downgrades to Unknown.
+        let non_xai_rate = super::native_cache_pricing_rate(
+            cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+            None,
+            cc_lb_pricing::NativePricingRate::known(cc_lb_pricing::UsdPerMillion::from_micros_usd(
+                0,
+            )),
+            false,
+        );
+        assert_eq!(
+            non_xai_rate.status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        assert_eq!(non_xai_rate.micros_per_million, None);
     }
 }

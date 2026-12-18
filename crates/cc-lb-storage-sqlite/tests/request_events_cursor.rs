@@ -13,6 +13,48 @@ use sqlx::{Connection, Row, SqliteConnection, sqlite::SqliteConnectOptions};
 use uuid::Uuid;
 
 #[tokio::test]
+async fn request_event_harness_migration_preserves_legacy_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp_dir = tempfile::tempdir()?;
+    let database_url = format!(
+        "sqlite://{}",
+        temp_dir
+            .path()
+            .join("request-event-harness.sqlite")
+            .display()
+    );
+    let options = SqliteConnectOptions::from_str(&database_url)?.create_if_missing(true);
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let migrator = sqlx::migrate!("./migrations");
+    migrator
+        .run_direct(Some(148), &mut connection, false)
+        .await?;
+    sqlx::query(
+        "INSERT INTO request_events_v1 \
+         (request_id, event_id, ts, list_ts_ms, list_status, list_duration_ms, thread_id, request_kind) \
+         VALUES ('legacy-request', 'legacy-event', 1, 1000, 200, 1, 'legacy-thread', 'legacy-kind')",
+    )
+    .execute(&mut connection)
+    .await?;
+    migrator
+        .run_direct(Some(149), &mut connection, false)
+        .await?;
+    connection.close().await?;
+
+    let storage =
+        cc_lb_storage_sqlite::open_sqlite(&database_url, Arc::new(cc_lb_clock::SystemClock))
+            .await?;
+    let detail = storage
+        .get_request_event("legacy-event")
+        .await?
+        .ok_or_else(|| std::io::Error::other("legacy request event was lost during migration"))?;
+    assert_eq!(detail.harness_identity, None);
+    assert_eq!(detail.thread_id.as_deref(), Some("legacy-thread"));
+    assert_eq!(detail.request_kind.as_deref(), Some("legacy-kind"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn request_event_list_uses_materialized_sort_columns() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let database_url = format!(
@@ -242,11 +284,9 @@ async fn request_event_cursor_api_returns_stable_duplicate_cursor_and_filters_ba
                 model: Some("claude-sonnet-4-5".to_owned()),
                 upstream_id: Some(upstream_id),
                 provider_upstream_ids: None,
+                provider_unrouted_event_kinds: None,
                 status_class: Some(StatusClass::TwoXx),
-                errors_only: false,
-                event_kinds: None,
-                source_kind: None,
-                exclude_renewal: false,
+                ..Default::default()
             },
         )
         .await

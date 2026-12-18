@@ -18,6 +18,8 @@ pub mod status;
 pub(crate) mod upstream_warmup;
 pub mod upstreams;
 mod wasm_cache;
+pub(crate) mod wif;
+pub(crate) mod wif_guide;
 
 use crate::AdminState;
 

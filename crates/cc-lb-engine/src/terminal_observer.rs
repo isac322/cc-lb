@@ -265,6 +265,49 @@ pub mod error_codes {
     pub const TOWER_TIMEOUT: &str = "tower_timeout";
     pub const TERMINAL_DROPPED: &str = "terminal_dropped";
     pub const CLIENT_CLOSED_REQUEST: &str = "client_closed_request";
+    pub const MODEL_NOT_ALLOWED: &str = "model_not_allowed";
+    pub const PRINCIPAL_DISABLED: &str = "principal_disabled";
+    pub const KEY_REVOKED: &str = "key_revoked";
+    pub const KEY_EXPIRED: &str = "key_expired";
+    pub const OUTPUT_CAP_EXCEEDED: &str = "output_cap_exceeded";
+    pub const LIMIT_UNSATISFIABLE: &str = "limit_unsatisfiable";
+    pub const LIMIT_UNAVAILABLE: &str = "limit_unavailable";
+
+    /// Request error codes in the order of the shared web contract.
+    pub const ALL: &[&str] = &[
+        BODY_TOO_LARGE,
+        BODY_READ_FAILED,
+        INVALID_JSON,
+        AUTHENTICATION_FAILED,
+        PRINCIPAL_MISSING,
+        ROUTER_PIPELINE_UNAVAILABLE,
+        ROUTE_NO_UPSTREAM_AFTER_FILTER,
+        ROUTE_NOT_CONFIGURED,
+        ROUTE_NOT_FOUND,
+        METHOD_NOT_ALLOWED,
+        OPERATION_NOT_SUPPORTED,
+        COMPAT_UNSUPPORTED_PARAMETER,
+        DRAIN_REJECTED,
+        UPSTREAM_AFFINITY_UNAVAILABLE,
+        LIMIT_REJECTED,
+        SIGNER_FAILED,
+        UPSTREAM_DISPATCH_FAILED,
+        UPSTREAM_4XX,
+        UPSTREAM_5XX,
+        UPSTREAM_STREAM_ERROR,
+        UPSTREAM_REFUSAL,
+        UPSTREAM_CONTEXT_WINDOW_EXCEEDED,
+        TOWER_TIMEOUT,
+        TERMINAL_DROPPED,
+        CLIENT_CLOSED_REQUEST,
+        MODEL_NOT_ALLOWED,
+        PRINCIPAL_DISABLED,
+        KEY_REVOKED,
+        KEY_EXPIRED,
+        OUTPUT_CAP_EXCEEDED,
+        LIMIT_UNSATISFIABLE,
+        LIMIT_UNAVAILABLE,
+    ];
 }
 
 /// Terminal classification carried from a non-handler response producer to
@@ -315,6 +358,39 @@ impl TerminalClassification {
     pub const DRAIN_REJECTED: Self = Self {
         status: StatusCode::SERVICE_UNAVAILABLE,
         error_code: Some(error_codes::DRAIN_REJECTED),
+    };
+
+    pub const MODEL_NOT_ALLOWED: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        error_code: Some(error_codes::MODEL_NOT_ALLOWED),
+    };
+    pub const PRINCIPAL_DISABLED: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        error_code: Some(error_codes::PRINCIPAL_DISABLED),
+    };
+    pub const PRINCIPAL_MISSING_FORBIDDEN: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        error_code: Some(error_codes::PRINCIPAL_MISSING),
+    };
+    pub const KEY_REVOKED: Self = Self {
+        status: StatusCode::UNAUTHORIZED,
+        error_code: Some(error_codes::KEY_REVOKED),
+    };
+    pub const KEY_EXPIRED: Self = Self {
+        status: StatusCode::UNAUTHORIZED,
+        error_code: Some(error_codes::KEY_EXPIRED),
+    };
+    pub const OUTPUT_CAP_EXCEEDED: Self = Self {
+        status: StatusCode::BAD_REQUEST,
+        error_code: Some(error_codes::OUTPUT_CAP_EXCEEDED),
+    };
+    pub const LIMIT_REJECTED: Self = Self {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error_code: Some(error_codes::LIMIT_REJECTED),
+    };
+    pub const LIMIT_UNSATISFIABLE: Self = Self {
+        status: StatusCode::TOO_MANY_REQUESTS,
+        error_code: Some(error_codes::LIMIT_UNSATISFIABLE),
     };
 
     /// A locally produced response with no error classification; the status
@@ -1400,6 +1476,22 @@ mod tests {
     use super::*;
     use cc_lb_clock::SystemClock;
     use cc_lb_control::event_bus::InMemoryBus;
+
+    #[test]
+    fn request_error_codes_match_web_contract() {
+        let codes: Vec<String> = serde_json::from_str(include_str!(
+            "../../../web/src/lib/__contract__/request_error_codes.json"
+        ))
+        .expect("request error code contract must be a JSON array of strings");
+
+        assert_eq!(codes, error_codes::ALL);
+        for (index, code) in codes.iter().enumerate() {
+            assert!(
+                !codes.iter().take(index).any(|previous| previous == code),
+                "duplicate request error code: {code}"
+            );
+        }
+    }
 
     fn subscribe(bus: &Arc<InMemoryBus>) -> tokio::sync::broadcast::Receiver<LifecycleEvent> {
         bus.subscribe_lifecycle()
@@ -3248,6 +3340,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         };

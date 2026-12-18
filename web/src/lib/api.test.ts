@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   API_KEY_ACCESS_NOT_CHECKED,
+  ApiError,
   apiKeyAccessOf,
   FinalRequestEventUpdateSchema,
   fetchWithAuth,
+  preflightWifCandidate,
   RequestEventPartialSchema,
   UpstreamSchema,
+  WifCandidatePreflightResponseSchema,
 } from './api';
 
 vi.mock('./auth', () => ({
@@ -462,5 +465,182 @@ describe('FinalRequestEventUpdateSchema', () => {
       cursor: 1,
     });
     expect(result.success).toBe(false);
+  });
+
+  it('accepts observed identities and old snapshots in both live phases', () => {
+    const base = {
+      event_id: 'e1',
+      request_id: 'r1',
+      ts: 1,
+      ts_ms: 1_000,
+      thread_id: 'thread-raw',
+      request_kind: 'main',
+    };
+    const identity = {
+      detection: 'identified',
+      harness: 'codex',
+      version: '1.2.3',
+      session_id: 'logical-id',
+      thread_id: 'client-thread',
+      parent_thread_id: null,
+      api_session_id: 'api-thread',
+      session_role: 'main',
+      kind: 'review',
+      kind_source: 'client_metadata',
+    };
+    for (const harness_identity of [identity, undefined]) {
+      const snapshot = { ...base, harness_identity };
+      const partial = RequestEventPartialSchema.parse(snapshot);
+      const final = FinalRequestEventUpdateSchema.parse({
+        event: { ...snapshot, status: 200, duration_ms: 15 },
+        cursor: 2,
+      }).event;
+
+      for (const event of [partial, final]) {
+        expect(event.thread_id).toBe('thread-raw');
+        expect(event.request_kind).toBe('main');
+        expect(event.harness_identity).toEqual(harness_identity);
+      }
+    }
+  });
+
+  it('parses cost_source and server_side_tool_usage on partial and final events', () => {
+    const partial = RequestEventPartialSchema.safeParse({
+      event_id: 'e1',
+      request_id: 'r1',
+      ts: 1,
+      ts_ms: 1000,
+      cost_source: 'provider_total',
+      server_side_tool_usage: { SERVER_SIDE_TOOL_WEB_SEARCH: 2 },
+    });
+    expect(partial.success).toBe(true);
+    if (partial.success) {
+      expect(partial.data.cost_source).toBe('provider_total');
+      expect(partial.data.server_side_tool_usage).toEqual({
+        SERVER_SIDE_TOOL_WEB_SEARCH: 2,
+      });
+    }
+
+    const final = FinalRequestEventUpdateSchema.safeParse({
+      event: {
+        request_id: 'r1',
+        status: 200,
+        duration_ms: 10,
+        cost_source: 'catalog',
+        server_side_tool_usage: null,
+      },
+      cursor: 1,
+    });
+    expect(final.success).toBe(true);
+    if (final.success) {
+      expect(final.data.event.cost_source).toBe('catalog');
+      expect(final.data.event.server_side_tool_usage).toBeNull();
+    }
+  });
+});
+
+describe('fetchWithAuth error message fallback & preflightWifCandidate wire DTO', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('falls back to error code and HTTP status when statusText and detail are empty (HTTP/2)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({ error: 'invalid_wif_preflight_request' }),
+          {
+            status: 400,
+            statusText: '',
+            headers: { 'Content-Type': 'application/json' },
+          },
+        ),
+      ),
+    );
+
+    await expect(
+      fetchWithAuth('/admin/v1/upstreams/wif/preflight'),
+    ).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 400,
+      code: 'invalid_wif_preflight_request',
+      message: 'invalid_wif_preflight_request',
+    });
+  });
+
+  it('falls back to Request failed (status) on non-JSON HTTP/2 errors without statusText', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('not-json', {
+          status: 502,
+          statusText: '',
+        }),
+      ),
+    );
+
+    try {
+      await fetchWithAuth('/admin/v1/upstreams/wif/preflight');
+      expect.unreachable('expected ApiError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).message).toBe('Request failed (502)');
+    }
+  });
+
+  it('sends flat top-level Vertex fields and accepts unverified stage3 status', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          verdict: 'ok',
+          detail: 'Stage 1 & Stage 2 verified (Stage 3 unverified)',
+          checked_at: 1700000000,
+          stages: {
+            stage1: { status: 'passed', detail: 'ok', summary: null },
+            stage2: { status: 'passed', detail: 'ok', summary: null },
+            stage3: {
+              status: 'unverified',
+              detail: 'Stage 3 unverified',
+              summary: 'HTTP 404',
+            },
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const parsed = await preflightWifCandidate({
+      kind: 'vertex_credential',
+      wif_config: {
+        version: 1,
+        identity_id: 'gke-runbear-local-metadata',
+        exchange: {
+          kind: 'google_direct_metadata',
+          quota_project_id: 'project-9860b797-ff6a-42bc-bcc',
+          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+        },
+      },
+      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      location: 'global',
+      express: false,
+      api_version: 'v1beta1',
+    });
+
+    expect(parsed.stages.stage3.status).toBe('unverified');
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    const sent = JSON.parse(String(init.body));
+    expect(sent).toMatchObject({
+      kind: 'vertex_credential',
+      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      location: 'global',
+      express: false,
+      api_version: 'v1beta1',
+    });
+    expect(sent.vertex).toBeUndefined();
+    expect(WifCandidatePreflightResponseSchema.safeParse(parsed).success).toBe(
+      true,
+    );
   });
 });

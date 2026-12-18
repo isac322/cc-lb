@@ -328,10 +328,10 @@ describe('ApiUsageCard estimated pricing', () => {
         .parentElement!;
       const ordinary = within(legend).getByText('ordinary', { exact: true })
         .parentElement!;
-      expect(partial.textContent).toBe('ts$2.5000+ (1 unpriced)');
+      expect(partial.textContent).toBe('ts$2.5000 (1 unpriced)');
       expect(ordinary.textContent).toBe('ordinary$1.0000');
       expect(tooltipReading(timestamp, 'ts')).toEqual([
-        '$2.5000+ (1 unpriced)',
+        '$2.5000 (1 unpriced)',
         'ts',
       ]);
       expect(tooltipReading(timestamp, 'ordinary')).toEqual([
@@ -342,7 +342,7 @@ describe('ApiUsageCard estimated pricing', () => {
         screen.getByRole('button', { name: 'Show chart tooltip' }),
       );
       expect(screen.getByTestId('api-chart-tooltip').textContent).toBe(
-        'ts: $2.5000+ (1 unpriced)ordinary: $1.0000',
+        'ts: $2.5000 (1 unpriced)ordinary: $1.0000',
       );
     });
   });
@@ -364,13 +364,13 @@ describe('ApiUsageCard estimated pricing', () => {
     [
       'legacy plus priced zero',
       { request_count: 2, priced_request_count: 1 },
-      '$0.0000+',
+      '$0.0000',
       'Partly priced',
     ],
     [
       'positive legacy',
       { virtual_cost_micros: 2_500_000 },
-      '$2.5000+',
+      '$2.5000',
       'Partly priced',
     ],
   ] as const)(
@@ -443,15 +443,16 @@ describe('ApiUsageCard estimated pricing', () => {
       />,
     );
     const legend = screen.getByTestId('api-usage-legend-slot');
-    expect(within(legend).getByText('$2.5000+')).toBeDefined();
+    expect(within(legend).getByText('$2.5000')).toBeDefined();
     const qualified = within(legend).getByTitle('1 unpriced');
-    expect(qualified.getAttribute('aria-label')).toBe('$2.5000+ (1 unpriced)');
-    expect(qualified.textContent).toBe('$2.5000+ (1 unpriced)');
+    expect(qualified.getAttribute('aria-label')).toBe('$2.5000 (1 unpriced)');
+    expect(qualified.textContent).toBe('$2.5000 (1 unpriced)');
     expect(within(legend).getByText('$0.0000')).toBeDefined();
     expect(tooltipReading(60, 'model')).toEqual([
-      '$2.5000+ (1 unpriced)',
+      '$2.5000 (1 unpriced)',
       'model',
     ]);
+
     expect(tooltipReading(0, 'model')).toEqual(['$2.5000', 'model']);
     expect(tooltipReading(60, 'zero')).toEqual(['$0.0000', 'zero']);
   });
@@ -521,7 +522,12 @@ describe('ApiUsageCard estimated pricing', () => {
         }}
       />,
     );
-    expect(screen.getByText('$2.5000+')).toBeDefined();
+    expect(
+      screen.getByText('Cost at list price').parentElement?.textContent,
+    ).toContain('$2.5000');
+    expect(
+      screen.getByText('Cost at list price').parentElement?.textContent,
+    ).not.toContain('$2.5000+');
     expect(screen.getByText('Partly priced')).toBeDefined();
   });
   it('keeps provider-reported org bucket values unchanged', () => {

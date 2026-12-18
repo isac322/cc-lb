@@ -185,6 +185,7 @@ function renderSurfaces(windows: QuotaSnapshot[]) {
             statusPending: false,
             usagePending: false,
             quotaError: false,
+            quotaDenied: false,
             creditHistory,
           }}
         />
@@ -248,6 +249,8 @@ describe('Codex credit observations', () => {
       const overview = surfaces[0];
       const detail = surfaces[1];
       const mini = overview.getByTestId('codex-credit-mini');
+      expect(mini.querySelector('svg')).toBeNull();
+      expect(mini.querySelector('.recharts-wrapper')).toBeNull();
       expect(mini.textContent).toContain(
         state === 'stale'
           ? '—'
@@ -790,6 +793,7 @@ describe('Overview credits column', () => {
           statusPending: false,
           usagePending: false,
           quotaError: false,
+          quotaDenied: false,
           creditHistory,
         }}
       />,

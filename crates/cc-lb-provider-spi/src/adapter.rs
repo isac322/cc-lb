@@ -5,7 +5,7 @@ use cc_lb_domain::Provider;
 use http::StatusCode;
 use url::Url;
 
-use crate::{AuthKindId, AuthMode, ProviderId};
+use crate::{AuthKindId, AuthMode, ProviderId, ProviderWifDescriptor};
 
 /// Descriptor for one authentication kind owned by a [`ProviderAdapter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,4 +100,9 @@ pub trait ProviderAdapter: Send + Sync {
 
     /// Formats a provider-native JSON error response body.
     fn format_error_body(&self, req: ErrorFormatRequest<'_>) -> Bytes;
+
+    /// Returns Workload Identity Federation descriptors supported by this provider.
+    fn wif_descriptors(&self) -> &[ProviderWifDescriptor] {
+        &[]
+    }
 }

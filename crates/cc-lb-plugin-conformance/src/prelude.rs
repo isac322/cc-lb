@@ -13,7 +13,7 @@ pub use crate::{
     ConformanceSuite, FilterWireRequest, PluginSession, ShapeWireRequest,
     TransformRealtimeFrameWireRequest, TransformResponseWireRequest, TransformSseWireRequest,
     fixtures::{
-        hdr, sample_filter_request, sample_filter_request_v3,
+        hdr, sample_filter_request, sample_filter_request_v3, sample_filter_request_v4,
         sample_gemini_generate_content_shape_request,
         sample_gemini_generate_content_transform_response_request,
         sample_gemini_generate_content_transform_sse_event_request,
@@ -58,6 +58,14 @@ pub use cc_lb_plugin_wire::{
         NativeCachePricingRate as NativeCachePricingRateV3, NativeCachePricingStatus,
         NativeCachePricingStatus as NativeCachePricingStatusV3, ResponseTransformDirective,
         ShapeRequest as ShapeRequestV3, ShapeResponse as ShapeResponseV3, UpstreamCandidate,
+    },
+    v4::{
+        FilterRequest as FilterRequestV4, NativeCachePricing as NativeCachePricingV4,
+        NativeCachePricingComponent as NativeCachePricingComponentV4,
+        NativeCachePricingLifetime as NativeCachePricingLifetimeV4,
+        NativeCachePricingProvider as NativeCachePricingProviderV4,
+        NativeCachePricingRate as NativeCachePricingRateV4,
+        NativeCachePricingStatus as NativeCachePricingStatusV4,
     },
 };
 pub use cc_lb_runtime_wasmtime::{HookKind, HotEngineConfig};

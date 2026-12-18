@@ -84,15 +84,20 @@ test.describe('key notices', () => {
     const k1 = page
       .getByRole('alert')
       .filter({ hasText: 'Your endpoint rejected this key' });
+    await expect(
+      k1.getByText('Your endpoint rejected this key', { exact: true }),
+    ).toBeVisible();
     await expect(k1).toContainText(
-      'Your endpoint rejected this key. Check the key and the Base URL. Replace the key → requests through this upstream succeed again.',
+      'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
     );
     await expect(k1).not.toContainText('Anthropic');
     await expect(page.getByRole('button', { name: 'Replace key' })).toHaveCount(1);
-    await expect(access(page).getByRole('status')).toHaveText('Key rejected');
-    await expect(access(page)).toContainText(
-      'Workspace and usage reports appear after a successful check.',
-    );
+    const section = access(page);
+    await expect(section.getByRole('status')).toHaveText('Key rejected');
+    await expect(section).toContainText('Last attempt');
+    await expect(section.getByText('Endpoint', { exact: true })).toBeVisible();
+    await expect(section.getByText('Workspace', { exact: true })).toHaveCount(0);
+    await expect(section.getByTestId('api-key-usage-mode')).toHaveCount(0);
     expect(await toasts.errorCount()).toBe(0);
   });
 
@@ -115,8 +120,8 @@ test.describe('key notices', () => {
       .click();
 
     const k3 = page.getByRole('status').filter({ hasText: 'Last check failed' });
-    // D-UX4: the backend `last_error` names "the endpoint" on a custom host.
-    await expect(k3).toContainText("Couldn't reach the endpoint");
+    // D-UX4: the remediation code maps to endpoint-neutral copy.
+    await expect(k3).toContainText('Could not reach the endpoint');
     await expect(k3).toContainText('Re-check → confirm the key works.');
     await expect(access(page)).toContainText('Last attempt');
     expect(await toasts.errorCount()).toBe(0);
@@ -136,16 +141,22 @@ test.describe('Access', () => {
 
     const row = access(page).getByTestId('upstream-endpoint-row');
     await expect(row).toContainText(fake.url);
+    const change = row.getByRole('button', { name: 'Change endpoint' });
+    await change.click();
     await expect(row).toContainText(
       'Requests and key checks go here instead of Anthropic.',
     );
-    const change = row.getByRole('button', { name: 'Change endpoint' });
-    await change.click();
     const field = row.getByLabel('Base URL');
     await expect(field).toBeFocused();
     const other = fake.url.replace('127.0.0.1', 'localhost');
     await field.fill(other);
+    const destination = page.waitForResponse(
+      (r) => r.request().method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
+    );
     await row.getByRole('button', { name: 'Save' }).click();
+    const saved = await destination;
+    expect(saved.status()).toBe(200);
+    expect(saved.request().headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
 
     await expect.poll(() => toasts.texts()).toContain('Custom endpoint saved');
     await expect(row.getByRole('button', { name: 'Change endpoint' })).toBeFocused();
@@ -172,7 +183,7 @@ test.describe('Access', () => {
       spec_revision: upstream.spec_revision + 1,
     };
     await routeEnvelope(
-      new RegExp(`/admin/v1/upstreams/${upstream.id}$`),
+      new RegExp(`/admin/v1/upstreams/${upstream.id}/destination$`),
       200,
       cleared,
       'PUT',
@@ -182,14 +193,14 @@ test.describe('Access', () => {
     const row = access(page).getByTestId('upstream-endpoint-row');
     await row.getByRole('button', { name: 'Change endpoint' }).click();
     const put = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
     );
     await row.getByRole('button', { name: 'Use default' }).click();
     expect((await put).postDataJSON()).toEqual({ clear_base_url: true });
     await expect.poll(() => toasts.texts()).toContain('Using the default endpoint');
 
     const undo = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
     );
     await page.getByRole('button', { name: 'Undo' }).click();
     expect((await undo).postDataJSON()).toEqual({ base_url: upstream.base_url });

@@ -7,7 +7,12 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { RequestEvent, RequestEventKind } from './api';
+import {
+  isPermissionDenied,
+  type RequestEvent,
+  type RequestEventKind,
+} from './api';
+import { useOrdinaryPermission } from './authSession';
 import {
   filterLiveEventsByUnixSeconds,
   filterLogRows,
@@ -214,16 +219,29 @@ function addEventKindFilter(
   }
 }
 
+function sharedEventFilters(filters: LogRowFilters): Record<string, string> {
+  const base: Record<string, string> = {};
+  if (filters.principal_id) base.principal_id = filters.principal_id;
+  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
+  const rawThread = filters.thread_id ?? filters.session;
+  if (rawThread) base.thread_id = rawThread;
+  if (filters.harness) base.harness = filters.harness;
+  if (filters.harness_session_id) {
+    base.harness_session_id = filters.harness_session_id;
+  }
+  if (filters.request_kind) base.request_kind = filters.request_kind;
+  if (filters.missing_identity)
+    base.missing_identity = filters.missing_identity;
+  if (filters.model) base.model = filters.model;
+  return base;
+}
+
 /** Convert the shared row filters into the historical list API query. */
 export function buildRequestEventsHistoryFilters(
   input: RequestEventsFeedFilters = {},
 ): Record<string, string> {
   const filters = normalizeFilters(input);
-  const base: Record<string, string> = {};
-  if (filters.principal_id) base.principal_id = filters.principal_id;
-  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
-  if (filters.session) base.thread_id = filters.session;
-  if (filters.model) base.model = filters.model;
+  const base = sharedEventFilters(filters);
   if (filters.status) base.status_class = filters.status;
   addEventKindFilter(base, input, filters);
   if (filters.since_unix_secs != null) {
@@ -240,11 +258,7 @@ export function buildRequestEventsLiveFilters(
   input: RequestEventsFeedFilters = {},
 ): Record<string, string> {
   const filters = normalizeFilters(input);
-  const base: Record<string, string> = {};
-  if (filters.principal_id) base.principal_id = filters.principal_id;
-  if (filters.upstream_id) base.upstream_id = filters.upstream_id;
-  if (filters.session) base.thread_id = filters.session;
-  if (filters.model) base.model = filters.model;
+  const base = sharedEventFilters(filters);
   // Errors are intentionally client-side. A partial row can be corrected from
   // an upstream 4xx to a successful final response and must keep streaming.
   if (filters.status && filters.status !== 'errors') {
@@ -257,11 +271,7 @@ export function buildRequestEventsLiveFilters(
 function rowFiltersFrom(input: RequestEventsFeedFilters): LogRowFilters {
   const normalized = normalizeFilters(input);
   return {
-    principal_id: normalized.principal_id,
-    upstream_id: normalized.upstream_id,
-    session: normalized.session,
-    model: normalized.model,
-    status: normalized.status,
+    ...normalized,
     event_kind:
       input.event_kind === 'generation'
         ? 'generation'
@@ -319,10 +329,16 @@ function statusFor(
 export function useRequestEventsFeed(
   options: UseRequestEventsFeedOptions = {},
 ): RequestEventsFeedState {
+  const can = useOrdinaryPermission();
   const {
     principal_id,
     upstream_id,
     session,
+    thread_id,
+    harness,
+    harness_session_id,
+    request_kind,
+    missing_identity,
     model,
     status: statusFilter,
     event_kind,
@@ -337,6 +353,11 @@ export function useRequestEventsFeed(
       principal_id,
       upstream_id,
       session,
+      thread_id,
+      harness,
+      harness_session_id,
+      request_kind,
+      missing_identity,
       model,
       status: statusFilter,
       event_kind,
@@ -351,6 +372,11 @@ export function useRequestEventsFeed(
       principal_id,
       upstream_id,
       session,
+      thread_id,
+      harness,
+      harness_session_id,
+      request_kind,
+      missing_identity,
       model,
       statusFilter,
       event_kind,
@@ -378,6 +404,7 @@ export function useRequestEventsFeed(
   const mode: RequestEventsFeedMode = options.mode ?? 'paged';
   const infinite = mode === 'infinite';
   const liveEnabled =
+    can('request_events:get') &&
     options.live !== false &&
     filters.until_unix_secs == null &&
     liveFilters.providers !== '';
@@ -408,10 +435,11 @@ export function useRequestEventsFeed(
   // Connect the tail only once the history it merges with has answered, and
   // resume it from that history's watermark: every event committed after the
   // history snapshot is replayed, so none fall between the two.
-  const historySettled = recent.data !== undefined || recent.isError;
-  const historyWatermark = recent.data?.cursor;
+  const historyPage = recent.isPlaceholderData ? undefined : recent.data;
+  const historySettled = historyPage !== undefined || recent.isError;
+  const historyWatermark = historyPage?.cursor;
   const live = useLiveEventStream(liveFilters, {
-    enabled: liveEnabled && historySettled,
+    enabled: liveEnabled && historySettled && !isPermissionDenied(recent.error),
     seedCursor:
       typeof historyWatermark === 'number'
         ? String(historyWatermark)
@@ -478,13 +506,13 @@ export function useRequestEventsFeed(
     : visibleCount;
 
   useEffect(() => {
-    if (recent.data === undefined || recent.isPlaceholderData) return;
-    const events = recent.data.events;
+    if (historyPage === undefined) return;
+    const events = historyPage.events;
     setHistoryEvents((current) =>
       mergeHistoryEvents(current, events, maxRetained),
     );
-    if (events.length < recent.data.limit) setHistoryExhausted(true);
-  }, [recent.data, recent.isPlaceholderData, maxRetained]);
+    if (events.length < historyPage.limit) setHistoryExhausted(true);
+  }, [historyPage, maxRetained]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The SSE reducer mutates eventsMap in place; version is its content revision.
   const rangedLiveEvents = useMemo(
@@ -528,6 +556,10 @@ export function useRequestEventsFeed(
     historyTailCursor !== undefined &&
     activeHistoryEvents.length < maxRetained;
   const retainedBeyondWindow = filteredRows.length > renderLimit;
+  const nextRenderLimit = Math.min(renderLimit + pageSize, maxRetained);
+  const canRevealNextWindow =
+    retainedBeyondWindow &&
+    (!canFetchOlder || filteredRows.length >= nextRenderLimit);
   const infiniteHasMore =
     infinite &&
     renderLimit < maxRetained &&
@@ -535,8 +567,8 @@ export function useRequestEventsFeed(
 
   const loadOlder = useCallback(async () => {
     if (!infinite || loadInFlightRef.current) return;
-    if (retainedBeyondWindow) {
-      setVisibleCount((current) => Math.min(current + pageSize, maxRetained));
+    if (canRevealNextWindow) {
+      setVisibleCount(nextRenderLimit);
       return;
     }
     if (
@@ -569,8 +601,8 @@ export function useRequestEventsFeed(
         mergeHistoryEvents(current, older.events, maxRetained),
       );
       if (older.events.length < limit) setHistoryExhausted(true);
-      if (older.events.length > 0) {
-        setVisibleCount((current) => Math.min(current + pageSize, maxRetained));
+      if (older.events.length > 0 || retainedBeyondWindow) {
+        setVisibleCount(nextRenderLimit);
       }
     } catch (error) {
       if (requestGeneration === requestGenerationRef.current) {
@@ -587,12 +619,13 @@ export function useRequestEventsFeed(
   }, [
     activeHistoryEvents.length,
     canFetchOlder,
+    canRevealNextWindow,
     historyFilters,
     historyTailEventId,
     historyTailTs,
     infinite,
     maxRetained,
-    pageSize,
+    nextRenderLimit,
     queryClient,
     retainedBeyondWindow,
   ]);
@@ -830,7 +863,7 @@ export function useRequestEventsFeed(
     rows,
     filteredRows,
     pageRows,
-    firstPageEvents: recent.data?.events,
+    firstPageEvents: historyPage?.events,
     historyFilters,
     loading:
       historyFilters.providers !== '' &&

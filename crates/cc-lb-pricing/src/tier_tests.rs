@@ -28,6 +28,7 @@ fn tier_snapshot(with_explicit_tiers: bool) -> CatalogSnapshot {
         output_per_million_usd: UsdPerMillion::from_whole_usd(8),
         input_image_per_million_usd: None,
         output_image_per_million_usd: None,
+        image_price_micros_usd: None,
         by_tier,
     };
     let cache_creation_by_tier = with_explicit_tiers.then(|| {
@@ -74,6 +75,7 @@ fn tier_snapshot(with_explicit_tiers: bool) -> CatalogSnapshot {
             .map(|rates| HashMap::from([(MODEL.to_owned(), rates)]))
             .unwrap_or_default(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     }
 }
@@ -424,6 +426,7 @@ fn keepalive_cache_rates_for_prompt_tokens_checks_selected_ttl_sensitivity() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(15),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
             native: None,
         },
@@ -585,6 +588,7 @@ fn keepalive_cache_rates_for_prompt_tokens_checks_selected_ttl_sensitivity() {
             output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
             native: None,
         },

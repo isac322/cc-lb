@@ -7,11 +7,16 @@ pub(crate) mod aside;
 pub(crate) mod claude_code;
 pub mod codex;
 pub(crate) mod hermes;
+mod observation;
 pub mod omp;
 pub(crate) mod opencode;
 pub(crate) mod senpi;
 
+use std::{borrow::Borrow, cell::OnceCell};
+
 use serde_json::Value;
+
+pub use observation::{HarnessObservation, classify_and_observe_harness};
 
 /// Maximum number of bytes inspected from each system or user text block.
 pub const CLASSIFIER_TEXT_LIMIT: usize = 4_096;
@@ -72,6 +77,30 @@ pub(crate) struct BillingAttribution<'a> {
     pub(crate) is_subagent: bool,
 }
 
+#[derive(Default)]
+struct MarkerCache {
+    aside_main: OnceCell<bool>,
+    aside_dreaming: OnceCell<bool>,
+    aside_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    claude_notification: OnceCell<bool>,
+    claude_subagent: OnceCell<bool>,
+    claude_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    claude_main: OnceCell<claude_code::MainEvidence>,
+    codex_system: OnceCell<bool>,
+    codex_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    hermes_main: OnceCell<bool>,
+    hermes_curator: OnceCell<bool>,
+    hermes_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    omp_main: OnceCell<bool>,
+    omp_advisor: OnceCell<Option<ClientRequestKind>>,
+    omp_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    opencode_main: OnceCell<bool>,
+    opencode_auxiliary: OnceCell<Option<ClientRequestKind>>,
+    senpi_main: OnceCell<bool>,
+    senpi_child: OnceCell<bool>,
+    senpi_auxiliary: OnceCell<Option<ClientRequestKind>>,
+}
+
 /// Shared, borrow-only view over the already parsed request body.
 pub(crate) struct RequestView<'a> {
     value: &'a Value,
@@ -80,6 +109,7 @@ pub(crate) struct RequestView<'a> {
     first_user: Option<&'a Value>,
     last_user: Option<&'a Value>,
     billing: Option<BillingAttribution<'a>>,
+    markers: MarkerCache,
     session_id: Option<&'a str>,
     parent_session_id: Option<&'a str>,
 }
@@ -93,8 +123,13 @@ impl<'a> RequestView<'a> {
         let system = value
             .get("system")
             .or_else(|| value.get("instructions"))
-            .or_else(|| value.get("systemInstruction"))
-            .or_else(|| value.pointer("/generateContentRequest/systemInstruction"));
+            .or_else(|| {
+                gemini_payloads(value).find_map(|request| {
+                    request
+                        .get("systemInstruction")
+                        .or_else(|| request.get("system_instruction"))
+                })
+            });
         Self {
             value,
             leading_system: leading_system_content(value),
@@ -102,6 +137,7 @@ impl<'a> RequestView<'a> {
             first_user: first_user_content(value),
             last_user: last_user_content(value),
             billing: billing_attribution(value.get("system")),
+            markers: MarkerCache::default(),
             session_id,
             parent_session_id,
         }
@@ -241,15 +277,9 @@ impl<'a> RequestView<'a> {
     }
 
     pub(crate) fn has_tools(&self) -> bool {
-        self.value
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty())
-            || self
-                .value
-                .pointer("/generateContentRequest/tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| !tools.is_empty())
+        gemini_payloads(self.value)
+            .filter_map(|request| request.get("tools").and_then(Value::as_array))
+            .any(|tools| !tools.is_empty())
     }
 
     pub(crate) fn pointer(&self, path: &str) -> Option<&'a Value> {
@@ -360,14 +390,50 @@ pub fn classify_client_request_kind_with_signals(
     claude_request_class: Option<&str>,
     codex_signals: Option<&codex::CodexRequestSignals<'_>>,
 ) -> Option<&'static str> {
+    classify_client_request_kind_with_endpoint_and_signals(
+        value,
+        observed_session_id,
+        parent_session_id,
+        has_claude_agent,
+        claude_request_class,
+        false,
+        codex_signals,
+    )
+}
+
+pub fn classify_client_request_kind_with_endpoint_and_signals(
+    value: Option<&Value>,
+    observed_session_id: Option<&str>,
+    parent_session_id: Option<&str>,
+    has_claude_agent: bool,
+    claude_request_class: Option<&str>,
+    is_compact_endpoint: bool,
+    codex_signals: Option<&codex::CodexRequestSignals<'_>>,
+) -> Option<&'static str> {
+    classify_legacy(
+        || value.map(|value| RequestView::new(value, observed_session_id, parent_session_id)),
+        has_claude_agent,
+        claude_request_class,
+        is_compact_endpoint,
+        codex_signals,
+    )
+}
+
+fn classify_legacy<'a, V: Borrow<RequestView<'a>>>(
+    view: impl FnOnce() -> Option<V>,
+    has_claude_agent: bool,
+    claude_request_class: Option<&str>,
+    is_compact_endpoint: bool,
+    codex_signals: Option<&codex::CodexRequestSignals<'_>>,
+) -> Option<&'static str> {
     let explicit_class = claude_request_class.and_then(classify_explicit_request_class);
     if let Some(Some(kind)) = explicit_class {
         return Some(kind.as_str());
     }
-    let Some(value) = value else {
-        if codex_signals.is_some_and(|signals| signals.is_compact_endpoint) {
-            return Some(ClientRequestKind::Compaction.as_str());
-        }
+    if is_compact_endpoint {
+        return Some(ClientRequestKind::Compaction.as_str());
+    }
+    let Some(view) = view() else {
         if has_claude_agent {
             return Some(ClientRequestKind::Subagent.as_str());
         }
@@ -375,8 +441,8 @@ pub fn classify_client_request_kind_with_signals(
             .is_some()
             .then(|| ClientRequestKind::Unknown.as_str());
     };
-    let view = RequestView::new(value, observed_session_id, parent_session_id);
-    if let Some(kind) = codex::classify(&view, codex_signals) {
+    let view = view.borrow();
+    if let Some(kind) = codex::classify(view, codex_signals) {
         return Some(kind.as_str());
     }
     let auxiliary_classifiers: [FamilyClassifier; 8] = [
@@ -390,7 +456,7 @@ pub fn classify_client_request_kind_with_signals(
         classify_shared,
     ];
     for classify in auxiliary_classifiers {
-        if let Some(kind) = classify(&view) {
+        if let Some(kind) = classify(view) {
             return Some(kind.as_str());
         }
     }
@@ -398,20 +464,12 @@ pub fn classify_client_request_kind_with_signals(
         return Some(ClientRequestKind::Subagent.as_str());
     }
     for classify in FAMILY_CLASSIFIERS {
-        if let Some(kind) = classify(&view) {
+        if let Some(kind) = classify(view) {
             return Some(kind.as_str());
         }
     }
 
     (view.has_provenance() || explicit_class.is_some()).then(|| ClientRequestKind::Unknown.as_str())
-}
-pub fn is_thread_sticky_subagent_seed(
-    value: &Value,
-    observed_session_id: Option<&str>,
-    parent_session_id: Option<&str>,
-) -> bool {
-    let view = RequestView::new(value, observed_session_id, parent_session_id);
-    omp::is_thread_sticky_subagent_marker(&view) || senpi::is_thread_sticky_subagent_marker(&view)
 }
 
 fn billing_attribution(system: Option<&Value>) -> Option<BillingAttribution<'_>> {
@@ -498,17 +556,20 @@ fn last_user_content(value: &Value) -> Option<&Value> {
     last_gemini_user_content(value)
 }
 
+fn gemini_payloads(value: &Value) -> impl Iterator<Item = &Value> {
+    [
+        Some(value),
+        value.get("generateContentRequest"),
+        value.get("request"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn gemini_contents(value: &Value) -> Option<&[Value]> {
-    value
-        .get("contents")
-        .and_then(Value::as_array)
+    gemini_payloads(value)
+        .find_map(|request| request.get("contents").and_then(Value::as_array))
         .map(Vec::as_slice)
-        .or_else(|| {
-            value
-                .pointer("/generateContentRequest/contents")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-        })
 }
 
 fn first_gemini_user_content(value: &Value) -> Option<&Value> {
@@ -782,6 +843,38 @@ mod tests {
     }
 
     #[test]
+    fn gemini_request_kind_uses_system_and_user_parts() {
+        let cases = [
+            (
+                json!({"system_instruction": {"parts": [
+                    {"text": "You are a helpful AI assistant tasked with summarizing conversations."}
+                ]}}),
+                "compaction",
+            ),
+            (
+                json!({"request": {"contents": [
+                    {"role": "model", "parts": [{"text": "Prior response"}]},
+                    {"role": "user", "parts": [{"text": SHARED_RECAP_PROMPT_PREFIX}]}
+                ]}}),
+                "recap",
+            ),
+            (
+                json!({"contents": [
+                    {"role": "model", "parts": [{"text": SHARED_RECAP_PROMPT_PREFIX}]},
+                    {"role": "user", "parts": [{"text": "Continue"}]}
+                ]}),
+                "unknown",
+            ),
+        ];
+        for (body, expected) in cases {
+            assert_eq!(
+                classify_client_request_kind(Some(&body), Some("gemini-session"), None, false),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
     fn request_view_keeps_billing_attribution_on_system_only() {
         let value = json!({
             "instructions": [{
@@ -993,6 +1086,23 @@ mod tests {
         });
         assert_eq!(
             classify_client_request_kind(Some(&value), None, None, false),
+            Some("compaction")
+        );
+    }
+
+    #[test]
+    fn compact_endpoint_flag_classifies_xai_compaction_without_codex_signals() {
+        let value = json!({"model": "grok-4.7", "input": []});
+        assert_eq!(
+            classify_client_request_kind_with_endpoint_and_signals(
+                Some(&value),
+                None,
+                None,
+                false,
+                None,
+                true,
+                None,
+            ),
             Some("compaction")
         );
     }

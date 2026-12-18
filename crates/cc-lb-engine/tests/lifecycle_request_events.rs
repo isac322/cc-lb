@@ -438,14 +438,15 @@ async fn concurrent_limit_denial_emits_one_rejected_decision_without_reserved_or
             cc_lb_lifecycle::LifecycleEvent::LimitDecision { decision, .. } => match decision {
                 cc_lb_lifecycle::LimitDecisionKind::Rejected {
                     reason,
+                    status,
                     subject,
                     request_summary,
                     route_summary,
                     limit_violation,
-                    ..
                 } => {
                     rejected += 1;
                     assert_eq!(reason, "limit_rejected");
+                    assert_eq!(status, 429);
                     assert_eq!(subject.principal_id, "principal-test");
                     assert_eq!(subject.key_id, "key-test");
                     assert_eq!(request_summary.model, "claude-test");
@@ -2055,6 +2056,10 @@ async fn hermes_root_identity_crosses_proxy_and_persists_without_body_rewrite()
     assert_eq!(events.len(), 1);
     let event = &events[0];
     assert_eq!(event.thread_id.as_deref(), Some("hermes-root-session"));
+    let identity = event.harness_identity.as_ref().expect("Hermes observation");
+    assert_eq!(identity.harness.as_deref(), Some("hermes"));
+    assert_eq!(identity.session_id.as_deref(), Some("hermes-root-session"));
+    assert_eq!(identity.kind.as_deref(), Some("subagent"));
     assert_eq!(
         event.observed_session_id.as_deref(),
         Some("hermes-root-session")
@@ -2142,6 +2147,12 @@ async fn aside_main_worker_and_title_identities_persist() -> Result<(), Box<dyn 
                     && event.thread_id.as_deref() == Some(session_id)
                     && event.parent_session_id.as_deref() == parent_session_id
                     && event.session_id_source.as_deref() == Some("x-aside-provider-session-id")
+                    && event.harness_identity.as_ref().is_some_and(|identity| {
+                        identity.harness.as_deref() == Some("aside")
+                            && identity.session_id.as_deref() == Some("aside-main")
+                            && identity.session_role.as_deref()
+                                == parent_session_id.map(|_| "worker")
+                    })
                     && event.request_kind.as_deref() == Some(request_kind)
             }),
             "{request_kind} identity persists"

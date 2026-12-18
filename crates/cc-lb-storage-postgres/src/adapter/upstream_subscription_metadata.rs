@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
     StorageResult, UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+    UpstreamSubscriptionPlanInputs,
 };
 use sqlx::{Row, postgres::PgRow};
 use uuid::Uuid;
@@ -169,6 +170,44 @@ impl UpstreamSubscriptionMetadataStore for PostgresStorage {
         .await
         .map_err(map_sqlx_error)?;
         rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        anthropic_ids: &[Uuid],
+        identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>> {
+        if anthropic_ids.is_empty() && identity_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "WITH selected(upstream_id, is_anthropic) AS ( \
+                 SELECT unnest($1::uuid[]), true \
+                 UNION ALL \
+                 SELECT unnest($2::uuid[]), false \
+             ) \
+             SELECT s.upstream_id, o.organization_type, o.rate_limit_tier, \
+                    CASE WHEN NOT s.is_anthropic THEN m.raw_bootstrap END AS raw_bootstrap \
+             FROM selected s \
+             JOIN upstream_subscription_metadata_v1 m ON m.upstream_id = s.upstream_id \
+             LEFT JOIN organization_metadata_v1 o \
+               ON s.is_anthropic AND o.organization_uuid = m.organization_uuid",
+        )
+        .bind(anthropic_ids)
+        .bind(identity_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(UpstreamSubscriptionPlanInputs {
+                    upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
+                    organization_type: row.try_get("organization_type").map_err(map_sqlx_error)?,
+                    rate_limit_tier: row.try_get("rate_limit_tier").map_err(map_sqlx_error)?,
+                    raw_bootstrap: row.try_get("raw_bootstrap").map_err(map_sqlx_error)?,
+                })
+            })
+            .collect()
     }
 }
 

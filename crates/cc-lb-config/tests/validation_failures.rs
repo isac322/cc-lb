@@ -30,6 +30,141 @@ impl Drop for EnvGuard {
 }
 
 #[test]
+fn federation_rule_audiences_must_belong_to_the_referenced_issuer() {
+    for (key, audiences, valid) in [
+        ("audiences_any", r#"[" ci ", "ci"]"#, true),
+        ("audiences_any", r#"["unknown"]"#, false),
+        ("audiences_any", r#"[" "]"#, false),
+        ("audiences_any", r#"["\u0000"]"#, false),
+        ("audiences_typo", r#"["ci"]"#, false),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{{"keys":[]}}'
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "ci"
+mapping_mode = "jit_human"
+jit_template = {{}}
+match_claims = {{ {key} = {audiences} }}
+"#,
+        ));
+        let result = Config::load(&path);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
+    }
+}
+
+#[test]
+fn federation_issuer_rejects_reserved_or_malformed_fallback_subject_claim() {
+    for (claim, valid) in [
+        ("common_name", true),
+        ("clientId", true),
+        ("sub", false),
+        ("email", false),
+        ("1bad", false),
+        ("", false),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{{"keys":[]}}'
+fallback_subject_claim = "{claim}"
+audiences = ["ci"]
+"#,
+        ));
+        let result = Config::load(&path);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("fallback_subject_claim"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn federation_rule_allow_fallback_subject_requires_explicit_principal_and_sub_exact() {
+    let (_dir_ok, ok_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "svc-rule"
+mapping_mode = "explicit_principal"
+target_principal_name = "svc-principal"
+match_claims = { sub_exact = "svc-123.access", allow_fallback_subject = true }
+"#,
+    );
+    assert!(Config::load(&ok_path).is_ok());
+
+    let (_dir_jit, jit_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "bad-jit"
+mapping_mode = "jit_human"
+jit_template = {}
+match_claims = { sub_exact = "svc-123.access", allow_fallback_subject = true }
+"#,
+    );
+    let jit_err = Config::load(&jit_path).unwrap_err().to_string();
+    assert!(jit_err.contains("allow_fallback_subject"), "{jit_err}");
+
+    let (_dir_no_sub, no_sub_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "bad-no-sub"
+mapping_mode = "explicit_principal"
+target_principal_name = "svc-principal"
+match_claims = { sub_exact = "   ", allow_fallback_subject = true }
+"#,
+    );
+    let no_sub_err = Config::load(&no_sub_path).unwrap_err().to_string();
+    assert!(
+        no_sub_err.contains("allow_fallback_subject"),
+        "{no_sub_err}"
+    );
+}
+
+#[test]
 fn missing_tls_files_fail_with_field_path() {
     let (_dir, path) = crate::common::temp_config(
         r#"[listener.tls]
@@ -274,4 +409,43 @@ upstream_connect_secs = 2
         zero_total_exceeding_err.contains("timeouts.upstream_connect_secs"),
         "{zero_total_exceeding_err}"
     );
+}
+
+#[test]
+fn invalid_public_proxy_url_fails_validation_and_valid_urls_pass() {
+    for bad in [
+        "   ",
+        "ftp://proxy.example.com",
+        "https://user:pass@proxy.example.com",
+        "https://proxy.example.com?foo=bar",
+        "https://proxy.example.com#frag",
+        "https://proxy.example.com/{bad}",
+        "https://proxy.example.com/with space",
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            "[listener]\npublic_proxy_url = {}\n",
+            toml::Value::String(bad.to_owned())
+        ));
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(err.contains("listener.public_proxy_url"), "{bad}: {err}");
+    }
+
+    for (raw, expected) in [
+        ("https://proxy.example.com/", "https://proxy.example.com"),
+        (
+            "http://192.168.1.10:8080/edge/",
+            "http://192.168.1.10:8080/edge",
+        ),
+        ("https://[::1]:8080/", "https://[::1]:8080"),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            "[listener]\npublic_proxy_url = {}\n",
+            toml::Value::String(raw.to_owned())
+        ));
+        let cfg = Config::load(&path).expect("valid public_proxy_url");
+        assert_eq!(
+            cfg.listener.normalized_public_proxy_url().as_deref(),
+            Some(expected)
+        );
+    }
 }

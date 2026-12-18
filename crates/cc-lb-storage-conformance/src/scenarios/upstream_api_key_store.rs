@@ -50,6 +50,7 @@ where
     conc_poll_claim_lease_expiry_is_reclaimable(Arc::clone(&backend)).await?;
     pol_completion_never_shortens_retry_after(Arc::clone(&backend)).await?;
     conc_access_write_releases_poll_claim(Arc::clone(&backend)).await?;
+    wif_upstreams_are_excluded_from_api_key_usage_poll(Arc::clone(&backend)).await?;
     reset_poll_state_keeps_usage_rows(backend).await
 }
 
@@ -2280,6 +2281,104 @@ scenario!(
             )
             .await?,
             "the next poll claims immediately"
+        );
+        Ok(())
+    }
+);
+
+scenario!(
+    wif_upstreams_are_excluded_from_api_key_usage_poll,
+    |store| async move {
+        let store_ref = store.as_ref();
+        let wif_created = UpstreamStore::create_wif(
+            store_ref,
+            cc_lb_storage_api::UpstreamWifCreate {
+                id: Uuid::new_v4(),
+                name: format!("wif-poll-skip-{}", Uuid::new_v4().simple()),
+                kind: UpstreamKind::AnthropicApiKey,
+                base_url: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_quota_project_id: None,
+                wif_config: cc_lb_domain::WifConfig::inline(
+                    cc_lb_domain::WifSubjectSource::File {
+                        path: "/var/run/secrets/tokens/anthropic".to_owned(),
+                    },
+                    cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                        federation_rule_id: "fdrl_skip".to_owned(),
+                        organization_id: "org_skip".to_owned(),
+                        service_account_id: "svac_skip".to_owned(),
+                        workspace_id: None,
+                        expected_audience: "https://api.anthropic.com".to_owned(),
+                    },
+                ),
+            },
+        )
+        .await?;
+        let candidate_created = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            store_ref,
+            1_800_000_000,
+            Some(wif_created.id),
+            10,
+        )
+        .await?;
+        ensure!(candidate_created.is_empty(), "created WIF must not poll");
+
+        let secret_upstream = create_api_key_upstream(store_ref, "wif-migrate-poll-skip").await?;
+        ensure!(
+            claim(
+                store_ref,
+                &secret_upstream,
+                Uuid::new_v4(),
+                1_800_000_060,
+                1_800_000_000,
+            )
+            .await?
+        );
+        let migrated = UpstreamStore::set_wif_credential(
+            store_ref,
+            secret_upstream.id,
+            secret_upstream.revision,
+            cc_lb_domain::WifConfig::inline(
+                cc_lb_domain::WifSubjectSource::File {
+                    path: "/var/run/secrets/tokens/anthropic".to_owned(),
+                },
+                cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                    federation_rule_id: "fdrl_mig".to_owned(),
+                    organization_id: "org_mig".to_owned(),
+                    service_account_id: "svac_mig".to_owned(),
+                    workspace_id: None,
+                    expected_audience: "https://api.anthropic.com".to_owned(),
+                },
+            ),
+        )
+        .await?;
+        let candidates_after = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            store_ref,
+            1_800_000_200,
+            Some(migrated.id),
+            10,
+        )
+        .await?;
+        ensure!(
+            candidates_after.is_empty(),
+            "migrated WIF upstream must leave usage poll candidates"
+        );
+        let claim_after = UpstreamApiKeyStore::claim_api_key_usage_poll(
+            store_ref,
+            migrated.id,
+            migrated.revision,
+            Uuid::new_v4(),
+            1_800_000_260,
+            "sk-ant-...",
+            1_800_000_200,
+        )
+        .await;
+        ensure!(
+            matches!(claim_after, Err(StorageError::Conflict { .. })),
+            "claim against migrated WIF upstream must conflict: {claim_after:?}"
         );
         Ok(())
     }

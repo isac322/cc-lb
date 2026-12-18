@@ -1371,17 +1371,26 @@ mod tests {
             let _ = healthy_listener.accept().await;
         });
         let stalled_addr: SocketAddr = "192.0.2.1:443".parse().unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(200);
 
         let stream =
             connect_tcp_with_fallback_using(&[stalled_addr, healthy_addr], deadline, move |addr| {
                 Box::pin(async move {
                     if addr == stalled_addr {
+                        assert_eq!(start.elapsed(), Duration::ZERO);
                         tokio::time::sleep(Duration::from_secs(5)).await;
                         Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))
                     } else {
+                        assert_eq!(start.elapsed(), Duration::from_millis(100));
                         tokio::time::sleep(Duration::from_millis(10)).await;
-                        tokio::net::TcpStream::connect(addr).await
+                        // A pending Tokio socket lets the paused clock skip straight
+                        // to the deadline. Keep virtual time fixed during real I/O.
+                        let socket =
+                            tokio::task::spawn_blocking(move || std::net::TcpStream::connect(addr))
+                                .await??;
+                        socket.set_nonblocking(true)?;
+                        tokio::net::TcpStream::from_std(socket)
                     }
                 })
                     as Pin<Box<dyn Future<Output = io::Result<tokio::net::TcpStream>> + Send>>
@@ -1390,6 +1399,7 @@ mod tests {
             .expect(
                 "staggered dial must start and complete healthy second address inside 200ms budget",
             );
+        assert_eq!(start.elapsed(), Duration::from_millis(110));
         assert_eq!(stream.peer_addr().unwrap(), healthy_addr);
         accept_task.abort();
     }

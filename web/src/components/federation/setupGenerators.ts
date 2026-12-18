@@ -38,6 +38,7 @@ export interface AdminSetupInput {
   customIssuerUrl?: string;
   customAudiences?: string;
   proxyHeader?: string;
+  fallbackSubjectClaim?: string;
   matchHint?: string;
   allowUnrestricted?: boolean;
 }
@@ -64,14 +65,17 @@ export interface MatchClaimsValidationResult {
   error: string | null;
 }
 
+const LIST_MATCH_KEYS = ['groups_any', 'audiences_any'] as const;
+
 const ALLOWED_MATCH_CLAIM_KEYS = new Set([
   'sub_exact',
   'sub_prefix',
   'email',
   'email_domain',
-  'groups_any',
+  ...LIST_MATCH_KEYS,
   'exact_claims',
   'allow_unverified_email',
+  'allow_fallback_subject',
 ]);
 
 const STRING_MATCH_KEYS = [
@@ -127,6 +131,8 @@ const RESERVED_PROXY_HEADERS = new Set([
   'x-forwarded-host',
   'x-forwarded-proto',
   'x-goog-api-key',
+  'x-grok-client-version',
+  'x-grok-conv-id',
   'x-hermes-session-id',
   'x-opencode-parent-session-id',
   'x-opencode-session',
@@ -136,6 +142,7 @@ const RESERVED_PROXY_HEADERS = new Set([
   'x-request-id',
   'x-session-affinity',
   'x-session-id',
+  'x-xai-token-auth',
 ]);
 
 export function normalizeAndValidateProxyHeader(raw?: string): {
@@ -170,6 +177,52 @@ export function normalizeAndValidateProxyHeader(raw?: string): {
     };
   }
   return { value: normalized, error: null };
+}
+
+const RESERVED_FALLBACK_SUBJECT_CLAIMS = new Set([
+  'sub',
+  'iss',
+  'aud',
+  'exp',
+  'nbf',
+  'iat',
+  'jti',
+  'email',
+  'email_verified',
+  'groups',
+  'type',
+  'scope',
+  'scp',
+]);
+
+export function normalizeAndValidateFallbackSubjectClaim(raw?: string): {
+  value: string | null;
+  error: string | null;
+} {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return { value: null, error: null };
+  }
+  if (trimmed.length > 64) {
+    return {
+      value: null,
+      error: 'Fallback subject claim cannot exceed 64 characters.',
+    };
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(trimmed)) {
+    return {
+      value: null,
+      error:
+        'Fallback subject claim must start with an ASCII letter or underscore and use only ASCII letters, digits, underscores, hyphens, or periods.',
+    };
+  }
+  if (RESERVED_FALLBACK_SUBJECT_CLAIMS.has(trimmed.toLowerCase())) {
+    return {
+      value: null,
+      error: `Fallback subject claim "${trimmed}" is a reserved JWT or standard identity claim.`,
+    };
+  }
+  return { value: trimmed, error: null };
 }
 
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
@@ -279,10 +332,46 @@ export function isLoopbackHostname(hostname: string): boolean {
   );
 }
 
-export function isLoopbackHttpUrl(rawUrl: string): boolean {
+function isDnsLabel(label: string): boolean {
+  return (
+    label.length > 0 &&
+    label.length <= 63 &&
+    /^[a-z0-9-]+$/.test(label) &&
+    !label.startsWith('-') &&
+    !label.endsWith('-')
+  );
+}
+
+/**
+ * Kubernetes Service DNS names (`<service>.<namespace>.svc` or
+ * `<service>.<namespace>.svc.cluster.local`), matching the `cc-lb-auth`
+ * `allow_insecure_http` boundary in `crates/cc-lb-auth-cli/src/config.rs`.
+ */
+export function isKubernetesServiceHostname(hostname: string): boolean {
+  const host = (
+    hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
+  ).toLowerCase();
+  let prefix: string;
+  if (host.endsWith('.svc.cluster.local')) {
+    prefix = host.slice(0, -'.svc.cluster.local'.length);
+  } else if (host.endsWith('.svc')) {
+    prefix = host.slice(0, -'.svc'.length);
+  } else {
+    return false;
+  }
+  const labels = prefix.split('.');
+  return labels.length >= 2 && labels.every(isDnsLabel);
+}
+
+/** `http://` URLs that `cc-lb-auth` accepts with `allow_insecure_http = true`. */
+export function isAuthCliInsecureHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+    return (
+      parsed.protocol === 'http:' &&
+      (isLoopbackHostname(parsed.hostname) ||
+        isKubernetesServiceHostname(parsed.hostname))
+    );
   } catch {
     return false;
   }
@@ -291,7 +380,10 @@ export function isLoopbackHttpUrl(rawUrl: string): boolean {
 export function validateEndpointInput(
   raw: string,
   label: string,
-  { required = true }: { required?: boolean } = {},
+  {
+    required = true,
+    allowClusterHttp = false,
+  }: { required?: boolean; allowClusterHttp?: boolean } = {},
 ): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -336,10 +428,13 @@ export function validateEndpointInput(
     return parsed.hostname ? null : `${label} URL is missing a hostname.`;
   }
   if (parsed.protocol === 'http:') {
-    if (!isLoopbackHostname(parsed.hostname)) {
-      return `${label} must use https:// (http:// is allowed only for loopback hosts).`;
+    if (isLoopbackHostname(parsed.hostname)) return null;
+    if (allowClusterHttp && isKubernetesServiceHostname(parsed.hostname)) {
+      return null;
     }
-    return null;
+    return allowClusterHttp
+      ? `${label} must use https:// (http:// is allowed only for loopback hosts or Kubernetes Service names such as cc-lb.<namespace>.svc.cluster.local).`
+      : `${label} must use https:// (http:// is allowed only for loopback hosts).`;
   }
   return `${label} must use https:// (or loopback http:// for local testing).`;
 }
@@ -406,6 +501,7 @@ export function inferAuthModeForIssuer(
   if (
     url.includes('token.actions.githubusercontent.com') ||
     url.includes('kubernetes') ||
+    url.includes('container.googleapis.com') ||
     url.includes('accounts.gcp') ||
     url.includes('sts.amazonaws.com')
   ) {
@@ -477,7 +573,7 @@ export function parseAndValidateMatchClaims(
     if (!ALLOWED_MATCH_CLAIM_KEYS.has(key)) {
       return {
         claims: {},
-        error: `Unknown claim filter key "${key}". Allowed keys: sub_exact, sub_prefix, email, email_domain, groups_any, exact_claims, allow_unverified_email.`,
+        error: `Unknown claim filter key "${key}". Allowed keys: ${[...ALLOWED_MATCH_CLAIM_KEYS].join(', ')}.`,
       };
     }
   }
@@ -498,19 +594,20 @@ export function parseAndValidateMatchClaims(
     }
   }
 
-  if ('groups_any' in obj && obj.groups_any !== undefined) {
+  for (const key of LIST_MATCH_KEYS) {
+    const values = obj[key];
+    if (values === undefined) continue;
     if (
-      !Array.isArray(obj.groups_any) ||
-      obj.groups_any.some((g) => typeof g !== 'string' || !g.trim())
+      !Array.isArray(values) ||
+      values.some((value) => typeof value !== 'string' || !value.trim())
     ) {
       return {
         claims: {},
-        error:
-          'Claim filter "groups_any" must be an array of non-empty strings.',
+        error: `Claim filter "${key}" must be an array of non-empty strings.`,
       };
     }
-    if (obj.groups_any.length > 0) {
-      normalized.groups_any = obj.groups_any.map((g) => (g as string).trim());
+    if (values.length > 0) {
+      normalized[key] = values.map((value) => (value as string).trim());
       hasConstraint = true;
     }
   }
@@ -559,6 +656,19 @@ export function parseAndValidateMatchClaims(
     normalized.allow_unverified_email = obj.allow_unverified_email;
   }
 
+  if (
+    'allow_fallback_subject' in obj &&
+    obj.allow_fallback_subject !== undefined
+  ) {
+    if (typeof obj.allow_fallback_subject !== 'boolean') {
+      return {
+        claims: {},
+        error: 'Claim filter "allow_fallback_subject" must be true or false.',
+      };
+    }
+    normalized.allow_fallback_subject = obj.allow_fallback_subject;
+  }
+
   if (!hasConstraint && !allowUnrestricted) {
     return {
       claims: {},
@@ -576,8 +686,8 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   const subPrefix = claims.sub_prefix;
   const email = claims.email;
   const emailDomain = claims.email_domain;
-  const groupsAny = claims.groups_any;
   const allowUnverified = claims.allow_unverified_email;
+  const allowFallbackSubject = claims.allow_fallback_subject;
   const exactClaims = claims.exact_claims;
 
   if (typeof subExact === 'string' && subExact) {
@@ -592,13 +702,19 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   if (typeof emailDomain === 'string' && emailDomain) {
     lines.push(`email_domain = ${tomlQuote(emailDomain)}`);
   }
-  if (Array.isArray(groupsAny) && groupsAny.length > 0) {
-    lines.push(
-      `groups_any = [${groupsAny.map((g) => tomlQuote(String(g))).join(', ')}]`,
-    );
+  for (const key of LIST_MATCH_KEYS) {
+    const values = claims[key];
+    if (Array.isArray(values) && values.length > 0) {
+      lines.push(
+        `${key} = [${values.map((value) => tomlQuote(String(value))).join(', ')}]`,
+      );
+    }
   }
   if (typeof allowUnverified === 'boolean') {
     lines.push(`allow_unverified_email = ${allowUnverified}`);
+  }
+  if (typeof allowFallbackSubject === 'boolean' && allowFallbackSubject) {
+    lines.push(`allow_fallback_subject = true`);
   }
   if (
     exactClaims &&
@@ -622,7 +738,7 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
   );
   const profileName = normalizeProfileName(input.profileName);
   const profileKey = tomlKey(profileName);
-  const allowInsecure = isLoopbackHttpUrl(proxyUrl);
+  const allowInsecure = isAuthCliInsecureHttpUrl(proxyUrl);
   const lines: string[] = [
     `default_profile = ${tomlQuote(profileName)}`,
     '',
@@ -743,7 +859,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
       '2. Configure client base URLs using explicit provider prefixes and a non-managed placeholder API key (`warp`):',
       `   - Claude Code (\`~/.claude/settings.json\`): set \`env.ANTHROPIC_BASE_URL\` to \`${JSON.stringify(`${proxyUrl}/anthropic`)}\` and \`env.ANTHROPIC_API_KEY\` to \`"warp"\` (omit \`apiKeyHelper\`).`,
       `   - oh-my-pi (\`~/.omp/agent/models.yml\`): set \`baseUrl\` (for example \`${tomlQuote(`${proxyUrl}/anthropic`)}\`) and \`apiKey: "warp"\` with \`authHeader: true\`.`,
-      `3. Verify end-to-end readiness with \`curl -fsS -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)} >/dev/null && echo "OK"\` and report which files were changed.`,
+      `3. Verify end-to-end readiness with \`( r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )\` and report which files were changed.`,
     ].join('\n');
   }
 
@@ -771,7 +887,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
             `4. After writing/merging \`[profiles.${profileKey}]\`, verify Cloudflare Access session (\`cloudflared access login\` only if needed) and test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ]
         : [
-            `4. After writing/merging \`[profiles.${profileKey}]\`, confirm the assertion file is a non-symlink regular file, then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
+            `4. After writing/merging \`[profiles.${profileKey}]\`, confirm the assertion file exists as a regular file (symlinks are followed, so Kubernetes projected ServiceAccount token and Secret mounts work directly), then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ];
 
   const mergeStep = 4 + loginSteps.length;
@@ -826,21 +942,31 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
   const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
+  const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
+    input.fallbackSubjectClaim,
+  ).value;
 
   const issuerPayload = {
     name: `${preset.id}-default`,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
     ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
+    ...(fallbackSubjectClaim
+      ? { fallback_subject_claim: fallbackSubjectClaim }
+      : {}),
     audiences,
     enabled: true,
   };
 
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
   );
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const mappingPayload =
     input.mappingMode === 'jit_human'
       ? {
@@ -878,13 +1004,13 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     'Steps:',
     `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
     `2. Resolve the OIDC issuer safely without repointing unrelated trust configurations:`,
-    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
+    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}${fallbackSubjectClaim ? `\`fallback_subject_claim\` (\`"${fallbackSubjectClaim}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
     `   - If the target \`name\` already belongs to a DIFFERENT \`issuer_url\`, STOP and ask the operator for a distinct issuer \`name\` or explicit migration rather than overwriting existing rules' issuer trust.`,
     `   - Otherwise create the issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`:`,
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
+    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
     '```json',
     JSON.stringify(mappingPayload, null, 2),
     '```',
@@ -1290,7 +1416,7 @@ export function buildAdminManualSnippets(
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
@@ -1298,11 +1424,21 @@ export function buildAdminManualSnippets(
 
   const issuerName = `${preset.id}-default`;
   const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
+  const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
+    input.fallbackSubjectClaim,
+  ).value;
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
     ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
+    ...(fallbackSubjectClaim
+      ? { fallback_subject_claim: fallbackSubjectClaim }
+      : {}),
     audiences,
     enabled: true,
   };
@@ -1353,23 +1489,45 @@ export function buildAdminManualSnippets(
     '    -H "content-type: application/json" \\',
     `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
     '  ISSUER_ID="$(printf \'%s\\n\' "$create_resp" | jq -er .id)"',
-    ...(proxyHeader
+    ...(proxyHeader || fallbackSubjectClaim
       ? [
           'else',
-          `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
-          '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
           '  cur_rev="$(printf \'%s\\n\' "$existing_json" | jq -er --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | .revision\')"',
-          '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
-          '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
-          '    exit 1',
-          '  fi',
-          '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
-          '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
-          '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
-          '      -H "If-Match: W/\\"$cur_rev\\"" \\',
-          '      -H "content-type: application/json" \\',
-          '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')" >/dev/null',
-          '  fi',
+          ...(proxyHeader
+            ? [
+                `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
+                '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
+                '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
+                '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
+                '    exit 1',
+                '  fi',
+                '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
+                '    resp="$(curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+                '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+                '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+                '      -H "content-type: application/json" \\',
+                '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')")"',
+                '    cur_rev="$(printf \'%s\\n\' "$resp" | jq -er .revision)"',
+                '  fi',
+              ]
+            : []),
+          ...(fallbackSubjectClaim
+            ? [
+                `  TARGET_FALLBACK_SUB=${shellSingleQuote(fallbackSubjectClaim)}`,
+                '  cur_fsub="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.fallback_subject_claim // "")\')"',
+                '  if [ -n "$cur_fsub" ] && [ "$cur_fsub" != "$TARGET_FALLBACK_SUB" ] && [ "${REPLACE_FALLBACK_SUBJECT_CLAIM:-0}" != "1" ]; then',
+                '    echo "Issuer $ISSUER_ID already configures fallback_subject_claim=$cur_fsub; set REPLACE_FALLBACK_SUBJECT_CLAIM=1 to replace with $TARGET_FALLBACK_SUB." >&2',
+                '    exit 1',
+                '  fi',
+                '  if [ "$cur_fsub" != "$TARGET_FALLBACK_SUB" ]; then',
+                '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+                '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+                '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+                '      -H "content-type: application/json" \\',
+                '      -d "$(jq -nc --arg fsub "$TARGET_FALLBACK_SUB" \'{fallback_subject_claim: $fsub}\')" >/dev/null',
+                '  fi',
+              ]
+            : []),
         ]
       : []),
     'fi',
@@ -1404,6 +1562,9 @@ export function buildAdminManualSnippets(
     `issuer_url = ${tomlQuote(issuerUrl)}`,
     ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
     ...(proxyHeader ? [`proxy_header = ${tomlQuote(proxyHeader)}`] : []),
+    ...(fallbackSubjectClaim
+      ? [`fallback_subject_claim = ${tomlQuote(fallbackSubjectClaim)}`]
+      : []),
     `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
     'enabled = true',
     '',

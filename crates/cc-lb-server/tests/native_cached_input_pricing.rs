@@ -377,25 +377,18 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         let client = reqwest::Client::new();
-        let response = client
-            .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-            .bearer_auth(server.admin_token)
-            .json(&json!({
+        common::create_upstream_with_credential(
+            &client,
+            server.admin_addr,
+            server.admin_token,
+            json!({
                 "name": "native-cached-input-contract",
                 "kind": format!("{}_api_key", provider.name()),
                 "base_url": fixture.base_url,
-                "api_key_value": "loopback-native-contract-key",
-                "skip_preflight": true
-            }))
-            .send()
-            .await
-            .expect("create native upstream");
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .expect("create upstream response body");
-        assert_eq!(status, reqwest::StatusCode::CREATED, "{body}");
+            }),
+            common::FixtureCredential::ApiKey("loopback-native-contract-key"),
+        )
+        .await;
         // The admin mutation awaits the local dynamic-view publication.
         let pool = SqlitePoolOptions::new()
             .max_connections(2)

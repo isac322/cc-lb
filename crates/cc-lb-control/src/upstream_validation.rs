@@ -5,13 +5,36 @@
 //! undecryptable credentials reports the exact same `error` state across modes.
 
 use cc_lb_aead::AeadService;
+use cc_lb_domain::CredentialMode;
 use cc_lb_storage_api::{UpstreamKind, UpstreamRecord};
 use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
 
 use crate::anthropic_api_key::credential::{ApiKeyResolutionError, resolve_api_key};
 
-/// Validates that `upstream` has a well-formed, decryptable credential for its kind.
+/// Validates that `upstream` has a well-formed, decryptable credential for its kind and mode.
 pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Result<(), String> {
+    if upstream.credential_mode == CredentialMode::Wif {
+        if !upstream.kind.supports_wif() {
+            return Err(format!(
+                "upstream kind `{}` does not support WIF mode",
+                upstream.kind.as_str()
+            ));
+        }
+        if upstream.api_key_ciphertext.is_some() || upstream.oauth_credentials.is_some() {
+            return Err("WIF upstream must not retain stored secret ciphertext".to_owned());
+        }
+        let wif = upstream
+            .wif_config
+            .as_ref()
+            .ok_or_else(|| "WIF upstream missing wif_config".to_owned())?;
+        wif.validate_for_kind(upstream.kind)
+            .map_err(|error| error.to_string())?;
+        if upstream.kind == UpstreamKind::VertexCredential && upstream.vertex.is_none() {
+            return Err("vertex WIF upstream missing vertex configuration".to_owned());
+        }
+        return Ok(());
+    }
+
     match upstream.kind {
         UpstreamKind::AnthropicApiKey => {
             if let Err(reason) = resolve_api_key(aead, upstream) {
@@ -162,6 +185,33 @@ mod tests {
             name: "valid-key".to_owned(),
             kind: UpstreamKind::AnthropicApiKey,
             api_key_ciphertext: Some(ciphertext),
+            ..UpstreamRecord::default()
+        };
+        assert!(validate_upstream(&upstream, &aead).is_ok());
+    }
+
+    #[test]
+    fn validates_wif_upstream_without_api_key_ciphertext() {
+        let aead = AeadService::from_master_key([3; 32]);
+        let wif = cc_lb_domain::WifConfig::inline(
+            cc_lb_domain::WifSubjectSource::File {
+                path: "/var/run/secrets/token".to_owned(),
+            },
+            cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                federation_rule_id: "fdrl_1".to_owned(),
+                organization_id: "org_1".to_owned(),
+                service_account_id: "svac_1".to_owned(),
+                workspace_id: None,
+                expected_audience: "https://api.anthropic.com".to_owned(),
+            },
+        );
+        let upstream = UpstreamRecord {
+            id: Uuid::new_v4(),
+            name: "wif-anthropic".to_owned(),
+            kind: UpstreamKind::AnthropicApiKey,
+            credential_mode: CredentialMode::Wif,
+            wif_config: Some(wif),
+            wif_config_hash: Some("hash".to_owned()),
             ..UpstreamRecord::default()
         };
         assert!(validate_upstream(&upstream, &aead).is_ok());

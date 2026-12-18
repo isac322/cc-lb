@@ -1,7 +1,7 @@
-use std::future::Future;
+use std::collections::HashMap;
 
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -9,19 +9,16 @@ use axum::{
 };
 use cc_lb_control::api_keys::key_store::{CreateParams, KeyStoreError};
 use cc_lb_control::api_keys::secret;
-use cc_lb_storage_api::{KeyStatus, RequestEventKeyLastUsedQuery, StorageError};
+use cc_lb_storage_api::{KeyStatus, RequestEventKeyLastUsedQuery, RequestEventStore, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::post_commit::{PostCommitAborted, complete_after_commit};
 use crate::audit::{AdminAuditEvent, record_admin_audit};
-use crate::{
-    AdminState,
-    auth::{AdminAction, AdminIdentity, authorize},
-};
+use crate::{AdminState, auth::AdminIdentity, rbac::routes::ProtectedRouter};
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/principals/{id}/keys",
             get(list_keys).post(issue_key),
@@ -97,6 +94,16 @@ async fn issue_key(
     Path(id): Path<String>,
     Json(body): Json<IssueKeyRequest>,
 ) -> axum::response::Response {
+    if state.config.proxy_keys.disabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "proxy_keys_disabled",
+                "message": "Proxy keys are disabled by server configuration."
+            })),
+        )
+            .into_response();
+    }
     let Some(key_store) = state.key_store.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -225,9 +232,6 @@ async fn list_keys(
     Path(id): Path<String>,
     Query(query): Query<ListKeysQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
-    }
     let Some(key_store) = state.key_store.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -238,52 +242,29 @@ async fn list_keys(
 
     match key_store.list_by_principal_with_ids(&id).await {
         Ok(records) => {
-            let last_used_map: std::collections::HashMap<String, u64> = if let Some(storage) =
-                state.storage.as_ref()
-            {
-                let now_ms =
-                    cc_lb_clock::unix_millis(state.clock.now()).min(u128::from(u64::MAX)) as u64;
-                let since_ms = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1000);
-                match storage
-                    .request_event_key_last_used(&RequestEventKeyLastUsedQuery {
-                        principal_id: id.clone(),
-                        since_unix_secs: since_ms / 1000,
-                        until_unix_secs: now_ms / 1000,
-                    })
-                    .await
-                {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .map(|row| (row.key_id, row.last_used_at_unix_secs))
-                        .collect(),
-                    Err(err) => {
-                        tracing::warn!(%err, "list_keys: request_event_key_last_used failed; last_used unavailable");
-                        std::collections::HashMap::new()
-                    }
-                }
-            } else {
-                std::collections::HashMap::new()
-            };
-
-            let mut keys = Vec::new();
-            for (key_id, r) in records {
-                if !matches_status(r.status, query.status.as_ref()) {
-                    continue;
-                }
-                let last_used_at_unix_secs = last_used_map.get(&key_id).copied();
-                keys.push(ApiKeyRecord {
-                    last_4: r.last_4,
+            let mut keys = records
+                .into_iter()
+                .filter(|(_, record)| matches_status(record.status, query.status.as_ref()))
+                .map(|(key_id, record)| ApiKeyRecord {
                     key_id,
-                    label: if r.label.is_empty() {
+                    label: if record.label.is_empty() {
                         None
                     } else {
-                        Some(r.label)
+                        Some(record.label)
                     },
-                    issued_at_unix_secs: r.issued_at_unix_secs,
-                    revoked_at_unix_secs: r.revoked_at_unix_secs,
-                    last_used_at_unix_secs,
-                });
+                    issued_at_unix_secs: record.issued_at_unix_secs,
+                    revoked_at_unix_secs: record.revoked_at_unix_secs,
+                    last_4: record.last_4,
+                    last_used_at_unix_secs: None,
+                })
+                .collect::<Vec<_>>();
+            if let Some(storage) = state.storage.as_deref()
+                && let Err(err) =
+                    populate_last_used(storage, &id, state.clock.as_ref(), &mut keys).await
+            {
+                tracing::warn!(%err, "list_keys: request_event_key_last_used failed; last_used unavailable");
             }
+
             let route = format!("/admin/v1/principals/{id}/keys");
             if let Err(error) = record_admin_audit(
                 &state,
@@ -334,6 +315,42 @@ async fn list_keys(
                 .into_response()
         }
     }
+}
+
+async fn populate_last_used(
+    storage: &(impl RequestEventStore + ?Sized),
+    principal_id: &str,
+    clock: &dyn cc_lb_clock::Clock,
+    keys: &mut [ApiKeyRecord],
+) -> Result<(), StorageError> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+
+    let now_ms = cc_lb_clock::unix_millis(clock.now()).min(u128::from(u64::MAX)) as u64;
+    let since_ms = now_ms.saturating_sub(30 * 24 * 60 * 60 * 1000);
+    let query = RequestEventKeyLastUsedQuery {
+        principal_id: principal_id.to_owned(),
+        since_unix_secs: since_ms / 1000,
+        until_unix_secs: now_ms / 1000,
+    };
+
+    if let [key] = keys {
+        key.last_used_at_unix_secs = storage
+            .request_event_last_used_for_key(&query, &key.key_id)
+            .await?;
+    } else {
+        let last_used = storage
+            .request_event_key_last_used(&query)
+            .await?
+            .into_iter()
+            .map(|row| (row.key_id, row.last_used_at_unix_secs))
+            .collect::<HashMap<_, _>>();
+        for key in keys {
+            key.last_used_at_unix_secs = last_used.get(&key.key_id).copied();
+        }
+    }
+    Ok(())
 }
 
 fn matches_status(status: KeyStatus, requested: Option<&ListKeysStatus>) -> bool {
@@ -421,10 +438,43 @@ mod tests {
     use axum::http::StatusCode;
     use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore, KeyStoreError};
     use cc_lb_storage_api::{
-        AuditEntry, AuditQueryScope, AuditStore, KeyStatus, MetaStore, StorageError, StorageResult,
+        AuditEntry, AuditPage, AuditPageQuery, AuditQueryScope, AuditStore, KeyStatus, MetaStore,
+        StorageError, StorageResult,
     };
 
     use super::{issue_key_error_response, record_issue_audit_or_revoke, secret};
+
+    #[tokio::test]
+    async fn empty_key_list_does_not_read_request_events() {
+        use cc_lb_storage_api::{
+            RequestEvent, RequestEventKeyLastUsed, RequestEventKeyLastUsedQuery, RequestEventStore,
+        };
+
+        struct UsageReadForbidden;
+
+        #[async_trait]
+        impl RequestEventStore for UsageReadForbidden {
+            async fn append_request_event(&self, _: &RequestEvent) -> StorageResult<u64> {
+                panic!("listing keys must not append a request event");
+            }
+
+            async fn request_event_key_last_used(
+                &self,
+                _: &RequestEventKeyLastUsedQuery,
+            ) -> StorageResult<Vec<RequestEventKeyLastUsed>> {
+                panic!("empty key list must not query usage");
+            }
+        }
+
+        super::populate_last_used(
+            &UsageReadForbidden,
+            "principal-1",
+            &cc_lb_clock::TestClock::new_at_secs(1_800_000_000),
+            &mut [],
+        )
+        .await
+        .expect("empty key list needs no last-used timestamps");
+    }
 
     struct FailingAppendAuditStore {
         inner: Arc<dyn AuditStore>,
@@ -449,6 +499,10 @@ mod tests {
             self.inner
                 .query_recent_audit(scope, since, until, limit, admin_only)
                 .await
+        }
+
+        async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage> {
+            self.inner.query_audit_page(query).await
         }
 
         async fn query_audit_by_actor(

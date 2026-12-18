@@ -20,13 +20,145 @@ use super::cache::{
     request_cache_breakpoint_from_plugin, request_cache_metadata,
     request_cache_metadata_from_value, resolve_longest_warm_match,
 };
-use super::identity::{
-    MAX_IDENTITY_VALUE_BYTES, MAX_THREAD_STICKY_SUBAGENTS_PER_SHARD, ThreadStickySubagentKey,
-};
+use super::identity::MAX_IDENTITY_VALUE_BYTES;
 use super::streaming::{ANTHROPIC_PROVIDER_STATE_MARKERS, SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES};
 use super::types::DEFAULT_MESSAGES_CAP_BYTES;
 use super::*;
 use cc_lb_routing_eval::prompt_cache_simulator::V3_TOKEN_ESTIMATE_SOURCE;
+
+fn renewal_key(
+    headers: &HeaderMap,
+    body: &Value,
+    capability: ProviderCapability,
+) -> Option<String> {
+    let mut metadata = request_cache_metadata_from_value_with_analysis_for_capability(
+        headers,
+        Some(body),
+        None,
+        Some(capability),
+        None,
+    );
+    // ParseCompleted transfers ownership to the event bus before dispatch.
+    metadata.harness_identity.take();
+    let principal = Principal {
+        id: "caller".to_owned(),
+        kind: PrincipalKind::InternalKey,
+    };
+    crate::cache_keepalive::follow_up_session_key_hash(&principal, &metadata)
+}
+
+#[test]
+fn renewal_identity_survives_delegation_marker_loss() {
+    for (system, assignment) in [
+        (
+            "You are omp's trusted coding assistant.",
+            "Complete the assignment below, thoroughly:\ninspect",
+        ),
+        ("You are senpi, a coding agent.", "Task: inspect"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("child"));
+        let child = json!({"system":system,"messages":[{"role":"user","content":assignment}]});
+        let follow = json!({"system":system,"messages":[{"role":"user","content":"Continue"}]});
+        let cap = ProviderCapability::AnthropicMessages;
+        let first = renewal_key(&headers, &child, cap).expect("child identity");
+        assert!(first.ends_with("/thread:child"));
+        assert_eq!(
+            renewal_key(&headers, &follow, cap).as_deref(),
+            Some(first.as_str())
+        );
+        assert_eq!(
+            request_identity_metadata(&headers, Some(&follow), Some(cap))
+                .request_kind
+                .as_deref(),
+            Some("main")
+        );
+        headers.insert("x-session-id", HeaderValue::from_static("root"));
+        let parent = renewal_key(&headers, &follow, cap).expect("parent identity");
+        assert_ne!(first, parent);
+    }
+}
+
+#[test]
+fn renewal_identity_preserves_worker_threads_and_shared_agent_scopes() {
+    let cap = ProviderCapability::AnthropicMessages;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-aside-provider-session-id",
+        HeaderValue::from_static("aside:worker:root:review"),
+    );
+    let aside = renewal_key(&headers, &json!({}), cap).expect("Aside worker");
+    assert!(aside.ends_with("/thread:aside:worker:root:review"));
+
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static("opencode/1.19.6"));
+    headers.insert("x-opencode-session-id", HeaderValue::from_static("task"));
+    headers.insert(
+        "x-opencode-parent-session-id",
+        HeaderValue::from_static("root"),
+    );
+    let open = renewal_key(&headers, &json!({"tools":[{}]}), cap).expect("OpenCode child");
+    assert!(open.ends_with("/thread:task"));
+
+    let hermes = json!({"session_id":"root","tags":["product=hermes-agent"],"messages":[
+        {"role":"system","content":"You are a focused subagent working on a specific delegated task."}
+    ]});
+    let child = renewal_key(
+        &HeaderMap::new(),
+        &hermes,
+        ProviderCapability::OpenaiChatCompletions,
+    )
+    .expect("Hermes child");
+    assert!(child.ends_with("/thread:root/agent:subagent"));
+    let mut headers = HeaderMap::new();
+    headers.insert("x-claude-code-session-id", HeaderValue::from_static("root"));
+    headers.insert(
+        "x-claude-code-agent-id",
+        HeaderValue::from_static("worker-a"),
+    );
+    let claude = renewal_key(&headers, &json!({}), cap).expect("Claude child");
+    assert!(claude.ends_with("/thread:root/agent:worker-a"));
+    headers.remove("x-claude-code-agent-id");
+    headers.insert("x-aside-session-id", HeaderValue::from_static("a"));
+    headers.insert("x-hermes-session-id", HeaderValue::from_static("b"));
+    assert_eq!(renewal_key(&headers, &json!({}), cap), None);
+}
+
+#[test]
+fn renewal_identity_isolates_codex_siblings_without_overwriting_affinity() {
+    let cap = ProviderCapability::OpenaiResponses;
+    let mut headers = HeaderMap::new();
+    headers.insert("originator", HeaderValue::from_static("codex_exec"));
+    headers.insert("session-id", HeaderValue::from_static("shared"));
+    headers.insert("x-codex-parent-thread-id", HeaderValue::from_static("root"));
+    let body = json!({"input":"hello"});
+    assert_eq!(renewal_key(&headers, &body, cap), None);
+    for thread in ["child-a", "child-b"] {
+        headers.insert("thread-id", HeaderValue::from_static(thread));
+        assert_eq!(
+            request_identity_metadata(&headers, Some(&body), Some(cap))
+                .thread_id
+                .as_deref(),
+            Some("shared")
+        );
+        let key = renewal_key(&headers, &body, cap).expect("child key");
+        assert!(key.ends_with(&format!("/thread:{thread}")));
+        let conflicting = json!({"client_metadata":{"thread_id":"other"}});
+        assert_eq!(renewal_key(&headers, &conflicting, cap), None);
+    }
+    headers.insert(
+        "x-codex-turn-metadata",
+        HeaderValue::from_static(r#"{"request_kind":"compaction"}"#),
+    );
+    assert_eq!(renewal_key(&headers, &body, cap), None);
+    headers.remove("x-codex-turn-metadata");
+    headers.remove("session-id");
+    assert!(
+        renewal_key(&headers, &body, cap)
+            .expect("thread-only")
+            .ends_with("/thread:child-b")
+    );
+}
 
 #[test]
 fn has_json_content_type_matches_semantic_json_media_types() {
@@ -349,6 +481,70 @@ fn request_cache_metadata_without_capability_warns_for_unknown_anthropic_model()
             .all(|(_, model)| model.as_deref() == Some("claude-future-model")),
         "unexpected alias warning fields: {alias_warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn gemini_http_429_fails_over_and_cools_down_only_the_failed_upstream() {
+    for (header, cooldown_secs) in [(None, 60), (Some("5"), 5)] {
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
+        let first = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        let mut second = upstream_record_with_kind(StorageRecordKind::GeminiApiKey);
+        second.name = "alternate".to_owned();
+        let ids = [first.id, second.id];
+        let view = provenance_view(
+            failure_principal_view("principal-test", default_artifacts()),
+            Arc::new(TestSignerFactory),
+            vec![first, second],
+        );
+        let mut rejected = upstream_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"quota exceeded"}}"#,
+        );
+        if let Some(header) = header {
+            rejected
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static(header));
+        }
+        let dispatch = Arc::new(QueueDispatch::new(vec![
+            Ok(rejected),
+            Ok(upstream_response(StatusCode::OK, br#"{"candidates":[]}"#)),
+        ]));
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::new(DynamicViewHolder::new(view)),
+            dispatch.clone(),
+            LifecycleConfig::default(),
+            clock.clone(),
+        );
+        let mut request = failure_request(Bytes::from_static(br#"{"contents":[]}"#));
+        *request.uri_mut() = "/v1beta/models/gemini-2.5-flash:generateContent"
+            .parse()
+            .expect("generateContent URI");
+        request
+            .extensions_mut()
+            .insert(ProviderScope(Provider::Gemini));
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticated");
+        let response = lifecycle.handle(request, &auth).await.expect("forwarded");
+        let (status, body) = collect_response_body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, Bytes::from_static(br#"{"candidates":[]}"#));
+        assert_eq!(dispatch.call_count(), 2);
+        let availability = lifecycle.upstream_availability();
+        let limited = ids
+            .into_iter()
+            .filter(|id| availability.is_rate_limited(*id))
+            .collect::<Vec<_>>();
+        let [failed] = limited.as_slice() else {
+            panic!("exactly one upstream must cool down: {limited:?}");
+        };
+        clock.advance_secs(cooldown_secs - 1);
+        assert!(availability.is_rate_limited(*failed));
+        clock.advance_secs(1);
+        assert!(!availability.is_rate_limited(*failed));
+    }
 }
 
 #[tokio::test]
@@ -1175,20 +1371,30 @@ fn provider_signed_paths_outside_codex_responses_are_unchanged() {
 
 const TEST_MODEL: &str = "claude-sonnet-4-5-20250929";
 
+/// Parses one complete test SSE event.
+fn parse_sse_event(raw: &[u8]) -> crate::sse_frame::ParsedSseFrame {
+    crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).expect("dispatched SSE event")
+}
+
 #[test]
-fn sse_event_split_reuses_allocation_and_releases_oversized_remainder() {
+fn sse_decoder_yields_event_and_keeps_partial_remainder_after_trim() {
     let event = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
-    let mut buffer = BytesMut::with_capacity(SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES * 2);
-    buffer.extend_from_slice(event);
-    buffer.extend_from_slice(b"partial");
-    let input_ptr = buffer.as_ptr();
+    let mut decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
+    decoder.push(event);
+    decoder.push(b"partial");
 
-    let raw = split_sse_event(&mut buffer, event.len());
+    let block = decoder
+        .next_block()
+        .expect("decode")
+        .expect("complete block");
+    decoder.trim_capacity(
+        SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES,
+        super::streaming::SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
+    );
 
-    assert_eq!(raw.as_ptr(), input_ptr, "split event must reuse allocation");
-    assert_eq!(raw.as_ref(), event);
-    assert_eq!(buffer.as_ref(), b"partial");
-    assert!(buffer.capacity() <= SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES);
+    assert_eq!(block.raw().as_ref(), event);
+    assert_eq!(decoder.pending(), b"partial");
+    assert!(decoder.next_block().expect("decode").is_none());
 }
 
 #[test]
@@ -2840,9 +3046,12 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         upstream_id,
         pending_request_keys: Vec::new(),
         observe_response_keys: false,
+        response_storage_allowed: false,
         session_hint_keys: Vec::new(),
         owner_epoch: None,
         ttl_secs: 3_600,
+        counts_for_health_recovery: true,
+        codex_catalog_eligible_oauth_ids: Vec::new(),
     };
     let response = lifecycle.relay_response(
         response,
@@ -2860,6 +3069,9 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         None,
         dispatch_started,
         dispatch_unix_secs,
+        None,
+        0,
+        false,
     );
     let mut body = response.into_body();
     let frame = tokio::time::timeout(Duration::from_secs(1), body.frame())
@@ -2901,6 +3113,10 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
             None,
             dispatch_started,
             dispatch_unix_secs,
+            None,
+            0,
+            None,
+            false,
         )
         .await;
     assert_eq!(response.into_body().collect().await?.to_bytes(), BUFFERED);
@@ -3101,7 +3317,7 @@ fn gemini_request_aliases_preserve_tier_and_bounded_thinking_metadata() {
             );
             assert_eq!(metadata.requested_service_tier.as_deref(), Some(tier));
             assert_eq!(limit.service_tier.as_deref(), Some(tier));
-            assert_eq!(metadata.thinking_level.as_deref(), Some("LOW"));
+            assert_eq!(metadata.thinking_level.as_deref(), Some("low"));
             assert_eq!(metadata.thinking_budget_tokens, Some(1024));
             assert_eq!(metadata.reasoning_effort, None);
         }
@@ -3150,7 +3366,7 @@ fn review_1166_gemini_native_snake_case_thinking_aliases_preserve_metadata() {
         Some(ProviderCapability::GeminiGenerateContent),
         None,
     );
-    assert_eq!(metadata.thinking_level.as_deref(), Some("LOW"));
+    assert_eq!(metadata.thinking_level.as_deref(), Some("low"));
     assert_eq!(metadata.thinking_budget_tokens, Some(1024));
     assert_eq!(metadata.reasoning_effort, None);
 }
@@ -3176,7 +3392,7 @@ fn review_1166_gemini_thinking_alias_bounds_and_camel_precedence_are_conservativ
     assert_eq!(metadata.thinking_budget_tokens, Some(2048));
 
     for (camel_level, snake_level, expected_level) in [
-        ("CAMEL", "snake", Some("CAMEL")),
+        ("CAMEL", "snake", Some("camel")),
         ("", "snake", None),
         (&"x".repeat(65), "snake", None),
     ] {
@@ -3334,7 +3550,8 @@ fn gemini_thinking_level_ignores_malformed_and_unbounded_values() {
             Some(ProviderCapability::GeminiGenerateContent),
             None,
         );
-        assert_eq!(metadata.thinking_level.as_deref(), Some(level.as_str()));
+        let expected = level.to_ascii_lowercase();
+        assert_eq!(metadata.thinking_level.as_deref(), Some(expected.as_str()));
         assert_eq!(metadata.reasoning_effort, None);
     }
     for capability in [
@@ -4035,16 +4252,13 @@ async fn assert_explicit_auxiliary_completion_ordering(detached_gate: bool) {
         "x-claude-code-request-class",
         HeaderValue::from_static("main"),
     );
-    let request_json: Value = serde_json::from_slice(&body).expect("ordered request fixture");
-    let mut legitimate = request_cache_metadata(&headers, &body);
-    legitimate.request_json = Some(request_json.clone());
+    let legitimate = request_cache_metadata(&headers, &body);
     assert_eq!(legitimate.request_kind.as_deref(), Some("main"));
     headers.insert(
         "x-claude-code-request-class",
         HeaderValue::from_static("auxiliary"),
     );
-    let mut auxiliary = request_cache_metadata(&headers, &body);
-    auxiliary.request_json = Some(request_json);
+    let auxiliary = request_cache_metadata(&headers, &body);
     assert_eq!(auxiliary.request_kind.as_deref(), Some("unknown"));
 
     let mut record = principal_record("principal-test");
@@ -5549,28 +5763,28 @@ fn gzip_encoded_sse_stream_yields_usage_via_decoder() {
     );
     assert!(decoder.is_active(), "gzip decoder should be active");
 
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut sse_decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
     let mut usage = UsageCounts::default();
     let mut events_seen = 0_u64;
+    let mut drain = |sse_decoder: &mut cc_lb_upstream::SseDecoder, usage: &mut UsageCounts| {
+        while let Some(block) = sse_decoder.next_block().expect("decode SSE") {
+            if let cc_lb_upstream::SseBlock::Event(frame) = block {
+                let event = crate::sse_frame::ParsedSseFrame::parse(frame);
+                let _ = accumulate_sse_usage(&event, usage);
+                events_seen += 1;
+            }
+        }
+    };
 
     for chunk in compressed.chunks(7) {
         let plaintext = decoder.push(chunk).expect("decode chunk");
-        buffer.extend_from_slice(&plaintext);
-        while let Some(end) = usage_parser::find_sse_event_end(&buffer) {
-            let raw = buffer.drain(..end).collect::<Vec<u8>>();
-            let event = parse_sse_event(&raw);
-            let _ = accumulate_sse_usage(&event, &mut usage);
-            events_seen += 1;
-        }
+        sse_decoder.push(&plaintext);
+        drain(&mut sse_decoder, &mut usage);
     }
     let tail = decoder.finish().expect("decoder finish");
-    buffer.extend_from_slice(&tail);
-    while let Some(end) = usage_parser::find_sse_event_end(&buffer) {
-        let raw = buffer.drain(..end).collect::<Vec<u8>>();
-        let event = parse_sse_event(&raw);
-        let _ = accumulate_sse_usage(&event, &mut usage);
-        events_seen += 1;
-    }
+    sse_decoder.push(&tail);
+    drain(&mut sse_decoder, &mut usage);
+    drop(drain);
 
     assert_eq!(
         events_seen, 4,
@@ -6706,29 +6920,27 @@ async fn attempt_sign_failure_records_signer_stage() {
 
 #[test]
 fn sse_completion_follows_each_provider_terminal_event() {
-    let message_stop = usage_parser::parse_sse_event(
-        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-    );
-    let response_completed = usage_parser::parse_sse_event(
+    let message_stop =
+        parse_sse_event(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+    let response_completed = parse_sse_event(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n",
         );
-    let response_incomplete = usage_parser::parse_sse_event(
+    let response_incomplete = parse_sse_event(
             b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
-    let response_incomplete_named_without_type = usage_parser::parse_sse_event(
+    let response_incomplete_named_without_type = parse_sse_event(
             b"event: response.incomplete\ndata: {\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
-    let response_incomplete_data_only = usage_parser::parse_sse_event(
+    let response_incomplete_data_only = parse_sse_event(
             b"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
     let response_incomplete_malformed =
-        usage_parser::parse_sse_event(b"event: response.incomplete\ndata: {not-json}\n\n");
-    let response_incomplete_empty =
-        usage_parser::parse_sse_event(b"event: response.incomplete\ndata:\n\n");
-    let response_delta = usage_parser::parse_sse_event(
+        parse_sse_event(b"event: response.incomplete\ndata: {not-json}\n\n");
+    let response_incomplete_empty = parse_sse_event(b"event: response.incomplete\ndata:\n\n");
+    let response_delta = parse_sse_event(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
         );
-    let gemini_chunk = usage_parser::parse_sse_event(
+    let gemini_chunk = parse_sse_event(
             b"data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"hi\",\"thoughtSignature\":\"sig\"}]}}]}\n\n",
         );
 
@@ -6886,19 +7098,21 @@ fn usage_shape_completion_keeps_provider_and_payload_boundaries() {
         b"event: message_stop\n\n",
         b"event: message_stop\ndata: {\"type\":\"message_delta\"}\n\n",
     ] {
-        assert!(!sse_event_completes_response(
-            ProviderCapability::AnthropicMessages,
-            &parse_sse_event(raw),
-        ));
+        assert!(
+            !crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).is_some_and(|event| {
+                sse_event_completes_response(ProviderCapability::AnthropicMessages, &event)
+            })
+        );
     }
     for raw in [
         b"event: response.completed\ndata: {bad-json}\n\n".as_slice(),
         b"event: response.completed\n\n",
     ] {
-        assert!(!sse_event_completes_response(
-            ProviderCapability::OpenaiResponses,
-            &parse_sse_event(raw),
-        ));
+        assert!(
+            !crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).is_some_and(|event| {
+                sse_event_completes_response(ProviderCapability::OpenaiResponses, &event)
+            })
+        );
     }
     assert!(sse_event_completes_response(
         ProviderCapability::OpenaiResponses,
@@ -6977,11 +7191,11 @@ fn semantic_content_classifier_matches_provider_wire_shapes() {
         ProviderCapability::GeminiGenerateContent,
         &gemini_oauth_text
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_oauth_thought
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_thought
     ));
@@ -7009,7 +7223,7 @@ fn semantic_content_classifier_matches_provider_wire_shapes() {
         ProviderCapability::GeminiGenerateContent,
         &gemini_fn_call
     ));
-    assert!(!is_semantic_content_frame(
+    assert!(is_semantic_content_frame(
         ProviderCapability::GeminiGenerateContent,
         &gemini_thought_fn_call
     ));
@@ -7504,6 +7718,7 @@ async fn websocket_shape_failure_fails_closed_with_502_or_503() {
             .expect("request authenticates");
         let (observer, request_id) = lifecycle.websocket_observer("/v1/responses");
         let frame = Bytes::from_static(br#"{"model":"gpt-test","store":false}"#);
+        let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
         let err = match lifecycle.shape_websocket_frame_with_surface(
             &auth,
             WebSocketIngress {
@@ -7515,12 +7730,147 @@ async fn websocket_shape_failure_fails_closed_with_502_or_503() {
             &request_id,
             observer.as_ref(),
             false,
+            &parsed,
         ) {
             Ok(_) => panic!("websocket frame shaping failure must fail closed"),
             Err(err) => err,
         };
         assert_eq!(err.status, expected_status);
         assert_eq!(err.code, expected_code);
+    }
+}
+
+#[tokio::test]
+async fn oauth_websocket_shape_uses_plugin_output_and_preserves_passthrough_wire() {
+    use cc_lb_control::api_keys::principal_view::{DialectCache, ShapePluginCache};
+
+    struct ReplaceFrame(&'static [u8]);
+    impl UpstreamDialect for ReplaceFrame {
+        fn shape(
+            &self,
+            context: &DialectShapeContext,
+            upstream: &Upstream,
+            principal: &Principal,
+            builder: &mut ShapedRequestBuilder,
+        ) -> Result<ShapedRequest, DialectError> {
+            let mut context = context.clone();
+            context.body_bytes = Bytes::from_static(self.0);
+            RawPassthroughDialect {
+                base_url: Url::parse("https://chatgpt.com/backend-api/codex")
+                    .expect("test URL parses"),
+                openai_oauth: true,
+            }
+            .shape(&context, upstream, principal, builder)
+        }
+    }
+
+    let frame = Bytes::from_static(
+        br#"{ "type": "response.create", "service_tier": "priority", "store": false, "input": [] }"#,
+    );
+    let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
+    let replacement = concat!(
+        r#"{ "type": "response.create", "input": "plugin", "service_tier": "flex", "#,
+        r#""metadata": {"from":"plugin"}, "stream_id": "lane" }"#,
+    )
+    .as_bytes();
+    let normalized_wire = concat!(
+        r#"{"input":[{"content":[{"text":"plugin","type":"input_text"}],"role":"user","type":"message"}],"#,
+        r#""service_tier":"default","store":false,"type":"response.create"}"#,
+    )
+    .as_bytes();
+    let unchanged_plugin = Arc::new(RawPassthroughDialect {
+        base_url: Url::parse("https://chatgpt.com/backend-api/codex").expect("test URL parses"),
+        openai_oauth: true,
+    });
+    let rewrite_plugin = Arc::new(ReplaceFrame(replacement));
+    let invalid_plugin = Arc::new(ReplaceFrame(b"{"));
+    let invalid_utf8_plugin = Arc::new(ReplaceFrame(b"{\"input\":\"\xff\"}"));
+
+    for (dialect, codex_backend, expected) in [
+        (None, false, Some(frame.as_ref())),
+        (
+            Some(unchanged_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            Some(frame.as_ref()),
+        ),
+        (
+            Some(rewrite_plugin.clone() as Arc<dyn UpstreamDialect>),
+            false,
+            Some(normalized_wire),
+        ),
+        (
+            Some(rewrite_plugin as Arc<dyn UpstreamDialect>),
+            true,
+            Some(replacement),
+        ),
+        (
+            Some(invalid_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            None,
+        ),
+        (
+            Some(invalid_utf8_plugin as Arc<dyn UpstreamDialect>),
+            false,
+            None,
+        ),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let record = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        let upstream_id = record.id;
+        let dialect = dialect.map_or(DialectCache::Inherit, |dialect| {
+            DialectCache::Explicit(ShapePluginCache { dialect })
+        });
+        let view = provenance_view(
+            failure_principal_view("principal-test", (None, dialect)),
+            Arc::new(TestSignerFactory),
+            vec![record],
+        );
+        let lifecycle = provenance_lifecycle(view, Arc::new(QueueDispatch::new(vec![])), &bus);
+        let request = failure_request(Bytes::new());
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("request authenticates");
+        let result = lifecycle.shape_websocket_frame_with_surface(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &frame,
+                query: None,
+            },
+            upstream_id,
+            "req-ws-shape",
+            None,
+            codex_backend,
+            &parsed,
+        );
+        if let Some(expected) = expected {
+            let shaped = result
+                .expect("frame shapes successfully")
+                .expect("OAuth upstream supplies a shaped frame");
+            assert_eq!(shaped.frame.as_ref(), expected);
+            let normalized = !codex_backend && expected != frame.as_ref();
+            assert_eq!(shaped.oauth_compat, normalized);
+            if normalized {
+                assert_eq!(shaped.echo_metadata, Some(json!({"from":"plugin"})));
+                assert_eq!(shaped.sent_service_tier.as_deref(), Some("default"));
+            } else {
+                assert!(shaped.echo_metadata.is_none());
+                if codex_backend {
+                    assert_eq!(shaped.sent_service_tier.as_deref(), Some("flex"));
+                } else {
+                    assert_eq!(shaped.frame.as_ptr(), frame.as_ptr());
+                    assert_eq!(shaped.sent_service_tier.as_deref(), Some("priority"));
+                }
+            }
+        } else {
+            let Err(error) = result else {
+                panic!("invalid plugin body must fail closed");
+            };
+            assert_eq!(error.status, 400);
+            assert_eq!(error.code, "invalid_request_error");
+            assert_eq!(error.message, "WebSocket frame must be JSON");
+        }
     }
 }
 
@@ -8376,7 +8726,7 @@ async fn responses_websocket_subscription_preference_provides_ordered_fallbacks_
     let second_id = Uuid::from_u128(102);
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -8424,7 +8774,7 @@ async fn responses_websocket_subscription_preference_provides_ordered_fallbacks_
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         LifecycleConfig::default(),
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     )
     .with_event_bus(bus);
 
@@ -8596,7 +8946,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
 
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -8672,7 +9022,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         config,
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     )
     .with_event_bus(bus)
     .with_upstream_affinity_store(Arc::new(EmptyAffinityStore));
@@ -8779,8 +9129,8 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
         .await
         .expect("pinned continuation must still be allowed on exhausted candidate");
 
-    // 3. Hybrid reasoning uses the full dispatchable pool under subscription-preference:
-    //    multi-upstream unpinned -> StrippedUpfront; single-owner or lone healthy -> RetryStripAll.
+    // 3. Hybrid reasoning tries a verbatim turn in the OAuth-only pool, even
+    // when the subscription filter leaves additional dispatchable candidates.
     let reasoning_frame = Bytes::from_static(
         br#"{"model":"gpt-6.2-sol","store":false,"input":[{"type":"reasoning","id":"rs_foreign","encrypted_content":"gAAAAABforeign_reason","summary":[]},{"type":"message","role":"user","content":"hi"}]}"#,
     );
@@ -8807,9 +9157,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             multi_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::StrippedUpfront { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "multi-upstream subscription-preference pool must strip unestablished reasoning upfront"
+        "OAuth-only pool must keep unestablished reasoning verbatim, including on failover"
     );
 
     let (observer, request_id) = lifecycle.websocket_observer("/v1/responses");
@@ -8832,9 +9182,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             pinned_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::RetryStripAll { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "single-owner turn must preserve RetryStripAll behavior"
+        "a pinned OAuth owner can still try unestablished reasoning verbatim"
     );
 
     // Mark all OAuth accounts except oauth_ids[0] exhausted so only 1 upstream is dispatchable.
@@ -8877,9 +9227,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             single_healthy_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::RetryStripAll { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "single healthy OAuth upstream without non-blocked fallbacks must keep RetryStripAll"
+        "a lone healthy OAuth upstream can still try unestablished reasoning verbatim"
     );
 }
 
@@ -9094,174 +9444,6 @@ fn provider_state_marker_probe_detects_split_keys_and_skips_stateless_events() {
         &buffer[probe_start..]
     ));
 }
-fn sticky_metadata(
-    session_id: &str,
-    request_kind: &str,
-    claude_agent_id: Option<&str>,
-) -> RequestCacheMetadata {
-    RequestCacheMetadata {
-        thread_id: Some(session_id.to_owned()),
-        observed_session_id: Some(session_id.to_owned()),
-        request_kind: Some(request_kind.to_owned()),
-        claude_agent_id: claude_agent_id.map(ToOwned::to_owned),
-        ..RequestCacheMetadata::default()
-    }
-}
-
-#[test]
-fn thread_sticky_subagent_latch_seeds_omp_and_senpi_and_rewrites_main() {
-    let latch = ThreadStickySubagentLatch::default();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        HeaderName::from_static("x-session-affinity"),
-        HeaderValue::from_static("sticky-thread"),
-    );
-    let omp = json!({
-        "system": "You are omp's trusted coding assistant.",
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut omp_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&omp),
-        None,
-        None,
-        None,
-    );
-    assert_eq!(omp_metadata.request_kind.as_deref(), Some("subagent"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&omp), &mut omp_metadata);
-
-    let senpi = json!({
-        "system": "You are senpi, a coding agent.",
-        "messages": [{"role": "user", "content": "Task: Review the auth change"}]
-    });
-    let mut senpi_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&senpi),
-        None,
-        None,
-        None,
-    );
-    assert_eq!(senpi_metadata.request_kind.as_deref(), Some("subagent"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-b", Some(&senpi), &mut senpi_metadata);
-
-    let ordinary = json!({
-        "system": "You are omp's trusted coding assistant.",
-        "messages": [{"role": "user", "content": "continue"}]
-    });
-    let mut ordinary_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&ordinary),
-        None,
-        None,
-        None,
-    );
-    apply_thread_sticky_subagent_latch(
-        &latch,
-        "principal-a",
-        Some(&ordinary),
-        &mut ordinary_metadata,
-    );
-    assert_eq!(ordinary_metadata.request_kind.as_deref(), Some("subagent"));
-
-    let mut isolated_metadata = request_cache_metadata_from_value_with_analysis_for_capability(
-        &headers,
-        Some(&ordinary),
-        None,
-        None,
-        None,
-    );
-    apply_thread_sticky_subagent_latch(
-        &latch,
-        "principal-c",
-        Some(&ordinary),
-        &mut isolated_metadata,
-    );
-    assert_eq!(isolated_metadata.request_kind.as_deref(), Some("main"));
-}
-
-#[test]
-fn thread_sticky_subagent_latch_preserves_one_shot_and_exclusion_results() {
-    let latch = ThreadStickySubagentLatch::default();
-    let seed = json!({
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut seed_metadata = sticky_metadata("sticky-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut seed_metadata);
-    for request_kind in [
-        "compaction",
-        "recap",
-        "session_title",
-        "auto_thinking",
-        "side",
-        "advisor",
-        "notification",
-        "look_at",
-    ] {
-        let mut metadata = sticky_metadata("sticky-thread", request_kind, None);
-        apply_thread_sticky_subagent_latch(&latch, "principal-a", None, &mut metadata);
-        assert_eq!(metadata.request_kind.as_deref(), Some(request_kind));
-    }
-    let mut explicit_main = sticky_metadata("sticky-thread", "main", None);
-    explicit_main.explicit_request_class = Some("main".to_owned());
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", None, &mut explicit_main);
-    assert_eq!(explicit_main.request_kind.as_deref(), Some("main"));
-
-    let hermes = json!({
-        "system": "You are Hermes Agent, an intelligent AI assistant created by Nous Research.",
-        "messages": [{"role": "user", "content": "Review the conversation above and consider saving to memory if appropriate."}]
-    });
-    let mut hermes_metadata = sticky_metadata("hermes-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&hermes), &mut hermes_metadata);
-    let mut hermes_ordinary = sticky_metadata("hermes-thread", "main", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&hermes), &mut hermes_ordinary);
-    assert_eq!(hermes_ordinary.request_kind.as_deref(), Some("main"));
-
-    let mut claude_seed = sticky_metadata("claude-thread", "subagent", Some("agent-1"));
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut claude_seed);
-    let mut claude_ordinary = sticky_metadata("claude-thread", "main", None);
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut claude_ordinary);
-    assert_eq!(claude_ordinary.request_kind.as_deref(), Some("main"));
-
-    let mut no_thread = RequestCacheMetadata {
-        request_kind: Some("subagent".to_owned()),
-        ..RequestCacheMetadata::default()
-    };
-    apply_thread_sticky_subagent_latch(&latch, "principal-a", Some(&seed), &mut no_thread);
-    assert!(!latch.observe(
-        ThreadStickySubagentKey {
-            principal_id: "principal-a".to_owned(),
-            observed_session_id: "no-thread".to_owned(),
-        },
-        false,
-    ));
-}
-
-#[test]
-fn thread_sticky_subagent_latch_evicts_oldest_entry_per_shard() {
-    let latch = ThreadStickySubagentLatch::default();
-    let first = ThreadStickySubagentKey {
-        principal_id: "principal".to_owned(),
-        observed_session_id: "thread-0".to_owned(),
-    };
-    let shard = ThreadStickySubagentLatch::shard_index(&first);
-    let mut keys = vec![first];
-    let mut index = 1;
-    while keys.len() <= MAX_THREAD_STICKY_SUBAGENTS_PER_SHARD {
-        let key = ThreadStickySubagentKey {
-            principal_id: "principal".to_owned(),
-            observed_session_id: format!("thread-{index}"),
-        };
-        index += 1;
-        if ThreadStickySubagentLatch::shard_index(&key) == shard {
-            keys.push(key);
-        }
-    }
-    for key in &keys {
-        assert!(latch.observe(key.clone(), true));
-    }
-    assert!(!latch.observe(keys[0].clone(), false));
-    assert!(latch.observe(keys[1].clone(), false));
-}
 
 #[tokio::test]
 async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_reachable_behind_16_oauth()
@@ -9343,7 +9525,7 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
 
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -9380,7 +9562,7 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         LifecycleConfig::default(),
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     );
     let frame = Bytes::from_static(br#"{"model":"gpt-6.2-sol","store":false}"#);
     let body = Arc::new(serde_json::from_slice::<Value>(&frame).expect("frame parses"));
@@ -9420,171 +9602,6 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
             .any(|c| c.upstream_id == api_key_2 && c.is_api_key),
         "second API-key fallback must remain reachable when 15 OAuth + 1 API key already fill ordinary fallbacks"
     );
-}
-
-#[tokio::test]
-async fn thread_sticky_subagent_latch_async_replicates_via_l2_and_caches_l1_without_repeat_reads() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct StubStickyStore {
-        rows: std::sync::Mutex<std::collections::HashMap<(String, String), u64>>,
-        lookups: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl cc_lb_storage_api::ThreadStickySubagentStore for StubStickyStore {
-        async fn seed_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-            ttl_secs: u64,
-        ) -> cc_lb_storage_api::StorageResult<()> {
-            let expires_at = now_unix_secs.saturating_add(ttl_secs);
-            self.rows
-                .lock()
-                .unwrap()
-                .entry((principal_id.to_owned(), observed_session_id.to_owned()))
-                .and_modify(|existing| *existing = (*existing).max(expires_at))
-                .or_insert(expires_at);
-            Ok(())
-        }
-
-        async fn is_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            Ok(self
-                .rows
-                .lock()
-                .unwrap()
-                .get(&(principal_id.to_owned(), observed_session_id.to_owned()))
-                .copied()
-                .filter(|expires_at| *expires_at > now_unix_secs))
-        }
-
-        async fn purge_expired_thread_sticky_subagents(
-            &self,
-            _now_unix_secs: u64,
-            _batch_size: usize,
-        ) -> cc_lb_storage_api::StorageResult<u64> {
-            Ok(0)
-        }
-    }
-
-    let clock = cc_lb_clock::TestClock::new_at_secs(1_700_000_000);
-    let shared_store = StubStickyStore {
-        rows: std::sync::Mutex::new(std::collections::HashMap::new()),
-        lookups: AtomicUsize::new(0),
-    };
-    let replica_a = ThreadStickySubagentLatch::default();
-    let replica_b = ThreadStickySubagentLatch::default();
-
-    // Negative miss on Replica B before Replica A seeds gets cached in L1.
-    let mut pre_seed = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut pre_seed,
-    )
-    .await;
-    assert_eq!(pre_seed.request_kind.as_deref(), Some("main"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Repeat miss on Replica B hits negative L1 with 0 DB lookups.
-    let mut pre_seed_2 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut pre_seed_2,
-    )
-    .await;
-    assert_eq!(pre_seed_2.request_kind.as_deref(), Some("main"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Replica A seeds L1 + L2.
-    let seed = json!({
-        "messages": [{"role": "user", "content": "Complete assignment thoroughly:\n\n# Target"}]
-    });
-    let mut seed_meta = sticky_metadata("cross-replica-thread", "subagent", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_a,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        Some(&seed),
-        &mut seed_meta,
-    )
-    .await;
-
-    // Even if notification was dropped (only clearing negatives), Replica B consults L2 and promotes to L1.
-    replica_b.clear_negative_entries();
-    let mut follow_1 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut follow_1,
-    )
-    .await;
-    assert_eq!(follow_1.request_kind.as_deref(), Some("subagent"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 2);
-
-    // Next turn on Replica B hits positive L1 with 0 DB queries.
-    let mut follow_2 = sticky_metadata("cross-replica-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut follow_2,
-    )
-    .await;
-    assert_eq!(follow_2.request_kind.as_deref(), Some("subagent"));
-    assert_eq!(shared_store.lookups.load(Ordering::SeqCst), 2);
-
-    // Advancing past the stored expiry must expire Replica B's positive L1 entry instead of
-    // extending it by another 24h from Replica B's lookup timestamp.
-    shared_store.rows.lock().unwrap().insert(
-        ("principal-a".to_owned(), "expiring-thread".to_owned()),
-        1_700_000_010,
-    );
-    let mut before_expiry = sticky_metadata("expiring-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut before_expiry,
-    )
-    .await;
-    assert_eq!(before_expiry.request_kind.as_deref(), Some("subagent"));
-
-    clock.set_unix_secs(1_700_000_011);
-    let mut after_expiry = sticky_metadata("expiring-thread", "main", None);
-    apply_thread_sticky_subagent_latch_async(
-        &replica_b,
-        Some(&shared_store),
-        &clock,
-        "principal-a",
-        None,
-        &mut after_expiry,
-    )
-    .await;
-    assert_eq!(after_expiry.request_kind.as_deref(), Some("main"));
 }
 
 #[tokio::test]
@@ -9630,17 +9647,20 @@ async fn failed_shape_instantiation_fails_closed_for_http_and_websocket() {
         .authenticate(request.headers())
         .await
         .expect("request authenticates");
+    let frame = Bytes::from_static(br#"{"type":"response.create","model":"claude-3"}"#);
+    let parsed = sonic_rs::from_slice(&frame).expect("test frame parses");
     let ws_err = match lifecycle.shape_websocket_frame_with_surface(
         &auth,
         WebSocketIngress {
             headers: &HeaderMap::new(),
-            frame: &Bytes::from_static(br#"{"type":"response.create","model":"claude-3"}"#),
+            frame: &frame,
             query: None,
         },
         up_id,
         "req-ws-fail-closed",
         None,
         false,
+        &parsed,
     ) {
         Ok(_) => panic!("WS shaping must fail closed when shape instantiation failed"),
         Err(err) => err,
@@ -10330,6 +10350,7 @@ async fn http_admission_and_settlement_exempt_openai_oauth_272k_while_api_key_ap
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),
@@ -10753,5 +10774,420 @@ fn reduce_fanout_and_merge_fanout_directives_preserve_per_attempt_bypass() {
             ResponseTransformDirective::Default,
         ),
         ResponseTransformDirective::Default
+    );
+}
+
+#[test]
+fn xai_oauth_websocket_eligibility_allows_default_and_api_xai_hosts() {
+    use cc_lb_domain::UpstreamKind;
+
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        None
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("api.x.ai")
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("us-east-1.api.x.ai.")
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("cli-chat-proxy.grok.com")
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiApiKey,
+        Some("custom-gateway.example.com")
+    ));
+    assert!(!Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiApiKey,
+        Some("cli-chat-proxy.grok.com")
+    ));
+}
+
+#[tokio::test]
+async fn xai_websocket_large_benign_turn_uses_raw_frame_fallback_and_escaped_file_id_fails_closed()
+{
+    let xai_a = Uuid::from_u128(0xF101);
+    let xai_b = Uuid::from_u128(0xF102);
+    let upstreams = vec![
+        UpstreamRecord {
+            id: xai_a,
+            name: "xai-a".to_owned(),
+            kind: StorageRecordKind::XaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://api.x.ai/").unwrap()),
+            ..Default::default()
+        },
+        UpstreamRecord {
+            id: xai_b,
+            name: "xai-b".to_owned(),
+            kind: StorageRecordKind::XaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://api.x.ai/").unwrap()),
+            ..Default::default()
+        },
+    ];
+    let principal_view = failure_principal_view(
+        "principal-test",
+        (
+            None,
+            cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+        ),
+    );
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(TestSignerFactory))
+        .principal_view(principal_view)
+        .upstream_records(upstreams)
+        .build();
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        failure_authn(),
+        Arc::new(DynamicViewHolder::new(view)),
+        Arc::new(QueueDispatch::new(Vec::new())),
+        LifecycleConfig::default(),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
+    );
+    let request = failure_request(Bytes::new());
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("authenticates");
+
+    // 45,000 structured items yield >135,000 container nodes (> MAX_INSPECT_NODES = 131_072).
+    let large_items: Vec<Value> = (0..45_000)
+        .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+        .collect();
+    let benign_frame = Bytes::from(
+        serde_json::to_vec(&json!({
+            "type": "response.create",
+            "model": "grok-4.7",
+            "input": large_items,
+            "store": false
+        }))
+        .unwrap(),
+    );
+    let benign_body = Arc::new(serde_json::from_slice::<Value>(&benign_frame).unwrap());
+    let (observer, request_id) = lifecycle.websocket_observer("/xai/v1/responses");
+    let empty_rate_limited = HashSet::new();
+    let prepared = lifecycle
+        .prepare_websocket_turn_with_surface_and_session(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &benign_frame,
+                query: None,
+            },
+            benign_body,
+            WebSocketTurnOwner::None,
+            observer,
+            &request_id,
+            false,
+            ProviderCapability::XaiResponses,
+            true,
+            false,
+            &empty_rate_limited,
+        )
+        .await
+        .expect("benign >131k WS payload clears raw-frame fallback without false 409");
+    assert_eq!(prepared.candidates.len(), 2);
+
+    // Escaped `"fil\u0065_id"` past the 131k node budget must still fail closed with 409 on multi-key pool.
+    let mut escaped_items = large_items;
+    escaped_items.push(json!("__ESCAPE_MARKER__"));
+    let escaped_frame = Bytes::from(
+        serde_json::to_string(&json!({
+            "type": "response.create",
+            "model": "grok-4.7",
+            "input": escaped_items,
+            "store": false,
+        }))
+        .unwrap()
+        .replace(
+            r#""__ESCAPE_MARKER__""#,
+            r#"{"type":"input_file","fil\u0065_id":"file_ws_esc"}"#,
+        )
+        .into_bytes(),
+    );
+    let escaped_body = Arc::new(serde_json::from_slice::<Value>(&escaped_frame).unwrap());
+    let (observer_err, request_id_err) = lifecycle.websocket_observer("/xai/v1/responses");
+    let Err(err) = lifecycle
+        .prepare_websocket_turn_with_surface_and_session(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &escaped_frame,
+                query: None,
+            },
+            escaped_body,
+            WebSocketTurnOwner::None,
+            observer_err,
+            &request_id_err,
+            false,
+            ProviderCapability::XaiResponses,
+            true,
+            false,
+            &empty_rate_limited,
+        )
+        .await
+    else {
+        panic!("escaped fil\\u0065_id past 131k node budget must fail closed on multi-key pool");
+    };
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn xai_websocket_binds_record_the_grok_team() {
+    #[derive(Default)]
+    struct RecordingAffinityStore(Mutex<Vec<UpstreamAffinityBinding>>);
+    #[async_trait]
+    impl UpstreamAffinityStore for RecordingAffinityStore {
+        async fn resolve_upstream_affinities(
+            &self,
+            _keys: &[UpstreamAffinityKey],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<Vec<UpstreamAffinityBinding>> {
+            Ok(Vec::new())
+        }
+
+        async fn read_upstream_owner_epoch(
+            &self,
+            _upstream_id: cc_lb_storage_api::UpstreamRecordId,
+            _expected_spec_revision: u64,
+        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
+            Ok(Some(0))
+        }
+
+        async fn bind_upstream_affinities(
+            &self,
+            bindings: &[UpstreamAffinityBinding],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<()> {
+            self.0
+                .lock()
+                .expect("binding lock")
+                .extend_from_slice(bindings);
+            Ok(())
+        }
+
+        async fn purge_expired_upstream_affinities(
+            &self,
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+            _batch_size: usize,
+        ) -> cc_lb_storage_api::StorageResult<u64> {
+            Ok(0)
+        }
+    }
+
+    let team = Uuid::from_u128(42);
+    let mut grok = upstream_record_with_kind(StorageRecordKind::XaiOauth);
+    grok.id = Uuid::from_u128(7);
+    let mut key = upstream_record_with_kind(StorageRecordKind::XaiApiKey);
+    key.id = Uuid::from_u128(8);
+    let view = DynamicViewBuilder::from_view(&provenance_view(
+        failure_principal_view(
+            "principal-test",
+            (
+                None,
+                cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+            ),
+        ),
+        Arc::new(TestSignerFactory),
+        vec![grok.clone(), key.clone()],
+    ))
+    .xai_replay_teams(HashMap::from([(grok.id, team)]))
+    .build();
+    let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+    let store = Arc::new(RecordingAffinityStore::default());
+    let lifecycle = provenance_lifecycle(view, Arc::new(QueueDispatch::new(Vec::new())), &bus)
+        .with_upstream_affinity_store(store.clone());
+    let req = Request::builder()
+        .uri("/v1/responses")
+        .header("x-api-key", failure_key_fixture().plaintext.as_str())
+        .body(Bytes::new())
+        .expect("request builds");
+    let auth = lifecycle
+        .authenticate(req.headers())
+        .await
+        .expect("request authenticates");
+    for (upstream, response_id) in [(grok.id, "resp_team"), (key.id, "resp_key")] {
+        lifecycle
+            .bind_websocket_response_with_pending(
+                &auth,
+                upstream,
+                &json!({"id": response_id}),
+                None,
+                false,
+                &[],
+                ProviderCapability::XaiResponses,
+            )
+            .await
+            .expect("xAI response binds");
+    }
+    let epochs: HashMap<Uuid, u64> = store
+        .0
+        .lock()
+        .expect("binding lock")
+        .iter()
+        .map(|binding| (binding.upstream_id, binding.owner_epoch))
+        .collect();
+    assert_eq!(
+        epochs.get(&grok.id),
+        Some(&cc_lb_control::xai_subscription::replay_epoch(team))
+    );
+    assert_eq!(epochs.get(&key.id), Some(&0));
+}
+
+/// Streams `sse` from an `openai_oauth` upstream to a `/v1/chat/completions`
+/// client and returns the HTTP status, wire body, and terminal reason.
+async fn stream_chat_completions_from_responses_sse(
+    sse: String,
+) -> (StatusCode, Bytes, cc_lb_lifecycle::TerminationReason) {
+    let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+    let mut rx = subscribe_lifecycle(&bus);
+    let view = provenance_view(
+        failure_principal_view("principal-test", default_artifacts()),
+        Arc::new(TestSignerFactory),
+        vec![upstream_record_with_kind(StorageRecordKind::OpenaiOauth)],
+    );
+    let dispatcher = Arc::new(QueueDispatch::new(vec![Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("response builds"))]));
+    let lifecycle = provenance_lifecycle(view, dispatcher, &bus);
+    let mut req = Request::builder()
+        .method(http::Method::POST)
+        .uri("/v1/chat/completions")
+        .header("x-api-key", failure_key_fixture().plaintext.as_str())
+        .body(Bytes::from_static(
+            br#"{"model":"gpt-test","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .expect("request builds");
+    req.extensions_mut()
+        .insert(ProviderScope(cc_lb_domain::Provider::Openai));
+    let auth = lifecycle
+        .authenticate(req.headers())
+        .await
+        .expect("request authenticates");
+    let response = lifecycle
+        .handle(req, &auth)
+        .await
+        .expect("lifecycle handles request");
+    let (status, body) = collect_response_body(response).await;
+    let reason = terminal_snapshot(&drain_events(&mut rx)).reason;
+    (status, body, reason)
+}
+
+const RESPONSES_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const RESPONSES_IN_PROGRESS: &str = "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const RESPONSES_TEXT_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n";
+const RESPONSES_COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n";
+
+fn assert_no_raw_responses_leak(body: &str) {
+    assert!(
+        !body.contains("response.created")
+            && !body.contains("response.in_progress")
+            && !body.contains("response.output_text.delta")
+            && !body.contains("response.completed"),
+        "raw Responses SSE leaked to the Chat client: {body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_forwards_canonical_keepalive_for_non_dispatch_blocks_mid_stream() {
+    let sse = [
+        RESPONSES_CREATED,
+        RESPONSES_IN_PROGRESS,
+        ": keep-alive\n\n",
+        "\n\n",
+        "event: ping\n\n",
+        "data:\n\n",
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.contains(":\n\n"),
+        "keepalive must reach the client: {body}"
+    );
+    assert!(
+        !body.contains("keep-alive"),
+        "upstream comment text must be canonicalized: {body}"
+    );
+    assert!(
+        body.contains("chat.completion.chunk"),
+        "chat chunks missing: {body}"
+    );
+    assert!(body.contains("\"hello\""), "text delta missing: {body}");
+    assert!(body.contains("data: [DONE]\n\n"), "[DONE] missing: {body}");
+    assert_no_raw_responses_leak(&body);
+    assert_eq!(
+        reason,
+        cc_lb_lifecycle::TerminationReason::Success,
+        "body={body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_keepalive_before_response_created_is_forwarded_without_raw_leak() {
+    let sse = [
+        ": keep-alive\n\n",
+        RESPONSES_CREATED,
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.starts_with(":\n\n"),
+        "keepalive must lead the stream: {body}"
+    );
+    assert!(body.contains("data: [DONE]\n\n"), "[DONE] missing: {body}");
+    assert_no_raw_responses_leak(&body);
+    assert_eq!(
+        reason,
+        cc_lb_lifecycle::TerminationReason::Success,
+        "body={body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_malformed_event_before_response_created_fails_closed() {
+    let sse = [
+        "data: {broken\n\n",
+        RESPONSES_CREATED,
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.starts_with("event: error\n") && body.contains("response_transform_error"),
+        "malformed upstream event must emit classified transform error frame: {body}"
+    );
+    assert_no_raw_responses_leak(&body);
+    assert!(
+        !body.contains("data: [DONE]"),
+        "stream must not complete: {body}"
+    );
+    assert!(
+        matches!(reason, cc_lb_lifecycle::TerminationReason::ErrorCode(_)),
+        "transform failure must terminate with an error: {reason:?}; body={body}"
     );
 }

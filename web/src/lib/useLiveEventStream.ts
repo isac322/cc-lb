@@ -11,6 +11,7 @@ import {
   type RequestEventUpdate,
   RequestEventUpdateSchema,
   resolveAdminApiUrl,
+  VIEW_AS_ROLE_HEADER,
 } from './api';
 import { getAdminToken } from './auth';
 import {
@@ -23,6 +24,7 @@ import {
   removeLivePartial,
   upsertLiveEvent,
 } from './upsertReducer';
+import { getViewAsRoleId, VIEW_AS_ROLE_CHANGED_EVENT } from './viewAsRole';
 import { useVisibility } from './visibilityManager';
 
 export type ConnectionStatus =
@@ -53,6 +55,10 @@ export interface LiveEventStreamFilters
   readonly principal_id?: string;
   readonly upstream_id?: string;
   readonly thread_id?: string;
+  readonly harness?: string;
+  readonly harness_session_id?: string;
+  readonly request_kind?: string;
+  readonly missing_identity?: string;
   readonly model?: string;
   readonly status_class?: string;
   readonly event_kind?: string;
@@ -336,16 +342,32 @@ export function useLiveEventStream(
       `/admin/v1/events/stream?${params.toString()}`,
     );
 
+    const viewAsRoleId = getViewAsRoleId();
+    const headers: Record<string, string> = {};
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (viewAsRoleId) {
+      headers[VIEW_AS_ROLE_HEADER] = viewAsRoleId;
+    }
+
     clientRef.current = createEventSource({
       url,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers,
       initialLastEventId:
         lastCursorRef.current ?? seedCursorRef.current ?? undefined,
       onConnect: () => {
         if (!isCurrentConnection()) return;
         // The server tracks admitted partials per connection. A completion
         // outside this scope cannot be replayed by the filtered delta query.
-        if (connectionFilters.upstream_id || connectionFilters.providers) {
+        if (
+          connectionFilters.upstream_id ||
+          connectionFilters.providers ||
+          connectionFilters.harness ||
+          connectionFilters.harness_session_id ||
+          connectionFilters.request_kind ||
+          connectionFilters.missing_identity
+        ) {
           let changed = false;
           for (const [id, entry] of eventsMapRef.current) {
             if (entry.phase === 'partial') {
@@ -353,7 +375,10 @@ export function useLiveEventStream(
               changed = true;
             }
           }
-          if (changed) flushVersionUpdate();
+          if (changed) {
+            versionDirtyRef.current = true;
+            flushVersionUpdate();
+          }
         }
         updateStatus('connecting');
         setError(null);
@@ -449,6 +474,7 @@ export function useLiveEventStream(
         eventsMapRef.current,
         tombstonesRef.current,
         raw.event_id,
+        !('finalized' in raw && raw.finalized === false),
       );
     }
 
@@ -533,10 +559,31 @@ export function useLiveEventStream(
       setError(new Error('Unauthorized'));
     };
 
+    const handleViewAsChanged = () => {
+      clearReconnectTimeout();
+      closeCurrentConnection();
+      eventsMapRef.current.clear();
+      finalizedIdsRef.current.clear();
+      tombstonesRef.current.clear();
+      lastCursorRef.current = null;
+      resumeNeedsBackfillRef.current = false;
+      setVersion((t) => t + 1);
+      if (enabledRef.current && pauseReasonRef.current === 'active') {
+        updateStatus('connecting');
+        setError(null);
+        void connectRef.current?.(false);
+      }
+    };
+
     window.addEventListener('cclb:auth-required', handleAuthRequired);
+    window.addEventListener(VIEW_AS_ROLE_CHANGED_EVENT, handleViewAsChanged);
 
     return () => {
       window.removeEventListener('cclb:auth-required', handleAuthRequired);
+      window.removeEventListener(
+        VIEW_AS_ROLE_CHANGED_EVENT,
+        handleViewAsChanged,
+      );
       clearReconnectTimeout();
       discardVersionUpdate();
       closeCurrentConnection();

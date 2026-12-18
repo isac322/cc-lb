@@ -408,6 +408,9 @@ pub(crate) fn expected_fingerprint(hook: HookKind, version: WireVersion) -> Opti
         (HookKind::Filter, WireVersion::V3) => {
             Some(<cc_lb_plugin_wire::v3::FilterRequest as WireSchema>::FINGERPRINT)
         }
+        (HookKind::Filter, WireVersion::V4) => {
+            Some(<cc_lb_plugin_wire::v4::FilterRequest as WireSchema>::FINGERPRINT)
+        }
         (HookKind::Shape, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::ShapeRequest as WireSchema>::FINGERPRINT)
         }
@@ -448,6 +451,11 @@ mod tests {
             .expect("filter V3 schema")
             .to_vec()
     }
+    fn filter_v4_section_bytes() -> Vec<u8> {
+        expected_fingerprint(HookKind::Filter, WireVersion::V4)
+            .expect("filter V4 schema")
+            .to_vec()
+    }
     fn shape_v2_section_bytes() -> Vec<u8> {
         expected_fingerprint(HookKind::Shape, WireVersion::V2)
             .expect("shape V2 schema")
@@ -467,6 +475,13 @@ mod tests {
     fn filter_v3_metadata_section(hook: &str) -> Vec<u8> {
         format!(
             r#"{{"name":"x","version":"0.0.1","description":"test plugin","usage":"test usage","hooks":{{"{hook}":{{"wire_version":3,"description":"{hook} hook","usage":"call {hook}","mode":"active"}}}}}}"#
+        )
+        .into_bytes()
+    }
+
+    fn filter_v4_metadata_section(hook: &str) -> Vec<u8> {
+        format!(
+            r#"{{"name":"x","version":"0.0.1","description":"test plugin","usage":"test usage","hooks":{{"{hook}":{{"wire_version":4,"description":"{hook} hook","usage":"call {hook}","mode":"active"}}}}}}"#
         )
         .into_bytes()
     }
@@ -1004,5 +1019,91 @@ mod tests {
         );
         assert!(!inspection.hook_versions.contains_key(&HookKind::Shape));
         assert!(!inspection.hook_fingerprints.contains_key(&HookKind::Shape));
+    }
+
+    #[test]
+    fn accepts_provider_qualified_filter_v4_plugin() {
+        for provider in ["anthropic", "openai", "gemini", "xai"] {
+            let wat = qualified_filter_v3_plugin_wat(provider);
+            let hook_name = format!("filter_{provider}");
+            let bytes = wat_with_custom_sections(
+                &wat,
+                &[
+                    (
+                        &schema_section_name(HookKind::Filter, WireVersion::V4),
+                        &filter_v4_section_bytes(),
+                    ),
+                    ("cc_lb.plugin.v2", &filter_v4_metadata_section(&hook_name)),
+                ],
+            );
+            let inspection = inspect_wasm(HookKind::Filter, &bytes).expect("filter V4 plugin OK");
+            assert_eq!(inspection.metadata.name, "x");
+            assert_eq!(inspection.hook_fingerprints.len(), 1);
+            assert_eq!(inspection.hook_versions[&HookKind::Filter], WireVersion::V4);
+        }
+    }
+
+    #[test]
+    fn rejects_filter_v4_with_v3_schema_hash() {
+        let wat = qualified_filter_v3_plugin_wat("xai");
+        let bytes = wat_with_custom_sections(
+            &wat,
+            &[
+                (
+                    &schema_section_name(HookKind::Filter, WireVersion::V4),
+                    &filter_v3_section_bytes(),
+                ),
+                ("cc_lb.plugin.v2", &filter_v4_metadata_section("filter_xai")),
+            ],
+        );
+        let err = inspect_wasm(HookKind::Filter, &bytes).expect_err("V3 hash in V4 slot");
+        assert!(format!("{err}").contains("hash mismatch"), "got: {err}");
+    }
+
+    #[test]
+    fn mixed_v3_and_v4_filter_hooks_preserve_per_provider_versions() {
+        let metadata = br#"{"name":"mixed-filter","version":"0.1.0","description":"mixed filter wire versions","usage":"filter test","hooks":{"filter_anthropic":{"wire_version":3,"description":"anthropic v3","usage":"use v3","mode":"active"},"filter_xai":{"wire_version":4,"description":"xai v4","usage":"use v4","mode":"active"}}}"#;
+        let bytes = wat_with_custom_sections(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "cc_lb_alloc") (param i32 i32) (result i32) i32.const 0)
+                (func (export "cc_lb_free") (param i32 i32 i32))
+                (func (export "cc_lb_filter_anthropic") (param i32 i32) (result i64) i64.const 0)
+                (func (export "cc_lb_filter_xai") (param i32 i32) (result i64) i64.const 0)
+            )
+            "#,
+            &[
+                (
+                    &schema_section_name(HookKind::Filter, WireVersion::V3),
+                    &filter_v3_section_bytes(),
+                ),
+                (
+                    &schema_section_name(HookKind::Filter, WireVersion::V4),
+                    &filter_v4_section_bytes(),
+                ),
+                ("cc_lb.plugin.v2", metadata),
+            ],
+        );
+
+        let inspection = inspect_wasm(HookKind::Filter, &bytes).expect("mixed v3/v4 filter OK");
+        assert_eq!(
+            inspection.hook_version_for(HookKind::Filter, ProviderFamily::Anthropic),
+            Some(WireVersion::V3)
+        );
+        assert_eq!(
+            inspection.hook_version_for(HookKind::Filter, ProviderFamily::Xai),
+            Some(WireVersion::V4)
+        );
+        assert_eq!(
+            inspection.hook_fingerprint_for(HookKind::Filter, ProviderFamily::Anthropic),
+            expected_fingerprint(HookKind::Filter, WireVersion::V3)
+        );
+        assert_eq!(
+            inspection.hook_fingerprint_for(HookKind::Filter, ProviderFamily::Xai),
+            expected_fingerprint(HookKind::Filter, WireVersion::V4)
+        );
+        assert!(!inspection.hook_versions.contains_key(&HookKind::Filter));
+        assert!(!inspection.hook_fingerprints.contains_key(&HookKind::Filter));
     }
 }

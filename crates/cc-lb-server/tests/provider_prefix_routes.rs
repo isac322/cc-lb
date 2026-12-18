@@ -253,31 +253,6 @@ async fn disable_seeded_anthropic(client: &reqwest::Client, server: &common::InP
     }
 }
 
-async fn create_upstream(
-    client: &reqwest::Client,
-    server: &common::InProcessServer,
-    body: Value,
-) -> String {
-    let (status, response, _) = admin_request(
-        client,
-        server,
-        Method::POST,
-        "/admin/v1/upstreams",
-        Some(body),
-        None,
-    )
-    .await;
-    assert_eq!(
-        status,
-        reqwest::StatusCode::CREATED,
-        "create upstream: {response}"
-    );
-    response["id"]
-        .as_str()
-        .expect("created upstream id")
-        .to_owned()
-}
-
 async fn unauthenticated_post(
     server: &common::InProcessServer,
     path: &str,
@@ -329,42 +304,32 @@ async fn provider_prefixed_routes_dispatch_and_filter_by_provider() {
     let admin = reqwest::Client::new();
 
     disable_seeded_anthropic(&admin, &server).await;
-    create_upstream(
-        &admin,
-        &server,
-        json!({
-            "name": "provider-anthropic",
-            "kind": "anthropic_api_key",
-            "base_url": fake.base_url.clone(),
-            "api_key_value": "sk-ant-api03-provider-prefix-test",
-            "skip_preflight": true
-        }),
-    )
-    .await;
-    create_upstream(
-        &admin,
-        &server,
-        json!({
-            "name": "provider-openai",
-            "kind": "openai_api_key",
-            "base_url": fake.base_url.clone(),
-            "api_key_value": "sk-openai-provider-prefix-test",
-            "skip_preflight": true
-        }),
-    )
-    .await;
-    create_upstream(
-        &admin,
-        &server,
-        json!({
-            "name": "provider-gemini",
-            "kind": "gemini_api_key",
-            "base_url": fake.base_url.clone(),
-            "api_key_value": "AIza-provider-prefix-test",
-            "skip_preflight": true
-        }),
-    )
-    .await;
+    for (name, kind, key) in [
+        (
+            "provider-anthropic",
+            "anthropic_api_key",
+            "sk-ant-api03-provider-prefix-test",
+        ),
+        (
+            "provider-openai",
+            "openai_api_key",
+            "sk-openai-provider-prefix-test",
+        ),
+        (
+            "provider-gemini",
+            "gemini_api_key",
+            "AIza-provider-prefix-test",
+        ),
+    ] {
+        common::create_upstream_with_credential(
+            &admin,
+            server.admin_addr,
+            server.admin_token,
+            json!({"name": name, "kind": kind, "base_url": fake.base_url}),
+            common::FixtureCredential::ApiKey(key),
+        )
+        .await;
+    }
     tokio::time::sleep(Duration::from_millis(350)).await;
 
     let anthropic = common::http_post(
@@ -535,25 +500,25 @@ async fn provider_prefixed_routes_dispatch_and_filter_by_provider() {
         reqwest::StatusCode::OK,
         "disable OpenAI: {disabled}"
     );
-    create_upstream(
+    common::create_upstream_with_credential(
         &admin,
-        &server,
+        server.admin_addr,
+        server.admin_token,
         json!({
             "name": "provider-openai-oauth",
             "kind": "openai_oauth",
-            "base_url": fake.base_url.clone(),
-            "oauth_tokens": {
-                "access_token": "provider-prefix-oauth-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 1_900_000_000u64,
-                "refresh_token_expires_at_unix_secs": null,
-                "account_id": "provider-prefix-account",
-                "project_id": null,
-                "scopes": ["openid", "profile"],
-                "never_refresh": true
-            },
-            "skip_preflight": true
+            "base_url": fake.base_url,
         }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "provider-prefix-oauth-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 1_900_000_000u64,
+            "refresh_token_expires_at_unix_secs": null,
+            "account_id": "provider-prefix-account",
+            "project_id": null,
+            "scopes": ["openid", "profile"],
+            "never_refresh": true,
+        })),
     )
     .await;
     tokio::time::sleep(Duration::from_millis(350)).await;
@@ -595,30 +560,27 @@ async fn output_token_cap_rejects_uncapped_responses_and_gemini_generation() {
     let admin = reqwest::Client::new();
 
     disable_seeded_anthropic(&admin, &server).await;
-    create_upstream(
-        &admin,
-        &server,
-        json!({
-            "name": "provider-openai-output-cap",
-            "kind": "openai_api_key",
-            "base_url": fake.base_url.clone(),
-            "api_key_value": "sk-openai-output-cap-test",
-            "skip_preflight": true
-        }),
-    )
-    .await;
-    create_upstream(
-        &admin,
-        &server,
-        json!({
-            "name": "provider-gemini-output-cap",
-            "kind": "gemini_api_key",
-            "base_url": fake.base_url.clone(),
-            "api_key_value": "AIza-output-cap-test",
-            "skip_preflight": true
-        }),
-    )
-    .await;
+    for (name, kind, key) in [
+        (
+            "provider-openai-output-cap",
+            "openai_api_key",
+            "sk-openai-output-cap-test",
+        ),
+        (
+            "provider-gemini-output-cap",
+            "gemini_api_key",
+            "AIza-output-cap-test",
+        ),
+    ] {
+        common::create_upstream_with_credential(
+            &admin,
+            server.admin_addr,
+            server.admin_token,
+            json!({"name": name, "kind": kind, "base_url": fake.base_url}),
+            common::FixtureCredential::ApiKey(key),
+        )
+        .await;
+    }
     tokio::time::sleep(Duration::from_millis(350)).await;
 
     let before = fake.state.snapshot().len();

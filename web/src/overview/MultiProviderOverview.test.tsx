@@ -7,14 +7,14 @@ import {
   type ReactNode,
 } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DashboardUsageResponse } from '../lib/api';
+import { ApiError, type DashboardUsageResponse } from '../lib/api';
 import type { CouponInventoryResponse } from '../lib/couponInventory';
 import type * as CouponNudgeModule from '../lib/couponNudge';
 import type * as LimitResetsModule from '../lib/limitResets';
 import type * as ProvidersModule from '../lib/providers';
 import type { ProviderFamily } from '../lib/providers';
 import * as queries from '../lib/queries';
-import { successQuery } from '../lib/test-utils/hook-results';
+import { failedQuery, successQuery } from '../lib/test-utils/hook-results';
 import { MultiProviderOverview } from './MultiProviderOverview';
 
 const overviewMocks = vi.hoisted(() => ({
@@ -53,6 +53,7 @@ vi.mock('../lib/queries', async (importOriginal) => ({
   usePrincipals: vi.fn(),
   useUpstreams: vi.fn(),
   useUsage: vi.fn(),
+  usePrincipalTotalsByProvider: vi.fn(),
   useStatus: vi.fn(),
   useSubscriptionQuotaLatest: vi.fn(),
   useUpstreamOAuthStatus: vi.fn(),
@@ -214,16 +215,23 @@ describe('MultiProviderOverview layout & usage surface', () => {
         scopes: [],
       }),
     );
-    vi.mocked(queries.useUsage).mockReturnValue(
-      successQuery({
-        range: '24h',
-        step: 'hour',
-        group_by: 'principal',
-        window_start_unix_secs: 0,
-        window_end_unix_secs: 1,
-        series: [],
-        observed: true,
-      } as DashboardUsageResponse),
+    const emptyUsage: DashboardUsageResponse = {
+      range: '24h',
+      step: 'hour',
+      group_by: 'principal',
+      window_start_unix_secs: 0,
+      window_end_unix_secs: 1,
+      series: [],
+      observed: false,
+    };
+    vi.mocked(queries.useUsage).mockReturnValue(successQuery(emptyUsage));
+    vi.mocked(queries.usePrincipalTotalsByProvider).mockImplementation(
+      (_range, _step, providers) =>
+        successQuery({
+          providers: Object.fromEntries(
+            providers.map((provider) => [provider, { data: emptyUsage }]),
+          ),
+        }),
     );
     overviewMocks.inventoryQuery.mockReturnValue(successQuery(COUPON_FLEET));
   });
@@ -252,19 +260,66 @@ describe('MultiProviderOverview layout & usage surface', () => {
     expect(usageGroup.innerHTML).not.toContain('lg:grid-cols-3');
   });
 
+  it('shows the pool quota as a permission state, not a load failure, when quotas are denied', () => {
+    vi.mocked(queries.useSubscriptionQuotaLatest).mockReturnValue(
+      failedQuery(new ApiError(403, 'forbidden', null, 'Permission required')),
+    );
+    render(page());
+    expect(screen.getAllByText('Permission required')).toHaveLength(1);
+    expect(
+      screen.queryByText(
+        'Quota data could not be loaded. Refresh to try again.',
+      ),
+    ).toBeNull();
+  });
+
   it('shows the xAI request-usage column when the provider is installed', () => {
     overviewMocks.providers = ['anthropic', 'openai', 'gemini', 'xai'];
     render(page());
     expect(
       screen.getByRole('columnheader', { name: 'xAI (Grok)' }),
     ).toBeDefined();
-    expect(queries.useUsage).toHaveBeenCalledWith(
-      '24h',
-      'hour',
-      'principal',
-      undefined,
-      'totals',
-      { providers: ['xai'] },
-    );
+    expect(
+      vi
+        .mocked(queries.useUsage)
+        .mock.calls.filter(([, , group]) => group === 'principal'),
+    ).toHaveLength(0);
+    expect(
+      queries.usePrincipalTotalsByProvider,
+    ).toHaveBeenCalledExactlyOnceWith('24h', 'hour', [
+      'anthropic',
+      'openai',
+      'gemini',
+      'xai',
+    ]);
   });
+
+  it.each([403, 500])(
+    'preserves the whole-table state when one family returns %i',
+    (status) => {
+      const batch = vi
+        .mocked(queries.usePrincipalTotalsByProvider)
+        .getMockImplementation()?.('24h', 'hour', overviewMocks.providers);
+      vi.mocked(queries.usePrincipalTotalsByProvider).mockReturnValue(
+        successQuery({
+          providers: {
+            ...batch?.data?.providers,
+            openai: {
+              status,
+              error: status === 403 ? 'forbidden' : 'storage_error',
+            },
+          },
+        }),
+      );
+      render(page());
+      expect(
+        screen.getByText(
+          status === 403
+            ? 'Permission required'
+            : 'Principal usage could not be loaded. Refresh to try again.',
+        ),
+      ).toBeDefined();
+      expect(screen.queryByRole('columnheader', { name: 'OpenAI' })).toBeNull();
+    },
+  );
 });

@@ -32,8 +32,14 @@ import type {
   ConfigValidationIssue,
   ConfigValidationReport,
 } from '../../lib/api';
-import { ApiError, downloadConfigDraft } from '../../lib/api';
 import {
+  ApiError,
+  downloadConfigDraft,
+  isPermissionDenied,
+} from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
+import {
+  ANTIGRAVITY_CLIENT_SECRET_PATH,
   buildConfigEditorModel,
   CONFIG_EDITOR_CATEGORIES,
   CONFIG_EDITOR_UNASSIGNED_LABEL,
@@ -73,6 +79,7 @@ import {
   useValidateConfig,
 } from '../../lib/queries';
 import { HelpIcon } from '../ui/HelpIcon';
+import { PermissionState } from '../ui/PermissionState';
 import {
   Badge,
   Button,
@@ -134,15 +141,35 @@ const PHONE_TOOLBAR_CLASS = 'max-md:h-11';
 const INPUT_WITH_ERROR_CLASS = `${INPUT_CLASS} ${PHONE_TARGET_CLASS} aria-[invalid=true]:border-danger`;
 const OPAQUE_STORAGE_URL_PATH = 'storage.url';
 const OPAQUE_STORAGE_LISTENER_URL_PATH = 'storage.pool.listener_url';
-type OpaqueStorageUrlPath =
-  | typeof OPAQUE_STORAGE_URL_PATH
-  | typeof OPAQUE_STORAGE_LISTENER_URL_PATH;
-function isOpaqueStorageUrlPath(path: string): path is OpaqueStorageUrlPath {
-  return (
-    path === OPAQUE_STORAGE_URL_PATH ||
-    path === OPAQUE_STORAGE_LISTENER_URL_PATH
-  );
+const EMPTY_OPAQUE_REPLACEMENTS = {
+  [OPAQUE_STORAGE_URL_PATH]: null,
+  [OPAQUE_STORAGE_LISTENER_URL_PATH]: null,
+  [ANTIGRAVITY_CLIENT_SECRET_PATH]: null,
+};
+type OpaqueFieldPath = keyof typeof EMPTY_OPAQUE_REPLACEMENTS;
+type OpaqueReplacements = Record<OpaqueFieldPath, string | null>;
+const OPAQUE_FIELD_PATHS = Object.keys(
+  EMPTY_OPAQUE_REPLACEMENTS,
+) as OpaqueFieldPath[];
+
+function isOpaqueFieldPath(path: string): path is OpaqueFieldPath {
+  return Object.hasOwn(EMPTY_OPAQUE_REPLACEMENTS, path);
 }
+
+function replacementRequestFields(replacements: OpaqueReplacements) {
+  const listenerUrl = replacements[OPAQUE_STORAGE_LISTENER_URL_PATH];
+  const clientSecret = replacements[ANTIGRAVITY_CLIENT_SECRET_PATH];
+  return {
+    storage_url_replacement: replacements[OPAQUE_STORAGE_URL_PATH] ?? undefined,
+    ...(listenerUrl !== null
+      ? { storage_listener_url_replacement: listenerUrl }
+      : {}),
+    ...(clientSecret !== null
+      ? { antigravity_client_secret_replacement: clientSecret }
+      : {}),
+  };
+}
+
 const ADMIN_PROVIDERS_PATH = 'admin.auth.providers';
 const RECURRING_JOBS_PATH = 'scheduler.recurring_jobs';
 const CONFIG_CATEGORY_HEADING_ID = 'config-category-heading';
@@ -277,14 +304,14 @@ function sectionGroupHomogeneous(
     .every((leaf) => leaf.advanced === advanced);
 }
 
-const StorageUrlReplacementContext = createContext<{
-  get: (path: OpaqueStorageUrlPath) => string | null;
-  set: (path: OpaqueStorageUrlPath, value: string | null) => void;
-  clearAll: () => void;
+const OpaqueReplacementContext = createContext<{
+  get: (path: OpaqueFieldPath) => string | null;
+  set: (path: OpaqueFieldPath, value: string | null) => void;
+  clearStorageUrls: () => void;
 }>({
   get: () => null,
   set: () => undefined,
-  clearAll: () => undefined,
+  clearStorageUrls: () => undefined,
 });
 
 const ConfigSourcesContext = createContext<{
@@ -757,6 +784,8 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   query,
   onNavigate,
 }: ConfigEditorSectionProps) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('config:update');
   const editorQuery = useConfigEditor();
   const saveDraft = useSaveDraft();
   const validate = useValidateConfig();
@@ -766,8 +795,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   const [localValidation, setLocalValidation] = useState<{
     revision: number;
     report: ConfigValidationReport;
-    storageUrlReplacement: string | null;
-    storageListenerUrlReplacement: string | null;
+    replacements: OpaqueReplacements;
   } | null>(null);
   const [selectedCategory, setSelectedCategory] = useState<string>(
     CONFIG_EDITOR_CATEGORIES.some((entry) => entry.id === category)
@@ -784,11 +812,9 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   const [downloadPending, setDownloadPending] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [storageUrlReplacement, setStorageUrlReplacement] = useState<
-    string | null
-  >(null);
-  const [storageListenerUrlReplacement, setStorageListenerUrlReplacement] =
-    useState<string | null>(null);
+  const [replacements, setReplacements] = useState<OpaqueReplacements>(
+    EMPTY_OPAQUE_REPLACEMENTS,
+  );
   const downloadLock = useRef(false);
   const validationSummaryRef = useRef<HTMLDivElement | null>(null);
   const handledFieldRef = useRef<string | null>(null);
@@ -865,15 +891,12 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
     localValidation !== null &&
     state !== null &&
     localValidation.revision === state.revision &&
-    localValidation.storageUrlReplacement === storageUrlReplacement &&
-    localValidation.storageListenerUrlReplacement ===
-      storageListenerUrlReplacement;
+    localValidation.replacements === replacements;
   const storedValidation = editorData?.last_validation ?? null;
   const storedValidatedRevision = editorData?.last_validated_revision ?? null;
   const serverReportMatches =
-    storageUrlReplacement === null &&
-    storageListenerUrlReplacement === null &&
     state !== null &&
+    OPAQUE_FIELD_PATHS.every((path) => replacements[path] === null) &&
     storedValidation?.revision === state.revision;
   const validation = localValidationMatches
     ? localValidation.report
@@ -896,17 +919,22 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   );
   const fileWritable = editorData?.file.mode === 'writable';
   const canSaveDraft = Boolean(
-    state && (dirty || !state.hasSavedDraft) && !stale,
+    canEdit && state && (dirty || !state.hasSavedDraft) && !stale,
   );
-  const canValidate = Boolean(state?.hasSavedDraft && !dirty && !stale);
+  const canValidate = Boolean(
+    canEdit && state?.hasSavedDraft && !dirty && !stale,
+  );
   const canSaveFile = Boolean(
-    validationCurrent &&
+    canEdit &&
+      validationCurrent &&
       fileValid &&
       effectiveValid &&
       filesystemValid &&
       fileWritable,
   );
-  const canDownload = Boolean(validationCurrent && fileValid);
+  const canDownload = Boolean(
+    can('config:export') && validationCurrent && fileValid,
+  );
   const adminProvidersChanged = Boolean(
     state &&
       editorData &&
@@ -1023,15 +1051,12 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
         dangerImpact: leaf.dangerImpact,
         sensitive:
           Boolean(leaf.override?.sensitive) ||
-          isOpaqueStorageUrlPath(leaf.pathString),
+          isOpaqueFieldPath(leaf.pathString),
         oldValue: leaf.fileValue,
         newValue: leaf.editorValue,
       }));
-    for (const [path, replacementValue] of [
-      [OPAQUE_STORAGE_URL_PATH, storageUrlReplacement],
-      [OPAQUE_STORAGE_LISTENER_URL_PATH, storageListenerUrlReplacement],
-    ] as const) {
-      if (replacementValue === null) continue;
+    for (const path of OPAQUE_FIELD_PATHS) {
+      if (replacements[path] === null) continue;
       const leaf = model.leaves.find(
         (candidate) => candidate.pathString === path,
       );
@@ -1048,7 +1073,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
         oldValue: leaf
           ? leaf.fileValue
           : getConfigValue(editorData.file_config, path),
-        newValue: replacementValue,
+        newValue: undefined,
         replacement: true,
       };
       if (existingIndex >= 0) {
@@ -1092,7 +1117,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
         (categoryOrder.get(right.categoryId) ?? 99);
       return order || left.pathString.localeCompare(right.pathString);
     });
-  }, [model, editorData, storageUrlReplacement, storageListenerUrlReplacement]);
+  }, [model, editorData, replacements]);
 
   const updateValue = (next: unknown) => {
     if (!isJsonObject(next)) return;
@@ -1174,20 +1199,14 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
     validate.mutate(
       {
         expected_revision: state.revision,
-        storage_url_replacement: storageUrlReplacement ?? undefined,
-        ...(storageListenerUrlReplacement !== null
-          ? {
-              storage_listener_url_replacement: storageListenerUrlReplacement,
-            }
-          : {}),
+        ...replacementRequestFields(replacements),
       },
       {
         onSuccess: (report) => {
           setLocalValidation({
             revision: report.revision,
             report,
-            storageUrlReplacement,
-            storageListenerUrlReplacement,
+            replacements,
           });
           if (reportIsValid(report)) {
             toast.success('Configuration is valid');
@@ -1212,12 +1231,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
       {
         expected_revision: state.revision,
         expected_fingerprint: editorData.file.fingerprint,
-        storage_url_replacement: storageUrlReplacement ?? undefined,
-        ...(storageListenerUrlReplacement !== null
-          ? {
-              storage_listener_url_replacement: storageListenerUrlReplacement,
-            }
-          : {}),
+        ...replacementRequestFields(replacements),
         confirm_self_lockout: requiresSelfLockoutConfirmation,
       },
       {
@@ -1225,8 +1239,8 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
           setConfirmationOpen(false);
           setSelfLockoutRequired(false);
           setSelfLockoutAcknowledged(false);
-          setStorageUrlReplacement(null);
-          setStorageListenerUrlReplacement(null);
+          setReplacements(EMPTY_OPAQUE_REPLACEMENTS);
+          setLocalValidation(null);
           toast.success('Configuration file saved');
           setState((current) =>
             current
@@ -1244,8 +1258,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
             setLocalValidation({
               revision: report.revision,
               report,
-              storageUrlReplacement,
-              storageListenerUrlReplacement,
+              replacements,
             });
           }
           if (
@@ -1280,12 +1293,17 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
     setDownloadPending(true);
     setDownloadError(null);
     try {
+      const listenerUrl =
+        replacements[OPAQUE_STORAGE_LISTENER_URL_PATH] ?? undefined;
+      const clientSecret = replacements[ANTIGRAVITY_CLIENT_SECRET_PATH];
       await downloadConfigDraft(
         state.revision,
-        storageUrlReplacement ?? undefined,
-        ...(storageListenerUrlReplacement !== null
-          ? [storageListenerUrlReplacement]
-          : []),
+        replacements[OPAQUE_STORAGE_URL_PATH] ?? undefined,
+        ...(clientSecret !== null
+          ? ([listenerUrl, clientSecret] as const)
+          : listenerUrl !== undefined
+            ? ([listenerUrl] as const)
+            : []),
       );
       toast.success('Validated TOML downloaded');
     } catch (error) {
@@ -1400,16 +1418,22 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
     </div>
   );
 
+  if (isPermissionDenied(editorQuery.error)) {
+    return (
+      <Section title="Configuration">
+        <PermissionState headingLevel={3} />
+      </Section>
+    );
+  }
+
   return (
     <Section
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          Configuration
-          <HelpIcon
-            label="Startup configuration help"
-            text="Edit the startup configuration, validate it, then save or download TOML."
-          />
-        </span>
+      title="Configuration"
+      titleAddon={
+        <HelpIcon
+          label="Startup configuration help"
+          text="Inspect startup configuration, or save, validate and download it with the required permissions."
+        />
       }
     >
       <div data-testid="config-status-zone" className="space-y-3 empty:hidden">
@@ -1625,25 +1649,21 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
           {loading ? (
             <ConfigEditorSkeleton />
           ) : editorData && state && model && activeCategory ? (
-            <StorageUrlReplacementContext.Provider
+            <OpaqueReplacementContext.Provider
               value={{
-                get: (path) =>
-                  path === OPAQUE_STORAGE_LISTENER_URL_PATH
-                    ? storageListenerUrlReplacement
-                    : storageUrlReplacement,
+                get: (path) => replacements[path],
                 set: (path, next) => {
-                  if (path === OPAQUE_STORAGE_LISTENER_URL_PATH) {
-                    setStorageListenerUrlReplacement(next);
-                  } else {
-                    setStorageUrlReplacement(next);
-                  }
+                  setReplacements((current) => ({ ...current, [path]: next }));
                   setLocalValidation(null);
                   setActionError(null);
                   setDownloadError(null);
                 },
-                clearAll: () => {
-                  setStorageUrlReplacement(null);
-                  setStorageListenerUrlReplacement(null);
+                clearStorageUrls: () => {
+                  setReplacements((current) => ({
+                    ...EMPTY_OPAQUE_REPLACEMENTS,
+                    [ANTIGRAVITY_CLIENT_SECRET_PATH]:
+                      current[ANTIGRAVITY_CLIENT_SECRET_PATH],
+                  }));
                   setLocalValidation(null);
                   setActionError(null);
                   setDownloadError(null);
@@ -1677,7 +1697,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
                   />
                 </div>
               </ConfigSourcesContext.Provider>
-            </StorageUrlReplacementContext.Provider>
+            </OpaqueReplacementContext.Provider>
           ) : (
             <div
               className="min-h-[420px]"
@@ -1688,7 +1708,8 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
       </Card>
 
       <ConfirmDialog
-        open={confirmationOpen}
+        open={canEdit && confirmationOpen}
+        size="md"
         onOpenChange={(open) => {
           setConfirmationOpen(open);
           if (!open) setSelfLockoutAcknowledged(false);
@@ -2978,21 +2999,28 @@ function ScalarField({
   suppressActions?: boolean;
 }) {
   const { fileConfig } = useContext(ConfigSourcesContext);
-  const storageUrlReplacement = useContext(StorageUrlReplacementContext);
+  const replacements = useContext(OpaqueReplacementContext);
   const [replacingOpaque, setReplacingOpaque] = useState(false);
   const [clearedWhileEditing, setClearedWhileEditing] = useState(false);
   const [blurred, setBlurred] = useState(false);
   const current = getConfigValue(value, path);
   const fileValue = getConfigValue(fileConfig, path);
-  const configured = current !== undefined && current !== null;
+  const isClientSecret = path === ANTIGRAVITY_CLIENT_SECRET_PATH;
+  const configured =
+    current !== undefined &&
+    current !== null &&
+    !(isClientSecret && current === '');
   const modified = configured && !isSameJson(current, fileValue);
   const draftDiffers = !isSameJson(current ?? null, fileValue ?? null);
   const error = issues.find((issue) => issue.severity === 'error');
-  const isOpaqueUrl = isOpaqueStorageUrlPath(path);
-  const opaqueReplacement = isOpaqueUrl
-    ? storageUrlReplacement.get(path)
-    : null;
-  const isSensitive = Boolean(override?.sensitive) || isOpaqueUrl;
+  const isOpaque = isOpaqueFieldPath(path);
+  const opaqueReplacement = isOpaque ? replacements.get(path) : null;
+  const isSensitive = Boolean(override?.sensitive) || isOpaque;
+  const showValue = (value: unknown) =>
+    displayValue(
+      isClientSecret && value === '' ? undefined : value,
+      isSensitive,
+    );
   const label = configKeyLabel(path.split('.').at(-1) ?? path);
   const resolvedInput = resolveConfigSchema(rootSchema, schema);
   const schemaVariants = getConfigSchemaVariants(rootSchema, resolvedInput);
@@ -3072,7 +3100,7 @@ function ScalarField({
     typeof concrete.minimum === 'number' ? concrete.minimum : undefined;
   const maximum =
     typeof concrete.maximum === 'number' ? concrete.maximum : undefined;
-  const scalarCheck: ConfigScalarCheck | null = isOpaqueUrl
+  const scalarCheck: ConfigScalarCheck | null = isOpaque
     ? null
     : classification.presentation === 'address'
       ? { kind: 'address' }
@@ -3171,7 +3199,7 @@ function ScalarField({
         </div>
         {suppressActions ? null : (
           <div className="flex shrink-0 flex-wrap justify-end gap-1">
-            {isOpaqueUrl ? (
+            {isOpaque ? (
               <>
                 {replacingOpaque || opaqueReplacement !== null ? (
                   <Button
@@ -3180,7 +3208,7 @@ function ScalarField({
                     variant="ghost"
                     iconLeft={<X className="h-3 w-3" />}
                     onClick={() => {
-                      storageUrlReplacement.set(path, null);
+                      replacements.set(path, null);
                       setReplacingOpaque(false);
                     }}
                   >
@@ -3194,7 +3222,7 @@ function ScalarField({
                     variant="ghost"
                     iconLeft={<X className="h-3 w-3" />}
                     onClick={() => {
-                      storageUrlReplacement.set(path, null);
+                      replacements.set(path, null);
                       setReplacingOpaque(false);
                       onChange(unsetConfigValue(value, path));
                     }}
@@ -3233,7 +3261,7 @@ function ScalarField({
         )}
       </div>
       <div className="mt-1.5">
-        {!isOpaqueUrl &&
+        {!isOpaque &&
         nullable &&
         !configured &&
         !(numeric && clearedWhileEditing) ? (
@@ -3259,21 +3287,30 @@ function ScalarField({
           >
             Set value
           </Button>
-        ) : isOpaqueUrl && opaqueReplacement === null && !replacingOpaque ? (
+        ) : isOpaque && opaqueReplacement === null && !replacingOpaque ? (
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone="neutral">
               {configured
                 ? 'Stored value hidden'
                 : override
                   ? `Supplied by ${override.name}; not stored in file`
-                  : 'No stored URL'}
+                  : isClientSecret
+                    ? 'No stored secret'
+                    : 'No stored URL'}
             </Badge>
             <Button
               size="sm"
               className={PHONE_TARGET_CLASS}
-              onClick={() => setReplacingOpaque(true)}
+              onClick={() => {
+                setReplacingOpaque(true);
+                if (isClientSecret) {
+                  requestAnimationFrame(() => {
+                    document.getElementById(inputId)?.focus();
+                  });
+                }
+              }}
             >
-              Replace URL
+              {isClientSecret ? 'Replace client secret' : 'Replace URL'}
             </Button>
           </div>
         ) : isStringArray ? (
@@ -3333,7 +3370,8 @@ function ScalarField({
               id={inputId}
               data-field-control
               className={INPUT_WITH_ERROR_CLASS}
-              type={isOpaqueUrl ? 'password' : numeric ? 'number' : 'text'}
+              type={isOpaque ? 'password' : numeric ? 'number' : 'text'}
+              autoComplete={isClientSecret ? 'new-password' : undefined}
               step={schemaTypes.includes('integer') ? 1 : undefined}
               min={minimum}
               max={maximum}
@@ -3345,21 +3383,23 @@ function ScalarField({
               aria-invalid={Boolean(error) || localError !== null}
               aria-describedby={localError !== null ? localErrorId : undefined}
               value={
-                isOpaqueUrl
+                isOpaque
                   ? (opaqueReplacement ?? '')
                   : typeof current === 'string' || typeof current === 'number'
                     ? String(current)
                     : ''
               }
               placeholder={
-                isOpaqueUrl
-                  ? 'Enter a replacement URL'
-                  : `Inherited: ${displayValue(effectiveValue, isSensitive)}`
+                isOpaque
+                  ? isClientSecret
+                    ? 'Enter a replacement client secret'
+                    : 'Enter a replacement URL'
+                  : `Inherited: ${showValue(effectiveValue)}`
               }
               onChange={(event) => {
-                if (isOpaqueUrl) {
+                if (isOpaque) {
                   const replacement = event.target.value;
-                  storageUrlReplacement.set(path, replacement || null);
+                  replacements.set(path, replacement || null);
                   if (!replacement) setReplacingOpaque(false);
                   return;
                 }
@@ -3401,7 +3441,7 @@ function ScalarField({
             ? effectiveValue
               ? 'Enabled'
               : 'Disabled'
-            : displayValue(effectiveValue, isSensitive)
+            : showValue(effectiveValue)
         }
         inherited={!configured}
         approx={humanized}
@@ -3414,8 +3454,8 @@ function ScalarField({
         guidance={[guidance]}
         hints={hints}
         facts={[
-          { label: 'File', value: displayValue(fileValue, isSensitive) },
-          { label: 'Default', value: displayValue(defaultValue, isSensitive) },
+          { label: 'File', value: showValue(fileValue) },
+          { label: 'Default', value: showValue(defaultValue) },
           {
             label: 'Source',
             value: override
@@ -3528,7 +3568,7 @@ function TaggedUnionEditor({
   /** Suppress the root h5/description when the section h4 already names it. */
   hideHeading?: boolean;
 }) {
-  const storageUrlReplacement = useContext(StorageUrlReplacementContext);
+  const replacements = useContext(OpaqueReplacementContext);
   const variants = taggedVariants(rootSchema, schema);
   const current = getConfigValue(value, path);
   const effective = getConfigValue(effectiveConfig, path);
@@ -3565,7 +3605,7 @@ function TaggedUnionEditor({
       [nextVariant.property]: nextVariant.kind,
     };
     if (path === 'storage') {
-      storageUrlReplacement.clearAll();
+      replacements.clearStorageUrls();
     }
     onChange(setConfigValue(value, path, nextValue));
   };

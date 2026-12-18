@@ -185,6 +185,7 @@ async fn list_and_detail_include_follow_up_at_turn_boundary_like_summary_async()
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),
@@ -200,6 +201,7 @@ async fn list_and_detail_include_follow_up_at_turn_boundary_like_summary_async()
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 
@@ -298,6 +300,7 @@ async fn list_and_detail_include_follow_up_at_subsecond_ttl_boundary_async() {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),
@@ -313,6 +316,7 @@ async fn list_and_detail_include_follow_up_at_subsecond_ttl_boundary_async() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 

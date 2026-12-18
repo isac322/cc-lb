@@ -12,7 +12,9 @@ use cc_lb_upstream::ApiKeyAwareSignerFactory;
 use parking_lot::RwLock;
 use uuid::Uuid;
 
+use crate::api_key_stops::ApiKeyStops;
 use crate::api_keys::principal_view::PrincipalView;
+use crate::codex_model_catalog::CodexModelCatalogCache;
 use crate::traits::{
     NoopPromptCacheObservationSink, NoopSubscriptionQuotaCache, PromptCacheObservationSinkLike,
     SubscriptionQuotaCacheLike,
@@ -22,13 +24,16 @@ pub struct DynamicView {
     pub signer_factory: Arc<dyn ApiKeyAwareSignerFactory>,
     pub principal_view: Arc<PrincipalView>,
     pub upstream_status_snapshot: Arc<UpstreamStatusSnapshot>,
+    pub api_key_stops: Arc<ApiKeyStops>,
     pub upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    pub codex_model_catalog_cache: Arc<RwLock<CodexModelCatalogCache>>,
     pub subscription_quota_cache: Arc<dyn SubscriptionQuotaCacheLike>,
     pub subscription_quota_routing_max_staleness_secs: u64,
     pub prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
     pub prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     pub prompt_cache_grace_margin_secs: u64,
     pub plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
+    pub xai_replay_teams: HashMap<Uuid, Uuid>,
     pub generation: u64,
     upstream_records: Vec<UpstreamRecord>,
     readiness_summary: OnceLock<UpstreamReadinessSummary>,
@@ -281,13 +286,16 @@ pub struct DynamicViewBuilder {
     signer_factory: Option<Arc<dyn ApiKeyAwareSignerFactory>>,
     principal_view: Option<Arc<PrincipalView>>,
     upstream_status_snapshot: Option<Arc<UpstreamStatusSnapshot>>,
+    api_key_stops: Option<Arc<ApiKeyStops>>,
     upstream_rate_limit_cache: Option<Arc<RwLock<UpstreamRateLimitCache>>>,
+    codex_model_catalog_cache: Option<Arc<RwLock<CodexModelCatalogCache>>>,
     subscription_quota_cache: Option<Arc<dyn SubscriptionQuotaCacheLike>>,
     subscription_quota_routing_max_staleness_secs: Option<u64>,
     prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
     prompt_cache_observation_sink: Option<Arc<dyn PromptCacheObservationSinkLike>>,
     prompt_cache_grace_margin_secs: Option<u64>,
     plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
+    xai_replay_teams: HashMap<Uuid, Uuid>,
     upstream_records: Vec<UpstreamRecord>,
     readiness_summary: Option<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
@@ -300,13 +308,16 @@ impl DynamicViewBuilder {
             signer_factory: None,
             principal_view: None,
             upstream_status_snapshot: None,
+            api_key_stops: None,
             upstream_rate_limit_cache: None,
+            codex_model_catalog_cache: None,
             subscription_quota_cache: None,
             subscription_quota_routing_max_staleness_secs: None,
             prompt_cache_observation_store: None,
             prompt_cache_observation_sink: None,
             prompt_cache_grace_margin_secs: None,
             plan_info_by_upstream: HashMap::new(),
+            xai_replay_teams: HashMap::new(),
             upstream_records: Vec::new(),
             readiness_summary: None,
             has_retryable_plugin_failure: false,
@@ -319,7 +330,9 @@ impl DynamicViewBuilder {
             signer_factory: Some(Arc::clone(&view.signer_factory)),
             principal_view: Some(Arc::clone(&view.principal_view)),
             upstream_status_snapshot: Some(Arc::clone(&view.upstream_status_snapshot)),
+            api_key_stops: Some(Arc::clone(&view.api_key_stops)),
             upstream_rate_limit_cache: Some(Arc::clone(&view.upstream_rate_limit_cache)),
+            codex_model_catalog_cache: Some(Arc::clone(&view.codex_model_catalog_cache)),
             subscription_quota_cache: Some(Arc::clone(&view.subscription_quota_cache)),
             subscription_quota_routing_max_staleness_secs: Some(
                 view.subscription_quota_routing_max_staleness_secs,
@@ -328,6 +341,7 @@ impl DynamicViewBuilder {
             prompt_cache_observation_sink: Some(Arc::clone(&view.prompt_cache_observation_sink)),
             prompt_cache_grace_margin_secs: Some(view.prompt_cache_grace_margin_secs),
             plan_info_by_upstream: view.plan_info_by_upstream.clone(),
+            xai_replay_teams: view.xai_replay_teams.clone(),
             upstream_records: view.upstreams_snapshot().to_vec(),
             // Recompute on next read when a test/caller mutates snapshot/upstreams from a view.
             readiness_summary: None,
@@ -353,8 +367,18 @@ impl DynamicViewBuilder {
         self
     }
 
+    pub fn api_key_stops(mut self, stops: Arc<ApiKeyStops>) -> Self {
+        self.api_key_stops = Some(stops);
+        self
+    }
+
     pub fn upstream_rate_limit_cache(mut self, cache: Arc<RwLock<UpstreamRateLimitCache>>) -> Self {
         self.upstream_rate_limit_cache = Some(cache);
+        self
+    }
+
+    pub fn codex_model_catalog_cache(mut self, cache: Arc<RwLock<CodexModelCatalogCache>>) -> Self {
+        self.codex_model_catalog_cache = Some(cache);
         self
     }
 
@@ -394,6 +418,11 @@ impl DynamicViewBuilder {
         self
     }
 
+    pub fn xai_replay_teams(mut self, teams: HashMap<Uuid, Uuid>) -> Self {
+        self.xai_replay_teams = teams;
+        self
+    }
+
     pub fn plan_info_by_upstream(mut self, plan_info: HashMap<Uuid, PlanInfo>) -> Self {
         self.plan_info_by_upstream = plan_info;
         self
@@ -422,9 +451,13 @@ impl DynamicViewBuilder {
                 .principal_view
                 .expect("DynamicViewBuilder requires principal_view"),
             upstream_status_snapshot: self.upstream_status_snapshot.unwrap_or_default(),
+            api_key_stops: self.api_key_stops.unwrap_or_default(),
             upstream_rate_limit_cache: self
                 .upstream_rate_limit_cache
                 .unwrap_or_else(|| Arc::new(RwLock::new(UpstreamRateLimitCache::default()))),
+            codex_model_catalog_cache: self
+                .codex_model_catalog_cache
+                .unwrap_or_else(|| Arc::new(RwLock::new(CodexModelCatalogCache::default()))),
             subscription_quota_cache: self
                 .subscription_quota_cache
                 .unwrap_or_else(|| Arc::new(NoopSubscriptionQuotaCache)),
@@ -437,6 +470,7 @@ impl DynamicViewBuilder {
                 .unwrap_or_else(|| Arc::new(NoopPromptCacheObservationSink)),
             prompt_cache_grace_margin_secs: self.prompt_cache_grace_margin_secs.unwrap_or(0),
             plan_info_by_upstream: self.plan_info_by_upstream,
+            xai_replay_teams: self.xai_replay_teams,
             generation: self.previous_generation.saturating_add(1),
             upstream_records: self.upstream_records,
             readiness_summary,

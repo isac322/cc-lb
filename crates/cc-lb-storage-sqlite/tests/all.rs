@@ -1,5 +1,7 @@
 #[path = "adapter_commit_last.rs"]
 mod adapter_commit_last;
+#[path = "api_key_stop.rs"]
+mod api_key_stop;
 #[path = "api_key_usage.rs"]
 mod api_key_usage;
 #[path = "audit.rs"]
@@ -44,6 +46,8 @@ mod request_events_reasoning_effort;
 mod request_events_thinking_budget_tokens;
 #[path = "request_events_tool_use_prompt_tokens.rs"]
 mod request_events_tool_use_prompt_tokens;
+#[path = "thread_sticky_subagent_drop_migration.rs"]
+mod thread_sticky_subagent_drop_migration;
 #[path = "upstream_affinity.rs"]
 mod upstream_affinity;
 #[path = "usage_rollup_pricing_completeness_migration.rs"]

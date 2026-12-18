@@ -175,6 +175,9 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
             Ok(Some(_)) | Ok(None) => return DispatchOutcome::Error("upstream gone".to_owned()),
             Err(source) => return DispatchOutcome::Error(source.to_string()),
         };
+        if self.dynamic_view.load().api_key_stops.is_blocked(&upstream) {
+            return DispatchOutcome::Error("upstream API key unavailable".to_owned());
+        }
         if let Err(error) = keepalive_upstream_supported_for_snapshot(snapshot, &upstream) {
             return DispatchOutcome::UnsupportedProvider(error);
         }
@@ -249,10 +252,24 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                 let sent_service_tier = (upstream.kind == UpstreamKind::OpenaiOauth
                     && snapshot.surface.as_deref() == Some("responses"))
                 .then(|| {
+                    let now_unix_secs = cc_lb_clock::unix_secs(self.clock.now());
                     sonic_rs::get_from_slice(&keepalive_body, &["service_tier"])
                         .ok()
                         .and_then(|value| {
                             sonic_rs::JsonValueTrait::as_str(&value).map(str::to_owned)
+                        })
+                        .filter(|tier| {
+                            !self
+                                .dynamic_view
+                                .load()
+                                .codex_model_catalog_cache
+                                .read()
+                                .is_tier_known_unsupported(
+                                    snapshot.upstream_id,
+                                    snapshot.keepalive_model(),
+                                    tier,
+                                    now_unix_secs,
+                                )
                         })
                 });
                 let outcome = classify_success_body_with_surface(
@@ -284,7 +301,22 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                 outcome
             }
             Ok(Ok((status, headers, body, _))) => {
-                DispatchOutcome::Error(format_provider_error_summary(status, &headers, &body))
+                let decoded = decode_provider_error(&headers, &body);
+                let parsed = sonic_rs::from_slice::<Value>(&decoded).ok();
+                if let Some(reason) = parsed.as_ref().and_then(|error| {
+                    cc_lb_control::api_key_stop::classify_value(
+                        upstream.kind,
+                        status.as_u16(),
+                        error,
+                    )
+                }) {
+                    self.dynamic_view.load().api_key_stops.record(
+                        &upstream,
+                        reason,
+                        snapshot.keepalive_model(),
+                    );
+                }
+                DispatchOutcome::Error(format_provider_error_summary(status, parsed.as_ref()))
             }
             Ok(Err(source)) => DispatchOutcome::Error(source.to_string()),
             Err(_elapsed) => DispatchOutcome::Error(format!(
@@ -592,13 +624,12 @@ struct KeepaliveResponseBody {
 }
 
 fn decode_responses_renewal_usage(
-    mut body: &[u8],
+    body: &[u8],
     mode: RenewalMode,
 ) -> Result<crate::usage_parser::UsageCounts, &'static str> {
     use crate::provider_capability::UsageShape;
-    use crate::usage_parser::{
-        find_sse_event_end, observe_non_stream_json_value_for_shape, parse_sse_event,
-    };
+    use crate::sse_frame::ParsedSseFrame;
+    use crate::usage_parser::observe_non_stream_json_value_for_shape;
 
     if matches!(mode, RenewalMode::Json) {
         let value =
@@ -609,9 +640,9 @@ fn decode_responses_renewal_usage(
     }
 
     let mut terminal_usage = None;
-    while let Some(end) = find_sse_event_end(body) {
-        let event = parse_sse_event(&body[..end]);
-        body = &body[end..];
+    let (frames, incomplete) = cc_lb_upstream::decode_sse_events(body);
+    for frame in frames {
+        let event = ParsedSseFrame::parse(frame);
         let value = event.value().map_err(|_| "invalid OpenAI Responses SSE")?;
         if matches!(event.event_type(), Some("error" | "response.failed")) {
             return Err("OpenAI Responses renewal failed");
@@ -637,7 +668,7 @@ fn decode_responses_renewal_usage(
             );
         }
     }
-    if !body.iter().all(u8::is_ascii_whitespace) {
+    if incomplete.is_some_and(|rest| !rest.iter().all(u8::is_ascii_whitespace)) {
         return Err("incomplete OpenAI Responses SSE event");
     }
     terminal_usage.ok_or("OpenAI Responses SSE ended before a terminal event")
@@ -812,21 +843,23 @@ fn allowlisted_error_token(raw: Option<&Value>) -> Option<&'static str> {
         .find(|allowed| text.eq_ignore_ascii_case(allowed))
 }
 
-fn format_provider_error_summary(
-    status: StatusCode,
+fn decode_provider_error<'a>(
     headers: &http::HeaderMap,
-    body: &[u8],
-) -> String {
+    body: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
     let output_budget = body
         .len()
         .saturating_mul(16)
         .clamp(64 * 1024, 4 * 1024 * 1024);
-    let decoded_body = decode_full_body(headers, body, output_budget)
+    decode_full_body(headers, body, output_budget)
         .ok()
         .flatten()
-        .unwrap_or(std::borrow::Cow::Borrowed(body));
+        .unwrap_or(std::borrow::Cow::Borrowed(body))
+}
+
+fn format_provider_error_summary(status: StatusCode, parsed: Option<&Value>) -> String {
     let mut summary = format!("status={status}");
-    if let Ok(parsed) = sonic_rs::from_slice::<Value>(decoded_body.as_ref()) {
+    if let Some(parsed) = parsed {
         let err_obj = parsed.get("error").filter(|v| v.is_object());
         let error_type = allowlisted_error_token(
             err_obj

@@ -10,9 +10,19 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite::{
+    Error as TungsteniteError, Message, Utf8Bytes,
+    client::IntoClientRequest,
+    error::ProtocolError,
+    protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    },
+};
 
 #[tokio::test]
 async fn backend_codex_websocket_preserves_frames_query_and_authentication() {
@@ -87,6 +97,168 @@ async fn backend_codex_websocket_preserves_frames_query_and_authentication() {
         .await
         .unwrap();
     assert_eq!(unauthenticated.status(), 401);
+}
+
+async fn connect_oauth_fixture_websocket(
+    server: &common::TestServer,
+    path: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    let mut request = format!("ws://{}{path}", server.proxy_addr)
+        .into_client_request()
+        .expect("valid fixture WebSocket URI");
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", server.managed_key.plaintext)
+            .parse()
+            .expect("valid fixture authorization header"),
+    );
+    let (socket, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::connect_async(request),
+    )
+    .await
+    .expect("OAuth fixture WebSocket handshake timed out")
+    .expect("OAuth fixture WebSocket handshake succeeds");
+    socket
+}
+
+fn large_oauth_websocket_create(extra_fields: &str) -> String {
+    const WIRE_LEN: usize = 7_886_828;
+    const TAIL: &str = r#""}]}]}"#;
+    let mut frame = String::with_capacity(WIRE_LEN);
+    write!(
+        frame,
+        r#"{{ "type":"response.create","model":"gpt-6.2-sol",{extra_fields}"input":["#
+    )
+    .expect("write request header");
+    for index in 0..3_000 {
+        write!(
+            frame,
+            r#"{{"type":"function_call","call_id":"call_{index}","name":"read_file","arguments":"{{\"path\":\"src/file_{index}.rs\"}}"}},{{"type":"function_call_output","call_id":"call_{index}","output":"file contents"}},"#
+        )
+        .expect("write synthetic tool call and result");
+    }
+    frame.push_str(r#"{"type":"message","role":"user","content":[{"type":"input_text","text":""#);
+    let padding = WIRE_LEN - frame.len() - TAIL.len();
+    frame.extend(std::iter::repeat_n('x', padding));
+    frame.push_str(TAIL);
+    assert_eq!(frame.len(), WIRE_LEN);
+    frame
+}
+
+#[tokio::test]
+async fn oauth_responses_websocket_large_create_preserves_or_normalizes_wire() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let fake = openai_oauth_public_media::spawn().await;
+    // Reproduce the deployed limits: a 32 MiB body cap and 100 bulkhead slots.
+    let server = common::spawn_test_server_with_messages_cap("", 32 << 20).await;
+    openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
+
+    for (path, extra_fields, normalize) in [
+        (
+            "/openai/backend-api/codex/responses",
+            r#""store":false,"#,
+            false,
+        ),
+        ("/openai/v1/responses", r#""stream_id":"lane-large","#, true),
+    ] {
+        let frame: Utf8Bytes = large_oauth_websocket_create(extra_fields).into();
+        let normalized_wire = normalize.then(|| {
+            let mut body: Value =
+                serde_json::from_str(frame.as_str()).expect("response.create JSON");
+            body.as_object_mut()
+                .expect("response.create object")
+                .remove("stream_id");
+            body["store"] = json!(false);
+            serde_json::to_vec(&body).expect("encode expected normalized request")
+        });
+        let mut socket = connect_oauth_fixture_websocket(&server, path).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.send(Message::Text(frame.clone())),
+        )
+        .await
+        .expect("large response.create write timed out")
+        .expect("send large response.create");
+        let created: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(created["type"], "response.created", "{path}: {created}");
+        let completed: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(
+            completed["type"], "response.completed",
+            "{path}: {completed}"
+        );
+        assert_eq!(completed["response"]["id"], "resp_tok");
+        assert_eq!(completed["response"]["status"], "completed");
+        if normalize {
+            assert_eq!(completed["stream_id"], "lane-large");
+        }
+
+        let records = fake.state.0.lock().unwrap();
+        let (_, _, _, body) = records
+            .iter()
+            .rfind(|(path, transport, _, _)| {
+                path == "/backend-api/codex/responses" && transport == "WS"
+            })
+            .expect("large request reached the OAuth backend");
+        let expected = normalized_wire
+            .as_deref()
+            .unwrap_or(frame.as_str().as_bytes());
+        assert!(
+            body.as_slice() == expected,
+            "{path}: unexpected upstream wire bytes"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_responses_websocket_rejects_invalid_utf8_and_oversize_frames() {
+    const CAP: usize = 1 << 10;
+    const PATH: &str = "/openai/backend-api/codex/responses";
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let fake = openai_oauth_public_media::spawn().await;
+    let server = common::spawn_test_server_with_messages_cap("", CAP as u64).await;
+    openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
+
+    let invalid_utf8 = Message::Frame(Frame::message(
+        bytes::Bytes::from_static(b"\xff"),
+        OpCode::Data(Data::Text),
+        true,
+    ));
+    let oversize = Message::Text("x".repeat(CAP + 1).into());
+    for (case, frame) in [("invalid UTF-8", invalid_utf8), ("over cap", oversize)] {
+        let mut socket = connect_oauth_fixture_websocket(&server, PATH).await;
+        socket
+            .send(Message::Text("x".repeat(CAP).into()))
+            .await
+            .expect("send malformed JSON at the cap");
+        let error: Value = serde_json::from_str(&recv_text(&mut socket).await).unwrap();
+        assert_eq!(error["error"]["code"], "invalid_json");
+
+        socket.send(frame).await.expect("send invalid frame");
+        let received = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("invalid frame must terminate the WebSocket");
+        assert!(
+            matches!(
+                received,
+                None | Some(Ok(Message::Close(_)))
+                    | Some(Err(TungsteniteError::Protocol(
+                        ProtocolError::ResetWithoutClosingHandshake
+                    )))
+            ),
+            "{case}: expected WebSocket termination, got {received:?}"
+        );
+    }
+    assert!(
+        !fake
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, transport, _, _)| transport == "WS"),
+        "rejected frames must not reach the OAuth backend"
+    );
 }
 
 #[tokio::test]
@@ -448,22 +620,18 @@ async fn responses_websocket_raw_api_key_fallback_strips_ingress_proxy_and_cf_co
         )
         .await;
     }
-    let (status, body, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "openai-raw-ws-fallback",
             "kind": "openai_api_key",
             "base_url": format!("http://{fake_addr}"),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201, "{body}");
 
     let mut request = format!(
         "ws://{}/openai/v1/responses?trace=raw-fallback",
@@ -933,22 +1101,18 @@ async fn backend_codex_realtime_websocket_never_routes_to_api_key_or_api_key_cal
         )
         .await;
     }
-    let (status, _, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(serde_json::json!({
+        server.admin_addr,
+        "admin-token",
+        serde_json::json!({
             "name": "api-key-ws-only",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
     let key = &server.managed_key.plaintext;
 
     // Standalone Codex realtime fails 503 when only API-key upstreams exist.
@@ -1213,22 +1377,18 @@ async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning
         "acct-live-2",
     )
     .await;
-    let (status, _, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(serde_json::json!({
+        server.admin_addr,
+        "admin-token",
+        serde_json::json!({
             "name": "api-key-live",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
 
     let principals = crate::openai_oauth_public_compat::admin(
         &client,
@@ -1664,31 +1824,25 @@ async fn setup_interactive_upstream(
     upstream: &InteractiveWsUpstream,
     client: &Client,
 ) {
-    let resp = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth("admin-token")
-        .json(&json!({
+    common::create_upstream_with_credential(
+        client,
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "oauth-ws-interrupt",
             "kind": "openai_oauth",
             "base_url": upstream.base,
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-test",
-                "scopes": [],
-                "never_refresh": true
-            },
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_success(),
-        "upstream creation failed: {}",
-        resp.status()
-    );
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true
+        })),
+    )
+    .await;
 }
 
 async fn recv_text(
@@ -2032,31 +2186,26 @@ async fn backend_codex_websocket_forwards_response_failed_after_in_response_erro
     .await;
     // Keep u2 disabled via PATCH during Turn 1 / Turn 1b so UUID ordering cannot route Turn 1 to u2
     // (POST ignores `enabled`).
-    let (st_u2, u2_body, _) = crate::openai_oauth_public_compat::admin(
+    let u2_id = common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "oauth-healthy-2",
             "kind": "openai_oauth",
             "base_url": format!("http://{u2_addr}/backend-api/codex"),
-            "oauth_tokens": {
-                "access_token": "access-acct-u2",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-u2",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "access-acct-u2",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-u2",
+            "scopes": [],
+            "never_refresh": true
         })),
-        None,
     )
     .await;
-    assert_eq!(st_u2, 201, "{u2_body}");
-    let u2_id = u2_body["id"].as_str().unwrap().to_owned();
     let (_, _, u2_init_etag) = crate::openai_oauth_public_compat::admin(
         &client,
         &server,
@@ -2392,8 +2541,7 @@ async fn codex_backend_root_non_upgrade_persists_auth_failure_and_local_404_rows
 }
 
 #[tokio::test]
-async fn backend_codex_ws_disabled_reasoning_owner_strips_and_fails_over_across_open_and_fresh_sockets()
- {
+async fn backend_codex_ws_disabled_oauth_owner_keeps_reasoning_on_open_and_fresh_sockets() {
     use axum::http::HeaderMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2799,23 +2947,30 @@ async fn backend_codex_ws_disabled_reasoning_owner_strips_and_fails_over_across_
 
     {
         let rec = state.recorded.lock().unwrap();
-        assert_eq!(rec.len(), 3);
+        assert_eq!(
+            rec.len(),
+            3,
+            "the accepting OAuth peer needs one attempt per replay"
+        );
         assert_eq!(rec[0].0, "acct-ws-a");
-        assert_eq!(rec[1].0, "acct-ws-b");
-        assert_eq!(rec[1].1["instructions"], "Be concise");
-        assert_eq!(rec[1].1["prompt_cache_key"], "codex-ws-tool-thread");
-        assert_eq!(rec[1].1["tools"], tools);
-        let in_1 = rec[1].1["input"].as_array().unwrap();
-        assert_eq!(in_1.len(), 3);
-        assert_eq!(in_1[0]["type"], "function_call");
-        assert_eq!(in_1[1]["type"], "function_call_output");
-        assert_eq!(in_1[2]["content"], "ws-turn-2-open");
-        assert_eq!(rec[2].0, "acct-ws-b");
-        let in_2 = rec[2].1["input"].as_array().unwrap();
-        assert_eq!(in_2.len(), 3);
-        assert_eq!(in_2[0]["type"], "function_call");
-        assert_eq!(in_2[1]["type"], "function_call_output");
-        assert_eq!(in_2[2]["content"], "ws-turn-3-fresh");
+        for ((account, body), expected_message) in
+            rec[1..].iter().zip(["ws-turn-2-open", "ws-turn-3-fresh"])
+        {
+            assert_eq!(account, "acct-ws-b");
+            assert_eq!(body["instructions"], "Be concise");
+            assert_eq!(body["prompt_cache_key"], "codex-ws-tool-thread");
+            assert_eq!(body["tools"], tools);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 4);
+            assert_eq!(input[0]["type"], "reasoning");
+            assert_eq!(
+                input[0]["encrypted_content"],
+                "gAAAAAB_ws_owned_acct-ws-a_0"
+            );
+            assert_eq!(input[1]["type"], "function_call");
+            assert_eq!(input[2]["type"], "function_call_output");
+            assert_eq!(input[3]["content"], expected_message);
+        }
     }
 
     // Disabling B leaves 0 eligible OAuth upstreams -> must fail closed with 409.
@@ -3153,7 +3308,7 @@ async fn backend_codex_ws_429_handshake_and_live_usage_limit_failover() {
     // 3. With two healthy replacements (`oauth-hs-c`, `oauth-hs-d`) registered (`oauth-hs-a` exhausted
     // from part 1 and `oauth-hs-b` in WS cooldown from part 2), chained `previous_response_id` hitting
     // live WS 429 `usage_limit_reached` returns 400 `previous_response_not_found`, and full-history
-    // replay on a FRESH WebSocket connection strips foreign reasoning and completes on the healthy replacement.
+    // replay on a fresh WebSocket connection keeps encrypted reasoning and completes on the healthy replacement.
     crate::backend_api_codex::add_oauth_upstream(
         &client,
         &server,
@@ -3278,8 +3433,10 @@ async fn backend_codex_ws_429_handshake_and_live_usage_limit_failover() {
         "replay must not pick exhausted handshake upstream"
     );
     let replay_input = rec[2].1["input"].as_array().unwrap();
-    assert_eq!(replay_input.len(), 1);
-    assert_eq!(replay_input[0]["type"], "function_call_output");
+    assert_eq!(replay_input.len(), 2);
+    assert_eq!(replay_input[0]["type"], "reasoning");
+    assert_eq!(replay_input[0]["encrypted_content"], t2_cipher);
+    assert_eq!(replay_input[1]["type"], "function_call_output");
 }
 
 #[tokio::test]

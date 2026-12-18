@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,8 +18,8 @@ use uuid::Uuid;
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{CacheKeepaliveCompletionTicket, CacheKeepaliveConfigSnapshot, CacheTtl};
 
-use crate::lifecycle::RequestCacheMetadata;
-use crate::usage_parser::ParsedSseEvent;
+use crate::lifecycle::{KeepaliveScope, RequestCacheMetadata};
+use crate::sse_frame::ParsedSseFrame;
 
 use super::display_reason::CacheKeepaliveDisplayReason;
 use super::session_key::SessionId;
@@ -102,6 +101,22 @@ pub trait CacheKeepaliveEnqueuer: Send + Sync {
         let _ = session_key_hash;
         Ok(None)
     }
+
+    /// Issue both fences together when supported. Only `Ok(None)` permits
+    /// falling back to the single-session issuance path.
+    async fn observe_session_pair(
+        &self,
+        _primary: &str,
+        _sibling: &str,
+    ) -> Result<
+        Option<(
+            CacheKeepaliveCompletionTicket,
+            CacheKeepaliveCompletionTicket,
+        )>,
+        CacheKeepaliveEnqueueError,
+    > {
+        Ok(None)
+    }
 }
 
 /// Ownership acquired before dispatch, valid only for its original cache identity.
@@ -145,8 +160,7 @@ struct LifecycleKeepaliveRenewal {
     accounting_key_id: Option<String>,
     cache_metadata: RequestCacheMetadata,
     upstream_id: Uuid,
-    shaped_body: Bytes,
-    original_body: Bytes,
+    shaped_body: Option<Bytes>,
     downstream_headers: HeaderMap,
 }
 
@@ -171,8 +185,7 @@ impl LifecycleKeepaliveContext {
         accounting_key_id: Option<String>,
         cache_metadata: RequestCacheMetadata,
         upstream_id: Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: HeaderMap,
     ) -> Self {
         self.renewal = Some(LifecycleKeepaliveRenewal {
@@ -180,7 +193,6 @@ impl LifecycleKeepaliveContext {
             cache_metadata,
             upstream_id,
             shaped_body,
-            original_body,
             downstream_headers,
         });
         self
@@ -224,7 +236,6 @@ impl LifecycleKeepaliveContext {
                 &renewal.cache_metadata,
                 renewal.upstream_id,
                 renewal.shaped_body,
-                renewal.original_body,
                 &renewal.downstream_headers,
                 cache_anchor_age,
                 cached_tokens,
@@ -261,8 +272,26 @@ pub(crate) struct LifecycleKeepalive {
     session_shards: Arc<[tokio::sync::Mutex<HashMap<SessionKey, u64>>; SESSION_SHARD_COUNT]>,
 }
 
+fn subagent_sibling(session_key: &SessionKey) -> Option<SessionKey> {
+    match session_key {
+        SessionKey {
+            principal_id,
+            session_id: SessionId::ThreadId(thread_id),
+            agent_scope: None,
+        } => Some(SessionKey::from_thread_and_agent(
+            *principal_id,
+            thread_id.clone(),
+            "subagent",
+        )),
+        _ => None,
+    }
+}
+
 fn allows_sibling_backstop(cache_metadata: &RequestCacheMetadata) -> bool {
-    cache_metadata.claude_agent_id.is_none()
+    // A Hermes root and its child legitimately own separate schedules on
+    // the same wire session. Neither is an abandoned key of the other.
+    !matches!(cache_metadata.keepalive_scope, KeepaliveScope::Hermes)
+        && cache_metadata.claude_agent_id.is_none()
         && !cache_metadata.explicit_auxiliary
         && cache_metadata.explicit_request_class.is_none()
 }
@@ -397,11 +426,25 @@ impl LifecycleKeepalive {
         let _shard = self.session_shard(&session_key).lock().await;
         // Issuance fences older completions, but only completion claims this
         // ordinal: the request must retain it until its response completes.
-        let expected_generation = match enqueuer
-            .observe_session_generation(&session_key.to_string())
-            .await
-        {
-            Ok(expected) => expected,
+        let backstop = allows_sibling_backstop(cache_metadata);
+        let primary = session_key.to_string();
+        let issued = async {
+            if backstop
+                && let Some(sibling) = subagent_sibling(&session_key)
+                && let Some((first, second)) = enqueuer
+                    .observe_session_pair(&primary, &sibling.to_string())
+                    .await?
+            {
+                return Ok((Some(first), Some(second)));
+            }
+            enqueuer
+                .observe_session_generation(&primary)
+                .await
+                .map(|first| (first, None))
+        }
+        .await;
+        let (expected_generation, sibling_generation) = match issued {
+            Ok(tickets) => tickets,
             Err(error) => {
                 tracing::warn!(
                     target: "cache_keepalive",
@@ -412,24 +455,26 @@ impl LifecycleKeepalive {
                 return None;
             }
         };
-        let sibling_generation = self
-            .cancel_session(
-                &session_key,
-                principal,
-                CancelReason::NewRequest,
-                expected_generation,
-                Duration::ZERO,
-                allows_sibling_backstop(cache_metadata),
-                None,
-            )
-            .await;
-        drop(_shard);
-        Some(RequestStartOrder {
+        let mut order = RequestStartOrder {
             session_key,
             sequence,
             expected_generation,
             sibling_generation,
-        })
+        };
+        // An atomic pair already owns the sibling. Never mint another ticket
+        // during cancellation, even if the sibling has since advanced.
+        order.sibling_generation = self
+            .cancel_session(
+                &order.session_key,
+                principal,
+                CancelReason::NewRequest,
+                expected_generation,
+                Duration::ZERO,
+                backstop,
+                sibling_generation.as_ref().map(|_| &order),
+            )
+            .await;
+        Some(order)
     }
 
     /// Detaches classification and the serial keep-alive storage writes onto a
@@ -444,8 +489,7 @@ impl LifecycleKeepalive {
         accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: &HeaderMap,
         cache_anchor_age: Duration,
         cached_tokens: u64,
@@ -544,7 +588,6 @@ impl LifecycleKeepalive {
                     &cache_metadata,
                     upstream_id,
                     shaped_body,
-                    original_body,
                     &downstream_headers,
                     cache_anchor_age,
                     cached_tokens,
@@ -732,8 +775,7 @@ impl LifecycleKeepalive {
         accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
-        shaped_body: Bytes,
-        original_body: Bytes,
+        shaped_body: Option<Bytes>,
         downstream_headers: &HeaderMap,
         cache_anchor_age: Duration,
         cached_tokens: u64,
@@ -777,7 +819,7 @@ impl LifecycleKeepalive {
                 )
                 .await;
         }
-        let Some(request_json) = cache_metadata.request_json.as_ref() else {
+        let Some(shaped_body) = shaped_body else {
             return CompletionDisposition::NotRenewable;
         };
         let ttl = cache_metadata.cache_keepalive_ttl.unwrap_or_else(|| {
@@ -811,22 +853,16 @@ impl LifecycleKeepalive {
                 }
             }
         };
-        let renewal_request_json =
-            match keepalive_eligibility_request_json(request_json, &original_body, &shaped_body) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "cache_keepalive",
-                        principal_id = principal.id.as_str(),
-                        %error,
-                        "skipping cache keep-alive eligibility: shaped body is not valid JSON"
-                    );
-                    return CompletionDisposition::NotRenewable;
-                }
-            };
+        // Capture already parses the final wire body to locate cache
+        // boundaries. Share that parse with eligibility, including plugin edits.
+        let Ok(request) = sonic_rs::from_slice::<Value>(&shaped_body) else {
+            return CompletionDisposition::NotRenewable;
+        };
         if cache_metadata.cache_keepalive_surface.is_none()
-            && let Some(reason) = zero_token_renewal_unsupported_reason(&renewal_request_json)
+            && let Some(reason) = zero_token_renewal_unsupported_reason(&request)
         {
+            drop(request);
+            drop(shaped_body);
             self.record_not_tracked(
                 &session_key,
                 principal,
@@ -857,8 +893,8 @@ impl LifecycleKeepalive {
             .iter()
             .find(|upstream| upstream.id == upstream_id)
             .map(|upstream| upstream.kind);
-        let snapshot_url = if cache_metadata.cache_keepalive_surface.as_deref() == Some("responses")
-        {
+        let is_responses = cache_metadata.cache_keepalive_surface.as_deref() == Some("responses");
+        let snapshot_url = if is_responses {
             if upstream_kind == Some(cc_lb_storage_api::upstream::UpstreamKind::OpenaiOauth) {
                 KEEPALIVE_OPENAI_OAUTH_SNAPSHOT_URL
             } else {
@@ -868,28 +904,17 @@ impl LifecycleKeepalive {
             KEEPALIVE_SNAPSHOT_URL
         };
         let url = Url::parse(snapshot_url).expect("cache keep-alive snapshot URL is valid");
-        let snapshot_result =
-            if cache_metadata.cache_keepalive_surface.as_deref() == Some("responses") {
-                RequestSnapshot::capture_openai(
-                    url,
-                    http::Method::POST,
-                    keepalive_forward_headers(downstream_headers, upstream_kind),
-                    shaped_body,
-                    upstream_id,
-                    ttl,
-                    config.snapshot_max_bytes as usize,
-                )
-            } else {
-                RequestSnapshot::capture(
-                    url,
-                    http::Method::POST,
-                    keepalive_forward_headers(downstream_headers, None),
-                    shaped_body,
-                    upstream_id,
-                    ttl,
-                    config.snapshot_max_bytes as usize,
-                )
-            };
+        let snapshot_result = RequestSnapshot::capture_parsed(
+            request,
+            url,
+            http::Method::POST,
+            keepalive_forward_headers(downstream_headers, upstream_kind.filter(|_| is_responses)),
+            shaped_body,
+            upstream_id,
+            ttl,
+            config.snapshot_max_bytes as usize,
+            is_responses,
+        );
         let snapshot = match snapshot_result {
             Ok(snapshot) => snapshot,
             Err(super::SnapshotError::TooLarge { actual, max }) => {
@@ -935,8 +960,6 @@ impl LifecycleKeepalive {
                 return CompletionDisposition::NotRenewable;
             }
         };
-        let (fingerprint, hash, policy, schema) = cache_prefix_evidence(cache_metadata);
-        let snapshot = snapshot.with_prefix_evidence(fingerprint, hash, policy, schema);
         let decision = if cache_metadata.cache_keepalive_surface.is_some() {
             super::TurnDecision::AgentInTurn
         } else {
@@ -950,6 +973,7 @@ impl LifecycleKeepalive {
                     config.min_cache_tokens
                 };
                 if cached_tokens < min_cache_tokens {
+                    drop(snapshot);
                     let reason = CacheKeepaliveDisplayReason::CachedPrefixTooSmall {
                         cached_tokens,
                         min_cache_tokens,
@@ -987,6 +1011,7 @@ impl LifecycleKeepalive {
                     return CompletionDisposition::Handled(CancelReason::SessionIdentityChanged);
                 }
                 if ttl == CacheTtl::Ttl12h {
+                    drop(snapshot);
                     self.record_not_tracked(
                         &session_key,
                         principal,
@@ -1042,6 +1067,8 @@ impl LifecycleKeepalive {
                         .await;
                     return CompletionDisposition::Handled(CancelReason::RenewalNotBeneficial);
                 }
+                let (fingerprint, hash, policy, schema) = cache_prefix_evidence(cache_metadata);
+                let snapshot = snapshot.with_prefix_evidence(fingerprint, hash, policy, schema);
                 let params =
                     super::ScheduleParams::from_cache_anchor_age(config, ttl, cache_anchor_age);
                 let display_reason =
@@ -1079,6 +1106,7 @@ impl LifecycleKeepalive {
                 CompletionDisposition::Handled(CancelReason::SessionIdentityChanged)
             }
             super::TurnDecision::UserTurn => {
+                drop(snapshot);
                 self.record_not_tracked(
                     &session_key,
                     principal,
@@ -1104,6 +1132,7 @@ impl LifecycleKeepalive {
                 CompletionDisposition::Handled(CancelReason::UserTurnDetected)
             }
             super::TurnDecision::Ambiguous => {
+                drop(snapshot);
                 self.record_not_tracked(
                     &session_key,
                     principal,
@@ -1184,16 +1213,7 @@ impl LifecycleKeepalive {
         if !allow_sibling_backstop {
             return None;
         }
-        let SessionKey {
-            principal_id,
-            session_id: SessionId::ThreadId(thread_id),
-            agent_scope: None,
-        } = session_key
-        else {
-            return None;
-        };
-        let sibling_key =
-            SessionKey::from_thread_and_agent(*principal_id, thread_id.clone(), "subagent");
+        let sibling_key = subagent_sibling(session_key)?;
         let sibling_generation = if let Some(order) = request_start_order {
             // A captured absence is not permission to acquire a new owner.
             order.sibling_generation
@@ -1281,7 +1301,7 @@ pub(crate) struct StreamingKeepaliveResponse {
     openai_response: Option<Value>,
     content_blocks: Vec<Value>,
     stop_reason: Option<String>,
-    pending_sse_bytes: Vec<u8>,
+    sse_decoder: Option<cc_lb_upstream::SseDecoder>,
     sse_observation_disabled: bool,
     compaction_only: bool,
     compaction_observed: bool,
@@ -1299,73 +1319,36 @@ impl StreamingKeepaliveResponse {
         &mut self,
         bytes: &[u8],
         max_pending_sse_bytes: usize,
-        mut observe_event: impl FnMut(&ParsedSseEvent<'_>),
+        mut observe_event: impl FnMut(&ParsedSseFrame),
     ) {
         if self.sse_observation_disabled {
             return;
         }
-        let mut bytes = bytes;
-        if !self.pending_sse_bytes.is_empty() {
-            // The longest event delimiter is CRLF CRLF. Check its possible
-            // boundary overlap before scanning the incoming chunk directly.
-            let suffix_len = self.pending_sse_bytes.len().min(3);
-            let prefix_len = bytes.len().min(3);
-            let mut boundary = [0_u8; 6];
-            boundary[..suffix_len].copy_from_slice(
-                &self.pending_sse_bytes[self.pending_sse_bytes.len() - suffix_len..],
-            );
-            boundary[suffix_len..suffix_len + prefix_len].copy_from_slice(&bytes[..prefix_len]);
-            let completing_len =
-                crate::usage_parser::find_sse_event_end(&boundary[..suffix_len + prefix_len])
-                    .filter(|end| *end > suffix_len)
-                    .map(|end| end - suffix_len)
-                    .or_else(|| crate::usage_parser::find_sse_event_end(bytes));
-            let Some(completing_len) = completing_len else {
-                if self.pending_sse_bytes.len().saturating_add(bytes.len()) > max_pending_sse_bytes
-                {
-                    self.pending_sse_bytes.clear();
-                    self.sse_observation_disabled = true;
-                } else {
-                    self.pending_sse_bytes.extend_from_slice(bytes);
+        let mut decoder = self
+            .sse_decoder
+            .take()
+            .unwrap_or_else(|| cc_lb_upstream::SseDecoder::new(max_pending_sse_bytes));
+        decoder.push(bytes);
+        loop {
+            match decoder.next_block() {
+                Ok(Some(cc_lb_upstream::SseBlock::Event(frame))) => {
+                    let event = ParsedSseFrame::parse(frame);
+                    observe_event(&event);
+                    self.observe(&event);
                 }
-                return;
-            };
-
-            // Join only the split event, not the rest of a potentially large
-            // batch. Complete events are observed before budgeting the tail.
-            let mut event_bytes = std::mem::take(&mut self.pending_sse_bytes);
-            event_bytes.extend_from_slice(&bytes[..completing_len]);
-            {
-                let event = crate::usage_parser::parse_sse_event(&event_bytes);
-                observe_event(&event);
-                self.observe(&event);
-            }
-            if event_bytes.capacity() <= max_pending_sse_bytes {
-                event_bytes.clear();
-                self.pending_sse_bytes = event_bytes;
-            }
-            bytes = &bytes[completing_len..];
-        }
-
-        let mut offset = 0;
-        while let Some(end) = crate::usage_parser::find_sse_event_end(&bytes[offset..]) {
-            let end = offset + end;
-            let event = crate::usage_parser::parse_sse_event(&bytes[offset..end]);
-            observe_event(&event);
-            self.observe(&event);
-            offset = end;
-        }
-        if offset < bytes.len() {
-            let pending = &bytes[offset..];
-            if pending.len() > max_pending_sse_bytes {
-                self.sse_observation_disabled = true;
-            } else {
-                self.pending_sse_bytes.extend_from_slice(pending);
+                Ok(Some(cc_lb_upstream::SseBlock::NonDispatch(_))) => {}
+                Ok(None) => break,
+                Err(cc_lb_upstream::SseDecodeError::BlockTooLarge { .. }) => {
+                    decoder.clear();
+                    self.sse_observation_disabled = true;
+                    return;
+                }
             }
         }
+        self.sse_decoder = Some(decoder);
     }
 
-    pub(crate) fn observe(&mut self, event: &ParsedSseEvent<'_>) {
+    pub(crate) fn observe(&mut self, event: &ParsedSseFrame) {
         let Ok(Some(value)) = event.value() else {
             return;
         };
@@ -1485,21 +1468,8 @@ fn keepalive_forward_headers(
     out
 }
 
-fn keepalive_eligibility_request_json<'a>(
-    request_json: &'a Value,
-    original_body: &Bytes,
-    shaped_body: &Bytes,
-) -> Result<Cow<'a, Value>, sonic_rs::Error> {
-    if shaped_body == original_body {
-        Ok(Cow::Borrowed(request_json))
-    } else {
-        sonic_rs::from_slice(shaped_body).map(Cow::Owned)
-    }
-}
-
-/// Fields Anthropic rejects with `max_tokens: 0` cannot be rewritten without
-/// changing the live request's cache prefix. Inspect the already-parsed body
-/// before capturing a snapshot or classifying the response.
+/// Check the final wire request before scheduling a zero-token renewal.
+/// Removing incompatible fields would change the client's cache prefix.
 fn zero_token_renewal_unsupported_reason(request: &Value) -> Option<CacheKeepaliveDisplayReason> {
     let feature = if request
         .get("thinking")
@@ -1628,6 +1598,10 @@ pub(crate) fn follow_up_session_key_hash(
     if cache_metadata.explicit_auxiliary
         || !is_keepalive_eligible_request_kind(cache_metadata.request_kind.as_deref())
         || (cache_metadata.thread_id.is_none()
+            && !matches!(
+                cache_metadata.keepalive_scope,
+                KeepaliveScope::CodexThread(_)
+            )
             && !(cache_metadata.cache_keepalive_surface.as_deref() == Some("responses")
                 && cache_metadata.openai_replay_identity.is_some()))
     {
@@ -1642,6 +1616,19 @@ fn cache_keepalive_session_key(
 ) -> Option<SessionKey> {
     let principal_id = uuid::Uuid::parse_str(&principal.id)
         .unwrap_or_else(|_| cache_keepalive_principal_uuid(&principal.id));
+    match &cache_metadata.keepalive_scope {
+        KeepaliveScope::Unresolved => return None,
+        KeepaliveScope::CodexThread(thread) => {
+            return Some(SessionKey::from_thread_id(principal_id, thread));
+        }
+        KeepaliveScope::Independent => {
+            return Some(SessionKey::from_thread_id(
+                principal_id,
+                cache_metadata.thread_id.as_deref()?,
+            ));
+        }
+        KeepaliveScope::Shared | KeepaliveScope::Hermes => {}
+    }
     let agent_scope = match cache_metadata.claude_agent_id.as_deref() {
         Some(raw) => SessionKey::normalize_agent_id(Some(raw)).map(ToOwned::to_owned),
         None => (cache_metadata.request_kind.as_deref() == Some("subagent"))
@@ -1680,6 +1667,12 @@ const KEEPALIVE_OPENAI_OAUTH_SNAPSHOT_URL: &str = "https://chatgpt.com/backend-a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw)
+            .or_else(|| ParsedSseFrame::parse_raw_event(&[raw, b"\n\n".as_slice()].concat()))
+            .expect("one dispatched SSE event")
+    }
     use cc_lb_control::api_keys::principal_view::PrincipalView;
     use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
     use cc_lb_domain::Upstream;
@@ -1704,7 +1697,7 @@ mod tests {
                     compaction_only: true,
                     ..StreamingKeepaliveResponse::default()
                 };
-                response.observe(&crate::usage_parser::parse_sse_event(
+                response.observe(&parse_sse_event(
                     b"event: message_start\ndata: {\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"large response\"}],\"usage\":{\"input_tokens\":12}}}\n\n",
                 ));
                 if emitted {
@@ -1712,7 +1705,7 @@ mod tests {
                     response.observe_emitted(&terminal[..split], 1024, |_| {});
                     response.observe_emitted(&terminal[split..], 1024, |_| {});
                 } else {
-                    response.observe(&crate::usage_parser::parse_sse_event(terminal));
+                    response.observe(&parse_sse_event(terminal));
                 }
                 assert!(response.message.is_none());
                 assert!(response.openai_response.is_none());
@@ -2088,6 +2081,54 @@ mod tests {
         );
     }
     #[tokio::test]
+    async fn renewal_identity_retires_old_independent_scope_but_keeps_hermes_child() {
+        let principal = Principal {
+            id: "principal-test".to_owned(),
+            kind: cc_lb_domain::PrincipalKind::InternalKey,
+        };
+        let principal_id = cache_keepalive_principal_uuid(&principal.id);
+        let main = SessionKey::from_thread_id(principal_id, "same");
+        let child = SessionKey::from_thread_and_agent(principal_id, "same", "subagent");
+        for (scope, retire) in [
+            (KeepaliveScope::Independent, true),
+            (KeepaliveScope::Hermes, false),
+        ] {
+            let state = Arc::new(BackstopState::default());
+            state
+                .generations
+                .lock()
+                .expect("generations")
+                .insert(child.to_string(), Some(completion_ticket(9)));
+            let keepalive = backstop_keepalive(Arc::clone(&state));
+            let mut metadata = RequestCacheMetadata::default();
+            metadata.thread_id = Some("same".to_owned());
+            metadata.keepalive_scope = scope;
+            let key = cache_keepalive_session_key(&principal, &metadata).expect("main key");
+            assert_eq!(key, main);
+            let captured = keepalive
+                .cancel_session(
+                    &key,
+                    &principal,
+                    CancelReason::NewRequest,
+                    Some(completion_ticket(3)),
+                    Duration::ZERO,
+                    allows_sibling_backstop(&metadata),
+                    None,
+                )
+                .await;
+            assert_eq!(captured, retire.then(|| completion_ticket(9)));
+            let mut expected = vec![(main.to_string(), Some(completion_ticket(3)))];
+            if retire {
+                expected.push((child.to_string(), Some(completion_ticket(9))));
+            }
+            assert_eq!(
+                *state.cancellations.lock().expect("cancellations"),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn claude_main_agent_id_does_not_cancel_subagent_sibling() {
         let state = Arc::new(BackstopState::default());
         let principal_id = cache_keepalive_principal_uuid("principal-test");
@@ -2170,8 +2211,7 @@ mod tests {
                         "accounting-key".to_owned(),
                         &auxiliary,
                         Uuid::nil(),
-                        body.clone(),
-                        body.clone(),
+                        Some(body.clone()),
                         &headers,
                         Duration::ZERO,
                         12_000,
@@ -2190,8 +2230,7 @@ mod tests {
                 "accounting-key".to_owned(),
                 &legitimate,
                 Uuid::nil(),
-                body.clone(),
-                body.clone(),
+                Some(body.clone()),
                 &headers,
                 Duration::ZERO,
                 12_000,
@@ -2204,8 +2243,7 @@ mod tests {
                     "accounting-key".to_owned(),
                     &auxiliary,
                     Uuid::nil(),
-                    body.clone(),
-                    body,
+                    Some(body),
                     &headers,
                     Duration::ZERO,
                     12_000,
@@ -2270,15 +2308,14 @@ mod tests {
                 "type": "message",
                 "content": [{"type": "tool_use", "id": "toolu_pending", "name": "Bash", "input": {}}],
                 "stop_reason": "tool_use"
-            }), &principal, "accounting-key".to_owned(), &legitimate, Uuid::nil(), body.clone(), body.clone(), &headers, Duration::ZERO, 12_000, None);
+            }), &principal, "accounting-key".to_owned(), &legitimate, Uuid::nil(), Some(body.clone()), &headers, Duration::ZERO, 12_000, None);
             keepalive.on_response_completed(
                 &ordinary_response,
                 &principal,
                 "accounting-key".to_owned(),
                 &ordinary,
                 Uuid::nil(),
-                body.clone(),
-                body,
+                Some(body),
                 &headers,
                 Duration::ZERO,
                 12_000,
@@ -2306,41 +2343,6 @@ mod tests {
                 ]
             );
         }
-    }
-
-    #[test]
-    fn keepalive_eligibility_reuses_cached_json_for_unchanged_bytes() {
-        let cached = serde_json::json!({"tool_choice": {"type": "auto"}});
-        // Invalid bytes prove the unchanged path never parses them again.
-        let original = Bytes::from_static(b"already parsed at the request boundary");
-        for shaped in [original.clone(), Bytes::copy_from_slice(&original)] {
-            let value = keepalive_eligibility_request_json(&cached, &original, &shaped)
-                .expect("cached JSON");
-            assert!(matches!(value, Cow::Borrowed(value) if std::ptr::eq(value, &cached)));
-        }
-    }
-
-    #[test]
-    fn keepalive_eligibility_parses_changed_shape_instead_of_original_fields() {
-        let cached = serde_json::json!({"tool_choice": {"type": "auto"}});
-        let original = Bytes::from_static(br#"{"tool_choice":{"type":"auto"}}"#);
-        let shaped = Bytes::from_static(br#"{"tool_choice":{"type":"any"}}"#);
-        let value =
-            keepalive_eligibility_request_json(&cached, &original, &shaped).expect("shaped JSON");
-        assert!(matches!(&value, Cow::Owned(_)));
-        assert_eq!(
-            zero_token_renewal_unsupported_reason(&value).map(|reason| reason.to_string()),
-            Some("zero-token renewal unsupported: forced tool_choice".to_owned()),
-        );
-        assert!(
-            keepalive_eligibility_request_json(
-                &cached,
-                &original,
-                &Bytes::from_static(b"invalid shaped JSON"),
-            )
-            .is_err(),
-            "invalid changed bytes must not fall back to original eligibility"
-        );
     }
 
     #[test]
@@ -2456,10 +2458,10 @@ mod tests {
     #[test]
     fn streaming_message_start_becomes_response_body_for_classifier() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: message_start\ndata: {\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"cache_read_input_tokens\":2}}}\n\n",
         ));
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: message_delta\ndata: {\"usage\":{\"cache_creation_input_tokens\":3},\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
         ));
 
@@ -2488,7 +2490,7 @@ mod tests {
     #[test]
     fn streaming_openai_response_completed_becomes_response_body_for_keepalive() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":1100}}}}\n\n",
         ));
         let value = response.into_value().expect("response.completed captured");
@@ -2506,14 +2508,14 @@ mod tests {
             br#"data: {"type":"response.incomplete","response":{"model":"gpt-5.6","usage":{"input_tokens":11}}}"#,
         ] {
             let mut response = StreamingKeepaliveResponse::default();
-            response.observe(&crate::usage_parser::parse_sse_event(event));
+            response.observe(&parse_sse_event(event));
             assert_eq!(response.into_value().unwrap()["model"], "gpt-5.6");
         }
     }
     #[test]
     fn streaming_named_incomplete_without_type_becomes_response_body() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: response.incomplete\ndata: {\"response\":{\"model\":\"gpt-5.6\",\"usage\":{\"input_tokens\":12}}}\n\n",
         ));
         assert_eq!(response.into_value().unwrap()["model"], "gpt-5.6");
@@ -2571,7 +2573,7 @@ mod tests {
         response.observe_emitted(b"xxxxx", 4, |_| {});
 
         assert!(response.sse_observation_disabled);
-        assert!(response.pending_sse_bytes.is_empty());
+        assert!(response.sse_decoder.is_none());
     }
 
     #[test]
@@ -2839,7 +2841,6 @@ mod tests {
             let body = Bytes::from(serde_json::to_vec(&request_json).unwrap());
             let mut metadata = RequestCacheMetadata::default();
             metadata.cache_prefix_hash = Some("custom".to_owned());
-            metadata.request_json = Some(request_json);
             metadata.cache_breakpoints = vec![cc_lb_request_log::RequestCacheBreakpoint {
                 block_index: 0,
                 source: cc_lb_request_log::RequestCacheBreakpointSource::System,
@@ -2863,7 +2864,7 @@ mod tests {
                     "stop_reason":"tool_use"
                 }),
                 &principal, "key".to_owned(), &metadata, Uuid::nil(),
-                body.clone(), body, &HeaderMap::new(), Duration::ZERO, 12_000,
+                Some(body), &HeaderMap::new(), Duration::ZERO, 12_000,
                 Some(RequestStartOrder {
                     session_key: k1.clone(), sequence: 1,
                     expected_generation: Some(completion_ticket(7)), sibling_generation: None,
@@ -3037,27 +3038,51 @@ mod tests {
     }
     #[tokio::test]
     async fn superseded_request_still_fences_before_dispatch_boundary() {
-        assert_superseded_request_fences(false, false).await;
+        assert_superseded_request_fences(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn paired_start_cancels_each_session_with_its_own_ticket() {
+        assert_superseded_request_fences(false, false, true).await;
     }
 
     #[tokio::test]
     async fn dropped_newer_request_cannot_remove_older_request_fence() {
-        assert_superseded_request_fences(true, false).await;
+        assert_superseded_request_fences(true, false, false).await;
     }
 
     #[tokio::test]
     async fn openai_headerless_turns_cancel_previous_generation() {
-        assert_superseded_request_fences(false, true).await;
+        assert_superseded_request_fences(false, true, false).await;
     }
 
-    async fn assert_superseded_request_fences(drop_newer: bool, openai: bool) {
+    async fn assert_superseded_request_fences(drop_newer: bool, openai: bool, paired: bool) {
         struct RequestFenceEnqueuer {
+            paired: bool,
             ordered: OrderedCompletionEnqueuer,
             active_generation: std::sync::atomic::AtomicBool,
         }
 
         #[async_trait]
         impl CacheKeepaliveEnqueuer for RequestFenceEnqueuer {
+            async fn observe_session_pair(
+                &self,
+                primary: &str,
+                sibling: &str,
+            ) -> Result<
+                Option<(
+                    CacheKeepaliveCompletionTicket,
+                    CacheKeepaliveCompletionTicket,
+                )>,
+                CacheKeepaliveEnqueueError,
+            > {
+                if !self.paired {
+                    return Ok(None);
+                }
+                assert_eq!(sibling, format!("{primary}/agent:subagent"));
+                Ok(Some((completion_ticket(51), completion_ticket(52))))
+            }
+
             async fn observe_session_generation(
                 &self,
                 key: &str,
@@ -3078,7 +3103,18 @@ mod tests {
                 request: CacheKeepaliveCancelRequest,
             ) -> Result<(), CacheKeepaliveEnqueueError> {
                 assert_eq!(request.reason, CancelReason::NewRequest);
-                assert_eq!(request.expected_generation, Some(completion_ticket(41)));
+                let expected = match (
+                    self.paired,
+                    request.session_key_hash.ends_with("/agent:subagent"),
+                ) {
+                    (false, _) => 41,
+                    (true, false) => 51,
+                    (true, true) => 52,
+                };
+                assert_eq!(
+                    request.expected_generation,
+                    Some(completion_ticket(expected))
+                );
                 self.active_generation.store(false, Ordering::SeqCst);
                 self.ordered
                     .events
@@ -3203,6 +3239,7 @@ mod tests {
         }
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let enqueuer = Arc::new(RequestFenceEnqueuer {
+            paired,
             ordered: OrderedCompletionEnqueuer { events },
             active_generation: std::sync::atomic::AtomicBool::new(true),
         });
@@ -3255,14 +3292,28 @@ mod tests {
             !enqueuer.active_generation.load(Ordering::SeqCst),
             "returning to actual dispatch must fence the queued generation even when a newer request issued a sequence"
         );
-        assert_eq!(
-            received.try_recv().expect("durable observe"),
-            OrderedCompletion::Observe(key.to_string())
-        );
-        assert_eq!(
-            received.try_recv().expect("durable cancellation"),
-            OrderedCompletion::Cancel(key.to_string(), Some(completion_ticket(41)))
-        );
+        if paired {
+            let order = first_order.as_ref().unwrap();
+            assert_eq!(order.expected_generation, Some(completion_ticket(51)));
+            assert_eq!(order.sibling_generation, Some(completion_ticket(52)));
+            for (session, ticket) in [(key.to_string(), 51), (format!("{key}/agent:subagent"), 52)]
+            {
+                assert_eq!(
+                    received.try_recv().unwrap(),
+                    OrderedCompletion::Cancel(session, Some(completion_ticket(ticket)))
+                );
+            }
+            assert!(received.try_recv().is_err());
+        } else {
+            assert_eq!(
+                received.try_recv().expect("durable observe"),
+                OrderedCompletion::Observe(key.to_string())
+            );
+            assert_eq!(
+                received.try_recv().expect("durable cancellation"),
+                OrderedCompletion::Cancel(key.to_string(), Some(completion_ticket(41)))
+            );
+        }
         if let Some(newer) = newer {
             let _ = newer.await;
         }
@@ -3272,8 +3323,7 @@ mod tests {
             "request-owner-key".to_owned(),
             &metadata,
             Uuid::nil(),
-            Bytes::new(),
-            Bytes::new(),
+            None,
             &HeaderMap::new(),
             Duration::ZERO,
             12_000,
@@ -3376,7 +3426,6 @@ mod tests {
         });
         let request_body = Bytes::from(serde_json::to_vec(&request_json).expect("request JSON"));
         let mut metadata = RequestCacheMetadata::default();
-        metadata.request_json = Some(request_json);
         metadata.thread_id = Some("stale-order".to_owned());
         metadata.cache_breakpoints = vec![cc_lb_request_log::RequestCacheBreakpoint {
             block_index: 0,
@@ -3416,8 +3465,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3432,8 +3480,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3471,8 +3518,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                request_body.clone(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3487,8 +3533,7 @@ mod tests {
                 "key".to_owned(),
                 &metadata,
                 Uuid::new_v4(),
-                request_body.clone(),
-                Bytes::new(),
+                Some(request_body.clone()),
                 &HeaderMap::new(),
                 Duration::from_secs(1),
                 60_000,
@@ -3528,8 +3573,7 @@ mod tests {
                 "key".to_owned(),
                 &no_breakpoint,
                 Uuid::nil(),
-                Bytes::new(),
-                Bytes::new(),
+                None,
                 &HeaderMap::new(),
                 Duration::ZERO,
                 0,

@@ -1,21 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import type {
-  OrganizationMetadataInner,
-  SubscriptionMetadataResponse,
-} from '../../lib/api';
+import { afterEach, describe, expect, test } from 'vitest';
 import type { Upstream } from '../../lib/queries';
-import * as queries from '../../lib/queries';
-import {
-  failedQuery,
-  pendingQuery,
-  successQuery,
-} from '../../lib/test-utils/hook-results';
 import { UpstreamPlanCaption } from './UpstreamPlanCaption';
-
-vi.mock('../../lib/queries', () => ({
-  useUpstreamSubscriptionMetadata: vi.fn(),
-}));
 
 const upstream = (kind: Upstream['kind']): Upstream => ({
   id: 'example-upstream',
@@ -33,54 +19,6 @@ const upstream = (kind: Upstream['kind']): Upstream => ({
   },
 });
 
-function metadataResponse(
-  overrides: Omit<
-    Partial<SubscriptionMetadataResponse>,
-    'organization_metadata'
-  > & {
-    organization_metadata?: Partial<OrganizationMetadataInner> | null;
-  } = {},
-): SubscriptionMetadataResponse {
-  const { organization_metadata, ...identity } = overrides;
-  return {
-    upstream_id: 'example-upstream',
-    subscription_metadata: null,
-    account_email: null,
-    account_name: null,
-    account_id: null,
-    plan: null,
-    plan_name: null,
-    project_id: null,
-    ...identity,
-    organization_metadata: organization_metadata
-      ? {
-          organization_uuid: 'example-organization',
-          organization_name: null,
-          organization_type: null,
-          rate_limit_tier: null,
-          has_extra_usage_enabled: null,
-          billing_type: null,
-          subscription_created_at_unix_secs: null,
-          account_email: null,
-          account_display_name: null,
-          account_uuid: null,
-          overage_credit_amount_minor_units: null,
-          overage_credit_currency: null,
-          overage_credit_granted: null,
-          overage_credit_eligible: null,
-          claude_code_trial_ends_at: null,
-          payment_auth_hosted_invoice_url: null,
-          observed_at_unix_millis: 0,
-          last_error: null,
-          raw_profile: null,
-          raw_overage_grant: null,
-          ...organization_metadata,
-        }
-      : null,
-  };
-}
-
-beforeEach(() => vi.clearAllMocks());
 afterEach(cleanup);
 
 describe('provider plan captions', () => {
@@ -131,93 +69,66 @@ describe('provider plan captions', () => {
     ],
     [
       'anthropic_oauth',
-      { organization_metadata: { organization_type: 'future_plan' } },
+      {
+        organization_metadata: {
+          organization_type: 'future_plan',
+          rate_limit_tier: null,
+        },
+      },
       'Future Plan',
     ],
     ['openai_oauth', { plan: 'future_plan' }, 'ChatGPT Future Plan'],
     ['openai_oauth', { plan: 'constructor' }, 'ChatGPT Constructor'],
     ['openai_oauth', { plan: '__proto__' }, 'ChatGPT Proto'],
     ['gemini_oauth', { plan: 'future-tier' }, 'Future Tier'],
-    ['openai_oauth', { plan: null }, 'Subscription'],
-    ['gemini_oauth', { plan: null }, 'Subscription'],
+    ['xai_oauth', { plan: 'supergrok', plan_name: 'SuperGrok' }, 'SuperGrok'],
+    ['openai_oauth', null, 'Subscription'],
+    ['gemini_oauth', undefined, 'Subscription'],
   ] as const)(
     'renders %s using provider-owned names',
     (kind, metadata, label) => {
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-        successQuery(metadataResponse(metadata)),
+      render(
+        <UpstreamPlanCaption
+          mayReadAccount
+          upstream={{ ...upstream(kind), subscription_plan: metadata }}
+        />,
       );
-      render(<UpstreamPlanCaption upstream={upstream(kind)} />);
       expect(screen.getByText(label)).toBeDefined();
-      expect(queries.useUpstreamSubscriptionMetadata).toHaveBeenCalledWith(
-        'example-upstream',
-      );
     },
   );
 
   test.each(['anthropic_api_key', 'openai_api_key', 'gemini_api_key'] as const)(
     'keeps %s independent from subscription metadata',
     (kind) => {
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-        pendingQuery<SubscriptionMetadataResponse>(),
+      render(
+        <UpstreamPlanCaption
+          mayReadAccount
+          upstream={{ ...upstream(kind), subscription_plan: { plan: 'pro' } }}
+        />,
       );
-      render(<UpstreamPlanCaption upstream={upstream(kind)} />);
       expect(screen.getByText('API key')).toBeDefined();
       expect(screen.queryByText('Subscription')).toBeNull();
     },
   );
 
-  test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
-    'does not invent a plan while %s metadata loads',
-    (kind) => {
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-        pendingQuery<SubscriptionMetadataResponse>(),
-      );
-      const { container, rerender } = render(
-        <UpstreamPlanCaption upstream={upstream(kind)} />,
-      );
-      expect(container.querySelector('.skeleton')).not.toBeNull();
-      expect(screen.queryByText('Subscription')).toBeNull();
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-        failedQuery<SubscriptionMetadataResponse>(
-          new Error('Metadata unavailable'),
-        ),
-      );
-      rerender(<UpstreamPlanCaption upstream={upstream(kind)} />);
-      expect(screen.getByText('Subscription')).toBeDefined();
-    },
-  );
-
-  test.each(['openai_oauth', 'gemini_oauth'] as const)(
-    'does not retain the previous account plan when selecting another %s',
-    (kind) => {
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockImplementation(
-        (id) =>
-          id === 'first-account'
-            ? successQuery(
-                metadataResponse({
-                  upstream_id: id,
-                  plan: 'team',
-                  plan_name:
-                    kind === 'gemini_oauth' ? 'First Google Plan' : null,
-                }),
-              )
-            : pendingQuery<SubscriptionMetadataResponse>(),
-      );
-      const { rerender } = render(
-        <UpstreamPlanCaption
-          upstream={{ ...upstream(kind), id: 'first-account' }}
-        />,
-      );
-      const label =
-        kind === 'openai_oauth' ? 'ChatGPT Team' : 'First Google Plan';
-      expect(screen.getByText(label)).toBeDefined();
-      rerender(
-        <UpstreamPlanCaption
-          upstream={{ ...upstream(kind), id: 'second-account' }}
-        />,
-      );
-      expect(screen.queryByText(label)).toBeNull();
-      expect(screen.queryByText('Subscription')).toBeNull();
-    },
-  );
+  test('does not reuse the preceding row’s plan for a different upstream', () => {
+    const { rerender } = render(
+      <UpstreamPlanCaption
+        mayReadAccount
+        upstream={{
+          ...upstream('openai_oauth'),
+          subscription_plan: { plan: 'team' },
+        }}
+      />,
+    );
+    expect(screen.getByText('ChatGPT Team')).toBeDefined();
+    rerender(
+      <UpstreamPlanCaption
+        mayReadAccount
+        upstream={{ ...upstream('openai_oauth'), id: 'second-account' }}
+      />,
+    );
+    expect(screen.queryByText('ChatGPT Team')).toBeNull();
+    expect(screen.getByText('Subscription')).toBeDefined();
+  });
 });

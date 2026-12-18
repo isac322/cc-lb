@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cc_lb_request_log::RequestEventKind;
 use cc_lb_storage_api::{
-    PricingCompleteness, PricingCompletenessInput, Provider, Storage, StorageError, UpstreamStore,
-    UsageRollup, UsageRollupResolution, derive_pricing_completeness,
+    PricingCompleteness, PricingCompletenessInput, PrincipalUsageTotal, Provider, Storage,
+    StorageError, UpstreamStore, UsageRollup, UsageRollupResolution, derive_pricing_completeness,
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -26,6 +27,50 @@ impl ProviderFamily {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+        }
+    }
+
+    fn unrouted_event_kinds(self) -> &'static [RequestEventKind] {
+        use RequestEventKind::{
+            Audio, ChatCompletions, CodexAuxiliary, Completions, CountTokens, Embeddings, Files,
+            GeminiCountTokens, GeminiGenerateContent, GeminiPredict, Images, Messages, Models,
+            Moderations, OpenaiResponses, Other,
+        };
+
+        match self {
+            Self::Anthropic => &[Messages, CountTokens, Completions, Models, Other],
+            Self::Openai => &[
+                OpenaiResponses,
+                CountTokens,
+                ChatCompletions,
+                Completions,
+                Embeddings,
+                Moderations,
+                Audio,
+                Images,
+                CodexAuxiliary,
+                Models,
+                Files,
+                Other,
+            ],
+            Self::Gemini => &[
+                GeminiGenerateContent,
+                GeminiCountTokens,
+                GeminiPredict,
+                ChatCompletions,
+                Embeddings,
+                Images,
+                Models,
+                Other,
+            ],
+            Self::Xai => &[
+                OpenaiResponses,
+                ChatCompletions,
+                Images,
+                Audio,
+                Models,
+                Other,
+            ],
         }
     }
 }
@@ -72,6 +117,7 @@ pub(crate) fn parse_provider_families(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderScope {
     pub(crate) upstream_ids: Option<Vec<Uuid>>,
+    pub(crate) unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub(crate) family_by_upstream: HashMap<Uuid, ProviderFamily>,
 }
 
@@ -95,43 +141,45 @@ pub(crate) async fn resolve_provider_scope(
     if families.is_none() && !include_all {
         return Ok(ProviderScope::none());
     }
-    let requested = families.map(|families| families.iter().copied().collect::<HashSet<_>>());
+    let unrouted_event_kinds = families.map(|families| {
+        let mut kinds = Vec::new();
+        for &kind in families
+            .iter()
+            .flat_map(|family| family.unrouted_event_kinds())
+        {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    });
     let mut after = None;
-    let mut records = Vec::new();
-    loop {
-        let page = UpstreamStore::list(storage, after, 1_000).await?;
-        if page.is_empty() {
-            break;
-        }
-        after = page.last().map(|record| record.id);
-        let page_len = page.len();
-        records.extend(page);
-        if page_len < 1_000 {
-            break;
-        }
-    }
     let mut upstream_ids = families.map(|_| Vec::new());
     let mut family_by_upstream = HashMap::new();
-    for record in records {
-        if record.deleted_at_unix_secs.is_some() {
-            continue;
-        }
-        let family = ProviderFamily::from(record.kind.provider());
-        if requested
-            .as_ref()
-            .is_some_and(|requested| !requested.contains(&family))
-        {
-            continue;
-        }
-        if let Some(ids) = upstream_ids.as_mut() {
-            ids.push(record.id);
-        }
-        if include_all || families.is_some() {
+    loop {
+        let page = UpstreamStore::list(storage, after, 1_000).await?;
+        after = page.last().map(|record| record.id);
+        let has_more = page.len() == 1_000;
+        for record in page {
+            if record.deleted_at_unix_secs.is_some() {
+                continue;
+            }
+            let family = ProviderFamily::from(record.kind.provider());
+            if families.is_some_and(|families| !families.contains(&family)) {
+                continue;
+            }
+            if let Some(ids) = upstream_ids.as_mut() {
+                ids.push(record.id);
+            }
             family_by_upstream.insert(record.id, family);
+        }
+        if !has_more {
+            break;
         }
     }
     Ok(ProviderScope {
         upstream_ids,
+        unrouted_event_kinds,
         family_by_upstream,
     })
 }
@@ -143,6 +191,16 @@ pub(crate) struct UsageFilter {
     pub(crate) principal_id: Option<String>,
     pub(crate) projection: UsageProjection,
     pub(crate) provider_scope: ProviderScope,
+}
+
+impl UsageFilter {
+    pub(crate) fn upstream_ids(&self) -> Option<&[Uuid]> {
+        match self.upstream_id.as_ref() {
+            Some(id) if self.provider_scope.matches_upstream(*id) => Some(std::slice::from_ref(id)),
+            Some(_) => Some(&[]),
+            None => self.provider_scope.upstream_ids.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,25 +441,19 @@ pub fn validate_step_for_range(
     Ok(())
 }
 
-pub(crate) async fn build_dashboard_summary_filtered(
+pub(crate) async fn project_dashboard_summary(
     storage: &dyn Storage,
     range: DashboardRange,
-    now_unix_secs: u64,
+    window: (u64, u64),
     provider_scope: &ProviderScope,
+    rollups: &[UsageRollup],
 ) -> Result<DashboardSummaryResponse, StorageError> {
     let step = auto_step(range);
-    let (window_start_unix_secs, window_end_unix_secs) = build_window(range, now_unix_secs);
+    let (window_start_unix_secs, window_end_unix_secs) = window;
     let mut buckets = zero_filled_buckets(window_start_unix_secs, window_end_unix_secs, step);
 
-    let rollups = storage
-        .query_usage_rollups_in_range(step, window_start_unix_secs, window_end_unix_secs)
-        .await?;
-    let rollups = rollups
-        .into_iter()
-        .filter(|rollup| provider_scope.matches_upstream(rollup.upstream_id))
-        .collect::<Vec<_>>();
     let observed = !rollups.is_empty();
-    for rollup in &rollups {
+    for rollup in rollups {
         add_rollup_to_buckets(&mut buckets, rollup, window_start_unix_secs, step, false);
     }
     let excluded_errors = storage
@@ -443,37 +495,25 @@ pub(crate) async fn build_dashboard_summary_filtered(
     })
 }
 
-async fn build_dashboard_usage_with_projection(
-    storage: &dyn Storage,
+pub(crate) fn project_dashboard_usage<'a>(
     range: DashboardRange,
     step: UsageRollupResolution,
+    window: (u64, u64),
     filter: &UsageFilter,
-    now_unix_secs: u64,
-) -> Result<DashboardUsageResponse, StorageError> {
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
+) -> DashboardUsageResponse {
     let group_by = filter.group_by;
-    let upstream_id = filter.upstream_id;
     let principal_id = filter.principal_id.as_deref();
     let projection = filter.projection;
     let provider_scope = &filter.provider_scope;
-    let (window_start_unix_secs, window_end_unix_secs) =
-        build_window_for_step(range, step, now_unix_secs);
-    let rollups = storage
-        .query_usage_rollups_in_range(step, window_start_unix_secs, window_end_unix_secs)
-        .await?;
-    let rollups = rollups
-        .into_iter()
-        .filter(|rollup| {
-            upstream_id.is_none_or(|id| rollup.upstream_id == id)
-                && provider_scope.matches_upstream(rollup.upstream_id)
-                && principal_id.is_none_or(|id| rollup.principal == id)
-        })
-        .collect::<Vec<_>>();
-    let observed = !rollups.is_empty();
+    let (window_start_unix_secs, window_end_unix_secs) = window;
+    let mut rollups = rollups.into_iter().peekable();
+    let observed = rollups.peek().is_some();
     let (series, truncated_series_count) = match projection {
         _ if principal_id.is_some() && !observed => (Vec::new(), None),
         UsageProjection::Full => build_usage_series_with_provider(
             group_by,
-            &rollups,
+            rollups,
             window_start_unix_secs,
             window_end_unix_secs,
             step,
@@ -481,13 +521,13 @@ async fn build_dashboard_usage_with_projection(
         ),
         UsageProjection::Totals => build_usage_totals_series(
             group_by,
-            &rollups,
+            rollups,
             window_start_unix_secs,
             &provider_scope.family_by_upstream,
         ),
     };
 
-    Ok(DashboardUsageResponse {
+    DashboardUsageResponse {
         range: range.as_str(),
         step: step.as_str(),
         group_by: group_by.as_str(),
@@ -496,7 +536,82 @@ async fn build_dashboard_usage_with_projection(
         series,
         truncated_series_count,
         observed,
-    })
+    }
+}
+
+pub(crate) fn project_principal_usage_totals<'a>(
+    range: DashboardRange,
+    step: UsageRollupResolution,
+    window: (u64, u64),
+    totals: impl IntoIterator<Item = &'a PrincipalUsageTotal>,
+) -> DashboardUsageResponse {
+    let mut series = totals
+        .into_iter()
+        .map(|total| {
+            let pricing = total.pricing;
+            let classified = pricing.request_count > 0;
+            let mut bucket = UsageBucket {
+                bucket_start_unix_secs: window.0,
+                request_count: pricing.request_count,
+                input_tokens: total.input_tokens,
+                output_tokens: total.output_tokens,
+                cache_creation_input_tokens: total.cache_creation_input_tokens,
+                cache_read_input_tokens: total.cache_read_input_tokens,
+                cache_write_input_tokens: total.cache_write_input_tokens,
+                cache_write_input_tokens_30m: total.cache_write_input_tokens_30m,
+                cache_write_input_tokens_12h: total.cache_write_input_tokens_12h,
+                error_count: total.error_count,
+                virtual_cost_micros: pricing.virtual_cost_micros,
+                cost_input_micros: total.cost_input_micros,
+                cost_output_micros: total.cost_output_micros,
+                cost_cache_creation_5m_micros: total.cost_cache_creation_5m_micros,
+                cost_cache_creation_1h_micros: total.cost_cache_creation_1h_micros,
+                cost_cache_read_micros: total.cost_cache_read_micros,
+                cost_cache_write_30m_micros: total.cost_cache_write_30m_micros,
+                cost_cache_write_12h_micros: total.cost_cache_write_12h_micros,
+                latency_count: total.latency_count,
+                latency_ms_sum: total.latency_ms_sum,
+                latency_ms_min: total.latency_ms_min,
+                latency_ms_max: total.latency_ms_max,
+                proxy_setup_ms_count: total.proxy_setup_ms_count,
+                proxy_setup_ms_sum: total.proxy_setup_ms_sum,
+                shape_ms_count: total.shape_ms_count,
+                shape_ms_sum: total.shape_ms_sum,
+                sign_ms_count: total.sign_ms_count,
+                sign_ms_sum: total.sign_ms_sum,
+                upstream_ttfb_ms_count: total.upstream_ttfb_ms_count,
+                upstream_ttfb_ms_sum: total.upstream_ttfb_ms_sum,
+                upstream_body_ms_count: total.upstream_body_ms_count,
+                upstream_body_ms_sum: total.upstream_body_ms_sum,
+                pricing_completeness: derive_pricing_completeness(pricing),
+                priced_request_count: classified.then_some(pricing.priced_event_count),
+                unpriced_request_count: classified.then_some(pricing.unpriced_event_count),
+                unmetered_request_count: classified.then_some(pricing.unmetered_event_count),
+            };
+            sanitize_bucket_cost_components(&mut bucket);
+            UsageSeries {
+                key: total.principal_id.clone(),
+                upstream_name: None,
+                buckets: vec![bucket],
+            }
+        })
+        .collect::<Vec<_>>();
+    series.sort_unstable_by(|left, right| {
+        right.buckets[0]
+            .request_count
+            .cmp(&left.buckets[0].request_count)
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    DashboardUsageResponse {
+        range: range.as_str(),
+        step: step.as_str(),
+        group_by: UsageGroupBy::Principal.as_str(),
+        window_start_unix_secs: window.0,
+        window_end_unix_secs: window.1,
+        observed: !series.is_empty(),
+        series,
+        truncated_series_count: None,
+    }
 }
 
 pub(crate) async fn build_dashboard_usage_projected_checked(
@@ -507,9 +622,19 @@ pub(crate) async fn build_dashboard_usage_projected_checked(
     now_unix_secs: u64,
 ) -> Result<DashboardUsageResponse, DashboardBuildError> {
     validate_step_for_range(range, step)?;
-    build_dashboard_usage_with_projection(storage, range, step, filter, now_unix_secs)
-        .await
-        .map_err(Into::into)
+    let window = build_window_for_step(range, step, now_unix_secs);
+    let rollups = storage
+        .query_usage_rollups_filtered(
+            step,
+            window.0,
+            window.1,
+            filter.upstream_ids(),
+            filter.principal_id.as_deref(),
+        )
+        .await?;
+    Ok(project_dashboard_usage(
+        range, step, window, filter, &rollups,
+    ))
 }
 
 #[derive(Debug)]
@@ -875,9 +1000,9 @@ fn safe_avg(sum: u64, count: u64) -> f64 {
     }
 }
 
-fn build_usage_series_with_provider(
+fn build_usage_series_with_provider<'a>(
     group_by: UsageGroupBy,
-    rollups: &[UsageRollup],
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
     window_start_unix_secs: u64,
     window_end_unix_secs: u64,
     step: UsageRollupResolution,
@@ -953,9 +1078,9 @@ fn build_usage_series_with_provider(
     (series, truncated_series_count)
 }
 
-fn build_usage_totals_series(
+fn build_usage_totals_series<'a>(
     group_by: UsageGroupBy,
-    rollups: &[UsageRollup],
+    rollups: impl IntoIterator<Item = &'a UsageRollup>,
     window_start_unix_secs: u64,
     family_by_upstream: &HashMap<Uuid, ProviderFamily>,
 ) -> (Vec<UsageSeries>, Option<u64>) {
@@ -1030,25 +1155,40 @@ fn clear_bucket_cost_components(bucket: &mut UsageBucket) {
     bucket.cost_cache_creation_5m_micros = None;
     bucket.cost_cache_creation_1h_micros = None;
     bucket.cost_cache_read_micros = None;
+    bucket.cost_cache_write_30m_micros = None;
+    bucket.cost_cache_write_12h_micros = None;
 }
 
 fn sanitize_bucket_cost_components(bucket: &mut UsageBucket) {
-    let components = [
+    let core_components = [
         bucket.cost_input_micros,
         bucket.cost_output_micros,
         bucket.cost_cache_creation_5m_micros,
         bucket.cost_cache_creation_1h_micros,
         bucket.cost_cache_read_micros,
     ];
-    if components.iter().all(Option::is_none) {
+    let provider_write_components = [
+        bucket.cost_cache_write_30m_micros,
+        bucket.cost_cache_write_12h_micros,
+    ];
+    if core_components.iter().all(Option::is_none)
+        && provider_write_components.iter().all(Option::is_none)
+    {
         return;
     }
     let mut component_total = 0_u64;
-    for value in components {
+    for value in core_components {
         let Some(value) = value else {
             clear_bucket_cost_components(bucket);
             return;
         };
+        let Some(sum) = component_total.checked_add(value) else {
+            clear_bucket_cost_components(bucket);
+            return;
+        };
+        component_total = sum;
+    }
+    for value in provider_write_components.into_iter().flatten() {
         let Some(sum) = component_total.checked_add(value) else {
             clear_bucket_cost_components(bucket);
             return;
@@ -1087,6 +1227,22 @@ mod tests {
     const ALIGNED_HOUR_UNIX_SECS: u64 = 8 * 24 * HOUR_SECS;
     const ALIGNED_MINUTE_UNIX_SECS: u64 = ALIGNED_HOUR_UNIX_SECS + MINUTE_SECS;
     const UNALIGNED_NOW_UNIX_SECS: u64 = ALIGNED_HOUR_UNIX_SECS + 1;
+
+    #[test]
+    fn provider_scope_includes_unrouted_endpoint_events() {
+        let cases = [
+            (ProviderFamily::Openai, RequestEventKind::CountTokens),
+            (ProviderFamily::Gemini, RequestEventKind::Images),
+            (ProviderFamily::Anthropic, RequestEventKind::Messages),
+        ];
+
+        for (family, kind) in cases {
+            assert!(
+                family.unrouted_event_kinds().contains(&kind),
+                "{family:?} scope excludes unrouted {kind:?} events"
+            );
+        }
+    }
 
     #[test]
     fn unaligned_auto_step_windows_include_the_current_partial_bucket() {
@@ -1371,6 +1527,27 @@ mod tests {
         assert_eq!(bucket.cost_cache_creation_5m_micros, None);
         assert_eq!(bucket.cost_cache_creation_1h_micros, None);
         assert_eq!(bucket.cost_cache_read_micros, None);
+    }
+
+    #[test]
+    fn provider_write_components_overflow_clears_all_seven_fields() {
+        let mut bucket = empty_bucket(0);
+        bucket.virtual_cost_micros = 50;
+        bucket.cost_input_micros = Some(10);
+        bucket.cost_output_micros = Some(10);
+        bucket.cost_cache_creation_5m_micros = Some(0);
+        bucket.cost_cache_creation_1h_micros = Some(0);
+        bucket.cost_cache_read_micros = Some(10);
+        bucket.cost_cache_write_30m_micros = Some(15);
+        bucket.cost_cache_write_12h_micros = Some(10); // sum = 55 > 50
+        sanitize_bucket_cost_components(&mut bucket);
+        assert_eq!(bucket.cost_input_micros, None);
+        assert_eq!(bucket.cost_output_micros, None);
+        assert_eq!(bucket.cost_cache_creation_5m_micros, None);
+        assert_eq!(bucket.cost_cache_creation_1h_micros, None);
+        assert_eq!(bucket.cost_cache_read_micros, None);
+        assert_eq!(bucket.cost_cache_write_30m_micros, None);
+        assert_eq!(bucket.cost_cache_write_12h_micros, None);
     }
 
     #[test]

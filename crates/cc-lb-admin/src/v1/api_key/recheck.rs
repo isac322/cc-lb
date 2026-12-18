@@ -28,8 +28,8 @@ use uuid::Uuid;
 use super::poll_enqueue::enqueue_usage_poll;
 use super::preflight::{
     PreflightRequest, is_provider_native_kind, no_store, operator_message_for_kind,
-    preflight_wire_response, preserve_provider_metadata, provider_native_preflight, verdict_label,
-    vertex_preflight,
+    preflight_wire_response, preflight_wire_response_with_detail, preserve_provider_metadata,
+    provider_native_preflight, verdict_label, vertex_preflight, wif_provider_preflight,
 };
 use crate::v1::post_commit::complete_after_commit;
 use crate::v1::upstreams::{UpstreamError, audit_upstream_action, storage, upstream_base_url};
@@ -43,7 +43,9 @@ pub(super) async fn load_api_key_upstream(
     id: &str,
 ) -> Result<UpstreamRecord, UpstreamError> {
     let record = load_api_key_or_provider_upstream(storage, id).await?;
-    if record.kind != UpstreamKind::AnthropicApiKey {
+    if record.kind != UpstreamKind::AnthropicApiKey
+        || record.credential_mode == cc_lb_domain::CredentialMode::Wif
+    {
         return Err(UpstreamError::NotApiKeyUpstream);
     }
     Ok(record)
@@ -113,6 +115,52 @@ pub(crate) async fn recheck_upstream_api_key(
 ) -> Result<Response, UpstreamError> {
     let storage = storage(&state)?;
     let record = load_api_key_or_provider_upstream(storage, &id).await?;
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        let wif_config = record
+            .wif_config
+            .as_ref()
+            .ok_or_else(|| UpstreamError::Internal {
+                detail: "WIF upstream missing wif_config".to_owned(),
+            })?;
+        let outcome = wif_provider_preflight(
+            &state,
+            record.kind,
+            wif_config,
+            record.base_url.as_ref(),
+            record.workspace_id.as_deref(),
+            record.vertex.as_ref(),
+        )
+        .await?;
+        let post_commit_tracker = state.post_commit_tracker.clone();
+        return complete_after_commit(&post_commit_tracker, async move {
+            let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
+            let payload = AuditPayload::UpstreamRecheck {
+                upstream_id: record.id.to_string(),
+                key_hint: outcome.wire.key_hint.clone(),
+                verdict: verdict_label(outcome.wire.verdict).to_owned(),
+                remediation: outcome
+                    .wire
+                    .remediation
+                    .iter()
+                    .map(|remediation| remediation.code.as_str())
+                    .collect(),
+            };
+            audit_upstream_action(
+                &state,
+                &identity,
+                &payload,
+                &route,
+                Some(&record.name),
+                StatusCode::OK,
+            )
+            .await?;
+            Ok(no_store(preflight_wire_response_with_detail(
+                outcome.wire,
+                outcome.access.last_error.as_deref(),
+            )))
+        })
+        .await?;
+    }
     let key = if record.kind == UpstreamKind::VertexCredential {
         normalize_api_key("vertex-credential")
             .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?
@@ -120,6 +168,14 @@ pub(crate) async fn recheck_upstream_api_key(
         stored_api_key(&state, &record)?
     };
     let base_url = upstream_base_url(&record)?;
+    // A standalone admin server does not run the proxy's in-memory stop cache.
+    // Capture the generation before contacting the provider so this check
+    // cannot clear a later rejection.
+    let prior_stop = storage
+        .list_api_key_stops()
+        .await?
+        .into_iter()
+        .find(|stop| stop.upstream_id == record.id && stop.revision == record.revision);
     let previous_details = storage.get_api_key_details(record.id).await?;
     let previous_usage_report = previous_details
         .as_ref()
@@ -178,6 +234,8 @@ pub(crate) async fn recheck_upstream_api_key(
                 express,
                 google_credential: credential,
                 api_version,
+                credential_mode: None,
+                wif_config: None,
             },
             record.kind,
         )
@@ -266,6 +324,27 @@ pub(crate) async fn recheck_upstream_api_key(
     // audit outlive a dropped request.
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
+        if persisted
+            && outcome.wire.verdict == PreflightVerdict::Ok
+            && outcome.wire.capabilities.inference
+                == cc_lb_control::anthropic_api_key::wire::WireInference::Ok
+            && let Some(stop) = prior_stop
+        {
+            let store = crate::v1::upstreams::storage(&state)?;
+            match stop.reason {
+                cc_lb_storage_api::ApiKeyStopReason::Invalid => {
+                    store
+                        .clear_invalid_api_key_stop(record.id, record.revision, stop.generation)
+                        .await?;
+                }
+                cc_lb_storage_api::ApiKeyStopReason::Billing => {
+                    // A successful free preflight does not prove that inference is funded.
+                    store
+                        .expedite_api_key_probe(record.id, record.revision)
+                        .await?;
+                }
+            }
+        }
         let openai_success = outcome.access.provider == Some(Provider::Openai)
             && outcome.wire.verdict == PreflightVerdict::Ok
             && !previous_openai_success;

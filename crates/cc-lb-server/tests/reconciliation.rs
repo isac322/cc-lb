@@ -18,8 +18,8 @@ use cc_lb_storage_api::{
     SubscriptionQuotaSample, UpstreamCreate, UpstreamPlanTierRecord,
     UpstreamRateLimitObservationRecord, UpstreamRateLimitStateStore, UpstreamRecord, UpstreamStore,
     UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
-    UpstreamSubscriptionQuotaStore, UpstreamUpdate, WasmBlob, WasmRegistryEntry,
-    WasmRegistryEntryInput,
+    UpstreamSubscriptionPlanInputs, UpstreamSubscriptionQuotaStore, UpstreamUpdate, WasmBlob,
+    WasmRegistryEntry, WasmRegistryEntryInput,
 };
 
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamStatusUpdate};
@@ -386,6 +386,7 @@ async fn warmup_only_reconciler_ignores_principal_plugin_chain_changes() {
         Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         1800,
         Arc::new(cc_lb_clock::SystemClock),
+        Arc::default(),
         cc_lb_server::dynamic_view_builder::DynamicViewPluginScope::WarmupOnly,
     )
     .await
@@ -804,6 +805,14 @@ impl UpstreamSubscriptionMetadataStore for EmptyUpstreamSubscriptionMetadataStor
     ) -> StorageResult<Vec<UpstreamSubscriptionMetadataRecord>> {
         Ok(Vec::new())
     }
+
+    async fn list_upstream_subscription_plan_inputs(
+        &self,
+        _anthropic_ids: &[Uuid],
+        _identity_ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamSubscriptionPlanInputs>> {
+        Ok(Vec::new())
+    }
 }
 
 struct EmptyOrganizationMetadataStore;
@@ -833,6 +842,13 @@ struct EmptyCompatibilityKvStore;
 
 #[async_trait]
 impl AnthropicCompatibilityKvStore for EmptyCompatibilityKvStore {
+    async fn put_codex_catalog(
+        &self,
+        _write: &cc_lb_storage_api::CodexCatalogWrite<'_>,
+    ) -> StorageResult<bool> {
+        panic!("reconciliation must not write Codex catalogs");
+    }
+
     async fn put_compatibility_kv_value(
         &self,
         _key: &str,

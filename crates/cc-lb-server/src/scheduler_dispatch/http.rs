@@ -43,6 +43,7 @@ pub(super) type JsonHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnect
 tokio::task_local! {
     static DENIED_TOKEN_REFRESH_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
     static XAI_TEST_TOKEN_ENDPOINT: url::Url;
+    static XAI_TEST_AUX_REFRESH_DONE: std::sync::Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
@@ -59,14 +60,32 @@ pub(super) async fn with_xai_test_token_endpoint<F: Future>(endpoint: Url, futur
 }
 
 #[cfg(test)]
+pub(super) async fn with_xai_test_aux_refresh_done<F: Future>(
+    done: std::sync::Arc<tokio::sync::Notify>,
+    future: F,
+) -> F::Output {
+    XAI_TEST_AUX_REFRESH_DONE.scope(done, future).await
+}
+
+#[cfg(test)]
+pub(super) fn notify_xai_test_aux_refresh_done() {
+    let _ = XAI_TEST_AUX_REFRESH_DONE.try_with(|done| done.notify_waiters());
+}
+
+#[cfg(test)]
 pub(super) fn spawn_with_xai_test_endpoint<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone) {
-        Ok(url) => tokio::spawn(XAI_TEST_TOKEN_ENDPOINT.scope(url, future)),
-        Err(_) => tokio::spawn(future),
+    let aux_done = XAI_TEST_AUX_REFRESH_DONE.try_with(Clone::clone).ok();
+    match (XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone), aux_done) {
+        (Ok(url), Some(done)) => tokio::spawn(
+            XAI_TEST_TOKEN_ENDPOINT.scope(url, XAI_TEST_AUX_REFRESH_DONE.scope(done, future)),
+        ),
+        (Ok(url), None) => tokio::spawn(XAI_TEST_TOKEN_ENDPOINT.scope(url, future)),
+        (Err(_), Some(done)) => tokio::spawn(XAI_TEST_AUX_REFRESH_DONE.scope(done, future)),
+        (Err(_), None) => tokio::spawn(future),
     }
 }
 
@@ -584,6 +603,54 @@ fn build_json_request(request: JsonRequest<'_>) -> SchedulerResult<Request<Full<
         .map_err(|error| SchedulerError::Job(error.to_string()))
 }
 
+pub(super) async fn fetch_codex_models(
+    http: &JsonHttpClient,
+    base_url: &Url,
+    access_token: &str,
+    account_id: Option<&str>,
+    user_agent: &str,
+    cancel: &CancellationToken,
+) -> SchedulerResult<UsageFetchResponse> {
+    let url = codex_models_url(base_url);
+    fetch_json_request(
+        http,
+        JsonRequest {
+            url,
+            method: http::Method::GET,
+            body: Bytes::new(),
+            content_type: "application/json",
+            access_token,
+            account_id,
+            codex: true,
+            user_agent,
+            anthropic: false,
+            cancel,
+        },
+    )
+    .await
+}
+
+pub(super) fn codex_models_url(base_url: &Url) -> Url {
+    let mut url = base_url.clone();
+    let base_path = base_url.path().trim_end_matches('/');
+    let path = if base_path.ends_with("/codex") {
+        format!("{base_path}/models")
+    } else if base_path.contains("/backend-api") {
+        format!("{base_path}/codex/models")
+    } else if matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com")) {
+        format!("{base_path}/backend-api/codex/models")
+    } else {
+        format!("{base_path}/models")
+    };
+    url.set_path(&path);
+    url.set_query(Some(&format!(
+        "client_version={}",
+        cc_lb_engine::openai_compat::models::CODEX_CATALOG_CLIENT_VERSION
+    )));
+    url.set_fragment(None);
+    url
+}
+
 fn codex_usage_url(base_url: &Url) -> Url {
     // https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client.rs
     // PathStyle selects ChatGptApi for /backend-api; rate_limit_resets.rs appends
@@ -800,7 +867,21 @@ mod tests {
                 super::codex_usage_url(&Url::parse(base)?).as_str(),
                 "https://chatgpt.com/backend-api/wham/usage"
             );
+            assert_eq!(
+                super::codex_models_url(&Url::parse(base)?).as_str(),
+                format!(
+                    "https://chatgpt.com/backend-api/codex/models?client_version={}",
+                    cc_lb_engine::openai_compat::models::CODEX_CATALOG_CLIENT_VERSION
+                )
+            );
         }
+        assert_eq!(
+            super::codex_models_url(&Url::parse("https://codex.example/custom")?).as_str(),
+            format!(
+                "https://codex.example/custom/models?client_version={}",
+                cc_lb_engine::openai_compat::models::CODEX_CATALOG_CLIENT_VERSION
+            )
+        );
         Ok(())
     }
 

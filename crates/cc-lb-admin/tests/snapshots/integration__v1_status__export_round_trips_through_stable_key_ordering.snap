@@ -75,6 +75,7 @@ expression: body
   "schema_version": 1,
   "upstreams": [
     {
+      "credential_mode": "stored_secret",
       "enabled": true,
       "expires_at_unix_secs": null,
       "kind": "anthropic_api_key",
@@ -83,6 +84,7 @@ expression: body
       "revision": 1
     },
     {
+      "credential_mode": "stored_secret",
       "enabled": true,
       "expires_at_unix_secs": null,
       "kind": "anthropic_api_key",

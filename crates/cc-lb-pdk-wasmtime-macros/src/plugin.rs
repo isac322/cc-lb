@@ -13,7 +13,7 @@ pub(crate) fn expand(args: PluginArgs, mut module: ItemMod) -> TokenStream2 {
     if handlers.is_empty() {
         return Error::new_spanned(
             &module.ident,
-            "#[plugin] module must contain at least one #[handler(<kind>, provider = \"...\", wire = 2|3, description = \"...\", usage = \"...\")] function",
+            "#[plugin] module must contain at least one #[handler(<kind>, provider = \"...\", wire = 2|3|4, description = \"...\", usage = \"...\")] function",
         )
         .to_compile_error();
     }
@@ -336,5 +336,32 @@ mod tests {
         assert!(expanded.contains("fn cc_lb_filter_gemini "));
         assert!(expanded.contains("fn cc_lb_filter_xai "));
         assert!(expanded.contains("\"cc_lb.plugin.v2\""));
+    }
+
+    #[test]
+    fn filter_v4_emits_v4_schema_section_and_dispatch() {
+        let module = module(quote! {
+            #[handler(filter, provider = "xai", wire = 4, description = "xAI V4", usage = "Test")]
+            fn xai_filter(req: ::cc_lb_plugin_wire::v4::FilterRequest) -> ::cc_lb_plugin_wire::v2::FilterResponse { req.into() }
+            #[handler(filter, provider = "anthropic", wire = 3, description = "Anthropic V3", usage = "Test")]
+            fn anthropic_filter(req: ::cc_lb_plugin_wire::v3::FilterRequest) -> ::cc_lb_plugin_wire::v2::FilterResponse { req.into() }
+        });
+        let handlers = collect_handlers(&module).expect("handlers collected");
+        assert_eq!(
+            schema_sections(&handlers).expect("schema sections").len(),
+            2
+        );
+        let metadata = plugin_metadata_json(&plugin_args(), &handlers);
+        assert!(metadata.contains(r#""filter_xai":{"wire_version":4"#));
+        assert!(metadata.contains(r#""filter_anthropic":{"wire_version":3"#));
+
+        let expanded = expand(plugin_args(), module).to_string();
+        assert!(!expanded.contains("compile_error"));
+        assert!(expanded.contains("CC_LB_SCHEMA_HASH_FILTER_V4"));
+        assert!(expanded.contains("CC_LB_SCHEMA_HASH_FILTER_V3"));
+        assert!(expanded.contains("cc_lb.schema.filter.v4"));
+        assert!(expanded.contains("run_filter_v4"));
+        assert!(expanded.contains("run_filter_v3"));
+        assert!(expanded.contains("fn cc_lb_filter_xai "));
     }
 }

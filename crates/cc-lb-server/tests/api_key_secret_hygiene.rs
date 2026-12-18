@@ -3,6 +3,7 @@
 //! untouched, and neither logs nor metrics carry the key or the workspace.
 
 use std::io::Write;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
@@ -192,6 +193,25 @@ impl LogBuffer {
 /// nor the managed key, on success and on an error that echoes the key.
 #[tokio::test(flavor = "current_thread")]
 async fn sec_02_trace_logs_never_carry_the_key() {
+    // Tracing caches callsite interest process-wide. A scoped subscriber
+    // lets another test thread register a callsite as disabled.
+    const CHILD: &str = "CC_LB_SECRET_HYGIENE_TRACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Libtest names this thread after the exact test filter.
+        let thread = std::thread::current();
+        let test_name = thread.name().expect("libtest thread name");
+        let status = Command::new(std::env::current_exe().expect("integration test executable"))
+            .args(["--exact", test_name])
+            .env(CHILD, "1")
+            .status()
+            .expect("spawn secret hygiene trace child test");
+        assert!(
+            status.success(),
+            "secret hygiene trace child failed: {status}"
+        );
+        return;
+    }
+
     let logs = LogBuffer::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::registry().with(
@@ -205,7 +225,7 @@ async fn sec_02_trace_logs_never_carry_the_key() {
                     .with_target("fake_anthropic", LevelFilter::OFF),
             ),
     );
-    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+    tracing::subscriber::set_global_default(subscriber).expect("install child trace subscriber");
     let harness = ProxyHarness::new().await;
     let upstream = harness
         .api_key_upstream("key", Some(WORKSPACE), None, harness.fake_url.clone())
@@ -220,9 +240,6 @@ async fn sec_02_trace_logs_never_carry_the_key() {
         .await
         .recording(harness.storage.clone());
     let managed_key = proxy.managed_key.clone();
-    // Callsites another test thread registered before this scoped subscriber
-    // existed may have cached "disabled"; recompute them against it.
-    tracing::callsite::rebuild_interest_cache();
 
     let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
     let (ok_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
@@ -250,18 +267,22 @@ async fn sec_07_metric_labels_never_carry_key_or_workspace() {
     let upstream = harness
         .api_key_upstream("key", Some(WORKSPACE), None, harness.fake_url.clone())
         .await;
-    harness.script.push_response(ScriptedMessageResponse::error(
-        StatusCode::UNAUTHORIZED,
-        "authentication_error",
-        &format!("invalid x-api-key: {KEY}"),
-    ));
     let mut proxy = harness
         .proxy(&[&upstream])
         .await
         .recording(harness.storage.clone());
 
-    let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
     let (ok_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
+    harness.script.push_response(ScriptedMessageResponse::error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        &format!("invalid x-api-key: {KEY}"),
+    ));
+    let (error_status, _body) = proxy.send(MESSAGE_BODY, &[]).await;
+    assert_eq!(
+        proxy.send(MESSAGE_BODY, &[]).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 
     assert_eq!(error_status, StatusCode::UNAUTHORIZED);
     assert_eq!(ok_status, StatusCode::OK);

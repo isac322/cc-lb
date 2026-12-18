@@ -24,7 +24,7 @@ fn test_state(storage: Arc<Storage>) -> AdminState {
         aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
-        config: Arc::new(config),
+        config: Arc::new(admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth("test-token"),
@@ -78,7 +78,11 @@ async fn test_snapshot_audit_query() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    json["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["admin_action"] != "rbac_policy_seed");
 
     insta::assert_snapshot!(serde_json::to_string_pretty(&json).unwrap());
 }

@@ -26,10 +26,29 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/messages" => Some("/v1/messages"),
         "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
         "/v1/responses" => Some("/v1/responses"),
-        "/xai/v1/responses" => Some("/xai/v1/responses"),
+        "/v1/responses/compact" => Some("/v1/responses/compact"),
+        "/v1/chat/completions" => Some("/v1/chat/completions"),
+        "/v1/images/generations" => Some("/v1/images/generations"),
+        "/v1/images/edits" => Some("/v1/images/edits"),
+        "/v1/image-generation-models" => Some("/v1/image-generation-models"),
+        "/v1/videos/generations" => Some("/v1/videos/generations"),
+        "/v1/tts" => Some("/v1/tts"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
+        _ if path.starts_with("/v1/models/") && path.ends_with(":generateContent") => {
+            Some("/v1/models/{model}:generateContent")
+        }
+        _ if path.starts_with("/v1/models/") && path.ends_with(":streamGenerateContent") => {
+            Some("/v1/models/{model}:streamGenerateContent")
+        }
+        _ if path.starts_with("/v1/models/") && path.ends_with(":countTokens") => {
+            Some("/v1/models/{model}:countTokens")
+        }
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
+        _ if path.starts_with("/v1/image-generation-models/") => {
+            Some("/v1/image-generation-models/{id}")
+        }
+        _ if path.starts_with("/v1/videos/") => Some("/v1/videos/{id}"),
         _ if path.starts_with("/v1/files/") && path.ends_with("/content") => {
             Some("/v1/files/{id}/content")
         }
@@ -50,6 +69,12 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         _ if path.starts_with("/v1/") => Some("/v1/{*path}"),
         _ => None,
     }
+}
+
+fn provider_scope_label(extensions: &http::Extensions) -> Option<&'static str> {
+    extensions
+        .get::<ProviderScope>()
+        .map(|scope| scope.0.as_str())
 }
 
 async fn rewrite_codex_backend_request(mut request: Request<Body>, next: Next) -> Response<Body> {
@@ -139,7 +164,10 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
     let request_id_state = RequestIdState::uuid_v7("req_server_");
     let responses_ws_route = || {
         get(responses_websocket_handler).layer(cc_lb_observability::trace_layer().make_span_with(
-            cc_lb_observability::ProxyMakeSpan::with_route_template(proxy_route_template),
+            cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
+                proxy_route_template,
+                provider_scope_label,
+            ),
         ))
     };
     let websocket_routes = Router::new()
@@ -341,7 +369,16 @@ fn scoped_proxy_routes(
         .route("/v1/messages/count_tokens", post(lifecycle_handler))
         .route("/v1/responses", post(lifecycle_handler))
         .route("/v1/models", get(lifecycle_handler))
-        .route("/v1/models/{id}", get(lifecycle_handler))
+        .route(
+            "/v1/models/{id}",
+            // Gemini serves model actions (`{model}:generateContent`) under the
+            // stable `v1` collection as well as `v1beta`.
+            if matches!(provider, None | Some(cc_lb_domain::Provider::Gemini)) {
+                get(lifecycle_handler).post(lifecycle_handler)
+            } else {
+                get(lifecycle_handler)
+            },
+        )
         .route("/v1/files", post(lifecycle_handler).get(lifecycle_handler))
         .route(
             "/v1/files/{id}",
@@ -400,7 +437,10 @@ pub(super) fn wrap_scoped_proxy_routes(
         ))
         .layer(HopByHopStripLayer::new())
         .layer(cc_lb_observability::trace_layer().make_span_with(
-            cc_lb_observability::ProxyMakeSpan::with_route_template(proxy_route_template),
+            cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
+                proxy_route_template,
+                provider_scope_label,
+            ),
         ));
     let protected = Router::new()
         .merge(routes)
@@ -550,6 +590,12 @@ pub(crate) fn compute_upstream_readiness_summary(
             .entries
             .get(&upstream.name)
             .is_some_and(|entry| entry.status == cc_lb_control::ApplyStatus::Active);
+        if upstream.credential_mode == cc_lb_domain::CredentialMode::Wif {
+            if applied {
+                has_usable_upstream = true;
+            }
+            continue;
+        }
         match upstream.kind {
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
@@ -651,6 +697,32 @@ pub(super) async fn proxy_timeout_middleware(
                     },
                 ));
             response
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_route_template;
+
+    #[test]
+    fn proxy_route_template_maps_xai_and_openai_routes_with_low_cardinality() {
+        for (path, expected) in [
+            ("/v1/chat/completions", "/v1/chat/completions"),
+            ("/v1/responses/compact", "/v1/responses/compact"),
+            ("/v1/images/generations", "/v1/images/generations"),
+            ("/v1/images/edits", "/v1/images/edits"),
+            ("/v1/image-generation-models", "/v1/image-generation-models"),
+            (
+                "/v1/image-generation-models/grok-imagine-image",
+                "/v1/image-generation-models/{id}",
+            ),
+            ("/v1/videos/generations", "/v1/videos/generations"),
+            ("/v1/videos/req_12345", "/v1/videos/{id}"),
+            ("/v1/tts", "/v1/tts"),
+            ("/v1/unknown/endpoint", "/v1/{*path}"),
+        ] {
+            assert_eq!(proxy_route_template(path), Some(expected), "path={path}");
         }
     }
 }

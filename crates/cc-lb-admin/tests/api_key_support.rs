@@ -128,7 +128,7 @@ pub async fn spawn_api_key_harness() -> ApiKeyHarness {
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
         dynamic_view_rebinder: None,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         scheduler: Some(scheduler),
         admin_auth: admin_test_common::static_token_auth(ADMIN_TOKEN),
         lazy_refresher: None,
@@ -228,26 +228,52 @@ impl ApiKeyHarness {
         }
     }
 
-    /// `POST /admin/v1/upstreams` for an API key. `extra` (an object) is
-    /// merged into the body; `base_url` defaults to the fake.
+    /// `POST /admin/v1/upstreams` without a credential or destination.
+    pub async fn create_api_key_shell(&self, name: &str, extra: Value) -> HarnessResponse {
+        let mut body = serde_json::json!({
+            "name": name,
+            "kind": "anthropic_api_key",
+        });
+        if let Value::Object(extra) = extra {
+            body.as_object_mut()
+                .expect("shell body is an object")
+                .extend(extra);
+        }
+        self.request("POST", UPSTREAMS, Some(body), None).await
+    }
+
+    /// Create a shell, then return the response from installing its key.
     pub async fn create_api_key_upstream(
         &self,
         name: &str,
         key: &str,
-        extra: Value,
+        mut options: Value,
     ) -> HarnessResponse {
-        let mut body = serde_json::json!({
-            "name": name,
-            "kind": "anthropic_api_key",
-            "api_key_value": key,
-            "base_url": self.fake_url.as_str(),
-        });
-        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
-            for (field, value) in extra {
-                body.insert(field.clone(), value.clone());
-            }
+        let key_fields = options.as_object_mut().expect("key options are an object");
+        let mut shell_fields = serde_json::Map::new();
+        if let Some(kind) = key_fields.remove("kind") {
+            shell_fields.insert("kind".to_owned(), kind);
         }
-        self.request("POST", UPSTREAMS, Some(body), None).await
+        let shell = self
+            .create_api_key_shell(name, Value::Object(shell_fields))
+            .await;
+        assert_eq!(shell.status, StatusCode::CREATED, "{}", shell.body);
+        key_fields
+            .entry("base_url")
+            .or_insert_with(|| Value::String(self.fake_url.to_string()));
+        key_fields.insert("api_key_value".to_owned(), Value::String(key.to_owned()));
+        self.put_api_key(shell.id(), &shell.etag(), options).await
+    }
+
+    /// `PUT /admin/v1/upstreams/{id}/api-key` with `If-Match`.
+    pub async fn put_api_key(&self, id: Uuid, if_match: &str, body: Value) -> HarnessResponse {
+        self.request(
+            "PUT",
+            &format!("{UPSTREAMS}/{id}/api-key"),
+            Some(body),
+            Some(if_match),
+        )
+        .await
     }
 
     /// `POST /admin/v1/upstreams/preflight` with `base_url` at the fake
@@ -270,6 +296,16 @@ impl ApiKeyHarness {
         self.request(
             "PUT",
             &format!("{UPSTREAMS}/{id}"),
+            Some(body),
+            Some(if_match),
+        )
+        .await
+    }
+
+    pub async fn put_destination(&self, id: Uuid, if_match: &str, body: Value) -> HarnessResponse {
+        self.request(
+            "PUT",
+            &format!("{UPSTREAMS}/{id}/destination"),
             Some(body),
             Some(if_match),
         )
@@ -412,11 +448,14 @@ impl ApiKeyHarness {
         self._dir.path()
     }
 
-    /// Audit rows, newest first.
+    /// Audit rows from the test requests, newest first.
     pub async fn audit_rows(&self) -> Vec<AuditEntry> {
-        self.storage
+        let mut rows = self
+            .storage
             .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 1000, true)
             .await
-            .expect("list audit")
+            .expect("list audit");
+        rows.retain(|row| row.admin_action.as_deref() != Some("rbac_policy_seed"));
+        rows
     }
 }

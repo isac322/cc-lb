@@ -1,13 +1,15 @@
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
-import type { ApiKeyProvider } from '../../lib/api';
-import { fmtBytes, fmtMs } from '../../lib/format';
+import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
+import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
 import { effectiveRequestEventKind } from '../../lib/logRows';
 import type { ProviderFamily } from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { LatencyTimeline } from './latency/LatencyTimeline';
+import { PermissionState } from './PermissionState';
 import { Badge, Drawer, Skeleton } from './primitives';
 import {
   COPY_BUTTON_CLASS,
@@ -19,16 +21,30 @@ import { CostBreakdown, TokenBreakdown } from './usage/UsageBreakdown';
 
 const DASH = '—';
 
+function formatServerSideToolName(tool: string): string {
+  const normalized = tool
+    .replace(/^SERVER_SIDE_TOOL_/i, '')
+    .replaceAll('_', ' ')
+    .trim()
+    .toLowerCase();
+  if (!normalized) return tool;
+  if (normalized === 'mcp') return 'MCP';
+  if (normalized === 'x search') return 'X search';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
+
 export function RequestEventDrawer({
   event,
   principalName,
   onClose,
   providerByUpstream,
+  providerScope,
 }: {
   event: RequestEventWithPhase | null;
   principalName: string | null;
   onClose: () => void;
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
+  providerScope?: ProviderFamily;
 }) {
   return (
     <Drawer
@@ -44,6 +60,7 @@ export function RequestEventDrawer({
           event={event}
           principalName={principalName}
           providerByUpstream={providerByUpstream}
+          providerScope={providerScope}
         />
       ) : null}
     </Drawer>
@@ -54,12 +71,15 @@ function RequestDetail({
   event,
   principalName,
   providerByUpstream,
+  providerScope,
 }: {
   event: RequestEventWithPhase;
   principalName: string | null;
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
+  providerScope?: ProviderFamily;
 }) {
   const { copy } = useCopyButton();
+  const canReadDetail = useOrdinaryPermission()('request_events:get');
   const isPartial = event._phase === 'partial';
   const snapshotKey =
     event.event_id ??
@@ -69,75 +89,119 @@ function RequestDetail({
     event: RequestEventWithPhase;
   } | null>(null);
 
+  // The list view only carries the fields it displays (see RequestEventListItem
+  // in cc-lb-storage-api); fetch the full payload here, on the single-item
+  // detail path, so latency/body/error diagnostics render for finalized rows
+  // regardless of whether this row came from a slim list page or an
+  // already-complete live-tail update.
+  const detailId =
+    isPartial || !canReadDetail
+      ? null
+      : (event.event_id ?? (event.request_id || null));
+  const detail = useRequestEventDetail(detailId);
+  const detailDenied = !canReadDetail || isPermissionDenied(detail.error);
+
   // Partial and slim final list payloads describe the same request
   // incrementally. Preserve fields already shown for that identity until the
   // detail payload arrives, but reset immediately when the drawer switches to
-  // another request.
+  // another request or loses detail-read permission.
   const previousEvent =
-    lastKnownEventRef.current?.key === snapshotKey
+    !detailDenied && lastKnownEventRef.current?.key === snapshotKey
       ? lastKnownEventRef.current.event
       : null;
   const listEvent = previousEvent
     ? ({ ...previousEvent, ...event } as RequestEventWithPhase)
     : event;
 
-  // The list view only carries the fields it displays (see RequestEventListItem
-  // in cc-lb-storage-api); fetch the full payload here, on the single-item
-  // detail path, so latency/body/error diagnostics render for finalized rows
-  // regardless of whether this row came from a slim list page or an
-  // already-complete live-tail update.
-  const detailId = isPartial
+  const merged: RequestEventWithPhase =
+    !detailDenied && detail.data
+      ? ({
+          ...listEvent,
+          ...detail.data,
+          _phase: 'final',
+        } as RequestEventWithPhase)
+      : listEvent;
+  lastKnownEventRef.current = detailDenied
     ? null
-    : (event.event_id ?? (event.request_id || null));
-  const detail = useRequestEventDetail(detailId);
-  const merged: RequestEventWithPhase = detail.data
-    ? ({
-        ...listEvent,
-        ...detail.data,
-        _phase: 'final',
-      } as RequestEventWithPhase)
-    : listEvent;
-  lastKnownEventRef.current = { key: snapshotKey, event: merged };
+    : { key: snapshotKey, event: merged };
 
   const isDetailPending = Boolean(detailId) && detail.isPending;
   const hasLatencyTimelineData = isPartial
     ? (merged.elapsed_ms ?? 0) > 0
     : merged._phase === 'final' && merged.duration_ms > 0;
   const hasUpstreamFailure = Boolean(
-    merged.upstream_error_type || merged.upstream_error_message,
+    merged.upstream_error_type ||
+      merged.upstream_error_code ||
+      merged.upstream_error_message,
   );
 
   const hasAnyToken =
     (merged.input_tokens ?? 0) > 0 ||
     (merged.output_tokens ?? 0) > 0 ||
+    (merged.tool_use_prompt_tokens ?? 0) > 0 ||
     (merged.cache_creation_input_tokens ?? 0) > 0 ||
     (merged.cache_write_input_tokens ?? 0) > 0 ||
     (merged.cache_write_input_tokens_30m ?? 0) > 0 ||
     (merged.cache_write_input_tokens_12h ?? 0) > 0 ||
     (merged.cache_read_input_tokens ?? 0) > 0;
 
+  const serverSideTools = Object.entries(
+    merged.server_side_tool_usage ?? {},
+  ).filter(([, count]) => Number.isFinite(count) && count > 0);
+  const hasCostSection =
+    hasAnyToken || merged.cost_usd_micros != null || serverSideTools.length > 0;
+
   const principalLabel = principalName ?? merged.principal_id ?? DASH;
   const upstreamProvider =
-    merged.upstream_id == null
+    (merged.upstream_id == null
       ? undefined
-      : providerByUpstream?.get(merged.upstream_id);
-  // Prefer the inventory provider for shared endpoint kinds, then use native
-  // endpoint kinds when no upstream inventory is available.
+      : providerByUpstream?.get(merged.upstream_id)) ??
+    providerScope ??
+    (merged.provider === 'google' ||
+    merged.provider === 'gemini' ||
+    /^(?:gemini|imagen|veo)_/.test(merged.event_kind ?? '')
+      ? 'gemini'
+      : undefined);
+  // Legacy rows without provider metadata still get endpoint-specific timing hints.
   let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
   if (latencyProvider === undefined) {
+    const normalizedModel = (merged.model ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^.*\//, '');
     switch (effectiveRequestEventKind(merged)) {
       case 'messages':
         latencyProvider = 'anthropic';
         break;
       case 'openai_responses':
-        latencyProvider = 'openai';
-        break;
-      case 'gemini_generate_content':
-      case 'gemini_count_tokens':
-        latencyProvider = 'gemini';
+      case 'chat_completions':
+      case 'images':
+      case 'audio':
+        latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
         break;
     }
   }
+
+  const costSection = (
+    <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
+      <CostBreakdown event={merged} />
+      {serverSideTools.length > 0 ? (
+        <div
+          className="mt-3 pt-3 border-t border-row space-y-1.5"
+          data-testid="server-side-tool-usage"
+        >
+          <div className="text-caption text-text-faint">Server tools</div>
+          {serverSideTools.map(([tool, count]) => (
+            <KvRow
+              key={tool}
+              label={formatServerSideToolName(tool)}
+              value={<span className="tabular-nums">{fmtN(count)}</span>}
+            />
+          ))}
+        </div>
+      ) : null}
+    </DetailSection>
+  );
 
   return (
     <>
@@ -184,6 +248,12 @@ function RequestDetail({
                   {merged.upstream_error_type}
                 </div>
               ) : null}
+              {merged.upstream_error_code &&
+              merged.upstream_error_code !== merged.upstream_error_type ? (
+                <div className="font-mono text-data text-danger-text break-all min-w-0">
+                  {merged.upstream_error_code}
+                </div>
+              ) : null}
               {merged.upstream_error_message ? (
                 <div className="text-text-muted whitespace-pre-wrap break-words select-text min-w-0">
                   {merged.upstream_error_message}
@@ -198,10 +268,10 @@ function RequestDetail({
             <DetailSection title="Tokens">
               <TokenBreakdown event={merged} />
             </DetailSection>
-            <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
-              <CostBreakdown event={merged} />
-            </DetailSection>
+            {costSection}
           </div>
+        ) : hasCostSection ? (
+          costSection
         ) : null}
 
         <DetailSection title="Latency">
@@ -243,6 +313,14 @@ function RequestDetail({
             provider={latencyProvider}
           />
         </DetailSection>
+
+        {/* The list row is all a reader without `request_events:get` gets;
+            say the full detail is withheld instead of showing it as complete. */}
+        {detailDenied ? (
+          <DetailSection title="Full request detail">
+            <PermissionState headingLevel={3} />
+          </DetailSection>
+        ) : null}
       </div>
     </>
   );

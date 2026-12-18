@@ -23,9 +23,9 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 - Primary operator jobs, in priority order:
   1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
-  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, and startup settings.
+  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, admin access, and startup settings.
   3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
-- Incident diagnosis through live request logs and audit trails supports the jobs above.
+- Incident diagnosis through live request logs and audit trails supports the jobs above. Operators can filter by harness, follow logical sessions by color, and inspect the original thread and client details in the request drawer.
 - Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
 - Routes:
   - `/` (Overview)
@@ -37,14 +37,17 @@ The embedded admin web is where operators verify pool health, inspect quota move
   - `/logs`
   - `/audit`
   - `/plugins`
+  - `/access`
   - `/settings`
-- Admin access is authenticated through configured admin auth providers mapped to an admin identity; audit logs record who changed what.
+- Configured auth providers verify admin identities. Access shows enrolled identities, role assignments, pending role updates, and the fleet's authorization mode. The server enforces the policy; Audit records who changed it.
+- Operators can inspect pool usage at any minute in the selected range. Use the last recorded percentage while collection is healthy. Leave gaps when observation stops or a provider withdraws a window.
 
 ## Capabilities and Constraints
 
 - Served as an embedded SPA by the Rust admin listener; the admin SPA asset routes, `/healthz`, `/readyz`, `POST /v1/oauth/token`, `POST /anthropic/v1/oauth/token`, `/admin/health`, and the separate Prometheus metrics listener are the only intentionally unauthenticated endpoints (see `../AGENTS.md`).
 - Stack: React 19, TanStack Router and Query, Tailwind CSS 4, Base UI, Recharts, Hanken Grotesk / Geist Mono.
-- Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, router / shape slots, warm-up, keepalive, federation.
+- OpenAI decides whether to redeem a selected Codex reset credit. Show quota and expiry to inform the operator without requiring a usage threshold or a current quota reading. Distinguish a confirmed rejection from an uncertain result, and never resubmit a claim automatically.
+- Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, router / shape slots, warm-up, keepalive, federation, workload identity (WIF).
 
 ## Evidence on Hand
 
@@ -62,10 +65,10 @@ The embedded admin web is where operators verify pool health, inspect quota move
 6. **Any fleet size:** short lists stay quiet (toolbars appear only from 8 items); long lists support search, filter, sort, and keyboard navigation without pushing detail off screen.
 7. **Common path first, custom path on demand:** forms lead with the default path and move rare overrides into collapsed disclosures—while detail and settings views still show effective defaults clearly (e.g. provider default with a quiet `Change`).
 8. **One intent, one path:** entry points may appear in multiple places (header, empty state, `⌘K`), but every affordance starting the same job converges on one full flow instead of shallow forks.
-9. **Limited, never silent:** degraded or permission-restricted modes name their active mode as a status with one short `"do X → get Y"` nudge; missing data never silently renders zeros.
+9. **Limited, never silent:** show the current mode and a short next step when access is restricted. Keep navigation available, and distinguish permission denial from empty data or a service error.
 10. **Zero clutter & on-demand disclosure:** never print self-evident subtitles, repeated default states (`Active`, `Any model`, `No limits`, `Inherited from server`), internal `rev N` tokens in table/list rows, or standing explanatory prose. Keep real operational state, nudges, errors, and destructive confirmations visible; move explanations into `<HelpIcon>` or `<Hint>` popovers.
 11. **Subtraction requires recomposition:** removing headings, subtitles, or banners is incomplete if it leaves orphan controls or dead whitespace. Re-anchor remaining controls to the container they scope and re-verify both `1440px` and `390px`.
 12. **Exception-first banners:** never stack multiple banners or render info/success/warning chrome on pristine, healthy views. Reserve top banners for real errors, conflicts, or restart-required drift; place routine metadata in compact inline status strips and operational-risk caveats in `<HelpIcon tone="warn">` until edited.
-13. **Inline edit before modal; mode-aware validation:** edit single-value overrides (`Proxy origin`, `Allowed upstreams`) inline rather than opening a modal or extra section, and validate inputs per active protocol contract (e.g., Static keys allow plain HTTP LAN hosts; `cc-lb-auth` Federation requires HTTPS or loopback HTTP).
+13. **Inline edit before modal; mode-aware validation:** edit single-value overrides (`Proxy origin`, `Allowed upstreams`) inline rather than opening a modal or extra section, and validate inputs per active protocol contract (e.g., Static keys allow plain HTTP LAN hosts; `cc-lb-auth` Federation requires HTTPS, loopback HTTP, or HTTP to a Kubernetes Service name).
 14. **No restating visible data:** reject summary or triage cards that merely repeat fields already visible on the same screen or drawer.
 15. **Setup yields to daily operations:** one-time or occasional onboarding and bootstrap workflows stay separate from recurring operational views. An empty surface may lead with setup, but once configured, setup moves to its own route, tab, or on-demand flow so daily operators never scroll past setup scaffolding to inspect or change live state.

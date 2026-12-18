@@ -152,7 +152,7 @@ where
                         // so the next request retries immediately.
                         if flight_is_current {
                             match &result {
-                                Ok(value) => {
+                                Ok(value) if !inner.ttl.is_zero() => {
                                     state.entries.insert(
                                         leader_key,
                                         CacheEntry::Ready {
@@ -162,7 +162,7 @@ where
                                         },
                                     );
                                 }
-                                Err(_) => {
+                                _ => {
                                     state.entries.remove(&leader_key);
                                 }
                             }

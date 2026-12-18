@@ -24,6 +24,8 @@ const queryMocks = vi.hoisted(() => ({
   useSaveConfigFile: vi.fn(),
   useSaveDraft: vi.fn(),
   useStatus: vi.fn(),
+  useUpstreamCatalog: vi.fn(),
+  useUpstreams: vi.fn(),
   useValidateConfig: vi.fn(),
 }));
 
@@ -335,7 +337,7 @@ const fileConfig = {
     dlq_retention_days: 30,
   },
   upstream_affinity: { ttl_days: 90 },
-  circuit_breaker: { failures_to_open: 5 },
+  circuit_breaker: { failures_to_open: 3 },
   bulkhead: { max_conns_per_upstream: 50 },
   prompt_cache_shadow: { grace_margin_secs: 0 },
   limit_reservation_ttl: { ttl_secs: 300 },
@@ -466,6 +468,21 @@ function setSettingsLoaded(editor = editorResponse()) {
   queryMocks.useStatus.mockReturnValue(loadedResult(loadedStatus));
   queryMocks.useConfigEditor.mockReturnValue(loadedResult(editor));
   queryMocks.useConfigHistory.mockReturnValue(loadedResult({ entries: [] }));
+  queryMocks.useUpstreamCatalog.mockReturnValue(
+    loadedResult({
+      wif_runtime: {
+        enabled: false,
+        file_roots_configured: false,
+        k8s_token_request_enabled: false,
+        cloud_metadata_enabled: false,
+        spiffe_socket_enabled: false,
+        preflight_supported: true,
+        identities: [],
+      },
+      kinds: [],
+    }),
+  );
+  queryMocks.useUpstreams.mockReturnValue(loadedResult({ upstreams: [] }));
 }
 
 function applySearchUpdate(
@@ -625,6 +642,8 @@ beforeEach(() => {
   queryMocks.useStatus.mockReturnValue(loadingResult());
   queryMocks.useConfigEditor.mockReturnValue(loadingResult());
   queryMocks.useConfigHistory.mockReturnValue(loadingResult());
+  queryMocks.useUpstreamCatalog.mockReturnValue(loadingResult());
+  queryMocks.useUpstreams.mockReturnValue(loadingResult());
   queryMocks.useSaveConfigFile.mockReturnValue(mutationResult());
   queryMocks.useSaveDraft.mockReturnValue(mutationResult());
   queryMocks.useValidateConfig.mockReturnValue(mutationResult());
@@ -3601,4 +3620,118 @@ test('field errors mark only the failing control and risk is flagged by a badge'
     target: { value: '0.0.0.0:8181' },
   });
   expect(within(proxy as HTMLElement).getByText('Modified')).toBeDefined();
+});
+
+test('does not render browser Proxy endpoint override section on Settings', () => {
+  queryMocks.useStatus.mockReturnValue(
+    loadedResult({
+      ...loadedStatus,
+      public_proxy_url: 'https://proxy.example.com',
+    }),
+  );
+  queryMocks.useConfigEditor.mockReturnValue(loadedResult(editorResponse()));
+  queryMocks.useConfigHistory.mockReturnValue(loadedResult({ entries: [] }));
+
+  render(<SettingsComponent />);
+
+  expect(screen.queryByText('Proxy endpoint')).toBeNull();
+  expect(screen.queryByLabelText('Proxy origin URL')).toBeNull();
+});
+
+test('WorkloadIdentitiesSection displays deployment identities, counts, and navigates with wifIdentity search params', () => {
+  setSettingsLoaded();
+  queryMocks.useUpstreamCatalog.mockReturnValue(
+    loadedResult({
+      wif_runtime: {
+        enabled: true,
+        file_roots_configured: true,
+        k8s_token_request_enabled: true,
+        cloud_metadata_enabled: true,
+        spiffe_socket_enabled: false,
+        preflight_supported: true,
+        identities: [
+          {
+            id: 'k8s-prod',
+            label: 'Cluster SA',
+            kind: 'k8s_token_request',
+            target_summary: 'ns: cc-lb · sa: proxy',
+            available: true,
+            restriction_reason: null,
+            allowed_providers: [],
+            compatible_providers: ['anthropic', 'openai', 'gemini', 'vertex'],
+            supports_google_direct: false,
+            fixed_audience: null,
+            issuer_url: 'https://oidc.eks.us-east-1.amazonaws.com/id/DEMO',
+            jwks_public_hint: true,
+            upstream_count: 1,
+          },
+          {
+            id: 'aws-ec2',
+            label: 'AWS Role',
+            kind: 'aws_sts',
+            target_summary: 'AWS STS (us-east-1)',
+            available: true,
+            restriction_reason: null,
+            allowed_providers: [],
+            compatible_providers: ['gemini', 'vertex'],
+            supports_google_direct: false,
+            fixed_audience: null,
+            issuer_url: null,
+            jwks_public_hint: null,
+            upstream_count: 0,
+          },
+        ],
+      },
+      kinds: [],
+    }),
+  );
+  queryMocks.useUpstreams.mockReturnValue(
+    loadedResult({
+      upstreams: [
+        {
+          id: 'u-1',
+          name: 'Anth WIF',
+          kind: 'anthropic_api_key',
+          credential_mode: 'wif',
+          enabled: true,
+          base_url: null,
+          wif_config: {
+            version: 1,
+            identity_id: 'k8s-prod',
+            exchange: {
+              kind: 'anthropic_rfc7523',
+              federation_rule_id: 'fdrl_1',
+              organization_id: 'org_1',
+              service_account_id: 'svac_1',
+              expected_audience: 'https://api.anthropic.com',
+            },
+          },
+          warmup_enabled: false,
+          warmup_dialect_plugin: null,
+          spec_revision: 1,
+          status: {
+            last_apply_error: null,
+            last_apply_at_unix_secs: null,
+            last_warmup_at_unix_secs: null,
+          },
+        },
+      ],
+    }),
+  );
+
+  render(<SettingsComponent />);
+
+  expect(screen.getByText('Workload identities')).toBeDefined();
+  expect(screen.getByText('k8s-prod')).toBeDefined();
+  expect(screen.getByText('gemini, vertex only')).toBeDefined();
+
+  fireEvent.click(screen.getByTestId('wif-add-upstream-aws-ec2'));
+  expect(routerMocks.navigate).toHaveBeenCalledWith({
+    to: '/upstreams',
+    search: {
+      action: 'new',
+      wifIdentity: 'aws-ec2',
+      wifProvider: 'gemini',
+    },
+  });
 });

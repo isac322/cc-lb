@@ -653,7 +653,7 @@
           "reference": "https://github.com/isac322/cc-lb/issues/1318"
         },
         "ownerAffinity": {
-          "decision": "cachedContent remains on its creating upstream; owner unavailability returns 503 without failover",
+          "decision": "cachedContent remains on its creating upstream; owner unavailability returns 409 without failover",
           "reference": "https://github.com/isac322/cc-lb/issues/1318"
         },
         "provider": {

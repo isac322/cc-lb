@@ -19,6 +19,11 @@ fn double_underscore_env_names_map_to_nested_config_fields() {
         .arg("load_env_override::double_underscore_env_names_map_to_nested_config_fields")
         .env(ENV_OVERRIDE_CHILD, "1")
         .env("CC_LB_LISTENER__PROXY_ADDR", "[::]:9999")
+        .env(
+            "CC_LB_LISTENER__PUBLIC_PROXY_URL",
+            "https://proxy.example.com/",
+        )
+        .env("CC_LB_PROXY_KEYS__DISABLED", "true")
         .env("CC_LB_UPSTREAM_AFFINITY__TTL_DAYS", "21")
         .env(
             "CC_LB_UPSTREAM_AFFINITY__UNKNOWN_OPENAI_REASONING",
@@ -135,6 +140,14 @@ proxy_addr = "[::]:7777"
     let config = Config::load(&path).unwrap();
 
     assert_eq!(config.listener.proxy_addr, "[::]:9999".parse().unwrap());
+    assert_eq!(
+        config.listener.public_proxy_url.as_deref(),
+        Some("https://proxy.example.com/")
+    );
+    assert_eq!(
+        config.listener.normalized_public_proxy_url().as_deref(),
+        Some("https://proxy.example.com")
+    );
     assert_eq!(config.upstream_affinity.ttl_days, 21);
     assert_eq!(config.upstream_affinity.ttl_secs(), 21 * 86_400);
     assert_eq!(
@@ -145,6 +158,7 @@ proxy_addr = "[::]:7777"
         config.upstream_affinity.unavailable_openai_reasoning_owner,
         cc_lb_config::UnavailableOpenaiReasoningOwnerPolicy::FailClosed
     );
+    assert!(config.proxy_keys.disabled);
 }
 
 #[test]

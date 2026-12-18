@@ -1,6 +1,8 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: existing API types use any for record params
 import * as z from 'zod';
 import { clearAdminToken, getAdminToken } from './auth';
+import type { ProviderFamily } from './providers';
+import { clearViewAsRoleId, getViewAsRoleId } from './viewAsRole';
 
 export const AdminAuthModeSchema = z.enum(['static_token', 'external']);
 export type AdminAuthMode = z.infer<typeof AdminAuthModeSchema>;
@@ -15,6 +17,7 @@ export type AuthRequiredEventDetail = {
 };
 
 export const AUTH_REQUIRED_EVENT = 'cclb:auth-required';
+export const VIEW_AS_ROLE_HEADER = 'X-CC-LB-View-As-Role';
 
 export function normalizeAdminApiBaseUrl(raw: string | undefined): string {
   const trimmed = (raw ?? '').trim();
@@ -54,6 +57,7 @@ function notifyAuthRequired(
   hadToken: boolean,
 ): void {
   clearAdminToken();
+  clearViewAsRoleId();
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
       new CustomEvent<AuthRequiredEventDetail>(AUTH_REQUIRED_EVENT, {
@@ -96,6 +100,18 @@ export function apiErrorDetail(error: ApiError): string | null {
   return null;
 }
 
+export function isPermissionDenied(error: unknown): boolean {
+  // The admin RBAC middleware audits authz_denied and returns forbidden.
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    (error.code === 'forbidden' || error.code === 'authz_denied')
+  );
+}
+
+export const RbacModeSchema = z.enum(['off', 'shadow', 'enforce']);
+export type RbacMode = z.infer<typeof RbacModeSchema>;
+
 export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   if (!(error instanceof ApiError) || error.status !== 401) {
     return null;
@@ -103,6 +119,14 @@ export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   const parsed = UnauthorizedResponseSchema.safeParse(error.body);
   return parsed.success ? parsed.data.auth_mode : null;
 }
+
+export const ViewAsRoleSchema = z.object({
+  role_id: z.string(),
+  role_name: z.string(),
+  role_kind: z.enum(['builtin', 'custom']),
+});
+
+export type ViewAsRole = z.infer<typeof ViewAsRoleSchema>;
 
 export const AuthSessionSchema = z.object({
   authority: z.string(),
@@ -113,6 +137,13 @@ export const AuthSessionSchema = z.object({
   display_name: z.string().nullable(),
   expires_at_unix_secs: z.number().int().nonnegative().nullable(),
   auth_mode: AdminAuthModeSchema,
+  permissions: z.array(z.string()),
+  catalog_epoch: z.number().int().nonnegative(),
+  mode: RbacModeSchema,
+  actor_id: z.string().nullable(),
+  actor_etag: z.number().int().nonnegative().nullable(),
+  settings_etag: z.number().int().nonnegative(),
+  view_as: ViewAsRoleSchema.nullable().optional(),
 });
 
 export type AuthSession = z.infer<typeof AuthSessionSchema>;
@@ -150,6 +181,10 @@ export async function fetchWithAuth(
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
+  const viewAsRoleId = getViewAsRoleId();
+  if (viewAsRoleId && !headers.has(VIEW_AS_ROLE_HEADER)) {
+    headers.set(VIEW_AS_ROLE_HEADER, viewAsRoleId);
+  }
 
   const controller = new AbortController();
   const externalSignal = requestOptions.signal;
@@ -172,7 +207,18 @@ export async function fetchWithAuth(
     if (!res.ok) {
       let body: unknown = null;
       let code: string | null = null;
-      let message = res.statusText;
+      const nonEmptyText = (v: unknown): string | null => {
+        if (
+          typeof v !== 'string' &&
+          typeof v !== 'number' &&
+          typeof v !== 'boolean'
+        ) {
+          return null;
+        }
+        const trimmed = String(v).trim();
+        return trimmed.length > 0 ? trimmed : null;
+      };
+      let message = '';
       try {
         body = await res.json();
         if (body && typeof body === 'object') {
@@ -185,23 +231,21 @@ export async function fetchWithAuth(
               ? (b.error as Record<string, unknown>)
               : null;
           const src = nested ?? b;
-          if ('code' in src) {
-            code = String(src.code);
-          } else if ('error' in src) {
-            code = String(src.error);
-          }
-
-          if ('message' in src) {
-            message = String(src.message);
-          } else if ('detail' in src) {
-            message = String(src.detail);
-          } else if ('reason' in src) {
-            // Flat `invalid_input` names the offending field and why.
-            message = String(src.reason);
-          }
+          code = nonEmptyText(src.code) ?? nonEmptyText(src.error);
+          message =
+            nonEmptyText(src.message) ??
+            nonEmptyText(src.detail) ??
+            nonEmptyText(src.reason) ??
+            '';
         }
       } catch {
         // ignore json parse error
+      }
+      if (!message) {
+        message =
+          code ??
+          nonEmptyText(res.statusText) ??
+          `Request failed (${res.status})`;
       }
       if (res.status === 401) {
         code = 'unauthorized';
@@ -357,6 +401,7 @@ export function downloadConfigDraft(
   expectedRevision: number,
   storageUrlReplacement?: string,
   storageListenerUrlReplacement?: string,
+  antigravityClientSecretReplacement?: string,
 ): Promise<void> {
   if (pendingConfigDraftDownload) return pendingConfigDraftDownload;
 
@@ -372,6 +417,8 @@ export function downloadConfigDraft(
               storage_listener_url_replacement: storageListenerUrlReplacement,
             }
           : {}),
+        antigravity_client_secret_replacement:
+          antigravityClientSecretReplacement,
       }),
     });
     const blob = await response.blob();
@@ -439,6 +486,8 @@ export interface UsageBucket {
   cost_cache_write_micros?: number | null;
   cost_cache_write_30m_micros?: number | null;
   cost_cache_write_12h_micros?: number | null;
+  cost_source?: RequestCostSource | null;
+  server_side_tool_usage?: Record<string, number> | null;
   latency_ms_sum: number;
   latency_count: number;
   pricing_completeness?: PricingCompleteness;
@@ -465,7 +514,7 @@ export interface UsageSeries {
   key: string;
   buckets: UsageBucket[];
 }
-/** Provider grouping uses family keys: anthropic, openai, gemini.
+/** Provider grouping uses family keys: anthropic, openai, gemini, xai.
  * `providers=<comma-separated families>` is supported by summary, usage and
  * request-event list/delta/stream/histogram endpoints; absent means no filter.
  */
@@ -485,6 +534,14 @@ export interface DashboardUsageResponse {
   series: UsageSeries[];
   truncated_series_count?: number;
   observed: boolean;
+}
+
+export type PrincipalProviderTotals =
+  | { data: DashboardUsageResponse }
+  | { status: number; error: string };
+
+export interface PrincipalTotalsByProviderResponse {
+  providers: Partial<Record<ProviderFamily, PrincipalProviderTotals>>;
 }
 
 const requestSetupTimingSchema = z
@@ -563,6 +620,25 @@ export const RequestProtocolSchema = z.enum([
 ]);
 export type RequestProtocol = z.infer<typeof RequestProtocolSchema>;
 
+export const RequestCostSourceSchema = z.enum(['catalog', 'provider_total']);
+export type RequestCostSource = z.infer<typeof RequestCostSourceSchema>;
+
+const optionalIdentityString = z.string().nullable().optional();
+const HarnessIdentitySchema = z.looseObject({
+  detection: z.string(),
+  harness: optionalIdentityString,
+  version: optionalIdentityString,
+  source: optionalIdentityString,
+  session_id: optionalIdentityString,
+  thread_id: optionalIdentityString,
+  parent_thread_id: optionalIdentityString,
+  api_session_id: optionalIdentityString,
+  session_role: optionalIdentityString,
+  kind: optionalIdentityString,
+  kind_source: optionalIdentityString,
+});
+export type HarnessIdentity = z.infer<typeof HarnessIdentitySchema>;
+
 export const RequestEventPartialSchema = z.looseObject({
   event_id: z.string().min(1),
   request_id: z.string().min(1),
@@ -582,12 +658,14 @@ export const RequestEventPartialSchema = z.looseObject({
   thread_id: z.string().nullable().optional(),
   observed_session_id: z.string().nullable().optional(),
   request_kind: z.string().nullable().optional(),
+  harness_identity: HarnessIdentitySchema.nullable().optional(),
   claude_agent_id: z.string().nullable().optional(),
   claude_parent_agent_id: z.string().nullable().optional(),
   parent_session_id: z.string().nullable().optional(),
   client_app: z.string().nullable().optional(),
   session_id_source: z.string().nullable().optional(),
   model: z.string().nullable().optional(),
+  provider: z.string().nullable().optional(),
   upstream_response_status: z.number().nullable().optional(),
   input_tokens: z.number().nullable().optional(),
   output_tokens: z.number().nullable().optional(),
@@ -613,6 +691,11 @@ export const RequestEventPartialSchema = z.looseObject({
   cost_cache_write_micros: z.number().nullable().optional(),
   cost_cache_write_30m_micros: z.number().nullable().optional(),
   cost_cache_write_12h_micros: z.number().nullable().optional(),
+  cost_source: RequestCostSourceSchema.nullable().optional(),
+  server_side_tool_usage: z
+    .record(z.string(), z.number())
+    .nullable()
+    .optional(),
   auth_ms: z.number().nullable().optional(),
   route_ms: z.number().nullable().optional(),
   limit_reserve_ms: z.number().nullable().optional(),
@@ -652,6 +735,12 @@ export const FinalRequestEventUpdateSchema = z.object({
       ...requestLifecycleTimingFields,
       ...requestIoTimingFields,
       thinking_level: z.string().nullable().optional(),
+      cost_source: RequestCostSourceSchema.nullable().optional(),
+      harness_identity: HarnessIdentitySchema.nullable().optional(),
+      server_side_tool_usage: z
+        .record(z.string(), z.number())
+        .nullable()
+        .optional(),
     })
     .transform((event) => event as unknown as RequestEvent),
   cursor: z.number(),
@@ -701,17 +790,20 @@ export interface RequestEvent {
   thread_id?: string | null;
   observed_session_id?: string | null;
   request_kind?: string | null;
+  harness_identity?: HarnessIdentity | null;
   claude_agent_id?: string | null;
   claude_parent_agent_id?: string | null;
   parent_session_id?: string | null;
   client_app?: string | null;
   session_id_source?: string | null;
   model?: string;
+  provider?: string | null;
   source_kind?: string;
   event_kind?: RequestEventKind | null;
   protocol?: RequestProtocol | null;
   status: number;
   upstream_error_type?: string;
+  upstream_error_code?: string | null;
   upstream_error_message?: string;
   thinking_tokens?: number;
   thinking_budget_tokens?: number;
@@ -738,6 +830,8 @@ export interface RequestEvent {
   cost_cache_write_micros?: number | null;
   cost_cache_write_30m_micros?: number | null;
   cost_cache_write_12h_micros?: number | null;
+  cost_source?: RequestCostSource | null;
+  server_side_tool_usage?: Record<string, number> | null;
   duration_ms: number;
   elapsed_ms?: number | null;
   request_body_read_ms?: number | null;
@@ -994,40 +1088,6 @@ export const ProviderReportStateSchema = z.enum([
 ]);
 export type ProviderReportState = z.infer<typeof ProviderReportStateSchema>;
 
-/** Stored capability snapshot; Anthropic fields remain backward-compatible. */
-export const ApiKeyAccessSchema = z.object({
-  /** False until a probe succeeds: migrated keys and "Save without checking". */
-  verified: z.boolean(),
-  checked_at_unix_secs: z.number().int().nonnegative().nullable(),
-  key_class: z.enum([
-    'admin',
-    'enterprise',
-    'oauth_token',
-    'workspace_bound',
-    'org_scoped',
-    'unknown',
-  ]),
-  inference: z.enum(['ok', 'denied', 'unverified']),
-  workspace: ApiKeyWorkspaceSchema,
-  workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
-  usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
-  key_type: z.enum(['personal', 'service_account', 'workspace']).nullable(),
-  /** Recognizable non-secret fragment, when the provider supplies one. */
-  key_hint: z.string().nullable().optional(),
-  /** Last probe failure, already phrased for operators. */
-  last_error: z.string().nullable(),
-  provider: ApiKeyProviderSchema.nullable().optional(),
-  project_id: z.string().nullable().optional(),
-  project_source: z
-    .enum(['configured', 'admin_resolved', 'unverified'])
-    .nullable()
-    .optional(),
-  provider_report_state: ProviderReportStateSchema.nullable().optional(),
-  /** Redacted backend metadata; never rendered as raw provider output. */
-  provider_report_status_metadata: z.string().nullable().optional(),
-});
-export type ApiKeyAccess = z.infer<typeof ApiKeyAccessSchema>;
-
 /**
  * The single remediation vocabulary (plan §5): preflight `remediation[].code`,
  * create/update `error.code` and usage `fix.code` all carry these, and every
@@ -1053,6 +1113,40 @@ export const REMEDIATION_CODES = [
   'usage_poll_failed',
 ] as const;
 export type RemediationCode = (typeof REMEDIATION_CODES)[number];
+
+/** Stored capability snapshot; Anthropic fields remain backward-compatible. */
+export const ApiKeyAccessSchema = z.object({
+  /** False until a probe succeeds: migrated keys and "Save without checking". */
+  verified: z.boolean(),
+  checked_at_unix_secs: z.number().int().nonnegative().nullable(),
+  key_class: z.enum([
+    'admin',
+    'enterprise',
+    'oauth_token',
+    'workspace_bound',
+    'org_scoped',
+    'unknown',
+  ]),
+  inference: z.enum(['ok', 'denied', 'unverified']),
+  workspace: ApiKeyWorkspaceSchema,
+  workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
+  usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
+  key_type: z.enum(['personal', 'service_account', 'workspace']).nullable(),
+  /** Recognizable non-secret fragment, when the provider supplies one. */
+  key_hint: z.string().nullable().optional(),
+  /** Remediation for the last failed probe, when known. */
+  last_error: z.enum(REMEDIATION_CODES).nullable(),
+  provider: ApiKeyProviderSchema.nullable().optional(),
+  project_id: z.string().nullable().optional(),
+  project_source: z
+    .enum(['configured', 'admin_resolved', 'unverified'])
+    .nullable()
+    .optional(),
+  provider_report_state: ProviderReportStateSchema.nullable().optional(),
+  /** Redacted backend metadata; never rendered as raw provider output. */
+  provider_report_status_metadata: z.string().nullable().optional(),
+});
+export type ApiKeyAccess = z.infer<typeof ApiKeyAccessSchema>;
 
 export interface Remediation {
   code: RemediationCode;
@@ -1128,6 +1222,7 @@ export const PreflightWireResponseSchema = z.object({
     api_key_resolution: z.enum(['resolved', 'unresolved', 'not_applicable']),
   }),
   remediation: z.array(z.object({ code: z.enum(REMEDIATION_CODES) })),
+  detail: z.string().nullable().optional(),
   /** Unix seconds. */
   checked_at: z.number().int().nonnegative(),
 });
@@ -1145,6 +1240,7 @@ export interface PreflightResponse {
   usage_report: ApiKeyOrgCapability;
   key_type: ApiKeyType | null;
   remediation: Remediation[];
+  detail?: string | null;
 }
 
 /** The one adapter from the preflight wire envelope to the UI's flat view. */
@@ -1164,6 +1260,7 @@ export function normalizePreflight(
     usage_report: capabilities.usage_report,
     key_type: classification.key_type,
     remediation: wire.remediation,
+    ...(wire.detail !== undefined ? { detail: wire.detail } : {}),
   };
 }
 
@@ -1256,6 +1353,8 @@ export const KeyBillingStopKindSchema = z.enum([
   'openai_organization_usage_limit_exceeded',
   'gemini_payment_required',
   'gemini_failed_precondition',
+  'xai_spending_limit',
+  'xai_zero_rpm',
 ]);
 export type KeyBillingStopKind = z.infer<typeof KeyBillingStopKindSchema>;
 
@@ -1318,35 +1417,37 @@ export interface KeyUsageProvenance {
 /** The response's own workspace, named when access still describes it. */
 function attributedWorkspace(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): string | null {
   const id = usage.attribution_workspace_id;
   if (id === null) return null;
-  return access.workspace.id === id ? (access.workspace.name ?? id) : id;
+  return access && access.workspace.id === id
+    ? (access.workspace.name ?? id)
+    : id;
 }
 
 export function keyUsageProvenance(
   usage: UpstreamKeyUsageResponse,
-  access: ApiKeyAccess,
+  access: ApiKeyAccess | null,
 ): KeyUsageProvenance {
   const source: ProviderReportState =
     usage.source === 'real' ? 'reported' : usage.source;
   const reported = source === 'reported' || source === 'stale';
-  const provider = usage.provider ?? access.provider ?? undefined;
+  const provider = usage.provider ?? access?.provider ?? undefined;
   const reportState =
     usage.provider_report_state ??
     (usage.source !== 'real' &&
     usage.source !== 'reported' &&
     usage.source !== 'estimated'
       ? usage.source
-      : (access.provider_report_state ?? undefined));
+      : (access?.provider_report_state ?? undefined));
   const fix = usage.fix?.code ?? null;
   return {
     source,
     ...(provider ? { provider } : {}),
     ...(reportState ? { provider_report_state: reportState } : {}),
-    ...((usage.project_id ?? access.project_id)
-      ? { project_id: usage.project_id ?? access.project_id ?? undefined }
+    ...((usage.project_id ?? access?.project_id)
+      ? { project_id: usage.project_id ?? access?.project_id ?? undefined }
       : {}),
     stale: reported && (usage.stale || reportState === 'stale'),
     // R2-2: only Anthropic's refusal stops reports; a 5xx streak is stale.
@@ -1355,12 +1456,12 @@ export function keyUsageProvenance(
     pending_first_report:
       !reported &&
       fix === null &&
-      access.usage_report === 'ok' &&
+      access?.usage_report === 'ok' &&
       (provider === undefined || provider === 'anthropic'),
     attribution: usage.attribution,
     workspace: attributedWorkspace(usage, access),
-    verified: access.verified,
-    key_class: access.key_class,
+    verified: access ? access.verified : true,
+    key_class: access?.key_class ?? 'unknown',
     fix,
   };
 }
@@ -1392,29 +1493,338 @@ export const VertexResponseSchema = z.object({
   api_version: z.enum(['v1', 'v1beta1']).optional(),
   express: z.boolean(),
   credential_type: VertexCredentialTypeSchema.nullable(),
-  principal_hint: z.string().nullable(),
   quota_project_id: z.string().nullable(),
 });
 export type VertexResponse = z.infer<typeof VertexResponseSchema>;
+
+export const CredentialModeSchema = z.enum(['stored_secret', 'oauth', 'wif']);
+export type CredentialMode = z.infer<typeof CredentialModeSchema>;
+
+export const OpenaiSubjectTokenTypeSchema = z.enum(['jwt', 'id_token']);
+export type OpenaiSubjectTokenType = z.infer<
+  typeof OpenaiSubjectTokenTypeSchema
+>;
+
+export const WifSubjectSourceSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('file'),
+    path: z.string(),
+  }),
+  z.object({
+    kind: z.literal('k8s_token_request'),
+    namespace: z.string(),
+    service_account: z.string(),
+    audience: z.string(),
+    expiration_seconds: z.number().int().positive().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('gcp_metadata'),
+    service_account: z.string().nullable().optional(),
+    audience: z.string().optional().default(''),
+  }),
+  z.object({
+    kind: z.literal('aws_sts'),
+    audience: z.string(),
+    region: z.string().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('azure_imds'),
+    resource: z.string(),
+    client_id: z.string().nullable().optional(),
+    object_id: z.string().nullable().optional(),
+    msi_res_id: z.string().nullable().optional(),
+  }),
+  z.object({
+    kind: z.literal('spiffe_socket'),
+    audience: z.array(z.string()),
+    spiffe_id: z.string().nullable().optional(),
+  }),
+]);
+export type WifSubjectSource = z.infer<typeof WifSubjectSourceSchema>;
+
+export const WifExchangeConfigSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('anthropic_rfc7523'),
+    federation_rule_id: z.string(),
+    organization_id: z.string(),
+    service_account_id: z.string(),
+    workspace_id: z.string().nullable().optional(),
+    expected_audience: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('openai_rfc8693'),
+    identity_provider_id: z.string(),
+    service_account_id: z.string(),
+    subject_token_type: OpenaiSubjectTokenTypeSchema.optional().default('jwt'),
+    expected_audience: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('google_sts'),
+    workload_identity_provider: z.string(),
+    expected_audience: z.string().nullable().optional(),
+    service_account_email: z.string().nullable().optional(),
+    quota_project_id: z.string().nullable().optional(),
+    scopes: z.array(z.string()).optional().default([]),
+  }),
+  z.object({
+    kind: z.literal('google_direct_metadata'),
+    service_account: z.string().nullable().optional(),
+    quota_project_id: z.string().nullable().optional(),
+    scopes: z.array(z.string()).optional().default([]),
+  }),
+]);
+export type WifExchangeConfig = z.infer<typeof WifExchangeConfigSchema>;
+
+export const WifConfigSchema = z.object({
+  version: z.number().int().positive().optional().default(1),
+  identity_id: z.string().nullable().optional(),
+  audience_override: z.string().nullable().optional(),
+  subject_source: WifSubjectSourceSchema.nullable().optional(),
+  exchange: WifExchangeConfigSchema,
+});
+export type WifConfig = z.infer<typeof WifConfigSchema>;
+
+export const WifTargetProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'vertex',
+]);
+export type WifTargetProvider = z.infer<typeof WifTargetProviderSchema>;
+
+export const WifDeploymentIdentitySchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum([
+    'file',
+    'k8s_token_request',
+    'gcp_metadata',
+    'aws_sts',
+    'azure_imds',
+    'spiffe_socket',
+  ]),
+  target_summary: z.string(),
+  available: z.boolean(),
+  restriction_reason: z.string().nullable().optional(),
+  allowed_providers: z.array(WifTargetProviderSchema).optional().default([]),
+  compatible_providers: z.array(WifTargetProviderSchema).optional().default([]),
+  supports_google_direct: z.boolean(),
+  fixed_audience: z.string().nullable().optional(),
+  issuer_url: z.string().nullable().optional(),
+  jwks_public_hint: z.boolean().nullable().optional(),
+  upstream_count: z.number().int().nonnegative().optional().default(0),
+});
+export type WifDeploymentIdentity = z.infer<typeof WifDeploymentIdentitySchema>;
+
+export const WifRuntimeCapabilitiesSchema = z.object({
+  enabled: z.boolean(),
+  file_roots_configured: z.boolean(),
+  k8s_token_request_enabled: z.boolean(),
+  cloud_metadata_enabled: z.boolean(),
+  spiffe_socket_enabled: z.boolean(),
+  preflight_supported: z.boolean(),
+  identities: z.array(WifDeploymentIdentitySchema).optional().default([]),
+});
+export type WifRuntimeCapabilities = z.infer<
+  typeof WifRuntimeCapabilitiesSchema
+>;
+
+export const WifRegistrationFieldSchema = z.object({
+  label: z.string(),
+  value: z.string(),
+  copyable: z.boolean().optional().default(false),
+  hint: z.string().nullable().optional(),
+});
+export type WifRegistrationField = z.infer<typeof WifRegistrationFieldSchema>;
+
+export const WifRegistrationStepSchema = z.object({
+  title: z.string(),
+  action: z.string(),
+  fields: z.array(WifRegistrationFieldSchema).optional().default([]),
+  note: z.string().nullable().optional(),
+  cli_label: z.string().nullable().optional(),
+  cli_command: z.string().nullable().optional(),
+  cli_expanded_by_default: z.boolean().optional().default(false),
+});
+export type WifRegistrationStep = z.infer<typeof WifRegistrationStepSchema>;
+
+export const WifInspectedClaimsSchema = z.object({
+  iss: z.string().nullable().optional(),
+  sub: z.string().nullable().optional(),
+  aud: z.array(z.string()).optional().default([]),
+  email: z.string().nullable().optional(),
+  exp: z.number().int().nullable().optional(),
+  iat: z.number().int().nullable().optional(),
+  azp: z.string().nullable().optional(),
+  appid: z.string().nullable().optional(),
+  oid: z.string().nullable().optional(),
+  google_project_id: z.string().nullable().optional(),
+  k8s_namespace: z.string().nullable().optional(),
+  k8s_service_account: z.string().nullable().optional(),
+});
+
+export const WifStage1InspectResponseSchema = z.object({
+  identity_id: z.string(),
+  provider: WifTargetProviderSchema,
+  exchange_kind: z.string(),
+  compatible: z.boolean(),
+  incompatibility_reason: z.string().nullable().optional(),
+  recommended_alternative: z.string().nullable().optional(),
+  console_url: z.string(),
+  console_label: z.string(),
+  probe_ok: z.boolean(),
+  probe_error: z.string().nullable().optional(),
+  issuer_reachability: z.enum(['public', 'private', 'unknown']),
+  claims: WifInspectedClaimsSchema.nullable().optional(),
+  default_audience: z.string().nullable().optional(),
+  requires_custom_audience: z.boolean().optional().default(false),
+  warnings: z.array(z.string()).optional().default([]),
+  registration_steps: z.array(WifRegistrationStepSchema).optional().default([]),
+});
+export type WifStage1InspectResponse = z.infer<
+  typeof WifStage1InspectResponseSchema
+>;
+
+export const WifPreflightStageResultSchema = z.object({
+  status: z.enum(['passed', 'failed', 'skipped', 'unverified']),
+  detail: z.string(),
+  summary: z.string().nullable().optional(),
+});
+export type WifPreflightStageResult = z.infer<
+  typeof WifPreflightStageResultSchema
+>;
+
+export const WifCandidatePreflightResponseSchema = z.object({
+  verdict: z.enum(['ok', 'failed']),
+  detail: z.string(),
+  checked_at: z.number().int().nonnegative(),
+  stages: z.object({
+    stage1: WifPreflightStageResultSchema,
+    stage2: WifPreflightStageResultSchema,
+    stage3: WifPreflightStageResultSchema,
+  }),
+});
+export type WifCandidatePreflightResponse = z.infer<
+  typeof WifCandidatePreflightResponseSchema
+>;
+
+export async function inspectWifStage1(
+  body: {
+    identity_id: string;
+    provider: WifTargetProvider;
+    exchange_kind?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<WifStage1InspectResponse> {
+  const raw = await postJson<unknown, typeof body>(
+    '/admin/v1/upstreams/wif/inspect-stage1',
+    body,
+    options,
+  );
+  return WifStage1InspectResponseSchema.parse(raw);
+}
+
+export async function preflightWifCandidate(body: {
+  kind: UpstreamKind;
+  wif_config: WifConfig;
+  base_url?: string | null;
+  workspace_id?: string | null;
+  project_id?: string;
+  location?: string;
+  express?: boolean;
+  api_version?: string;
+}): Promise<WifCandidatePreflightResponse> {
+  const raw = await postJson<unknown, typeof body>(
+    '/admin/v1/upstreams/wif/preflight',
+    body,
+  );
+  return WifCandidatePreflightResponseSchema.parse(raw);
+}
+
+export const CatalogWifDescriptorSchema = z.object({
+  auth_kind_id: z.string(),
+  exchange_kinds: z.array(z.string()),
+  token_endpoint: z.string().nullable().optional(),
+  default_audience: z.string().nullable().optional(),
+  supports_live_websocket: z.boolean(),
+  default_upstream_hosts: z.array(z.string()),
+  summary: z.string(),
+});
+export type CatalogWifDescriptor = z.infer<typeof CatalogWifDescriptorSchema>;
+
+export const UpstreamCatalogKindEntrySchema = z.object({
+  kind: UpstreamKindSchema,
+  provider: z.string(),
+  default_mode: CredentialModeSchema,
+  supported_modes: z.array(CredentialModeSchema),
+  supports_wif: z.boolean(),
+  supports_warmup: z.boolean(),
+  wif_descriptors: z.array(CatalogWifDescriptorSchema),
+});
+export type UpstreamCatalogKindEntry = z.infer<
+  typeof UpstreamCatalogKindEntrySchema
+>;
+
+export const UpstreamCatalogSchema = z.object({
+  wif_runtime: WifRuntimeCapabilitiesSchema,
+  kinds: z.array(UpstreamCatalogKindEntrySchema),
+});
+export type UpstreamCatalog = z.infer<typeof UpstreamCatalogSchema>;
+
+const OAuthReconnectProjectionSchema = z.object({
+  has_credentials: z.boolean(),
+  status: z.string(),
+  expires_at_unix_secs: z.number().nullable(),
+  refresh_token_present: z.boolean(),
+  refresh_token_expires_at_unix_secs: z.number().nullable(),
+  mode: z.enum(['long_lived_365d', 'refreshing']).nullable(),
+  can_refresh: z.boolean(),
+});
+
+export type OAuthReconnectProjection = z.infer<
+  typeof OAuthReconnectProjectionSchema
+>;
 
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
   kind: UpstreamKindSchema,
+  credential_mode: CredentialModeSchema.optional(),
   enabled: z.boolean(),
 
   base_url: z.string().nullable(),
 
   vertex: VertexResponseSchema.nullable().optional(),
 
+  workspace_id: z.string().nullable().optional(),
+
+  wif_config: WifConfigSchema.nullable().optional(),
+
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
+  key_hint: z.string().optional(),
+  /** Inventory only, omitted without permission to read OAuth account status. */
+  oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
+  /** Inventory only. Null means no known plan; omission also covers older servers. */
+  subscription_plan: z
+    .object({
+      plan: z.string().optional(),
+      plan_name: z.string().optional(),
+      organization_metadata: z
+        .object({
+          organization_type: z.string().nullable(),
+          rate_limit_tier: z.string().nullable(),
+        })
+        .optional(),
+    })
+    .nullable()
+    .optional(),
   warmup_enabled: z.boolean(),
   warmup_dialect_plugin: z
     .object({
       wasm_registry_id: z.string(),
-      config: z.record(z.string(), z.unknown()),
       wire_version: z.number().int().optional(),
+      config_set: z.boolean(),
     })
     .nullable(),
   spec_revision: z.number().int().nonnegative(),
@@ -1443,9 +1853,10 @@ export const API_KEY_ACCESS_NOT_CHECKED: ApiKeyAccess = {
 
 /**
  * An API-key upstream's capability snapshot; a missing one reads as never
- * checked (unverified). `null` for OAuth upstreams.
+ * checked (unverified). `null` for OAuth and WIF upstreams.
  */
 export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
+  if (upstream.credential_mode === 'wif') return null;
   switch (upstream.kind) {
     case 'anthropic_api_key':
     case 'openai_api_key':
@@ -1459,7 +1870,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
   }
 }
 
-export type OAuthTokenMode = 'long_lived_365d' | 'refreshing';
+export type OAuthTokenMode = NonNullable<OAuthReconnectProjection['mode']>;
 
 // Why a long-lived 365-day request fell back to a refreshing credential:
 // 'rejected' = the token endpoint refused the custom expires_in outright,
@@ -1468,22 +1879,16 @@ export type OAuthTokenMode = 'long_lived_365d' | 'refreshing';
 // Anthropic will not issue a year-long token for.
 export type OAuthFallbackReason = 'rejected' | 'clamped' | 'scope_rejected';
 
-export interface UpstreamOAuthStatusResponse {
+export interface UpstreamOAuthStatusResponse extends OAuthReconnectProjection {
   upstream_id: string;
   kind: string;
-  has_credentials: boolean;
-  status: string;
-  expires_at_unix_secs: number | null;
-  refresh_token_present: boolean;
-  refresh_token_expires_at_unix_secs: number | null;
-  mode: OAuthTokenMode | null;
-  can_refresh: boolean;
   scopes: string[];
   account_email?: string | null;
   account_name?: string | null;
   account_id?: string | null;
   plan?: string | null;
   plan_name?: string | null;
+  account_team_name?: string | null;
   project_id?: string | null;
 }
 
@@ -1550,7 +1955,10 @@ export function triggerSubscriptionMetadataRefresh(
   );
 }
 
-interface AuditEntry {
+export type AuditCategory = 'write' | 'read' | 'auth';
+
+/** An entry returned when the audit query is restricted to admin actions. */
+export interface AuditEntry {
   ts: number | null;
   ts_ms?: number | null;
   request_id: string;
@@ -1568,12 +1976,14 @@ interface AuditEntry {
   actor_subject?: string | null;
   actor_kind?: string | null;
   actor_email?: string | null;
-  admin_action: string | null;
+  admin_action: string;
+  category: AuditCategory;
   payload?: Record<string, unknown>;
 }
 
 export interface AuditQueryResponse {
   entries: AuditEntry[];
+  next_cursor: string | null;
 }
 
 /**
@@ -1758,53 +2168,6 @@ export interface SeriesResponse {
   series: SeriesResponseItem[];
 }
 
-export interface AggregateProviderLotResponse {
-  upstream_id: string;
-  upstream_name: string;
-  window: string;
-  source: string | null;
-  state: string;
-  provider_start_unix_secs: number | null;
-  provider_reset_unix_secs: number | null;
-  observed_at_unix_millis: number | null;
-  utilization: number | null;
-  capacity_estimate_tokens: number | null;
-  used_before_cc_window_tokens: number;
-  capacity_to_now_tokens_estimate: number | null;
-  projected_capacity_tokens_estimate: number | null;
-  confidence: string;
-  capacity_ratio: number;
-}
-
-export interface AggregateWindowResponse {
-  window: string;
-  cc_window_start_unix_secs: number;
-  cc_window_reset_unix_secs: number;
-  pool_pace_fraction: number | null;
-  next_reset_unix_secs: number | null;
-  used_tokens: number;
-  utilization: number | null;
-  utilization_percent: number | null;
-  capacity_to_now_tokens_estimate: number | null;
-  projected_capacity_tokens_estimate: number | null;
-  remaining_to_now_tokens_estimate: number | null;
-  confidence: string;
-  contributing_upstreams: number;
-  stale_upstreams: number;
-  missing_capacity_upstreams: number;
-  provider_lots: AggregateProviderLotResponse[];
-  caveats: string[];
-}
-
-export interface AggregateResponse {
-  now_unix_secs: number;
-  window_anchor_unix_secs: number;
-  max_staleness_secs: number;
-  upstream_count: number;
-  windows: AggregateWindowResponse[];
-  caveats: string[];
-}
-
 export interface PoolHistoryPoint {
   snapshot_at_unix_secs: number;
   utilization: number | null;
@@ -1824,9 +2187,20 @@ export interface PoolHistorySeriesPoint {
   utilization_percent: number | null;
 }
 
+export interface PoolHistoryCurrent extends PoolHistoryPoint {
+  pool_pace_fraction: number | null;
+  next_reset_unix_secs: number | null;
+  confidence?: string | null;
+  missing_metadata_upstreams?: number;
+  header_contributing_upstreams?: number;
+  api_contributing_upstreams?: number;
+}
+
 export interface PoolHistoryWindowResponse {
   window: string;
   latest: PoolHistoryPoint | null;
+  /** Live readout, separate from recorded series in the Overview projection. */
+  current?: PoolHistoryCurrent | null;
   series: PoolHistorySeriesPoint[];
 }
 
@@ -1864,6 +2238,8 @@ export interface CreditHistoryResponse {
 
 export interface PoolHistoryResponse {
   now_unix_secs: number;
+  range_secs?: number;
+  weighting?: 'plan' | 'equal';
   windows: PoolHistoryWindowResponse[];
   credits?: CreditPoolHistory;
 }
@@ -1897,6 +2273,7 @@ export interface DraftCompleteResponse {
   account_id?: string | null;
   plan?: string | null;
   plan_name?: string | null;
+  account_team_name?: string | null;
   project_id?: string | null;
 }
 
@@ -1920,6 +2297,23 @@ export function completeOauthDraft(body: {
   code?: string;
 }): Promise<DraftCompleteResponse | OAuthCompletePendingResponse> {
   return postJson('/admin/v1/oauth/draft/complete', body);
+}
+
+export type UpstreamDestinationRequest =
+  | { base_url: string; clear_base_url?: never }
+  | { clear_base_url: true; base_url?: never };
+
+export async function updateUpstreamDestination(
+  id: string,
+  revision: number,
+  body: UpstreamDestinationRequest,
+): Promise<Upstream> {
+  const response = await putJson<unknown, UpstreamDestinationRequest>(
+    `/admin/v1/upstreams/${id}/destination`,
+    body,
+    { ifMatch: revision },
+  );
+  return UpstreamSchema.parse(response);
 }
 
 export async function createUpstreamFromOauthDraft(body: {
@@ -1946,6 +2340,7 @@ export interface FederationIssuer {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences: string[];
   enabled: boolean;
   seeded_by_config: boolean;
@@ -1961,6 +2356,7 @@ export interface CreateFederationIssuerInput {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences: string[];
   enabled: boolean;
 }
@@ -1971,6 +2367,7 @@ export interface UpdateFederationIssuerInput {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences?: string[];
   enabled?: boolean;
 }
@@ -1981,8 +2378,10 @@ export interface FederationMatchClaims {
   email?: string | null;
   email_domain?: string | null;
   groups_any?: string[];
+  audiences_any?: string[];
   exact_claims?: Record<string, string>;
   allow_unverified_email?: boolean;
+  allow_fallback_subject?: boolean;
 }
 
 export interface FederationJitLimit {

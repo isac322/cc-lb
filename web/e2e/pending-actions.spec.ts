@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { Principal } from '../src/lib/queries';
 
 type ApiKeyRecord = {
@@ -123,6 +124,9 @@ async function installPrincipalFixtures(page: Page) {
     if (method === 'GET' && pathname === '/admin/health') {
       return json(200, HEALTH_RESPONSE);
     }
+    if (method === 'GET' && pathname === '/admin/v1/status') {
+      return json(200, { ...HEALTH_RESPONSE, proxy_keys_disabled: false, upstreams: [] });
+    }
     if (method === 'GET' && pathname === '/admin/v1/auth/session') {
       return json(200, {
         authority: 'e2e',
@@ -133,6 +137,7 @@ async function installPrincipalFixtures(page: Page) {
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (method === 'GET' && pathname === '/admin/v1/principals') {
@@ -250,6 +255,15 @@ async function installPrincipalFixtures(page: Page) {
         rows: [],
         next_cursor: null,
       });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/issuers') {
+      return json(200, { issuers: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/rules') {
+      return json(200, { rules: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/identities') {
+      return json(200, { identities: [] });
     }
     if (method === 'GET' && pathname === '/admin/v1/events/recent') {
       return json(200, { events: [], observed: true, count: 0, limit: 5 });

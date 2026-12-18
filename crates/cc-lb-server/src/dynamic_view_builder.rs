@@ -10,6 +10,9 @@ use cc_lb_control::{
     ApplyStatus, DynamicView, DynamicViewBuilder, UpstreamRateLimitCache, UpstreamStatusEntry,
     UpstreamStatusSnapshot,
 };
+use cc_lb_credential_runtime::{
+    CachedCredentialSource, CredentialMinter, CredentialRegistry, TokenTransport,
+};
 use cc_lb_domain::{BUILTIN_SUBSCRIPTION_PREFERENCE_ID, Provider, Upstream};
 use cc_lb_oauth_protocol::refresh_requires_reconnect;
 use cc_lb_quota::plan_capacity::{
@@ -18,10 +21,7 @@ use cc_lb_quota::plan_capacity::{
 use cc_lb_routing::FilterPlugin;
 use cc_lb_routing_eval::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
 use cc_lb_runtime_wasmtime::{WasmPluginWireDispatch, WasmtimeRuntime};
-use cc_lb_vertex_auth::{
-    BearerSource, TokenRegistry, TokenSource, TokenTransport, parse_credential,
-    vertex_credential_aad,
-};
+use cc_lb_vertex_auth::{GoogleStaticMinter, parse_credential, vertex_credential_aad};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -29,11 +29,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use crate::vertex_status::{ReportingBearerSource, VertexStatusSink};
-use crate::vertex_transport::production_transport;
+use crate::vertex_status::{ReportingCredentialSource, VertexStatusSink};
 use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 
-use cc_lb_signer_vertex::{VertexCredentialSource, VertexSigner};
+use cc_lb_signers::{VertexCredentialSource, VertexSigner};
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
     AnthropicCompatibilityKvStore, AuditStore, FederationStore, MetadataTierMappingOverrideRecord,
@@ -61,11 +60,21 @@ use crate::subscription_quota_cache::SubscriptionQuotaCache;
 use cc_lb_control::PromptCacheObservationSinkLike;
 use cc_lb_storage_api::MAX_ROUTER_CHAIN_DEPTH;
 
-static VERTEX_TOKEN_TRANSPORT: LazyLock<Arc<dyn TokenTransport>> =
-    LazyLock::new(production_transport);
+static SHARED_HARDENED_HTTPS_TRANSPORT: LazyLock<Arc<cc_lb_wif_runtime::HardenedHttpsTransport>> =
+    LazyLock::new(|| Arc::new(cc_lb_wif_runtime::HardenedHttpsTransport::new()));
+static SHARED_LOCAL_PLATFORM_TRANSPORT: LazyLock<Arc<cc_lb_wif_runtime::LocalPlatformTransport>> =
+    LazyLock::new(|| Arc::new(cc_lb_wif_runtime::LocalPlatformTransport::new()));
 
 fn vertex_token_transport() -> Arc<dyn TokenTransport> {
-    VERTEX_TOKEN_TRANSPORT.clone()
+    SHARED_HARDENED_HTTPS_TRANSPORT.clone()
+}
+
+fn wif_stage2_transport() -> Arc<dyn cc_lb_wif::Stage2Transport> {
+    SHARED_HARDENED_HTTPS_TRANSPORT.clone()
+}
+
+fn wif_stage1_transport() -> Arc<cc_lb_wif_runtime::LocalPlatformTransport> {
+    SHARED_LOCAL_PLATFORM_TRANSPORT.clone()
 }
 
 #[derive(Clone)]
@@ -96,19 +105,36 @@ impl SharedSignerState {
     }
 }
 
+/// Shared process-local credential runtime across dynamic Bearer upstreams
+/// (Vertex static JSON today, workload identity federation sources in PR 3+).
 #[derive(Clone)]
-pub struct VertexState {
-    pub(crate) token_registry: Arc<TokenRegistry>,
+pub struct CredentialRuntime {
+    pub(crate) token_registry: Arc<CredentialRegistry>,
     pub(crate) token_transport: Arc<dyn TokenTransport>,
+    pub(crate) wif_config: cc_lb_config::UpstreamWifConfig,
+    pub(crate) wif_stage1_transport: Arc<cc_lb_wif_runtime::LocalPlatformTransport>,
+    pub(crate) wif_stage2_transport: Arc<dyn cc_lb_wif::Stage2Transport>,
     pub(crate) status_sink: Arc<VertexStatusSink>,
     pub(crate) shared_signer_state: Arc<SharedSignerState>,
 }
 
-impl VertexState {
+pub type VertexState = CredentialRuntime;
+
+impl CredentialRuntime {
     pub fn new(store: Arc<dyn UpstreamStore>) -> Self {
+        Self::new_with_wif(store, cc_lb_config::UpstreamWifConfig::default())
+    }
+
+    pub fn new_with_wif(
+        store: Arc<dyn UpstreamStore>,
+        wif_config: cc_lb_config::UpstreamWifConfig,
+    ) -> Self {
         Self {
-            token_registry: Arc::new(TokenRegistry::new()),
+            token_registry: Arc::new(CredentialRegistry::new()),
             token_transport: vertex_token_transport(),
+            wif_config,
+            wif_stage1_transport: wif_stage1_transport(),
+            wif_stage2_transport: wif_stage2_transport(),
             status_sink: Arc::new(VertexStatusSink::new(store)),
             shared_signer_state: Arc::new(SharedSignerState::new()),
         }
@@ -380,6 +406,7 @@ pub async fn build_dynamic_view(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        Arc::default(),
         DynamicViewPluginScope::All,
     )
     .await
@@ -400,6 +427,7 @@ pub async fn build_dynamic_view_with_scope(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     plugin_scope: DynamicViewPluginScope,
 ) -> Result<Arc<DynamicView>, RebindError> {
     build_dynamic_view_with_scope_and_rate_limit_cache(
@@ -416,8 +444,10 @@ pub async fn build_dynamic_view_with_scope(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        api_key_stops,
         Arc::new(RwLock::new(UpstreamRateLimitCache::default())),
         plugin_scope,
+        None,
     )
     .await
 }
@@ -437,7 +467,9 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    previous_catalog: &RwLock<cc_lb_control::CodexModelCatalogCache>,
 ) -> Result<Arc<DynamicView>, RebindError> {
     build_dynamic_view_with_scope_and_rate_limit_cache(
         stores,
@@ -453,8 +485,10 @@ pub async fn build_dynamic_view_with_rate_limit_cache(
         prompt_cache_observation_sink,
         subscription_quota_routing_max_staleness_secs,
         clock,
+        api_key_stops,
         upstream_rate_limit_cache,
         DynamicViewPluginScope::All,
+        Some(previous_catalog),
     )
     .await
 }
@@ -474,8 +508,10 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     clock: cc_lb_clock::ClockHandle,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     plugin_scope: DynamicViewPluginScope,
+    previous_catalog: Option<&RwLock<cc_lb_control::CodexModelCatalogCache>>,
 ) -> Result<Arc<DynamicView>, RebindError> {
     // Collect the change signature before any content read. A mutation that
     // commits while this build is reading contents then changes the stored
@@ -611,8 +647,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let vertex_sources = Arc::new(build_vertex_sources(
         &upstreams,
         &aead,
-        &stores.vertex_state.token_registry,
-        &stores.vertex_state.token_transport,
+        &stores.vertex_state,
         &clock,
     ));
 
@@ -636,20 +671,58 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let readiness_summary =
         crate::app::proxy_router::compute_upstream_readiness_summary(&upstreams, &snapshot, &aead);
 
-    let plan_info_by_upstream = load_plan_info_by_upstream(stores).await?;
+    let metadata = stores
+        .upstream_subscription_metadata
+        .list_upstream_subscription_metadata()
+        .await?;
+    let xai_accounts: HashMap<_, _> = upstreams
+        .iter()
+        .filter(|record| record.kind == UpstreamKind::XaiOauth)
+        .map(|record| (record.id, record))
+        .collect();
+    let xai_replay_teams = metadata
+        .iter()
+        .filter_map(|record| {
+            let account = xai_accounts.get(&record.upstream_id)?;
+            let tokens = account
+                .oauth_credentials
+                .as_ref()?
+                .decrypt(&aead, account.id.as_bytes())
+                .ok()?;
+            // Routine token rotation preserves a known subject. A reconnect
+            // with a different subject cannot inherit the old team's bindings.
+            let bound = cc_lb_control::xai_subscription::XaiBootstrap::bound(
+                record,
+                tokens.account_id.as_deref(),
+                account.oauth_token_generation,
+            )?;
+            Some((record.upstream_id, bound.replay_team()?))
+        })
+        .collect();
+    let codex_model_catalog_cache = Arc::new(RwLock::new(
+        load_codex_model_catalog_cache(stores, &upstreams, &metadata, &aead, previous_catalog)
+            .await,
+    ));
+    let plan_info_by_upstream = load_plan_info_by_upstream(stores, metadata).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
     reconcile_upstream_plan_tiers(stores, now_unix_millis).await;
+    // The stop belongs to the credential. Resolve its current revision before
+    // publishing an edited upstream, including a rename or re-enable.
+    api_key_stops.reload().await?;
     let builder = DynamicViewBuilder::new(current_generation)
         .signer_factory(signer_factory)
         .principal_view(principal_view)
         .upstream_status_snapshot(snapshot)
         .readiness_summary(readiness_summary)
         .upstream_rate_limit_cache(upstream_rate_limit_cache)
+        .api_key_stops(api_key_stops)
+        .codex_model_catalog_cache(codex_model_catalog_cache)
         .subscription_quota_cache(subscription_quota_cache)
         .subscription_quota_routing_max_staleness_secs(
             subscription_quota_routing_max_staleness_secs,
         )
         .plan_info_by_upstream(plan_info_by_upstream)
+        .xai_replay_teams(xai_replay_teams)
         .upstream_records(upstreams.clone())
         .prompt_cache_observation_store(stores.prompt_cache_observations.clone())
         .prompt_cache_grace_margin_secs(prompt_cache_grace_margin_secs)
@@ -658,15 +731,111 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     Ok(builder.build())
 }
 
-async fn load_plan_info_by_upstream(stores: &Stores) -> StorageResult<HashMap<Uuid, PlanInfo>> {
+async fn load_codex_model_catalog_cache(
+    stores: &Stores,
+    upstreams: &[UpstreamRecord],
+    subscription_metadata: &[cc_lb_storage_api::UpstreamSubscriptionMetadataRecord],
+    aead: &AeadService,
+    previous: Option<&RwLock<cc_lb_control::CodexModelCatalogCache>>,
+) -> cc_lb_control::CodexModelCatalogCache {
+    let mut live_fences: HashMap<Uuid, (Option<String>, String)> = HashMap::new();
+    let mut plans: HashMap<Uuid, String> = HashMap::new();
+    let metadata_by_upstream: HashMap<
+        Uuid,
+        &cc_lb_storage_api::UpstreamSubscriptionMetadataRecord,
+    > = subscription_metadata
+        .iter()
+        .map(|record| (record.upstream_id, record))
+        .collect();
+
+    for upstream in upstreams {
+        if upstream.kind != UpstreamKind::OpenaiOauth {
+            continue;
+        }
+        let Some(tokens) = upstream
+            .oauth_credentials
+            .as_ref()
+            .and_then(|creds| creds.decrypt(aead, upstream.id.as_bytes()).ok())
+        else {
+            continue;
+        };
+        let account_id = tokens.account_id.as_deref();
+        let base_url = upstream
+            .base_url
+            .as_ref()
+            .map(url::Url::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://chatgpt.com/backend-api/codex")
+            .to_owned();
+        live_fences.insert(upstream.id, (account_id.map(str::to_owned), base_url));
+
+        let plan_from_metadata = metadata_by_upstream
+            .get(&upstream.id)
+            .and_then(|meta| meta.raw_bootstrap.as_deref())
+            .and_then(|raw| {
+                let (identity, _generation) =
+                    cc_lb_oauth_protocol::oauth_account_from_bootstrap(Some(raw));
+                let bound = match (account_id, identity.account_id.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) | (_, None) => true,
+                };
+                bound.then_some(identity.plan).flatten()
+            });
+        if let Some(plan) = plan_from_metadata
+            .or_else(|| cc_lb_oauth_protocol::openai_identity_from_token(&tokens.access_token).plan)
+        {
+            plans.insert(upstream.id, plan);
+        }
+    }
+
+    let mut cache = previous
+        .map(|cache| cache.read().clone())
+        .unwrap_or_default();
+    cache.configure_catalog_slots(plans, live_fences);
+    let cache = RwLock::new(cache);
+    refresh_codex_catalog_from_store(&*stores.anthropic_compatibility_kv, &cache, None).await;
+    cache.into_inner()
+}
+
+/// Live callers hold the view rebuild lock across the read and apply.
+/// This orders reads with local writes and view replacement, including two
+/// different committed bodies with the same observation timestamp.
+pub(crate) async fn refresh_codex_catalog_from_store(
+    store: &dyn AnthropicCompatibilityKvStore,
+    cache: &RwLock<cc_lb_control::CodexModelCatalogCache>,
+    ids: Option<&std::collections::HashSet<Uuid>>,
+) {
+    let revisions = cache.read().catalog_revisions(ids);
+    if revisions.is_empty() {
+        return;
+    }
+    let changes = match store.read_codex_catalog_changes(&revisions).await {
+        Ok(changes) => changes,
+        Err(error) => {
+            tracing::warn!(%error, "codex model catalog reconciliation failed");
+            return;
+        }
+    };
+    for change in changes {
+        let snapshot = change
+            .value
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok());
+        cache
+            .write()
+            .apply_catalog_change(change.upstream_id, change.revision, snapshot);
+    }
+}
+
+async fn load_plan_info_by_upstream(
+    stores: &Stores,
+    subscription_metadata: Vec<cc_lb_storage_api::UpstreamSubscriptionMetadataRecord>,
+) -> StorageResult<HashMap<Uuid, PlanInfo>> {
     let ratio_by_tier = ratio_by_tier(stores.plan_tiers.list_current_plan_tier_ratios().await?);
     let overrides = stores
         .plan_tiers
         .list_current_metadata_tier_overrides()
-        .await?;
-    let subscription_metadata = stores
-        .upstream_subscription_metadata
-        .list_upstream_subscription_metadata()
         .await?;
     let organization_metadata = stores
         .organization_metadata
@@ -1386,9 +1555,13 @@ async fn build_router_pipeline(
                 let filter: Arc<dyn FilterPlugin> =
                     Arc::new(SubscriptionPreferenceFilter::with_clock(clock.clone()));
                 for provider in providers {
-                    provider_filters
-                        .get_mut(*provider)
-                        .push(Arc::clone(&filter));
+                    if cc_lb_domain::BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS
+                        .contains(provider)
+                    {
+                        provider_filters
+                            .get_mut(*provider)
+                            .push(Arc::clone(&filter));
+                    }
                 }
             }
             continue;
@@ -1476,14 +1649,16 @@ async fn apply_upstreams(
 ) -> StorageResult<HashMap<String, UpstreamStatusEntry>> {
     let mut statuses = HashMap::new();
     for upstream in upstreams {
-        let is_oauth = matches!(
-            upstream.kind,
-            UpstreamKind::AnthropicOauth
-                | UpstreamKind::OpenaiOauth
-                | UpstreamKind::GeminiOauth
-                | UpstreamKind::XaiOauth
-                | UpstreamKind::VertexCredential
-        );
+        let is_wif = upstream.credential_mode == cc_lb_domain::CredentialMode::Wif;
+        let is_oauth = !is_wif
+            && matches!(
+                upstream.kind,
+                UpstreamKind::AnthropicOauth
+                    | UpstreamKind::OpenaiOauth
+                    | UpstreamKind::GeminiOauth
+                    | UpstreamKind::XaiOauth
+                    | UpstreamKind::VertexCredential
+            );
         let mut last_apply_error = if is_oauth {
             upstream.last_apply_error.clone()
         } else {
@@ -1507,7 +1682,8 @@ async fn apply_upstreams(
             continue;
         }
 
-        if upstream.kind == UpstreamKind::VertexCredential
+        if !is_wif
+            && upstream.kind == UpstreamKind::VertexCredential
             && cc_lb_domain::vertex::vertex_credential_requires_replacement(
                 upstream.last_apply_error.as_deref(),
             )
@@ -1522,8 +1698,36 @@ async fn apply_upstreams(
             );
             continue;
         }
-        if let Err(message) = cc_lb_control::validate_upstream(upstream, aead) {
-            let reconnect_required = if upstream.kind == UpstreamKind::VertexCredential {
+        let wif_policy_err = if is_wif {
+            if let Some(wif) = upstream.wif_config.as_ref() {
+                cc_lb_wif_runtime::build_two_stage_minter(
+                    upstream.kind,
+                    wif,
+                    &stores.vertex_state.wif_config,
+                    Arc::clone(&stores.vertex_state.wif_stage1_transport),
+                    Arc::clone(&stores.vertex_state.wif_stage2_transport),
+                )
+                .and_then(|_| {
+                    cc_lb_wif_runtime::validate_wif_base_url(
+                        upstream.kind,
+                        upstream.base_url.as_ref(),
+                        &stores.vertex_state.wif_config.allowed_upstream_hosts,
+                    )
+                })
+                .err()
+                .map(|e| e.to_string())
+            } else {
+                Some("WIF upstream missing wif_config".to_owned())
+            }
+        } else {
+            None
+        };
+        let validation_result = cc_lb_control::validate_upstream(upstream, aead)
+            .and(wif_policy_err.map_or(Ok(()), Err));
+        if let Err(message) = validation_result {
+            let reconnect_required = if is_wif {
+                false
+            } else if upstream.kind == UpstreamKind::VertexCredential {
                 cc_lb_domain::vertex::vertex_credential_requires_replacement(
                     last_apply_error.as_deref(),
                 )
@@ -1579,9 +1783,10 @@ async fn apply_upstreams(
         }
 
         // A successful validation clears stale non-terminal Vertex credential
-        // errors, while terminal replacement markers remain authoritative.
-        if (!is_oauth && upstream.last_apply_error.is_some())
-            || (upstream.kind == UpstreamKind::VertexCredential
+        // errors and WIF errors, while terminal replacement markers remain authoritative.
+        if ((!is_oauth || is_wif) && upstream.last_apply_error.is_some())
+            || (!is_wif
+                && upstream.kind == UpstreamKind::VertexCredential
                 && last_apply_error.is_some()
                 && !cc_lb_domain::vertex::vertex_credential_requires_replacement(
                     last_apply_error.as_deref(),
@@ -1608,28 +1813,64 @@ async fn apply_upstreams(
 fn build_vertex_sources(
     upstreams: &[UpstreamRecord],
     aead: &AeadService,
-    registry: &TokenRegistry,
-    transport: &Arc<dyn TokenTransport>,
+    runtime: &CredentialRuntime,
     clock: &cc_lb_clock::ClockHandle,
-) -> HashMap<Uuid, Arc<TokenSource>> {
+) -> HashMap<Uuid, Arc<CachedCredentialSource>> {
+    let registry = &runtime.token_registry;
+    let transport = &runtime.token_transport;
     upstreams
         .iter()
-        .filter(|record| record.kind == UpstreamKind::VertexCredential)
+        .filter(|record| {
+            record.credential_mode == cc_lb_domain::CredentialMode::Wif
+                || record.kind == UpstreamKind::VertexCredential
+        })
         .filter_map(|record| {
-            let ciphertext = record.api_key_ciphertext.as_deref()?;
             let upstream_id = record.id.to_string();
+            if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                if !record.kind.supports_wif() {
+                    return None;
+                }
+                cc_lb_wif_runtime::validate_wif_base_url(
+                    record.kind,
+                    record.base_url.as_ref(),
+                    &runtime.wif_config.allowed_upstream_hosts,
+                )
+                .ok()?;
+                let wif_config = record.wif_config.as_ref()?;
+                let material_hash =
+                    resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
+                let source = registry
+                    .get(&upstream_id, material_hash.as_bytes())
+                    .or_else(|| {
+                        let minter = cc_lb_wif_runtime::build_wif_minter(
+                            record.kind,
+                            wif_config,
+                            &runtime.wif_config,
+                            Arc::clone(&runtime.wif_stage1_transport),
+                            Arc::clone(&runtime.wif_stage2_transport),
+                        )
+                        .ok()?;
+                        Some(registry.source_for(
+                            upstream_id,
+                            material_hash.as_bytes(),
+                            minter,
+                            clock.clone(),
+                        ))
+                    })?;
+                return Some((record.id, source));
+            }
+            let ciphertext = record.api_key_ciphertext.as_deref()?;
             let source = registry.get(&upstream_id, ciphertext).or_else(|| {
                 let plaintext = aead
                     .decrypt(ciphertext, &vertex_credential_aad(&upstream_id))
                     .ok()?;
                 let credential = parse_credential(&plaintext).ok()?;
-                Some(registry.source_for(
-                    upstream_id,
-                    ciphertext,
+                let minter: Arc<dyn CredentialMinter> = Arc::new(GoogleStaticMinter::new(
                     credential,
                     transport.clone(),
                     clock.clone(),
-                ))
+                ));
+                Some(registry.source_for(upstream_id, ciphertext, minter, clock.clone()))
             })?;
             Some((record.id, source))
         })
@@ -1652,9 +1893,10 @@ struct DbCompositeSignerFactoryInner {
     clock: cc_lb_clock::ClockHandle,
     gemini_config: Arc<cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Arc<cc_lb_config::AntigravityOAuthConfig>,
-    token_registry: Arc<TokenRegistry>,
-    vertex_sources: Arc<HashMap<Uuid, Arc<TokenSource>>>,
+    token_registry: Arc<CredentialRegistry>,
+    vertex_sources: Arc<HashMap<Uuid, Arc<CachedCredentialSource>>>,
     vertex_status_sink: Arc<VertexStatusSink>,
+    wif_config: cc_lb_config::UpstreamWifConfig,
 }
 
 #[derive(Clone)]
@@ -1698,7 +1940,10 @@ impl DbCompositeSignerFactory {
             cc_lb_config::GeminiOAuthConfig,
             cc_lb_config::AntigravityOAuthConfig,
         ),
-        (vertex_state, vertex_sources): (Arc<VertexState>, Arc<HashMap<Uuid, Arc<TokenSource>>>),
+        (vertex_state, vertex_sources): (
+            Arc<VertexState>,
+            Arc<HashMap<Uuid, Arc<CachedCredentialSource>>>,
+        ),
     ) -> Self {
         let gemini_config = Arc::new(oauth_configs.0);
         let antigravity_config = Arc::new(oauth_configs.1);
@@ -1721,6 +1966,7 @@ impl DbCompositeSignerFactory {
                         &vertex_sources,
                         &vertex_state.token_registry,
                         &vertex_state.status_sink,
+                        &vertex_state.wif_config,
                     ) {
                         prebuilt_static_signers.insert(record.id, signer);
                     }
@@ -1835,6 +2081,7 @@ impl DbCompositeSignerFactory {
                 token_registry: vertex_state.token_registry.clone(),
                 vertex_sources,
                 vertex_status_sink: vertex_state.status_sink.clone(),
+                wif_config: vertex_state.wif_config.clone(),
             }),
             router_chosen_upstream_name: None,
         }
@@ -1909,13 +2156,132 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
     }
 }
 
+fn resolved_wif_material_hash(
+    record: &UpstreamRecord,
+    wif_config: &cc_lb_domain::WifConfig,
+    runtime_cfg: &cc_lb_config::UpstreamWifConfig,
+) -> Option<String> {
+    if let Ok(resolved) =
+        cc_lb_wif_runtime::resolve_wif_config(record.kind, wif_config, runtime_cfg)
+        && let Ok(hash) = cc_lb_domain::canonical_wif_config_hash(&resolved.effective_config)
+    {
+        return Some(hash);
+    }
+    record.wif_config_hash.clone()
+}
+
+fn build_wif_signer_for_record(
+    record: &UpstreamRecord,
+    vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
+    token_registry: &CredentialRegistry,
+    vertex_status_sink: &VertexStatusSink,
+    wif_config: &cc_lb_config::UpstreamWifConfig,
+) -> Result<Arc<dyn Signer>, SignerError> {
+    if !record.kind.supports_wif() {
+        return Err(SignerError::MissingCredentials {
+            reason: format!(
+                "upstream kind `{}` does not support WIF",
+                record.kind.as_str()
+            ),
+        });
+    }
+    cc_lb_wif_runtime::validate_wif_base_url(
+        record.kind,
+        record.base_url.as_ref(),
+        &wif_config.allowed_upstream_hosts,
+    )
+    .map_err(|error| SignerError::MissingCredentials {
+        reason: error.to_string(),
+    })?;
+    let source = vertex_sources
+        .get(&record.id)
+        .cloned()
+        .or_else(|| {
+            let hash = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| resolved_wif_material_hash(record, w, wif_config))
+                .or_else(|| record.wif_config_hash.clone())?;
+            token_registry.get(&record.id.to_string(), hash.as_bytes())
+        })
+        .ok_or_else(|| SignerError::MissingCredentials {
+            reason: "WIF credential source unavailable".to_owned(),
+        })?;
+    let source: Arc<dyn cc_lb_upstream::DynamicCredentialSource> = ReportingCredentialSource::new(
+        source,
+        vertex_status_sink.clone(),
+        record.id,
+        record.revision,
+    );
+    match record.kind {
+        UpstreamKind::AnthropicApiKey => {
+            Ok(Arc::new(cc_lb_signers::AnthropicKeySigner::new_dynamic(
+                source,
+                record.workspace_id.as_deref(),
+                None,
+            )?))
+        }
+        UpstreamKind::OpenaiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
+            cc_lb_signers::ProviderKeyKind::Openai,
+            source,
+        )?)),
+        UpstreamKind::GeminiApiKey => Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new_dynamic(
+            cc_lb_signers::ProviderKeyKind::Gemini,
+            source,
+        )?)),
+        UpstreamKind::VertexCredential => {
+            let cfg = record
+                .vertex
+                .clone()
+                .ok_or_else(|| SignerError::MissingCredentials {
+                    reason: "vertex WIF upstream missing Vertex configuration".to_owned(),
+                })?;
+            let quota_project = record
+                .wif_config
+                .as_ref()
+                .and_then(|w| match &w.exchange {
+                    cc_lb_domain::WifExchangeConfig::GoogleSts {
+                        quota_project_id, ..
+                    }
+                    | cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                        quota_project_id,
+                        ..
+                    } => quota_project_id.clone(),
+                    _ => None,
+                })
+                .or_else(|| record.vertex_quota_project_id.clone());
+            Ok(Arc::new(VertexSigner::new(
+                &record.id.to_string(),
+                record.kind,
+                cfg,
+                record.base_url.clone(),
+                quota_project,
+                VertexCredentialSource::Bearer(source),
+            )))
+        }
+        _ => Err(SignerError::MissingCredentials {
+            reason: format!("WIF mode is unsupported for {}", record.kind.as_str()),
+        }),
+    }
+}
+
 fn build_static_signer_for_record(
     record: &UpstreamRecord,
     aead: &AeadService,
-    vertex_sources: &HashMap<Uuid, Arc<TokenSource>>,
-    token_registry: &TokenRegistry,
+    vertex_sources: &HashMap<Uuid, Arc<CachedCredentialSource>>,
+    token_registry: &CredentialRegistry,
     vertex_status_sink: &VertexStatusSink,
+    wif_config: &cc_lb_config::UpstreamWifConfig,
 ) -> Result<Arc<dyn Signer>, SignerError> {
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        return build_wif_signer_for_record(
+            record,
+            vertex_sources,
+            token_registry,
+            vertex_status_sink,
+            wif_config,
+        );
+    }
     match record.kind {
         UpstreamKind::AnthropicApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
@@ -1933,12 +2299,10 @@ fn build_static_signer_for_record(
                     },
                 }
             })?;
-            Ok(Arc::new(
-                cc_lb_signer_anthropic_key::AnthropicKeySigner::new(
-                    api_key.as_str(),
-                    record.workspace_id.as_deref(),
-                )?,
-            ))
+            Ok(Arc::new(cc_lb_signers::AnthropicKeySigner::new(
+                api_key.as_str(),
+                record.workspace_id.as_deref(),
+            )?))
         }
         UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
@@ -1969,14 +2333,15 @@ fn build_static_signer_for_record(
                 }
             })?;
             let kind = match record.kind {
-                UpstreamKind::OpenaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Openai,
-                UpstreamKind::GeminiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Gemini,
-                UpstreamKind::XaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
+                UpstreamKind::OpenaiApiKey => cc_lb_signers::ProviderKeyKind::Openai,
+                UpstreamKind::GeminiApiKey => cc_lb_signers::ProviderKeyKind::Gemini,
+                UpstreamKind::XaiApiKey => cc_lb_signers::ProviderKeyKind::Xai,
                 _ => unreachable!("provider arm restricts upstream kind"),
             };
-            Ok(Arc::new(
-                cc_lb_signer_anthropic_key::ProviderKeySigner::new(kind, api_key.as_str())?,
-            ))
+            Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
+                kind,
+                api_key.as_str(),
+            )?))
         }
         UpstreamKind::VertexApiKey => {
             let api_key =
@@ -2026,8 +2391,8 @@ fn build_static_signer_for_record(
                 .ok_or_else(|| SignerError::MissingCredentials {
                     reason: "vertex credential source unavailable".to_owned(),
                 })?;
-            let source: Arc<dyn BearerSource> = Arc::new(source);
-            let source = ReportingBearerSource::new(
+            let source: Arc<dyn cc_lb_upstream::DynamicCredentialSource> = source;
+            let source = ReportingCredentialSource::new(
                 source,
                 vertex_status_sink.clone(),
                 record.id,
@@ -2259,6 +2624,7 @@ impl SignerFactory for DbCompositeSignerFactory {
                 &self.inner.vertex_sources,
                 &self.inner.token_registry,
                 &self.inner.vertex_status_sink,
+                &self.inner.wif_config,
             ),
             UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
                 if record.oauth_credentials.is_some()
@@ -2412,14 +2778,14 @@ fn build_subscription_signer_with_policy(
     match record.kind {
         UpstreamKind::OpenaiOauth => {
             let signer = if tokens.never_refresh || !refreshing {
-                cc_lb_signer_anthropic_key::OpenaiSubscriptionSigner::new(
+                cc_lb_signers::OpenaiSubscriptionSigner::new(
                     tokens.access_token.as_str(),
                     tokens.account_id.as_deref(),
                     tokens.never_refresh.then_some(tokens.expires_at_unix_secs),
                     clock,
                 )?
             } else {
-                cc_lb_signer_anthropic_key::OpenaiSubscriptionSigner::new_refreshing(
+                cc_lb_signers::OpenaiSubscriptionSigner::new_refreshing(
                     tokens.access_token.as_str(),
                     tokens.account_id.as_deref(),
                     tokens.expires_at_unix_secs,
@@ -2448,7 +2814,7 @@ fn build_subscription_signer_with_policy(
                 reason: "Gemini Code Assist URL is invalid".to_owned(),
             })?;
             let signer = if tokens.never_refresh || !refreshing {
-                cc_lb_signer_anthropic_key::GeminiSubscriptionSigner::new_for_target(
+                cc_lb_signers::GeminiSubscriptionSigner::new_for_target(
                     tokens.access_token.as_str(),
                     tokens.project_id.as_deref(),
                     tokens.never_refresh.then_some(tokens.expires_at_unix_secs),
@@ -2456,7 +2822,7 @@ fn build_subscription_signer_with_policy(
                     target,
                 )?
             } else {
-                cc_lb_signer_anthropic_key::GeminiSubscriptionSigner::new_refreshing_for_target(
+                cc_lb_signers::GeminiSubscriptionSigner::new_refreshing_for_target(
                     tokens.access_token.as_str(),
                     tokens.project_id.as_deref(),
                     tokens.expires_at_unix_secs,
@@ -2493,14 +2859,12 @@ fn build_subscription_signer_with_policy(
             let signer = signer.with_catalog_endpoint(catalog_target.endpoint());
             Ok(Arc::new(signer))
         }
-        UpstreamKind::XaiOauth => Ok(Arc::new(
-            cc_lb_signer_anthropic_key::XaiSubscriptionSigner::new(
-                tokens.access_token.as_str(),
-                tokens.expires_at_unix_secs,
-                tokens.never_refresh || !refreshing,
-                clock,
-            )?,
-        )),
+        UpstreamKind::XaiOauth => Ok(Arc::new(cc_lb_signers::XaiSubscriptionSigner::new(
+            tokens.access_token.as_str(),
+            tokens.expires_at_unix_secs,
+            tokens.never_refresh || !refreshing,
+            clock,
+        )?)),
         _ => Err(SignerError::SigningFailed {
             reason: "subscription signer requires OpenAI, Gemini, or xAI OAuth".to_owned(),
         }),
@@ -4589,7 +4953,12 @@ mod tests {
             &principal,
             router_entries,
             &mut slot_keys,
-            &[Provider::Anthropic, Provider::Openai, Provider::Gemini],
+            &[
+                Provider::Anthropic,
+                Provider::Openai,
+                Provider::Gemini,
+                Provider::Xai,
+            ],
             &mut has_retryable_plugin_failure,
         )
         .await
@@ -4610,6 +4979,22 @@ mod tests {
             plugin_ids(&pipeline.user_filters),
             vec![BUILTIN_SUBSCRIPTION_PREFERENCE_ID]
         );
+        let provider_filters = pipeline
+            .provider_filters
+            .as_ref()
+            .expect("provider filter chains");
+        for provider in [
+            Provider::Anthropic,
+            Provider::Openai,
+            Provider::Gemini,
+            Provider::Xai,
+        ] {
+            assert_eq!(
+                plugin_ids(provider_filters.get(provider)),
+                vec![BUILTIN_SUBSCRIPTION_PREFERENCE_ID],
+                "expected builtin subscription-preference for {provider:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5066,8 +5451,7 @@ mod tests {
         let sources = Arc::new(build_vertex_sources(
             std::slice::from_ref(&record),
             &aead,
-            &state.token_registry,
-            &state.token_transport,
+            &state,
             &clock,
         ));
         DbCompositeSignerFactory::new_with_vertex_state(
@@ -6648,7 +7032,7 @@ mod tests {
         );
         assert_eq!(
             signed.headers()["x-grok-client-version"],
-            cc_lb_signer_anthropic_key::XAI_GROK_CLIENT_VERSION
+            cc_lb_signers::XAI_GROK_CLIENT_VERSION
         );
         assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
 
@@ -8262,6 +8646,7 @@ mod tests {
             Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
             1800,
             clock,
+            Arc::default(),
             DynamicViewPluginScope::WarmupOnly,
         )
         .await

@@ -12,6 +12,8 @@ test.each([
   ['principal_keys_list', 'Principal keys listed'],
   ['config_draft_put', 'Config draft saved'],
   ['upstream_create_from_oauth_draft', 'Upstream created from OAuth draft'],
+  ['federation_identity_unlink', 'Federation identity unlinked'],
+  ['federation_signing_key_retire', 'Federation signing key retired'],
   ['config_save_failed', 'Config save failed'],
   ['upstream_oauth_refresh_failure', 'Upstream OAuth refresh failed'],
   ['upstream_oauth_refresh_success', 'Upstream OAuth refresh succeeded'],
@@ -21,6 +23,23 @@ test.each([
   ['unknown', 'Unknown'],
 ])('humanizeAuditAction(%s) is "%s"', (raw, label) => {
   expect(humanizeAuditAction(raw)).toBe(label);
+});
+
+test('omits the placeholder upstream target for a federation token exchange', () => {
+  const denied = {
+    request_id: 'req-fed-denied',
+    status: 403,
+    principal_id: '',
+    upstream: 'federation',
+    admin_action: 'federation_token_exchange_denied',
+  };
+  expect(
+    auditTarget(
+      denied,
+      parseAuditAction(denied),
+      nameMaps([[UUID, 'example-upstream']]),
+    ),
+  ).toBeNull();
 });
 
 const UUID = '22222222-2222-4222-8222-222222222222';

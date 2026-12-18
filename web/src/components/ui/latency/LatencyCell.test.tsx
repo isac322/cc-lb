@@ -28,7 +28,8 @@ function renderCell(
   if (openBy === 'click') {
     fireEvent.click(trigger);
   } else {
-    fireEvent.pointerEnter(trigger);
+    fireEvent.mouseEnter(trigger);
+    fireEvent.mouseMove(trigger);
     act(() => vi.advanceTimersByTime(200));
   }
   return trigger;

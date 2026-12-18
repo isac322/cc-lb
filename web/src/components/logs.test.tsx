@@ -499,6 +499,125 @@ describe('LogsPage', () => {
     );
   });
 
+  it('uses the visible Session and Harness filters for live and historical requests opened from older links', async () => {
+    const event = {
+      ...mockEvents[0],
+      request_id: 'history',
+      principal_id: 'p1',
+      thread_id: 'raw-thread',
+      request_kind: 'review',
+      harness_identity: {
+        detection: 'identified',
+        harness: 'omp',
+        session_id: 'logical-session',
+        kind: 'subagent',
+      },
+    };
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, [event]),
+    );
+    const { publishLiveEvent, router } = await renderLogs({
+      principal_id: 'p1',
+      harness: 'omp',
+      harness_session_id: 'logical-session',
+      thread_id: 'raw-thread',
+      request_kind: 'subagent',
+    });
+
+    publishLiveEvent({ ...event, request_id: 'live', ts_ms: 2_000 });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-principal',
+      principal_id: 'p2',
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-harness',
+      harness_identity: { ...event.harness_identity, harness: 'codex' },
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'wrong-raw-id',
+      thread_id: 'logical-session',
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'different-logical-id',
+      ts_ms: 4_000,
+      harness_identity: { ...event.harness_identity, session_id: 'raw-thread' },
+    });
+    publishLiveEvent({
+      ...event,
+      request_id: 'policy-only-kind',
+      ts_ms: 3_000,
+      request_kind: 'subagent',
+      harness_identity: { ...event.harness_identity, kind: 'review' },
+    });
+
+    await waitFor(() =>
+      expect(rowIds(screen.getByRole('table')).sort()).toEqual([
+        'View request different-logical-id',
+        'View request history',
+        'View request live',
+        'View request policy-only-kind',
+      ]),
+    );
+    const filters = queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0];
+    expect(filters).toMatchObject({
+      principal_id: 'p1',
+      harness: 'omp',
+      thread_id: 'raw-thread',
+    });
+    expect(filters).not.toHaveProperty('harness_session_id');
+    expect(filters).not.toHaveProperty('request_kind');
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Remove session filter' }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search.session).toBeUndefined(),
+    );
+    expect(router.state.location.search.thread_id).toBeUndefined();
+  });
+
+  it('counts ambiguous harnesses and legacy rows as missing without hiding known raw or API sessions', () => {
+    const legacy: RequestEventWithPhase = {
+      ...mockEvents[0],
+      request_id: 'legacy',
+      _phase: 'final',
+    };
+    const ambiguous: RequestEventWithPhase = {
+      ...legacy,
+      request_id: 'ambiguous',
+      thread_id: null,
+      request_kind: 'main',
+      harness_identity: { detection: 'ambiguous', api_session_id: 'api' },
+    };
+    const unknownKind: RequestEventWithPhase = {
+      ...legacy,
+      request_id: 'unknown-kind',
+      thread_id: null,
+      harness_identity: {
+        detection: 'identified',
+        harness: 'codex',
+        kind: 'unknown',
+      },
+    };
+    const rows = [legacy, ambiguous, unknownKind];
+
+    expect(filterLogRows(rows, { missing_identity: 'harness' })).toEqual([
+      legacy,
+      ambiguous,
+    ]);
+    expect(filterLogRows(rows, { missing_identity: 'session' })).toEqual([
+      unknownKind,
+    ]);
+    expect(filterLogRows(rows, { missing_identity: 'kind' })).toEqual([
+      legacy,
+      unknownKind,
+    ]);
+    expect(filterLogRows(rows, { request_kind: 'main' })).toEqual([ambiguous]);
+  });
+
   it('shows applied filters as removable chips behind a collapsed panel', async () => {
     const { router } = await renderLogs({ session: '123', status: '4xx' });
     const filtersButton = screen.getByRole('button', { name: /^Filters/ });

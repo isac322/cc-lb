@@ -8,7 +8,6 @@ use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_control::api_keys::key_store::KeyStore;
 use cc_lb_control::{DynamicViewHolder, PromptCacheObservationSinkLike, UpstreamRateLimitCache};
-use cc_lb_engine::ThreadStickySubagentLatch;
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
 use cc_lb_storage_api::{ChangeChannel, ChangeEvent, RuntimeChangeNotifier};
 use parking_lot::RwLock;
@@ -35,7 +34,6 @@ pub struct NotifyListener {
     subscription_quota_routing_max_staleness_secs: u64,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     key_store: Option<Arc<KeyStore>>,
-    thread_sticky_subagent_latch: Option<Arc<ThreadStickySubagentLatch>>,
     clock: ClockHandle,
     gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
@@ -56,7 +54,6 @@ pub struct NotifyListenerParams {
     pub prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     pub subscription_quota_routing_max_staleness_secs: u64,
     pub key_store: Option<Arc<KeyStore>>,
-    pub thread_sticky_subagent_latch: Option<Arc<ThreadStickySubagentLatch>>,
     pub clock: ClockHandle,
     pub gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     pub antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
@@ -81,7 +78,6 @@ impl NotifyListener {
                 .subscription_quota_routing_max_staleness_secs,
             upstream_rate_limit_cache,
             key_store: params.key_store,
-            thread_sticky_subagent_latch: params.thread_sticky_subagent_latch,
             gemini_config: params.gemini_config,
             antigravity_config: params.antigravity_config,
             clock: params.clock,
@@ -150,12 +146,12 @@ impl NotifyListener {
                 _ = self.cancel.cancelled() => break,
                 event = rx.recv() => {
                     match event {
-                        Ok(event) if is_immediate_cache_channel(event.channel) => {
-                            self.handle_immediate_cache_event(&event);
+                        Ok(event) if event.channel == ChangeChannel::ManagedKey => {
+                            self.invalidate_managed_key_cache(&event);
                         }
                         Ok(event) if self.accepts_rebind_channel(event.channel) => {
                             if event.channel == ChangeChannel::Principal {
-                                self.invalidate_all_caches_on_reset();
+                                self.invalidate_all_managed_keys();
                             }
                             self.debounce_and_rebuild(&mut rx).await;
                         }
@@ -165,11 +161,11 @@ impl NotifyListener {
                         Ok(_) => {}
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             tracing::warn!(skipped, "runtime change listener lagged; rebuilding from latest storage state");
-                            self.invalidate_all_caches_on_reset();
+                            self.invalidate_all_managed_keys();
                             self.debounce_and_rebuild(&mut rx).await;
                         }
                         Err(broadcast::error::RecvError::Closed) => {
-                            self.invalidate_all_caches_on_reset();
+                            self.invalidate_all_managed_keys();
                             break;
                         }
                     }
@@ -178,63 +174,27 @@ impl NotifyListener {
         }
     }
 
-    fn invalidate_all_caches_on_reset(&self) {
+    fn invalidate_all_managed_keys(&self) {
         if let Some(key_store) = &self.key_store {
             key_store.invalidate_all();
         }
-        if let Some(latch) = &self.thread_sticky_subagent_latch {
-            latch.clear_negative_entries();
-        }
     }
 
-    fn handle_immediate_cache_event(&self, event: &ChangeEvent) {
-        match event.channel {
-            ChangeChannel::ManagedKey => {
-                if let Some(key_store) = &self.key_store {
-                    let payload = event.payload.trim();
-                    if payload.is_empty() {
-                        key_store.invalidate_all();
-                    } else if let Some((principal_id, key_id)) = payload.split_once('\t') {
-                        key_store.invalidate_key(principal_id, key_id);
-                    } else {
-                        key_store.invalidate_principal(payload);
-                    }
-                }
-                tracing::info!(
-                    payload = %event.payload,
-                    "managed key cache invalidated after runtime change notification"
-                );
+    fn invalidate_managed_key_cache(&self, event: &ChangeEvent) {
+        if let Some(key_store) = &self.key_store {
+            let payload = event.payload.trim();
+            if payload.is_empty() {
+                key_store.invalidate_all();
+            } else if let Some((principal_id, key_id)) = payload.split_once('\t') {
+                key_store.invalidate_key(principal_id, key_id);
+            } else {
+                key_store.invalidate_principal(payload);
             }
-            ChangeChannel::ThreadStickySubagent => {
-                if let Some(latch) = &self.thread_sticky_subagent_latch {
-                    let payload = event.payload.trim();
-                    let mut parts = payload.split('\t');
-                    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                        (
-                            Some(principal_id),
-                            Some(observed_session_id),
-                            Some(expires_str),
-                            None,
-                        ) if !principal_id.is_empty() && !observed_session_id.is_empty() => {
-                            if let Ok(expires_at) = expires_str.parse::<u64>() {
-                                latch.seed_local(principal_id, observed_session_id, expires_at);
-                            } else {
-                                latch.invalidate_local(principal_id, observed_session_id);
-                            }
-                        }
-                        (Some(principal_id), Some(observed_session_id), None, None)
-                            if !principal_id.is_empty() && !observed_session_id.is_empty() =>
-                        {
-                            latch.invalidate_local(principal_id, observed_session_id);
-                        }
-                        _ => {
-                            latch.clear_negative_entries();
-                        }
-                    }
-                }
-            }
-            _ => {}
         }
+        tracing::info!(
+            payload = %event.payload,
+            "managed key cache invalidated after runtime change notification"
+        );
     }
 
     pub(crate) async fn subscribe_with_retry(&self) -> Option<broadcast::Receiver<ChangeEvent>> {
@@ -286,7 +246,8 @@ impl NotifyListener {
             _ = self.cancel.cancelled() => return,
             guard = self.holder.lock_rebuild() => guard,
         };
-        let current_generation = self.holder.load().generation;
+        let current = self.holder.load();
+        let current_generation = current.generation;
         let started = Instant::now();
         match dynamic_view_builder::build_dynamic_view_with_scope_and_rate_limit_cache(
             &self.stores,
@@ -302,8 +263,10 @@ impl NotifyListener {
             self.prompt_cache_observation_sink.clone(),
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
+            Arc::clone(&self.holder.load().api_key_stops),
             Arc::clone(&self.upstream_rate_limit_cache),
             self.plugin_scope,
+            Some(&current.codex_model_catalog_cache),
         )
         .await
         {
@@ -367,7 +330,7 @@ impl NotifyListener {
             return;
         }
         if saw_rebind {
-            self.invalidate_all_caches_on_reset();
+            self.invalidate_all_managed_keys();
             self.debounce_and_rebuild(rx).await;
             return;
         }
@@ -378,6 +341,25 @@ impl NotifyListener {
     }
 
     async fn hydrate_channel(&self, channel: ChangeChannel, scope: HydrateScope) {
+        if channel == ChangeChannel::CodexModelCatalog {
+            let _guard = tokio::select! {
+                _ = self.cancel.cancelled() => return,
+                guard = self.holder.lock_rebuild() => guard,
+            };
+            let view = self.holder.load();
+            let ids = match &scope {
+                HydrateScope::All => None,
+                HydrateScope::Ids(ids) => Some(ids),
+            };
+            dynamic_view_builder::refresh_codex_catalog_from_store(
+                &*self.stores.anthropic_compatibility_kv,
+                &view.codex_model_catalog_cache,
+                ids,
+            )
+            .await;
+            return;
+        }
+
         let upstream_ids = self.resolve_hydrate_upstream_ids(&scope);
         if upstream_ids.is_empty() {
             return;
@@ -430,17 +412,17 @@ impl NotifyListener {
     fn drain_pending_rebind_events(&self, rx: &mut broadcast::Receiver<ChangeEvent>) {
         loop {
             match rx.try_recv() {
-                Ok(event) if is_immediate_cache_channel(event.channel) => {
-                    self.handle_immediate_cache_event(&event);
+                Ok(event) if event.channel == ChangeChannel::ManagedKey => {
+                    self.invalidate_managed_key_cache(&event);
                 }
                 Ok(event) if self.accepts_rebind_channel(event.channel) => {
                     if event.channel == ChangeChannel::Principal {
-                        self.invalidate_all_caches_on_reset();
+                        self.invalidate_all_managed_keys();
                     }
                 }
                 Ok(_) => {}
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    self.invalidate_all_caches_on_reset();
+                    self.invalidate_all_managed_keys();
                     continue;
                 }
                 Err(
@@ -460,8 +442,8 @@ impl NotifyListener {
     ) {
         loop {
             match rx.try_recv() {
-                Ok(event) if is_immediate_cache_channel(event.channel) => {
-                    self.handle_immediate_cache_event(&event);
+                Ok(event) if event.channel == ChangeChannel::ManagedKey => {
+                    self.invalidate_managed_key_cache(&event);
                 }
                 Ok(event) => {
                     collect_pending_event_for_scope(&event, pending, saw_rebind, self.plugin_scope)
@@ -469,7 +451,7 @@ impl NotifyListener {
                 // Missed events may include rebinds; rebuild to stay safe.
                 Err(broadcast::error::TryRecvError::Lagged(_)) => {
                     *saw_rebind = true;
-                    self.invalidate_all_caches_on_reset();
+                    self.invalidate_all_managed_keys();
                 }
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
@@ -479,13 +461,6 @@ impl NotifyListener {
             }
         }
     }
-}
-
-fn is_immediate_cache_channel(channel: ChangeChannel) -> bool {
-    matches!(
-        channel,
-        ChangeChannel::ManagedKey | ChangeChannel::ThreadStickySubagent
-    )
 }
 
 fn is_rebind_channel(channel: ChangeChannel) -> bool {
@@ -547,6 +522,8 @@ fn collect_pending_event_for_scope(
 fn is_hydrate_channel(channel: ChangeChannel) -> bool {
     matches!(
         channel,
-        ChangeChannel::UpstreamRateLimit | ChangeChannel::SubscriptionQuota
+        ChangeChannel::UpstreamRateLimit
+            | ChangeChannel::SubscriptionQuota
+            | ChangeChannel::CodexModelCatalog
     )
 }

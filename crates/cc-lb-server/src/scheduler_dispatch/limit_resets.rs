@@ -5,9 +5,9 @@ use cc_lb_control::anthropic_metadata::{
 };
 use cc_lb_control::openai_limit_resets::{
     OPENAI_LIMIT_RESET_FENCE_RECOVERY_AFTER_MILLIS, OpenAiLimitResetAuth,
-    OpenAiLimitResetPollRecord, classify_openai_manual_redemption, list_openai_limit_reset_credits,
-    openai_limit_reset_epoch_meta_key, openai_limit_reset_fence_started_at_millis,
-    openai_limit_reset_meta_key, settled_openai_limit_reset_epoch,
+    OpenAiLimitResetPollRecord, list_openai_limit_reset_credits, openai_limit_reset_epoch_meta_key,
+    openai_limit_reset_fence_started_at_millis, openai_limit_reset_meta_key,
+    openai_reset_window_observation, settled_openai_limit_reset_epoch,
 };
 use cc_lb_control::{LimitResetUsageRefresh, LimitResetUsageRefreshPort};
 use cc_lb_quota::unified_observation_to_sample;
@@ -366,7 +366,7 @@ impl SchedulerDispatch {
         &self,
         upstream: &UpstreamRecord,
         fence: &UsagePollFence,
-        usage_body: &[u8],
+        usage_body: Option<&[u8]>,
     ) -> SchedulerResult<Option<OpenAiLimitResetPollRecord>> {
         if upstream.kind != UpstreamKind::OpenaiOauth {
             return Ok(None);
@@ -379,7 +379,8 @@ impl SchedulerDispatch {
         else {
             return Ok(None);
         };
-        let summary = serde_json::from_slice::<serde_json::Value>(usage_body).ok();
+        let summary =
+            usage_body.and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
         if summary
             .as_ref()
             .and_then(|summary| summary.get("account_id"))
@@ -403,7 +404,7 @@ impl SchedulerDispatch {
         .await
         {
             Ok(mut inventory) => {
-                inventory.manual_redemption = Some(classify_openai_manual_redemption(
+                inventory.manual_redemption = Some(openai_reset_window_observation(
                     summary.as_ref().unwrap_or(&serde_json::Value::Null),
                     now_unix_millis(&*self.clock) / 1_000,
                 ));
@@ -446,22 +447,68 @@ impl SchedulerDispatch {
         }))
     }
 
+    /// Usage and credit inventory have separate provider endpoints. A
+    /// failed usage poll can still refresh inventory, but not quota.
+    pub(super) async fn refresh_openai_reset_inventory_without_usage(
+        &self,
+        upstream: &UpstreamRecord,
+        fence: &UsagePollFence,
+    ) {
+        if upstream.kind != UpstreamKind::OpenaiOauth {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {}
+            () = async {
+                if self.validate_usage_poll_fence(upstream, fence).await.is_err() {
+                    return;
+                }
+                // A slow fallback must not replace an observation published during its GET.
+                let key = openai_limit_reset_meta_key(upstream.id);
+                let prior = match self.storage.get_meta_value(&key).await {
+                    Ok(prior) => prior,
+                    Err(error) => {
+                        tracing::warn!(upstream_id = %upstream.id, %error, "OpenAI reset inventory read failed");
+                        return;
+                    }
+                };
+                let Ok(Some(record)) = self.fetch_openai_reset_inventory(upstream, fence, None).await
+                else {
+                    return;
+                };
+                // Two failed reads provide no evidence about previously observed inventory.
+                if record.inventory.is_none() {
+                    return;
+                }
+                let Some(value) = self.current_openai_inventory_payload(upstream, fence, &record).await
+                else {
+                    return;
+                };
+                if self.cancel.is_cancelled() {
+                    return;
+                }
+                if let Err(error) = self
+                    .storage
+                    .compare_and_put_meta_value(&key, prior.as_deref(), &value)
+                    .await
+                {
+                    tracing::warn!(upstream_id = %upstream.id, %error, "OpenAI reset inventory fallback write failed");
+                }
+            } => {}
+        }
+    }
+
     pub(super) async fn persist_openai_reset_inventory(
         &self,
         upstream: &UpstreamRecord,
         fence: &UsagePollFence,
         record: &OpenAiLimitResetPollRecord,
     ) {
-        // Metadata enrichment and quota enqueue may have yielded since the
-        // quota publication check. Never persist an obsolete coupon snapshot.
-        if self
-            .validate_usage_poll_fence(upstream, fence)
+        let Some(value) = self
+            .current_openai_inventory_payload(upstream, fence, record)
             .await
-            .is_err()
-        {
-            return;
-        }
-        let Ok(value) = serde_json::to_string(record) else {
+        else {
             return;
         };
         if let Err(error) = self
@@ -471,6 +518,17 @@ impl SchedulerDispatch {
         {
             tracing::warn!(upstream_id = %upstream.id, %error, "OpenAI reset inventory write failed");
         }
+    }
+
+    async fn current_openai_inventory_payload(
+        &self,
+        upstream: &UpstreamRecord,
+        fence: &UsagePollFence,
+        record: &OpenAiLimitResetPollRecord,
+    ) -> Option<String> {
+        // Provider calls and quota publication may yield. Recheck the binding before writing.
+        self.validate_usage_poll_fence(upstream, fence).await.ok()?;
+        serde_json::to_string(record).ok()
     }
 }
 

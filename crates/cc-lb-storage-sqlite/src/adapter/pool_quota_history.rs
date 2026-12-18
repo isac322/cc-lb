@@ -122,6 +122,23 @@ impl PoolQuotaHistoryStore for SqliteStorage {
         .await
     }
 
+    async fn list_pool_quota_exact_points_in_range(
+        &self,
+        provider: Provider,
+        windows: &[SubscriptionQuotaWindow],
+        since_unix_secs: i64,
+        until_unix_secs: i64,
+    ) -> StorageResult<Vec<PoolQuotaChartPointRecord>> {
+        super::pool_quota_history_summary::list_exact_range(
+            self,
+            provider,
+            windows,
+            since_unix_secs,
+            until_unix_secs,
+        )
+        .await
+    }
+
     async fn list_pool_quota_chart_points_in_range(
         &self,
         provider: Provider,

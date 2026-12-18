@@ -256,6 +256,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
                           FROM upstream_spec_v1 spec
                          WHERE spec.id = upstream_api_key_details_v1.upstream_id
                            AND spec.kind = 'openai_api_key'
+                           AND spec.credential_mode = 'stored_secret'
                     )",
             )
             .bind(u64_to_i64(
@@ -361,6 +362,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled = 1 \
+               AND spec.credential_mode = 'stored_secret' \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND (?1 IS NULL OR spec.id = ?1) \
                AND ( \
@@ -425,12 +427,14 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 AND ( \
                      (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                               WHERE spec.id = upstream_api_key_details_v1.upstream_id \
+                                AND spec.credential_mode = 'stored_secret' \
                                 AND spec.kind = 'anthropic_api_key') \
                       AND (upstream_api_key_details_v1.usage_report_state IS NULL \
                            OR (upstream_api_key_details_v1.usage_report_state = 'ok' \
                                AND upstream_api_key_details_v1.key_class = 'org_scoped'))) \
                      OR (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                                  WHERE spec.id = upstream_api_key_details_v1.upstream_id \
+                                   AND spec.credential_mode = 'stored_secret' \
                                    AND spec.kind IN ('openai_api_key', 'gemini_api_key')) \
                          AND (upstream_api_key_details_v1.provider_report_state IS NULL \
                               OR upstream_api_key_details_v1.provider_report_state IN ('unavailable', 'failed', 'stale'))) \
@@ -684,7 +688,7 @@ async fn ensure_pollable_spec_revision_in_tx(
 ) -> StorageResult<()> {
     let row: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1
-          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1",
+          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1 AND credential_mode = 'stored_secret'",
     )
     .bind(upstream_id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)

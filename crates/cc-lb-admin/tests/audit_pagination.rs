@@ -24,7 +24,7 @@ fn test_state(storage: Arc<Storage>) -> AdminState {
         aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
-        config: Arc::new(config),
+        config: Arc::new(admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth("test-token"),
@@ -41,6 +41,76 @@ fn test_state(storage: Arc<Storage>) -> AdminState {
         anthropic_org_api: cc_lb_control::anthropic_api_key::AnthropicOrgApi::production()
             .expect("production Anthropic origin parses"),
         post_commit_tracker: Default::default(),
+    }
+}
+
+async fn audit_page(app: &axum::Router, query: &str, expected: StatusCode) -> serde_json::Value {
+    let request = Request::builder()
+        .uri(format!("/admin/v1/audit?{query}"))
+        .header("Authorization", "Bearer test-token")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), expected, "{query}");
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn audit_pages_filter_before_limit_and_resume_within_a_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = admin_test_common::sqlite_storage(dir.path(), "pages.sqlite").await;
+    let event = |action: &str, principal: &str| AuditEntry {
+        ts: 1000,
+        request_id: "shared".into(),
+        principal_id: principal.into(),
+        admin_action: Some(action.into()),
+        status: 200,
+        ..Default::default()
+    };
+    let mut events = vec![
+        event("role_create", "alice"),
+        event("role_update", "alice"),
+        event("role_delete", "bob"),
+        event("config_download(id=1)", "alice"),
+    ];
+    events.extend((0..250).map(|_| event("authz_denied", "alice")));
+    storage.append_audit_entries(&events).await.unwrap();
+    let app = router(test_state(storage.clone()));
+    let filters = "since=1000&until=1000&principal_id=alice&admin_only=true";
+    let writes = format!("{filters}&category=write&limit=1");
+    let first = audit_page(&app, &writes, StatusCode::OK).await;
+    assert_eq!(first["entries"][0]["admin_action"], "role_update");
+    assert_eq!(first["entries"][0]["category"], "write");
+    let cursor = first["next_cursor"].as_str().unwrap();
+
+    storage
+        .append_audit(&event("new_write", "alice"))
+        .await
+        .unwrap();
+    let next = audit_page(&app, &format!("{writes}&before={cursor}"), StatusCode::OK).await;
+    assert_eq!(next["entries"][0]["admin_action"], "role_create");
+    assert_eq!(next["next_cursor"], serde_json::Value::Null);
+    let refreshed = audit_page(&app, &writes, StatusCode::OK).await;
+    assert_eq!(refreshed["entries"][0]["admin_action"], "new_write");
+
+    for (category, expected) in [("read", "config_download(id=1)"), ("auth", "authz_denied")] {
+        let query = format!("{filters}&category={category}&limit=1");
+        let page = audit_page(&app, &query, StatusCode::OK).await;
+        assert_eq!(page["entries"][0]["admin_action"], expected);
+        assert_eq!(page["entries"][0]["category"], category);
+    }
+    for invalid in [
+        format!("{writes}&before=broken"),
+        format!("{}&before={cursor}", writes.replace("alice", "bob")),
+        format!("{}&before={cursor}", writes.replace("write", "read")),
+        format!(
+            "{}&before={cursor}",
+            writes.replace("since=1000", "since=999")
+        ),
+    ] {
+        let error = audit_page(&app, &invalid, StatusCode::BAD_REQUEST).await;
+        assert_eq!(error["field"], "before");
     }
 }
 

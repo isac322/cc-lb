@@ -23,6 +23,7 @@ for (const theme of ['dark', 'light'] as const) {
           const overview = page.getByTestId('upstream-usage-row');
           const mini = page.getByTestId('codex-credit-mini');
           await expect(mini).toHaveCount(1);
+          await expect(mini.locator('svg')).toHaveCount(0);
           await expect(overview.getByTestId('codex-credit-facts')).toHaveCount(0);
           await expect(overview.getByRole('meter')).toHaveCount(2);
           await expect(

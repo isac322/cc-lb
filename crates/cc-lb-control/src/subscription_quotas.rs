@@ -1,5 +1,3 @@
-#![allow(clippy::manual_clamp)]
-
 use std::collections::{HashMap, HashSet};
 
 use cc_lb_clock::Clock;
@@ -11,7 +9,7 @@ use cc_lb_storage_api::{
     Storage, StorageError, SubscriptionQuotaProviderLot, SubscriptionQuotaProviderLotQuery,
     SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
     SubscriptionQuotaSourceMerge, SubscriptionQuotaWindow, UpstreamRecord, UpstreamStore,
-    UpstreamSubscriptionMetadataRecord, UsageTokenInterval, upstream::UpstreamKind,
+    UpstreamSubscriptionMetadataRecord, upstream::UpstreamKind,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -20,8 +18,6 @@ use crate::DynamicViewHolder;
 
 pub const STORE_PAGE_LIMIT: usize = 1_000;
 pub const POOL_SNAPSHOT_HEARTBEAT_SECS: i64 = 3_600;
-const CAPACITY_CAVEAT: &str = "capacity is inferred from proxy tokens and quota utilization; Anthropic quota units are not directly exposed";
-const HEADER_FALLBACK_CAVEAT: &str = "utilization is the arithmetic mean of header observations; capacity-weighted estimate is unavailable because cc-lb has not proxied enough traffic to back-solve provider capacity";
 const PLAN_RATIO_CAVEAT: &str = "utilization is weighted by subscription plan ratios from Anthropic metadata; 5h and 7d use the same documented plan ratios";
 const STALE_DATA_CAVEAT: &str =
     "latest observation is older than max_staleness_secs; analysis may be outdated";
@@ -32,6 +28,22 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
         PoolQuotaProvider::Openai => UpstreamKind::OpenaiOauth,
         PoolQuotaProvider::Gemini => UpstreamKind::GeminiOauth,
         PoolQuotaProvider::Xai => UpstreamKind::XaiOauth,
+    }
+}
+
+/// Converts a storage `UpstreamKind` into its domain routing counterpart.
+pub const fn domain_upstream_kind(kind: UpstreamKind) -> cc_lb_domain::UpstreamKind {
+    match kind {
+        UpstreamKind::AnthropicApiKey => cc_lb_domain::UpstreamKind::AnthropicApiKey,
+        UpstreamKind::AnthropicOauth => cc_lb_domain::UpstreamKind::AnthropicOauth,
+        UpstreamKind::OpenaiApiKey => cc_lb_domain::UpstreamKind::OpenaiApiKey,
+        UpstreamKind::OpenaiOauth => cc_lb_domain::UpstreamKind::OpenaiOauth,
+        UpstreamKind::GeminiApiKey => cc_lb_domain::UpstreamKind::GeminiApiKey,
+        UpstreamKind::GeminiOauth => cc_lb_domain::UpstreamKind::GeminiOauth,
+        UpstreamKind::VertexApiKey => cc_lb_domain::UpstreamKind::VertexApiKey,
+        UpstreamKind::VertexCredential => cc_lb_domain::UpstreamKind::VertexCredential,
+        UpstreamKind::XaiApiKey => cc_lb_domain::UpstreamKind::XaiApiKey,
+        UpstreamKind::XaiOauth => cc_lb_domain::UpstreamKind::XaiOauth,
     }
 }
 
@@ -117,12 +129,8 @@ pub struct AggregateWindowResponse {
     cc_window_reset_unix_secs: u64,
     pool_pace_fraction: Option<f64>,
     next_reset_unix_secs: Option<u64>,
-    used_tokens: u64,
     utilization: Option<f64>,
     utilization_percent: Option<f64>,
-    capacity_to_now_tokens_estimate: Option<f64>,
-    projected_capacity_tokens_estimate: Option<f64>,
-    remaining_to_now_tokens_estimate: Option<f64>,
     confidence: String,
     contributing_upstreams: usize,
     stale_upstreams: usize,
@@ -147,10 +155,6 @@ pub struct AggregateProviderLotResponse {
     provider_reset_observed: bool,
     observed_at_unix_millis: Option<u64>,
     utilization: Option<f64>,
-    capacity_estimate_tokens: Option<f64>,
-    used_before_cc_window_tokens: u64,
-    capacity_to_now_tokens_estimate: Option<f64>,
-    projected_capacity_tokens_estimate: Option<f64>,
     confidence: String,
     capacity_ratio: f64,
 }
@@ -315,15 +319,14 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let mut current_observations = HashMap::new();
     let mut absent_windows = HashSet::new();
     for upstream in &upstreams {
-        let snapshots = if xai {
-            Vec::new()
-        } else {
-            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+        let snapshots = dynamic_view
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
                 upstream.id,
+                domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
-            )
-        };
+            );
         for window in &windows {
             let key = (upstream.id, *window);
             if let Some(observation) = current_quota_observation(
@@ -378,6 +381,7 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
                         current_observations.get(&(upstream.id, window)).copied(),
                         now_unix_millis,
                         max_staleness_secs,
+                        None,
                     );
                 }
                 (window, timing)
@@ -620,62 +624,6 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
             }),
     );
 
-    let mut intervals = Vec::new();
-    let mut push_interval = |upstream_id, start_unix_secs, end_unix_secs| {
-        let interval_id = u64::try_from(intervals.len()).unwrap_or(u64::MAX);
-        intervals.push(UsageTokenInterval {
-            interval_id,
-            upstream_id,
-            start_unix_secs,
-            end_unix_secs,
-        });
-        interval_id
-    };
-    let lot_interval_ids = lot_inputs
-        .iter()
-        .map(|input| {
-            let secs = window_secs(input.window).expect("aggregate windows are duration-backed");
-            let (cc_start, cc_reset) = cc_window_bounds(now_unix_secs, secs);
-            let provider_reset = input.provider_reset.or(Some(cc_reset));
-            let provider_sample_end = provider_reset
-                .unwrap_or(now_unix_secs)
-                .min(input.evaluation_unix_secs)
-                .min(now_unix_secs);
-            AggregateProviderLotIntervalIds {
-                provider_tokens: input
-                    .provider_start
-                    .map(|start| push_interval(input.upstream_id, start, provider_sample_end)),
-                used_before_cc_window: input
-                    .provider_start
-                    .map(|start| push_interval(input.upstream_id, start, cc_start)),
-            }
-        })
-        .collect::<Vec<_>>();
-    let window_interval_ids = duration_windows
-        .iter()
-        .copied()
-        .map(|window| {
-            let secs = window_secs(window).expect("aggregate windows are duration-backed");
-            let (cc_start, _) = cc_window_bounds(now_unix_secs, secs);
-            let ids = upstreams
-                .iter()
-                .filter(|upstream| !absent_windows.contains(&(upstream.id, window)))
-                .map(|upstream| push_interval(upstream.id, cc_start, now_unix_secs))
-                .collect::<Vec<_>>();
-            (window, ids)
-        })
-        .collect::<HashMap<_, _>>();
-    let (canonical_intervals, canonical_ids_by_key) =
-        canonicalize_usage_token_intervals(&intervals);
-    let canonical_token_sums = storage
-        .sum_usage_tokens_for_intervals(&canonical_intervals)
-        .await?
-        .into_iter()
-        .map(|sum| (sum.interval_id, sum.tokens))
-        .collect::<HashMap<_, _>>();
-    let token_sums =
-        scatter_usage_token_sums(&intervals, &canonical_ids_by_key, &canonical_token_sums);
-
     let mut aggregate_windows = Vec::new();
     for window in windows {
         let ineligible_upstreams = upstreams
@@ -686,54 +634,17 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
             continue;
         }
         let window_lots = if window_secs(window).is_some() {
-            lot_inputs
-                .iter()
-                .zip(&lot_interval_ids)
-                .filter(|(input, _)| input.window == window)
-                .map(|(input, interval_ids)| {
-                    build_provider_lot_response(
-                        input,
-                        ProviderLotTokenSums {
-                            provider_tokens: interval_ids
-                                .provider_tokens
-                                .and_then(|id| token_sums.get(&id).copied())
-                                .unwrap_or(0),
-                            used_before_cc_window: interval_ids
-                                .used_before_cc_window
-                                .and_then(|id| token_sums.get(&id).copied())
-                                .unwrap_or(0),
-                        },
-                        now_unix_secs,
-                    )
-                })
-                .collect::<Vec<_>>()
+            &lot_inputs
         } else {
-            non_duration_lot_inputs
-                .iter()
-                .filter(|input| input.window == window)
-                .map(|input| {
-                    build_provider_lot_response(
-                        input,
-                        ProviderLotTokenSums {
-                            provider_tokens: 0,
-                            used_before_cc_window: 0,
-                        },
-                        now_unix_secs,
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let used_tokens = window_interval_ids
-            .get(&window)
-            .into_iter()
-            .flatten()
-            .filter_map(|interval_id| token_sums.get(interval_id))
-            .copied()
-            .sum();
+            &non_duration_lot_inputs
+        }
+        .iter()
+        .filter(|input| input.window == window)
+        .map(|input| build_provider_lot_response(input, now_unix_secs))
+        .collect::<Vec<_>>();
         let mut response = build_aggregate_window_response(
             window,
             &window_lots,
-            used_tokens,
             now_unix_secs,
             weighting,
             observed_timings
@@ -745,7 +656,6 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     }
 
     let caveats = vec![
-        CAPACITY_CAVEAT.to_owned(),
         "cc-lb /api/oauth/usage preserves Anthropic OAuth usage response shape; detailed cc-lb fields are exposed only on this admin aggregate endpoint".to_owned(),
     ];
 
@@ -838,6 +748,10 @@ pub struct ProviderPoolObservation {
 }
 
 impl ProviderPoolObservation {
+    fn ordering_key(&self) -> (u64, bool) {
+        (self.observed_at_unix_millis, self.api)
+    }
+
     fn is_fresh(&self, now_unix_millis: u64, max_staleness_secs: u64) -> bool {
         now_unix_millis.saturating_sub(self.observed_at_unix_millis)
             <= max_staleness_secs.saturating_mul(1_000)
@@ -853,8 +767,7 @@ fn provider_pool_observation<'a>(
     let rank = |observation: &ProviderPoolObservation| {
         (
             observation.is_fresh(now_unix_millis, max_staleness_secs),
-            observation.observed_at_unix_millis,
-            observation.api,
+            observation.ordering_key(),
         )
     };
     let durable = durable.map(|sample| ProviderPoolObservation {
@@ -939,6 +852,9 @@ pub struct ProviderPoolSnapshot {
     pub record: PoolQuotaSnapshotRecord,
     pub oldest_observed_at_unix_millis: Option<i64>,
     pub max_staleness_secs: u64,
+    pub pool_pace_fraction: Option<f64>,
+    pub next_reset_unix_secs: Option<u64>,
+    pub confidence: Option<String>,
 }
 
 pub async fn build_provider_pool_quota_snapshots(
@@ -953,6 +869,61 @@ pub async fn build_provider_pool_quota_snapshots(
         None,
         pool_provider_kind(provider),
     );
+    build_provider_pool_quota_snapshots_for_upstreams(
+        storage,
+        dynamic_view,
+        provider,
+        windows,
+        &upstreams,
+        clock,
+    )
+    .await
+}
+
+/// Build live pool state from the caller's provider-filtered inventory.
+pub async fn build_provider_pool_quota_snapshots_for_upstreams(
+    storage: &dyn Storage,
+    dynamic_view: &DynamicViewHolder,
+    provider: PoolQuotaProvider,
+    windows: &[SubscriptionQuotaWindow],
+    upstreams: &[UpstreamRecord],
+    clock: &dyn Clock,
+) -> Result<Vec<ProviderPoolSnapshot>, StorageError> {
+    let mut snapshots = collect_live_pool_quota_snapshots(
+        storage,
+        dynamic_view,
+        provider,
+        windows,
+        upstreams,
+        clock,
+    )
+    .await?;
+    if provider == PoolQuotaProvider::Anthropic && !upstreams.is_empty() {
+        snapshots.retain(|snapshot| snapshot.record.eligible_upstreams > 0);
+    }
+    Ok(snapshots)
+}
+
+async fn collect_live_pool_quota_snapshots(
+    storage: &dyn Storage,
+    dynamic_view: &DynamicViewHolder,
+    provider: PoolQuotaProvider,
+    windows: &[SubscriptionQuotaWindow],
+    upstreams: &[UpstreamRecord],
+    clock: &dyn Clock,
+) -> Result<Vec<ProviderPoolSnapshot>, StorageError> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let plan_weighted = provider == PoolQuotaProvider::Anthropic;
+    let ratios = if plan_weighted && !upstreams.is_empty() {
+        capacity_ratios_by_upstream(
+            &storage.list_upstream_subscription_metadata().await?,
+            &storage.list_organization_metadata().await?,
+        )
+    } else {
+        HashMap::new()
+    };
     let ids = upstreams
         .iter()
         .map(|upstream| upstream.id)
@@ -967,6 +938,32 @@ pub async fn build_provider_pool_quota_snapshots(
     let source = SubscriptionQuotaSourceMerge::Merged;
     let durable_by_window = index_current_quota_samples(&durable, &sources_for_merge(source));
     let now = now_unix_millis(clock);
+    // Anthropic current state also considers raw checkpoints. xAI checkpoint
+    // timestamps are for history ordering, not observation freshness.
+    let mut checkpoints =
+        HashMap::<(Uuid, SubscriptionQuotaWindow), ProviderPoolObservation>::new();
+    if plan_weighted && !ids.is_empty() {
+        for checkpoint in storage
+            .list_latest_subscription_quota_checkpoints(&ids, windows, now)
+            .await?
+        {
+            let candidate = ProviderPoolObservation {
+                observed_at_unix_millis: checkpoint.changed_at_unix_millis,
+                utilization: checkpoint.utilization,
+                resets_at_unix_secs: checkpoint.resets_at_unix_secs,
+                absent: checkpoint.sample_kind == SubscriptionQuotaSampleKind::Absent,
+                api: checkpoint.source == SubscriptionQuotaSource::Api,
+            };
+            checkpoints
+                .entry((checkpoint.upstream_id, checkpoint.window))
+                .and_modify(|current| {
+                    if candidate.ordering_key() > current.ordering_key() {
+                        *current = candidate;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
     let computed_at_unix_millis = i64::try_from(now).unwrap_or(i64::MAX);
     let view = dynamic_view.load();
     let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
@@ -993,28 +990,50 @@ pub async fn build_provider_pool_quota_snapshots(
             },
             oldest_observed_at_unix_millis: None,
             max_staleness_secs,
+            pool_pace_fraction: None,
+            next_reset_unix_secs: None,
+            confidence: None,
         })
         .collect::<Vec<_>>();
+    let mut timings = windows
+        .iter()
+        .map(|_| ObservedPoolTiming::default())
+        .collect::<Vec<_>>();
+    let mut missing_utilization = vec![false; windows.len()];
     for upstream in upstreams {
-        let cached = if provider == PoolQuotaProvider::Xai {
-            Vec::new()
-        } else {
-            view.subscription_quota_cache.snapshot_for_upstream(
-                upstream.id,
-                now,
-                max_staleness_secs,
-            )
-        };
-        for snapshot in &mut snapshots {
+        let plan_weight = plan_weighted.then(|| {
+            ratios
+                .get(&upstream.id)
+                .copied()
+                .unwrap_or(PRO_CAPACITY_RATIO)
+        });
+        let cached = view.subscription_quota_cache.snapshot_for_upstream_kind(
+            upstream.id,
+            domain_upstream_kind(upstream.kind),
+            now,
+            max_staleness_secs,
+        );
+        for ((snapshot, timing), missing_utilization) in snapshots
+            .iter_mut()
+            .zip(&mut timings)
+            .zip(&mut missing_utilization)
+        {
             let record = &mut snapshot.record;
-            let observation = current_quota_observation(
+            let key = (upstream.id, record.window);
+            let latest = current_quota_observation(
                 &durable_by_window,
-                (upstream.id, record.window),
+                key,
                 &cached,
                 source,
                 now,
                 max_staleness_secs,
             );
+            let observation = checkpoints
+                .get(&key)
+                .copied()
+                .into_iter()
+                .chain(latest)
+                .max_by_key(ProviderPoolObservation::ordering_key);
             let Some(observation) = observation else {
                 record.missing_observation_upstreams += 1;
                 continue;
@@ -1029,16 +1048,30 @@ pub async fn build_provider_pool_quota_snapshots(
                     .oldest_observed_at_unix_millis
                     .map_or(observed, |oldest| oldest.min(observed)),
             );
+            if let Some(secs) = window_secs(record.window) {
+                timing.insert(
+                    secs,
+                    Some(observation),
+                    now,
+                    max_staleness_secs,
+                    plan_weight,
+                );
+            }
             if !observation.is_fresh(now, max_staleness_secs) {
                 record.stale_upstreams += 1;
-                continue;
+                // Anthropic retains stale percentage observations in its plan-weighted mean.
+                if !plan_weighted {
+                    continue;
+                }
             }
             let Some(utilization) = observation.utilization else {
+                *missing_utilization = true;
                 record.missing_observation_upstreams += 1;
                 continue;
             };
-            record.weighted_utilization_sum += utilization;
-            record.capacity_ratio_sum += 1.0;
+            let weight = plan_weight.unwrap_or(1.0);
+            record.weighted_utilization_sum += utilization * weight;
+            record.capacity_ratio_sum += weight;
             record.contributing_upstreams += 1;
             if observation.api {
                 record.api_contributing_upstreams += 1;
@@ -1052,54 +1085,74 @@ pub async fn build_provider_pool_quota_snapshots(
             );
         }
     }
-    for snapshot in &mut snapshots {
+    for ((snapshot, timing), missing_utilization) in
+        snapshots.iter_mut().zip(timings).zip(missing_utilization)
+    {
         let record = &mut snapshot.record;
-        if record.contributing_upstreams > 0 {
-            record.utilization =
-                Some(record.weighted_utilization_sum / record.contributing_upstreams as f64);
+        if record.capacity_ratio_sum > 0.0 {
+            let utilization = record.weighted_utilization_sum / record.capacity_ratio_sum;
+            record.utilization = Some(if plan_weighted {
+                utilization.clamp(0.0, 1.0)
+            } else {
+                utilization
+            });
         }
+        snapshot.pool_pace_fraction = timing.pace_fraction();
+        snapshot.next_reset_unix_secs = timing.next_reset_unix_secs;
+        snapshot.confidence = Some(
+            if plan_weighted {
+                aggregate_plan_confidence(record.stale_upstreams > 0, record.utilization)
+            } else if record.stale_upstreams > 0 {
+                "stale"
+            } else if missing_utilization {
+                "partial"
+            } else if record.contributing_upstreams > 0 {
+                "observed"
+            } else {
+                "low"
+            }
+            .to_owned(),
+        );
     }
     Ok(snapshots)
 }
 
-/// Persist one provider at the existing pool-history tick. Anthropic retains
-/// its weighted aggregate; other providers share the HTTP latest builder.
+/// Persist changed windows at each pool-history tick and idle windows on heartbeat.
 pub async fn record_provider_pool_quota_snapshots_now(
     storage: &dyn Storage,
     dynamic_view: &DynamicViewHolder,
     provider: PoolQuotaProvider,
     clock: &dyn Clock,
 ) -> Result<(), StorageError> {
-    if provider == PoolQuotaProvider::Anthropic {
-        let max_staleness_secs = dynamic_view
-            .load()
-            .subscription_quota_routing_max_staleness_secs;
-        let aggregate = build_cc_lb_aggregate_response(
-            storage,
-            dynamic_view,
-            None,
-            POOLED_HISTORY_WINDOWS.to_vec(),
-            SubscriptionQuotaSourceMerge::Merged,
-            max_staleness_secs,
-            clock,
-        )
-        .await?;
-        return record_pool_quota_snapshots_now(storage, &aggregate, clock).await;
+    let provider_kind = pool_provider_kind(provider);
+    let upstreams = pool_quota_upstreams(
+        list_all_upstreams_storage(storage).await?,
+        None,
+        provider_kind,
+    );
+    if upstreams.is_empty() {
+        return Ok(());
     }
-    let windows = provider_quota_windows(pool_provider_kind(provider))
+    let windows = provider_quota_windows(provider_kind)
         .iter()
         .copied()
         .filter(|window| {
             provider == PoolQuotaProvider::Xai || POOLED_HISTORY_WINDOWS.contains(window)
         })
         .collect::<Vec<_>>();
-    let records =
-        build_provider_pool_quota_snapshots(storage, dynamic_view, provider, &windows, clock)
-            .await?
-            .into_iter()
-            .map(|snapshot| snapshot.record)
-            .collect::<Vec<_>>();
-    record_pool_quota_snapshot_records(storage, provider, &records).await
+    let records = collect_live_pool_quota_snapshots(
+        storage,
+        dynamic_view,
+        provider,
+        &windows,
+        &upstreams,
+        clock,
+    )
+    .await?
+    .into_iter()
+    .map(|snapshot| snapshot.record)
+    .collect::<Vec<_>>();
+    record_pool_quota_snapshot_records(storage, provider, records).await
 }
 
 pub async fn record_pool_quota_snapshots_now(
@@ -1114,13 +1167,13 @@ pub async fn record_pool_quota_snapshots_now(
         snapshot_at_unix_secs,
         computed_at_unix_millis,
     );
-    record_pool_quota_snapshot_records(storage, PoolQuotaProvider::Anthropic, &records).await
+    record_pool_quota_snapshot_records(storage, PoolQuotaProvider::Anthropic, records).await
 }
 
 async fn record_pool_quota_snapshot_records(
     storage: &dyn Storage,
     provider: PoolQuotaProvider,
-    records: &[PoolQuotaSnapshotRecord],
+    mut records: Vec<PoolQuotaSnapshotRecord>,
 ) -> Result<(), StorageError> {
     if records.is_empty() {
         return Ok(());
@@ -1132,18 +1185,21 @@ async fn record_pool_quota_snapshot_records(
     let latest = storage
         .list_latest_pool_quota_snapshot_summaries(provider, &windows)
         .await?;
-    let should_record = records.iter().any(|record| {
-        should_record_pool_quota_snapshot(
-            record,
-            latest
-                .iter()
-                .find(|summary| summary.window == record.window),
-        )
+    records.retain(|record| {
+        let latest = latest
+            .iter()
+            .find(|summary| summary.window == record.window);
+        if provider == PoolQuotaProvider::Anthropic && record.eligible_upstreams == 0 {
+            // Record a gap when a window disappears, but never start or heartbeat
+            // a series for a window all members explicitly lack.
+            return latest.is_some_and(|previous| previous.eligible_upstreams > 0);
+        }
+        should_record_pool_quota_snapshot(record, latest)
     });
-    if !should_record {
+    if records.is_empty() {
         return Ok(());
     }
-    PoolQuotaHistoryStore::record_pool_quota_snapshots(storage, records).await
+    PoolQuotaHistoryStore::record_pool_quota_snapshots(storage, &records).await
 }
 
 fn should_record_pool_quota_snapshot(
@@ -1173,28 +1229,26 @@ fn should_record_pool_quota_snapshot(
         && record.policy_version == latest.policy_version)
 }
 
-/// Pace and next reset of one window's equal-weighted (OpenAI/Gemini) pool,
-/// taken from each account's current whole observation: the same selection
-/// pool history uses for the displayed usage. Stored lots cannot stand in for
-/// it: a lot can come from another source's window or outlive a window that
-/// turned absent.
+/// Pace and next reset from each account's selected observation. A historical
+/// lot can come from another source's window or outlive an absent window.
 #[derive(Debug, Default)]
 struct ObservedPoolTiming {
     elapsed_sum: f64,
-    contributing: u32,
+    weight_sum: f64,
     next_reset_unix_secs: Option<u64>,
 }
 
 impl ObservedPoolTiming {
     /// Adds one account's selected observation. Present accounts with a
     /// provider-reported reset inside an open window set the next reset,
-    /// stale ones included; only fresh numeric observations add pace.
+    /// stale ones included. Anthropic includes stale observations in plan-weighted pace.
     fn insert(
         &mut self,
         window_secs: u64,
         observation: Option<ProviderPoolObservation>,
         now_unix_millis: u64,
         max_staleness_secs: u64,
+        plan_weight: Option<f64>,
     ) {
         let Some(observation) = observation else {
             return;
@@ -1214,21 +1268,26 @@ impl ObservedPoolTiming {
             self.next_reset_unix_secs
                 .map_or(reset, |next| next.min(reset)),
         );
-        if observation.is_fresh(now_unix_millis, max_staleness_secs) {
-            self.elapsed_sum += (now_unix_secs - start) as f64 / window_secs as f64;
-            self.contributing += 1;
+        if plan_weight.is_some() || observation.is_fresh(now_unix_millis, max_staleness_secs) {
+            let weight = plan_weight.unwrap_or(1.0);
+            let duration = if plan_weight.is_some() {
+                reset - start
+            } else {
+                window_secs
+            };
+            self.elapsed_sum += weight * ((now_unix_secs - start) as f64 / duration as f64);
+            self.weight_sum += weight;
         }
     }
 
     fn pace_fraction(&self) -> Option<f64> {
-        (self.contributing > 0).then(|| self.elapsed_sum / f64::from(self.contributing))
+        (self.weight_sum > 0.0).then(|| self.elapsed_sum / self.weight_sum)
     }
 }
 
 fn build_aggregate_window_response(
     window: SubscriptionQuotaWindow,
     lots: &[AggregateProviderLotResponse],
-    used_tokens: u64,
     now_unix_secs: u64,
     weighting: &str,
     observed_timing: Option<&ObservedPoolTiming>,
@@ -1241,114 +1300,56 @@ fn build_aggregate_window_response(
     let (cc_start, cc_reset) = window_secs(window)
         .map(|secs| cc_window_bounds(now_unix_secs, secs))
         .unwrap_or((0, 0));
-    let capacity_to_now = sum_optional(lots.iter().map(|lot| lot.capacity_to_now_tokens_estimate));
-    let projected_capacity = sum_optional(
-        lots.iter()
-            .map(|lot| lot.projected_capacity_tokens_estimate),
-    );
-    let weighted_utilization = capacity_to_now.and_then(|capacity| {
-        if capacity > 0.0 {
-            Some((used_tokens as f64 / capacity).clamp(0.0, 1.0))
-        } else {
-            None
-        }
-    });
-    let equal_utilization = if weighting == "equal" {
-        let values = latest_lots
+    let utilization = if weighting == "equal" {
+        let (sum, count) = latest_lots
             .iter()
             .filter_map(|lot| lot.utilization)
-            .collect::<Vec<_>>();
-        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+            .fold((-0.0, 0_usize), |(sum, count), utilization| {
+                (sum + utilization, count + 1)
+            });
+        (count != 0).then(|| sum / count as f64)
     } else {
-        None
+        let mut latest_numeric = HashMap::<&str, (u64, f64, f64)>::new();
+        for lot in lots {
+            let Some(utilization) = lot.utilization else {
+                continue;
+            };
+            let observed_at = lot.observed_at_unix_millis.unwrap_or(0);
+            latest_numeric
+                .entry(lot.upstream_id.as_str())
+                .and_modify(|previous| {
+                    if observed_at >= previous.0 {
+                        *previous = (observed_at, utilization, lot.capacity_ratio);
+                    }
+                })
+                .or_insert((observed_at, utilization, lot.capacity_ratio));
+        }
+        let weighted_sum: f64 = latest_numeric
+            .values()
+            .map(|(_, utilization, ratio)| utilization * ratio)
+            .sum();
+        let ratio_sum: f64 = latest_numeric.values().map(|(_, _, ratio)| *ratio).sum();
+        (ratio_sum > 0.0).then(|| (weighted_sum / ratio_sum).clamp(0.0, 1.0))
     };
-
-    let mut latest_header_per_upstream: HashMap<&str, (u64, f64, f64)> = HashMap::new();
-    for lot in lots {
-        let Some(utilization) = lot.utilization else {
-            continue;
-        };
-        let observed_at = lot.observed_at_unix_millis.unwrap_or(0);
-        latest_header_per_upstream
-            .entry(lot.upstream_id.as_str())
-            .and_modify(|(prev_ts, prev_value, prev_ratio)| {
-                if observed_at >= *prev_ts {
-                    *prev_ts = observed_at;
-                    *prev_value = utilization;
-                    *prev_ratio = lot.capacity_ratio;
-                }
-            })
-            .or_insert((observed_at, utilization, lot.capacity_ratio));
-    }
-    let plan_weighted_utilization = (weighting == "plan")
-        .then(|| {
-            if latest_header_per_upstream.is_empty() {
-                return None;
-            }
-            let weighted_sum: f64 = latest_header_per_upstream
-                .values()
-                .map(|(_, utilization, ratio)| utilization * ratio)
-                .sum();
-            let ratio_sum: f64 = latest_header_per_upstream
-                .values()
-                .map(|(_, _, ratio)| *ratio)
-                .sum();
-            (ratio_sum > 0.0).then(|| (weighted_sum / ratio_sum).clamp(0.0, 1.0))
-        })
-        .flatten();
-
-    let utilization = equal_utilization
-        .or(plan_weighted_utilization)
-        .or(weighted_utilization);
 
     let stale_upstreams = latest_lots
         .iter()
         .filter(|lot| lot.state == "stale")
         .count();
 
-    let missing_capacity_upstreams = latest_lots
+    let contributing_upstreams = latest_lots
         .iter()
-        .filter(|lot| {
-            if weighting == "equal" || plan_weighted_utilization.is_some() {
-                lot.utilization.is_none()
-            } else {
-                lot.capacity_estimate_tokens.is_none()
-            }
-        })
+        .filter(|lot| lot.utilization.is_some())
         .count();
-    let contributing_upstreams = if weighting == "equal" || plan_weighted_utilization.is_some() {
-        latest_lots
-            .iter()
-            .filter(|lot| lot.utilization.is_some())
-            .count()
-    } else if weighted_utilization.is_some() {
-        lots.iter()
-            .filter(|lot| lot.capacity_to_now_tokens_estimate.unwrap_or(0.0) > 0.0)
-            .map(|lot| lot.upstream_id.as_str())
-            .collect::<HashSet<_>>()
-            .len()
-    } else {
-        lots.iter()
-            .filter(|lot| lot.utilization.is_some())
-            .map(|lot| lot.upstream_id.as_str())
-            .collect::<HashSet<_>>()
-            .len()
-    };
+    let missing_capacity_upstreams = latest_lots.len() - contributing_upstreams;
 
-    let mut caveats = vec![CAPACITY_CAVEAT.to_owned()];
+    let mut caveats = Vec::new();
     if weighting == "equal" {
         caveats.push(
             "utilization is the arithmetic mean of available provider observations".to_owned(),
         );
-    } else if plan_weighted_utilization.is_some() {
+    } else if utilization.is_some() {
         caveats.push(PLAN_RATIO_CAVEAT.to_owned());
-    } else if weighted_utilization.is_none() {
-        caveats.push(HEADER_FALLBACK_CAVEAT.to_owned());
-    } else if missing_capacity_upstreams > 0 {
-        caveats.push(
-            "some upstreams lack enough utilization/proxy-token history to infer capacity"
-                .to_owned(),
-        );
     }
     if stale_upstreams > 0 {
         caveats.push(STALE_DATA_CAVEAT.to_owned());
@@ -1360,17 +1361,13 @@ fn build_aggregate_window_response(
         cc_window_reset_unix_secs: cc_reset,
         pool_pace_fraction,
         next_reset_unix_secs,
-        used_tokens,
         utilization,
         utilization_percent: utilization.map(|value| value * 100.0),
-        capacity_to_now_tokens_estimate: capacity_to_now,
-        projected_capacity_tokens_estimate: projected_capacity,
-        remaining_to_now_tokens_estimate: capacity_to_now
-            .map(|capacity| (capacity - used_tokens as f64).max(0.0)),
         confidence: if weighting == "equal" {
             aggregate_equal_confidence(&latest_lots)
         } else {
-            aggregate_confidence(lots, weighted_utilization, plan_weighted_utilization)
+            aggregate_plan_confidence(lots.iter().any(|lot| lot.state == "stale"), utilization)
+                .to_owned()
         },
         contributing_upstreams,
         stale_upstreams,
@@ -1457,7 +1454,6 @@ struct AggregateProviderLotInput<'a> {
     provider_reset: Option<u64>,
     provider_reset_observed: bool,
     observed_at_unix_millis: Option<u64>,
-    evaluation_unix_secs: u64,
     utilization: Option<f64>,
     capacity_ratio: f64,
 }
@@ -1480,7 +1476,6 @@ fn provider_lot_input_from_snapshot<'a>(
         provider_reset: snapshot.resets_at_unix_secs.or(cc_reset),
         provider_reset_observed: snapshot.resets_at_unix_secs.is_some(),
         observed_at_unix_millis: snapshot.observed_at_unix_millis,
-        evaluation_unix_secs: now_unix_secs,
         utilization: snapshot.utilization,
         capacity_ratio,
     }
@@ -1512,7 +1507,6 @@ fn provider_lot_input_from_sample<'a>(
         provider_reset: sample.resets_at_unix_secs,
         provider_reset_observed: sample.resets_at_unix_secs.is_some(),
         observed_at_unix_millis: Some(sample.observed_at_unix_millis),
-        evaluation_unix_secs: now_unix_millis / 1_000,
         utilization: sample.utilization,
         capacity_ratio,
     }
@@ -1533,122 +1527,25 @@ fn provider_lot_input_from_storage<'a>(
         provider_reset: lot.provider_reset_unix_secs,
         provider_reset_observed: lot.provider_reset_unix_secs.is_some(),
         observed_at_unix_millis: Some(lot.observed_at_unix_millis),
-        evaluation_unix_secs: lot.evaluation_unix_secs,
         utilization: Some(lot.utilization),
         capacity_ratio,
     }
 }
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct UsageTokenIntervalKey {
-    upstream_id: Uuid,
-    start_unix_secs: u64,
-    end_unix_secs: u64,
-}
-
-fn usage_token_interval_key(interval: &UsageTokenInterval) -> UsageTokenIntervalKey {
-    UsageTokenIntervalKey {
-        upstream_id: interval.upstream_id,
-        start_unix_secs: interval.start_unix_secs,
-        end_unix_secs: interval.end_unix_secs,
-    }
-}
-
-fn canonicalize_usage_token_intervals(
-    intervals: &[UsageTokenInterval],
-) -> (Vec<UsageTokenInterval>, HashMap<UsageTokenIntervalKey, u64>) {
-    let mut canonical_intervals = Vec::with_capacity(intervals.len());
-    let mut canonical_ids_by_key = HashMap::with_capacity(intervals.len());
-    for interval in intervals {
-        let key = usage_token_interval_key(interval);
-        if let std::collections::hash_map::Entry::Vacant(entry) = canonical_ids_by_key.entry(key) {
-            canonical_intervals.push(*interval);
-            entry.insert(interval.interval_id);
-        }
-    }
-    (canonical_intervals, canonical_ids_by_key)
-}
-
-fn scatter_usage_token_sums(
-    intervals: &[UsageTokenInterval],
-    canonical_ids_by_key: &HashMap<UsageTokenIntervalKey, u64>,
-    canonical_token_sums: &HashMap<u64, u64>,
-) -> HashMap<u64, u64> {
-    let mut token_sums = HashMap::with_capacity(intervals.len());
-    for interval in intervals {
-        let tokens = canonical_ids_by_key
-            .get(&usage_token_interval_key(interval))
-            .and_then(|canonical_id| canonical_token_sums.get(canonical_id))
-            .copied()
-            .unwrap_or(0);
-        token_sums.insert(interval.interval_id, tokens);
-    }
-    token_sums
-}
-
-#[derive(Clone, Copy)]
-struct AggregateProviderLotIntervalIds {
-    provider_tokens: Option<u64>,
-    used_before_cc_window: Option<u64>,
-}
-
-#[derive(Clone, Copy)]
-struct ProviderLotTokenSums {
-    provider_tokens: u64,
-    used_before_cc_window: u64,
-}
-
 fn build_provider_lot_response(
     input: &AggregateProviderLotInput<'_>,
-    token_sums: ProviderLotTokenSums,
     now_unix_secs: u64,
 ) -> AggregateProviderLotResponse {
     let window = input.window;
-    let (cc_start, cc_reset) = window_secs(window)
-        .map(|secs| cc_window_bounds(now_unix_secs, secs))
-        .unwrap_or((0, 0));
-    let provider_start = input.provider_start;
-    let provider_reset = input
-        .provider_reset
-        .or_else(|| (cc_reset > 0).then_some(cc_reset));
-    let provider_tokens = token_sums.provider_tokens;
-    let capacity_estimate = match (input.utilization, provider_tokens) {
-        (Some(utilization), tokens) if utilization > 0.0 && tokens > 0 => {
-            Some(tokens as f64 / utilization)
-        }
-        _ => None,
-    };
-    let used_before_cc_window = token_sums.used_before_cc_window;
-    let capacity_to_now = match (provider_start, provider_reset, capacity_estimate) {
-        (Some(start), Some(reset), Some(capacity)) => Some(capacity_contribution_for_prefix(
-            start,
-            reset,
-            capacity,
-            used_before_cc_window as f64,
-            cc_start,
-            cc_reset,
-            now_unix_secs,
-        )),
-        _ => None,
-    };
-    let projected_capacity = match (provider_start, provider_reset, capacity_estimate) {
-        (Some(start), Some(reset), Some(capacity)) => Some(capacity_contribution_for_prefix(
-            start,
-            reset,
-            capacity,
-            used_before_cc_window as f64,
-            cc_start,
-            cc_reset,
-            cc_reset,
-        )),
-        _ => None,
-    };
-    let confidence = if capacity_estimate.is_none() {
-        "low"
-    } else if input.state == SubscriptionQuotaDataState::Fresh {
-        "estimated"
-    } else {
-        "stale"
+    let provider_reset = input.provider_reset.or_else(|| {
+        window_secs(window)
+            .map(|secs| cc_window_bounds(now_unix_secs, secs).1)
+            .filter(|reset| *reset > 0)
+    });
+    let confidence = match (input.utilization, input.state) {
+        (Some(_), SubscriptionQuotaDataState::Fresh) => "observed",
+        (Some(_), SubscriptionQuotaDataState::Stale) => "stale",
+        _ => "low",
     };
 
     AggregateProviderLotResponse {
@@ -1657,15 +1554,11 @@ fn build_provider_lot_response(
         window: window.as_str().to_owned(),
         source: input.source.map(str::to_owned),
         state: data_state_str(input.state).to_owned(),
-        provider_start_unix_secs: provider_start,
+        provider_start_unix_secs: input.provider_start,
         provider_reset_unix_secs: provider_reset,
         provider_reset_observed: input.provider_reset_observed,
         observed_at_unix_millis: input.observed_at_unix_millis,
         utilization: input.utilization,
-        capacity_estimate_tokens: capacity_estimate,
-        used_before_cc_window_tokens: used_before_cc_window,
-        capacity_to_now_tokens_estimate: capacity_to_now,
-        projected_capacity_tokens_estimate: projected_capacity,
         confidence: confidence.to_owned(),
         capacity_ratio: input.capacity_ratio,
     }
@@ -1804,26 +1697,6 @@ async fn build_cc_lb_oauth_extra_usage(
     }))
 }
 
-fn capacity_contribution_for_prefix(
-    provider_start: u64,
-    provider_reset: u64,
-    limit_estimate: f64,
-    consumed_before_entry: f64,
-    cc_start: u64,
-    cc_reset: u64,
-    prefix_end: u64,
-) -> f64 {
-    if provider_start >= cc_reset || provider_reset <= cc_start {
-        return 0.0;
-    }
-    let entry = provider_start.max(cc_start);
-    let exit = provider_reset.min(cc_reset).min(prefix_end);
-    if entry >= exit {
-        return 0.0;
-    }
-    (limit_estimate - consumed_before_entry).max(0.0)
-}
-
 fn provider_window_start_unix_secs(
     window: SubscriptionQuotaWindow,
     snapshot: &SubscriptionQuotaCandidateSnapshot,
@@ -1862,18 +1735,6 @@ fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
     }
 }
 
-fn sum_optional(values: impl Iterator<Item = Option<f64>>) -> Option<f64> {
-    let mut saw_value = false;
-    let total = values.fold(0.0, |acc, value| match value {
-        Some(value) => {
-            saw_value = true;
-            acc + value
-        }
-        None => acc,
-    });
-    saw_value.then_some(total)
-}
-
 fn capacity_ratios_by_upstream(
     subscription_metadata: &[UpstreamSubscriptionMetadataRecord],
     organization_metadata: &[OrganizationMetadataRecord],
@@ -1901,30 +1762,14 @@ fn capacity_ratios_by_upstream(
         .collect()
 }
 
-fn aggregate_confidence(
-    lots: &[AggregateProviderLotResponse],
-    weighted_utilization: Option<f64>,
-    plan_weighted_utilization: Option<f64>,
-) -> String {
-    if lots.is_empty() {
-        return "low".to_owned();
+fn aggregate_plan_confidence(has_stale: bool, utilization: Option<f64>) -> &'static str {
+    if has_stale {
+        "stale"
+    } else if utilization.is_some() {
+        "plan_weighted"
+    } else {
+        "low"
     }
-    if lots.iter().any(|lot| lot.state == "stale") {
-        return "stale".to_owned();
-    }
-    if plan_weighted_utilization.is_some() {
-        return "plan_weighted".to_owned();
-    }
-    if weighted_utilization.is_some() {
-        if lots
-            .iter()
-            .any(|lot| lot.capacity_estimate_tokens.is_none())
-        {
-            return "partial".to_owned();
-        }
-        return "estimated".to_owned();
-    }
-    "low".to_owned()
 }
 
 fn aggregate_equal_confidence(lots: &[AggregateProviderLotResponse]) -> String {
@@ -2231,113 +2076,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn usage_token_intervals_deduplicate_exact_full_keys_and_scatter() {
-        let upstream_a = Uuid::from_u128(1);
-        let upstream_b = Uuid::from_u128(2);
-        let intervals = vec![
-            UsageTokenInterval {
-                interval_id: 10,
-                upstream_id: upstream_a,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 11,
-                upstream_id: upstream_a,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 12,
-                upstream_id: upstream_a,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 13,
-                upstream_id: upstream_a,
-                start_unix_secs: 100,
-                end_unix_secs: 201,
-            },
-            UsageTokenInterval {
-                interval_id: 14,
-                upstream_id: upstream_b,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 15,
-                upstream_id: upstream_a,
-                start_unix_secs: 99,
-                end_unix_secs: 200,
-            },
-        ];
-
-        let (canonical, canonical_ids_by_key) = canonicalize_usage_token_intervals(&intervals);
-        assert_eq!(
-            canonical
-                .iter()
-                .map(|interval| interval.interval_id)
-                .collect::<Vec<_>>(),
-            vec![10, 13, 14, 15]
-        );
-
-        let canonical_sums = vec![(15, 3), (14, 7), (13, 11), (10, 42)]
-            .into_iter()
-            .collect::<HashMap<_, _>>();
-        let scattered =
-            scatter_usage_token_sums(&intervals, &canonical_ids_by_key, &canonical_sums);
-
-        assert_eq!(scattered.len(), intervals.len());
-        assert_eq!(scattered.get(&10), Some(&42));
-        assert_eq!(scattered.get(&11), Some(&42));
-        assert_eq!(scattered.get(&12), Some(&42));
-        assert_eq!(scattered.get(&13), Some(&11));
-        assert_eq!(scattered.get(&14), Some(&7));
-        assert_eq!(scattered.get(&15), Some(&3));
-    }
-
-    #[test]
-    fn usage_token_intervals_scatter_zero_for_no_match_and_empty_input() {
-        let upstream_id = Uuid::from_u128(3);
-        let intervals = vec![
-            UsageTokenInterval {
-                interval_id: 20,
-                upstream_id,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 21,
-                upstream_id,
-                start_unix_secs: 100,
-                end_unix_secs: 200,
-            },
-            UsageTokenInterval {
-                interval_id: 22,
-                upstream_id,
-                start_unix_secs: 100,
-                end_unix_secs: 201,
-            },
-        ];
-        let (canonical, canonical_ids_by_key) = canonicalize_usage_token_intervals(&intervals);
-        let scattered =
-            scatter_usage_token_sums(&intervals, &canonical_ids_by_key, &HashMap::new());
-
-        assert_eq!(canonical.len(), 2);
-        assert_eq!(
-            scattered,
-            vec![(20, 0), (21, 0), (22, 0)]
-                .into_iter()
-                .collect::<HashMap<_, _>>()
-        );
-
-        let (canonical, canonical_ids_by_key) = canonicalize_usage_token_intervals(&[]);
-        assert!(canonical.is_empty());
-        assert!(scatter_usage_token_sums(&[], &canonical_ids_by_key, &HashMap::new()).is_empty());
-    }
-
     fn snapshot_for_deadband() -> PoolQuotaSnapshotRecord {
         PoolQuotaSnapshotRecord {
             provider: PoolQuotaProvider::Anthropic,
@@ -2423,110 +2161,6 @@ mod tests {
     }
 
     #[test]
-    fn prefix_capacity_does_not_borrow_future_provider_lot() {
-        let cc_start = 10_000;
-        let cc_reset = cc_start + 5 * 3_600;
-        let before_future_reset = cc_start + 3_600;
-        let after_future_reset = cc_start + 3 * 3_600;
-
-        let active_capacity = capacity_contribution_for_prefix(
-            cc_start - 3_600,
-            cc_start + 4 * 3_600,
-            100.0,
-            30.0,
-            cc_start,
-            cc_reset,
-            before_future_reset,
-        );
-        let future_capacity = capacity_contribution_for_prefix(
-            cc_start + 2 * 3_600,
-            cc_start + 7 * 3_600,
-            100.0,
-            0.0,
-            cc_start,
-            cc_reset,
-            before_future_reset,
-        );
-        let future_after_start = capacity_contribution_for_prefix(
-            cc_start + 2 * 3_600,
-            cc_start + 7 * 3_600,
-            100.0,
-            0.0,
-            cc_start,
-            cc_reset,
-            after_future_reset,
-        );
-
-        assert_eq!(active_capacity, 70.0);
-        assert_eq!(future_capacity, 0.0);
-        assert_eq!(future_after_start, 100.0);
-    }
-
-    #[test]
-    fn aggregate_window_counts_historical_provider_lots_after_reset() {
-        let upstream_id = Uuid::new_v4();
-        let upstream = upstream_record(upstream_id);
-        let inputs = [
-            AggregateProviderLotInput {
-                upstream_id,
-                upstream_name: upstream.name.as_str(),
-                window: SubscriptionQuotaWindow::FiveHour,
-                source: Some("merged"),
-                state: SubscriptionQuotaDataState::Fresh,
-                provider_start: Some(27_000),
-                provider_reset: Some(45_000),
-                provider_reset_observed: true,
-                observed_at_unix_millis: Some(44_000_000),
-                evaluation_unix_secs: 44_000,
-                utilization: Some(0.5),
-                capacity_ratio: PRO_CAPACITY_RATIO,
-            },
-            AggregateProviderLotInput {
-                upstream_id,
-                upstream_name: upstream.name.as_str(),
-                window: SubscriptionQuotaWindow::FiveHour,
-                source: Some("merged"),
-                state: SubscriptionQuotaDataState::Fresh,
-                provider_start: Some(45_000),
-                provider_reset: Some(63_000),
-                provider_reset_observed: true,
-                observed_at_unix_millis: Some(50_000_000),
-                evaluation_unix_secs: 50_000,
-                utilization: Some(0.5),
-                capacity_ratio: PRO_CAPACITY_RATIO,
-            },
-        ];
-        let lots = inputs
-            .iter()
-            .zip([
-                ProviderLotTokenSums {
-                    provider_tokens: 50,
-                    used_before_cc_window: 0,
-                },
-                ProviderLotTokenSums {
-                    provider_tokens: 100,
-                    used_before_cc_window: 0,
-                },
-            ])
-            .map(|(input, sums)| build_provider_lot_response(input, sums, 50_000))
-            .collect::<Vec<_>>();
-
-        let response = build_aggregate_window_response(
-            SubscriptionQuotaWindow::FiveHour,
-            &lots,
-            150,
-            50_000,
-            "plan",
-            None,
-        );
-
-        assert_eq!(lots.len(), 2);
-        assert_eq!(response.used_tokens, 150);
-        assert_eq!(response.capacity_to_now_tokens_estimate, Some(300.0));
-        assert_eq!(response.utilization_percent, Some(50.0));
-    }
-
-    #[test]
     fn pool_quota_upstreams_includes_disabled_oauth_upstreams() {
         let enabled_oauth_id = Uuid::new_v4();
         let disabled_oauth_id = Uuid::new_v4();
@@ -2552,13 +2186,12 @@ mod tests {
     #[test]
     fn aggregate_uses_plan_ratio_weighted_latest_observations() {
         let lots = vec![
-            lot_with_ratio("team-standard", Some(0.50), Some(1_000), None, None, 1.25),
-            lot_with_ratio("team-premium", Some(0.10), Some(1_000), None, None, 6.25),
+            lot_with_ratio("team-standard", Some(0.50), Some(1_000), 1.25),
+            lot_with_ratio("team-premium", Some(0.10), Some(1_000), 6.25),
         ];
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             now_unix_secs_test(),
             "plan",
             None,
@@ -2575,12 +2208,12 @@ mod tests {
 
     #[test]
     fn aggregate_pool_pace_uses_plan_weighted_latest_provider_windows() {
-        let mut standard = lot_with_ratio("standard", Some(0.50), Some(1_000), None, None, 1.25);
+        let mut standard = lot_with_ratio("standard", Some(0.50), Some(1_000), 1.25);
         standard.provider_reset_unix_secs = Some(200);
         let mut historical = standard.clone();
         historical.observed_at_unix_millis = Some(500);
         historical.provider_reset_unix_secs = Some(1_000);
-        let mut premium = lot_with_ratio("premium", Some(0.10), Some(1_000), None, None, 6.25);
+        let mut premium = lot_with_ratio("premium", Some(0.10), Some(1_000), 6.25);
         premium.provider_start_unix_secs = Some(80);
         premium.provider_reset_unix_secs = Some(180);
         let lots = [historical, standard, premium];
@@ -2588,7 +2221,6 @@ mod tests {
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             100,
             "plan",
             None,
@@ -2615,32 +2247,25 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, (start, reset))| {
-            let mut lot = lot(
-                &format!("excluded-{index}"),
-                Some(0.5),
-                Some(1_000),
-                None,
-                None,
-            );
+            let mut lot = lot(&format!("excluded-{index}"), Some(0.5), Some(1_000));
             lot.provider_start_unix_secs = start;
             lot.provider_reset_unix_secs = reset;
             lot
         })
         .collect::<Vec<_>>();
-        let mut unobserved = lot("unobserved", None, Some(1_000), None, None);
+        let mut unobserved = lot("unobserved", None, Some(1_000));
         unobserved.provider_reset_unix_secs = Some(200);
         lots.push(unobserved);
         let excluded = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             100,
             "plan",
             None,
         );
         assert_eq!(excluded.pool_pace_fraction, None);
 
-        let mut active = lot("active", Some(0.5), Some(1_000), None, None);
+        let mut active = lot("active", Some(0.5), Some(1_000));
         active.provider_reset_unix_secs = Some(200);
         let mut just_started = active.clone();
         just_started.upstream_id = "just-started".to_owned();
@@ -2649,7 +2274,6 @@ mod tests {
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             100,
             "plan",
             None,
@@ -2659,16 +2283,15 @@ mod tests {
 
     #[test]
     fn aggregate_pool_pace_equal_weighting_ignores_plan_ratios() {
-        let mut standard = lot_with_ratio("standard", Some(0.50), Some(1_000), None, None, 1.25);
+        let mut standard = lot_with_ratio("standard", Some(0.50), Some(1_000), 1.25);
         standard.provider_reset_unix_secs = Some(200);
-        let mut premium = lot_with_ratio("premium", Some(0.10), Some(1_000), None, None, 6.25);
+        let mut premium = lot_with_ratio("premium", Some(0.10), Some(1_000), 6.25);
         premium.provider_start_unix_secs = Some(80);
         premium.provider_reset_unix_secs = Some(180);
 
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &[standard, premium],
-            0,
             100,
             "equal",
             None,
@@ -2741,13 +2364,14 @@ mod tests {
                 ),
                 now_millis,
                 MAX_STALENESS_SECS,
+                None,
             );
         }
         // Stored lots that disagree with the selected observations: the header
         // window for `two_source` and the absent account's old checkpoint.
         let lots =
             [(two_source, 1_001_800), (now_absent, 1_000_500)].map(|(upstream_id, reset)| {
-                let mut lot = lot("lot", Some(0.5), Some(1_000), None, None);
+                let mut lot = lot("lot", Some(0.5), Some(1_000));
                 lot.upstream_id = upstream_id.to_string();
                 lot.provider_start_unix_secs = Some(reset - FIVE_HOURS);
                 lot.provider_reset_unix_secs = Some(reset);
@@ -2757,7 +2381,6 @@ mod tests {
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             NOW_SECS,
             "equal",
             Some(&timing),
@@ -2770,46 +2393,47 @@ mod tests {
 
     #[test]
     fn aggregate_pool_pace_requires_positive_total_weight() {
-        let mut zero_weight =
-            lot_with_ratio("zero-weight", Some(0.5), Some(1_000), None, None, 0.0);
+        let mut zero_weight = lot_with_ratio("zero-weight", Some(0.5), Some(1_000), 0.0);
         zero_weight.provider_reset_unix_secs = Some(200);
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &[zero_weight],
-            0,
             100,
             "plan",
             None,
         );
         assert_eq!(response.pool_pace_fraction, None);
+        assert_eq!(response.utilization, None);
+        assert_eq!(response.utilization_percent, None);
+        assert_eq!(response.confidence, "low");
+        assert!(response.caveats.is_empty());
     }
 
     #[test]
     fn aggregate_next_reset_uses_soonest_future_non_absent_latest_lot() {
-        let mut later = lot("later", Some(0.5), Some(1_000), None, None);
+        let mut later = lot("later", Some(0.5), Some(1_000));
         later.provider_reset_unix_secs = Some(300);
-        let mut earlier = lot("earlier", Some(0.5), Some(1_000), None, None);
+        let mut earlier = lot("earlier", Some(0.5), Some(1_000));
         earlier.provider_reset_unix_secs = Some(200);
-        let mut unobserved = lot("unobserved", None, Some(1_000), None, None);
+        let mut unobserved = lot("unobserved", None, Some(1_000));
         unobserved.state = "unobserved".to_owned();
         unobserved.provider_reset_unix_secs = Some(120);
         let mut historical = earlier.clone();
         historical.observed_at_unix_millis = Some(500);
         historical.provider_reset_unix_secs = Some(110);
-        let mut absent = lot("absent", Some(0.5), Some(1_000), None, None);
+        let mut absent = lot("absent", Some(0.5), Some(1_000));
         absent.state = "absent".to_owned();
         absent.provider_reset_unix_secs = Some(150);
-        let mut expired = lot("expired", Some(0.5), Some(1_000), None, None);
+        let mut expired = lot("expired", Some(0.5), Some(1_000));
         expired.provider_reset_unix_secs = Some(99);
-        let mut at_reset = lot("at-reset", Some(0.5), Some(1_000), None, None);
+        let mut at_reset = lot("at-reset", Some(0.5), Some(1_000));
         at_reset.provider_reset_unix_secs = Some(100);
-        let mut missing = lot("missing", Some(0.5), Some(1_000), None, None);
+        let mut missing = lot("missing", Some(0.5), Some(1_000));
         missing.provider_reset_unix_secs = None;
         let mut lots = vec![absent, expired, at_reset, missing, unobserved];
         let excluded = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             100,
             "plan",
             None,
@@ -2820,7 +2444,6 @@ mod tests {
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             100,
             "plan",
             None,
@@ -2850,14 +2473,7 @@ mod tests {
                 PRO_CAPACITY_RATIO,
                 100,
             );
-            let fallback = build_provider_lot_response(
-                &input,
-                ProviderLotTokenSums {
-                    provider_tokens: 0,
-                    used_before_cc_window: 0,
-                },
-                100,
-            );
+            let fallback = build_provider_lot_response(&input, 100);
             assert_eq!(fallback.provider_start_unix_secs, Some(0));
             assert_eq!(fallback.provider_reset_unix_secs, Some(18_000));
             let serialized = serde_json::to_value(&fallback).unwrap();
@@ -2865,7 +2481,6 @@ mod tests {
             let response = build_aggregate_window_response(
                 SubscriptionQuotaWindow::FiveHour,
                 &[fallback],
-                0,
                 100,
                 "plan",
                 None,
@@ -2883,18 +2498,10 @@ mod tests {
                 PRO_CAPACITY_RATIO,
                 100,
             );
-            let observed = build_provider_lot_response(
-                &input,
-                ProviderLotTokenSums {
-                    provider_tokens: 0,
-                    used_before_cc_window: 0,
-                },
-                100,
-            );
+            let observed = build_provider_lot_response(&input, 100);
             let response = build_aggregate_window_response(
                 SubscriptionQuotaWindow::FiveHour,
                 &[observed],
-                0,
                 100,
                 "plan",
                 None,
@@ -2919,7 +2526,6 @@ mod tests {
         let empty = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &[],
-            0,
             100,
             "plan",
             None,
@@ -3006,13 +2612,9 @@ mod tests {
             cc_window_reset_unix_secs: reset_unix_secs,
             pool_pace_fraction: None,
             next_reset_unix_secs: None,
-            used_tokens: 10,
             utilization: Some(utilization_percent / 100.0),
             utilization_percent: Some(utilization_percent),
-            capacity_to_now_tokens_estimate: Some(40.0),
-            projected_capacity_tokens_estimate: Some(40.0),
-            remaining_to_now_tokens_estimate: Some(30.0),
-            confidence: "estimated".to_owned(),
+            confidence: "observed".to_owned(),
             contributing_upstreams: 1,
             stale_upstreams: 0,
             missing_capacity_upstreams: 0,
@@ -3040,15 +2642,11 @@ mod tests {
         upstream_id: &str,
         utilization: Option<f64>,
         observed_at_unix_millis: Option<u64>,
-        capacity_estimate_tokens: Option<f64>,
-        capacity_to_now_tokens_estimate: Option<f64>,
     ) -> AggregateProviderLotResponse {
         lot_with_ratio(
             upstream_id,
             utilization,
             observed_at_unix_millis,
-            capacity_estimate_tokens,
-            capacity_to_now_tokens_estimate,
             PRO_CAPACITY_RATIO,
         )
     }
@@ -3057,8 +2655,6 @@ mod tests {
         upstream_id: &str,
         utilization: Option<f64>,
         observed_at_unix_millis: Option<u64>,
-        capacity_estimate_tokens: Option<f64>,
-        capacity_to_now_tokens_estimate: Option<f64>,
         capacity_ratio: f64,
     ) -> AggregateProviderLotResponse {
         AggregateProviderLotResponse {
@@ -3072,26 +2668,21 @@ mod tests {
             provider_reset_observed: true,
             observed_at_unix_millis,
             utilization,
-            capacity_estimate_tokens,
-            used_before_cc_window_tokens: 0,
-            capacity_to_now_tokens_estimate,
-            projected_capacity_tokens_estimate: capacity_to_now_tokens_estimate,
-            confidence: "estimated".to_owned(),
+            confidence: "observed".to_owned(),
             capacity_ratio,
         }
     }
 
     #[test]
-    fn aggregate_falls_back_to_header_mean_when_capacity_missing() {
+    fn aggregate_defaults_missing_metadata_to_pro_weight() {
         let lots = vec![
-            lot("u-1", Some(0.10), Some(100_000), None, None),
-            lot("u-2", Some(0.30), Some(100_000), None, None),
-            lot("u-3", None, None, None, None),
+            lot("u-1", Some(0.10), Some(100_000)),
+            lot("u-2", Some(0.30), Some(100_000)),
+            lot("u-3", None, None),
         ];
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             now_unix_secs_test(),
             "plan",
             None,
@@ -3108,19 +2699,12 @@ mod tests {
 
     #[test]
     fn aggregate_ignores_historical_idle_lots_for_missing_capacity_and_staleness() {
-        let mut historical_idle = lot("u-1", Some(0.0), Some(1_000), None, None);
+        let mut historical_idle = lot("u-1", Some(0.0), Some(1_000));
         historical_idle.state = "stale".to_owned();
-        let current_active = lot(
-            "u-1",
-            Some(0.50),
-            Some(2_000),
-            Some(1_000_000.0),
-            Some(500_000.0),
-        );
+        let current_active = lot("u-1", Some(0.50), Some(2_000));
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &[historical_idle, current_active],
-            500_000,
             now_unix_secs_test(),
             "plan",
             None,
@@ -3131,16 +2715,15 @@ mod tests {
     }
 
     #[test]
-    fn aggregate_uses_latest_observation_per_upstream_for_fallback() {
+    fn aggregate_uses_latest_observation_per_upstream() {
         let lots = vec![
-            lot("u-1", Some(0.40), Some(1_000), None, None),
-            lot("u-1", Some(0.60), Some(2_000), None, None),
-            lot("u-2", Some(0.20), Some(1_500), None, None),
+            lot("u-1", Some(0.40), Some(1_000)),
+            lot("u-1", Some(0.60), Some(2_000)),
+            lot("u-2", Some(0.20), Some(1_500)),
         ];
         let response = build_aggregate_window_response(
             SubscriptionQuotaWindow::FiveHour,
             &lots,
-            0,
             now_unix_secs_test(),
             "plan",
             None,
@@ -3151,28 +2734,6 @@ mod tests {
         assert!((utilization - 0.40).abs() < f64::EPSILON);
         assert_eq!(response.confidence, "plan_weighted");
         assert_eq!(response.contributing_upstreams, 2);
-    }
-
-    #[test]
-    fn aggregate_prefers_capacity_weighted_when_any_lot_has_capacity() {
-        let lots = vec![lot(
-            "u-1",
-            Some(0.50),
-            Some(1_000),
-            Some(1_000_000.0),
-            Some(500_000.0),
-        )];
-        let response = build_aggregate_window_response(
-            SubscriptionQuotaWindow::FiveHour,
-            &lots,
-            0,
-            now_unix_secs_test(),
-            "plan",
-            None,
-        );
-        assert!(response.utilization.is_some());
-        assert_eq!(response.confidence, "plan_weighted");
-        assert_eq!(response.contributing_upstreams, 1);
     }
 
     fn now_unix_secs_test() -> u64 {
@@ -3329,6 +2890,225 @@ mod tests {
         assert_eq!(aggregate.windows.len(), 1);
         assert_eq!(aggregate.windows[0].eligible_upstreams, 2);
         assert_eq!(aggregate.windows[0].contributing_upstreams, 1);
+    }
+
+    #[test]
+    fn quota_snapshot_contract_aggregate_serializes_observations_without_token_estimates() {
+        let lots = [lot("account", Some(0.25), Some(1_000))];
+        let window = build_aggregate_window_response(
+            SubscriptionQuotaWindow::FiveHour,
+            &lots,
+            now_unix_secs_test(),
+            "plan",
+            None,
+        );
+        let value = serde_json::to_value(window).unwrap();
+        assert_eq!(value["utilization_percent"], 25.0);
+        assert_eq!(value["confidence"], "plan_weighted");
+        assert_eq!(value["provider_lots"][0]["utilization"], 0.25);
+        assert!(value.get("used_tokens").is_none());
+        assert!(value.get("capacity_to_now_tokens_estimate").is_none());
+        assert!(value.get("projected_capacity_tokens_estimate").is_none());
+        assert!(value.get("remaining_to_now_tokens_estimate").is_none());
+        let lot = &value["provider_lots"][0];
+        assert!(lot.get("capacity_estimate_tokens").is_none());
+        assert!(lot.get("used_before_cc_window_tokens").is_none());
+        assert!(lot.get("capacity_to_now_tokens_estimate").is_none());
+        assert!(lot.get("projected_capacity_tokens_estimate").is_none());
+    }
+
+    #[tokio::test]
+    async fn quota_snapshot_contract_records_changed_windows_without_rewriting_siblings() {
+        let (_dir, _, storage) = open_quota_test_sqlite(12_000).await;
+        let initial = snapshot_for_deadband();
+        let mut sibling = initial.clone();
+        sibling.window = SubscriptionQuotaWindow::SevenDay;
+        let windows = [initial.window, sibling.window];
+        let provider = initial.provider;
+        record_pool_quota_snapshot_records(
+            &storage,
+            provider,
+            vec![initial.clone(), sibling.clone()],
+        )
+        .await
+        .unwrap();
+
+        let mut changed = initial.clone();
+        changed.snapshot_at_unix_secs += 60;
+        changed.utilization = Some(0.01);
+        let sibling_initial_at = sibling.snapshot_at_unix_secs;
+        sibling.snapshot_at_unix_secs += 60;
+        record_pool_quota_snapshot_records(&storage, provider, vec![changed.clone(), sibling])
+            .await
+            .unwrap();
+
+        let latest = storage
+            .list_latest_pool_quota_snapshot_summaries(provider, &windows)
+            .await
+            .unwrap();
+        assert_eq!(latest.len(), windows.len());
+        for summary in latest {
+            let expected_at = if summary.window == changed.window {
+                changed.snapshot_at_unix_secs
+            } else {
+                sibling_initial_at
+            };
+            assert_eq!(
+                summary.snapshot_at_unix_secs, expected_at,
+                "{:?}",
+                summary.window
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn quota_snapshot_contract_uses_whole_anthropic_observations() {
+        use cc_lb_storage_api::UpstreamSubscriptionQuotaStore as _;
+
+        let now = now_unix_secs_test();
+        let (_dir, clock, storage) = open_quota_test_sqlite(now).await;
+        let upstream = upstream_record(Uuid::from_u128(7));
+        let window = SubscriptionQuotaWindow::FiveHour;
+        let provider = PoolQuotaProvider::Anthropic;
+        let holder = dynamic_view_holder_with_quota_cache(std::sync::Arc::new(
+            crate::NoopSubscriptionQuotaCache,
+        ));
+        let max_staleness = holder.load().subscription_quota_routing_max_staleness_secs;
+        let reset = now + 3_600;
+        let mut sample = serde_json::from_value::<SubscriptionQuotaSample>(json!({
+            "upstream_id": upstream.id,
+            "window": "5h",
+            "source": "header",
+            "sample_kind": "sample",
+            "observed_at_unix_millis": now.saturating_sub(max_staleness + 1) * 1_000,
+            "ingested_at_unix_millis": now * 1_000,
+            "sample_id": Uuid::from_u128(1),
+            "utilization": 0.25,
+            "resets_at_unix_secs": reset,
+        }))
+        .unwrap();
+        storage
+            .record_subscription_quota_samples(std::slice::from_ref(&sample))
+            .await
+            .unwrap();
+        let windows = [window];
+        let upstreams = [upstream];
+        let current = || {
+            build_provider_pool_quota_snapshots_for_upstreams(
+                &storage,
+                &holder,
+                provider,
+                &windows,
+                &upstreams,
+                clock.as_ref(),
+            )
+        };
+        let stale = current().await.unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].record.utilization, Some(0.25));
+        assert_eq!(stale[0].record.stale_upstreams, 1);
+        assert_eq!(stale[0].record.capacity_ratio_sum, PRO_CAPACITY_RATIO);
+        assert_eq!(stale[0].confidence.as_deref(), Some("stale"));
+        assert_eq!(stale[0].pool_pace_fraction, Some(0.8));
+        assert_eq!(stale[0].next_reset_unix_secs, Some(reset));
+
+        sample.source = SubscriptionQuotaSource::Api;
+        sample.observed_at_unix_millis = now * 1_000;
+        sample.sample_id = Uuid::from_u128(2);
+        sample.utilization = None;
+        sample.resets_at_unix_secs = None;
+        storage
+            .record_subscription_quota_samples(std::slice::from_ref(&sample))
+            .await
+            .unwrap();
+        let missing = current().await.unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].record.utilization, None);
+        assert_eq!(missing[0].record.eligible_upstreams, 1);
+        assert_eq!(missing[0].record.missing_observation_upstreams, 1);
+        assert_eq!(missing[0].confidence.as_deref(), Some("low"));
+        assert_eq!(missing[0].next_reset_unix_secs, None);
+
+        clock.advance_secs(1);
+        sample.observed_at_unix_millis += 1_000;
+        sample.ingested_at_unix_millis += 1_000;
+        sample.sample_id = Uuid::from_u128(3);
+        sample.sample_kind = SubscriptionQuotaSampleKind::Absent;
+        storage
+            .record_subscription_quota_samples(std::slice::from_ref(&sample))
+            .await
+            .unwrap();
+        assert!(current().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_snapshot_contract_records_one_gap_when_a_window_becomes_absent() {
+        let (_dir, _, storage) = open_quota_test_sqlite(20_000).await;
+        let record = snapshot_for_deadband();
+        let provider = record.provider;
+        let window = record.window;
+        let first_at = record.snapshot_at_unix_secs;
+        let mut absent = record.clone();
+        absent.utilization = None;
+        absent.weighted_utilization_sum = 0.0;
+        absent.capacity_ratio_sum = 0.0;
+        absent.eligible_upstreams = 0;
+        absent.contributing_upstreams = 0;
+        absent.missing_observation_upstreams = 0;
+        absent.header_contributing_upstreams = 0;
+        absent.max_observed_at_unix_millis = None;
+
+        record_pool_quota_snapshot_records(&storage, provider, vec![absent.clone()])
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .list_latest_pool_quota_snapshot_summaries(provider, &[window])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        record_pool_quota_snapshot_records(&storage, provider, vec![record.clone()])
+            .await
+            .unwrap();
+        absent.snapshot_at_unix_secs += 60;
+        record_pool_quota_snapshot_records(&storage, provider, vec![absent.clone()])
+            .await
+            .unwrap();
+        absent.snapshot_at_unix_secs += POOL_SNAPSHOT_HEARTBEAT_SECS;
+        record_pool_quota_snapshot_records(&storage, provider, vec![absent])
+            .await
+            .unwrap();
+
+        let mut recovered = record;
+        recovered.snapshot_at_unix_secs += POOL_SNAPSHOT_HEARTBEAT_SECS + 120;
+        record_pool_quota_snapshot_records(&storage, provider, vec![recovered.clone()])
+            .await
+            .unwrap();
+        let rows = storage
+            .list_pool_quota_snapshot_summaries_in_range(
+                provider,
+                &[window],
+                first_at,
+                recovered.snapshot_at_unix_secs,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row.snapshot_at_unix_secs,
+                    row.eligible_upstreams,
+                    row.utilization
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (first_at, 2, Some(0.0)),
+                (first_at + 60, 0, None),
+                (recovered.snapshot_at_unix_secs, 2, Some(0.0)),
+            ]
+        );
     }
 
     #[tokio::test]

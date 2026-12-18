@@ -36,7 +36,7 @@ test('buildIgnoreFilenameRegex excludes test files, target, cargo/rustup, and _t
     `${root}/crates/cc-lb-server/src/main.rs`,
     `${root}/crates/cc-lb-server/src/proxy/handler.rs`,
     `${root}/crates/cc-lb-engine/src/pipeline.rs`,
-    `${root}/crates/cc-lb-signer-anthropic-key/src/lib.rs`,
+    `${root}/crates/cc-lb-signers/src/lib.rs`,
     `${root}/crates/cc-lb-storage-sqlite/src/store.rs`,
   ];
   for (const p of shouldKeep) {

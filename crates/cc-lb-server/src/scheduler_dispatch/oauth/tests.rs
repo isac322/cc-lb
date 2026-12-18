@@ -26,7 +26,9 @@ use cc_lb_storage_api::upstream::{
     UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
     UpstreamUpdate,
 };
-use cc_lb_storage_api::{MetaStore, Storage, StorageError, StorageResult};
+use cc_lb_storage_api::{
+    AnthropicCompatibilityKvStore, MetaStore, Storage, StorageError, StorageResult,
+};
 use cc_lb_upstream::{
     RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
     SigningCapability, UpstreamError,
@@ -1010,6 +1012,9 @@ fn registered_oauth_upstream() -> UpstreamRecord {
         warmup_dialect_plugin: None,
         last_warmup_at_unix_secs: None,
         workspace_id: None,
+        credential_mode: Default::default(),
+        wif_config: None,
+        wif_config_hash: None,
     }
 }
 
@@ -1027,6 +1032,7 @@ struct DispatchFixture {
     clock: Arc<TestClock>,
     refresh_entry_calls: Arc<AtomicUsize>,
     claim_calls: Arc<AtomicUsize>,
+    latest_version_reads: Arc<AtomicUsize>,
     /// Held so the quota sink stays open: dropping the receiver closes the
     /// channel and every successful poll's enqueue would fail.
     _quota_rx: tokio::sync::mpsc::Receiver<cc_lb_storage_api::SubscriptionQuotaSample>,
@@ -1101,6 +1107,7 @@ impl DispatchFixture {
             }),
             scheduler.backend.clone(),
         ));
+        let latest_version_reads = Arc::new(AtomicUsize::new(0));
         let dispatch_stores = Arc::new(Stores {
             upstreams: storage.clone(),
             vertex_state: Arc::new(crate::dynamic_view_builder::VertexState::new(
@@ -1114,7 +1121,10 @@ impl DispatchFixture {
             organization_metadata: storage.clone(),
             plan_tiers: storage.clone(),
             prompt_cache_observations: storage.clone(),
-            anthropic_compatibility_kv: storage.clone(),
+            anthropic_compatibility_kv: Arc::new(CountingCompatibilityKvStore {
+                inner: storage.clone(),
+                reads: latest_version_reads.clone(),
+            }),
             audit: Some(storage_dyn.clone()),
             federation: None,
         });
@@ -1162,6 +1172,7 @@ impl DispatchFixture {
             clock: test_clock,
             refresh_entry_calls,
             claim_calls,
+            latest_version_reads,
             _quota_rx: quota_rx,
         }
     }
@@ -1219,13 +1230,59 @@ impl DispatchFixture {
     }
 }
 
-/// A loopback URL whose port is guaranteed closed: the listener is bound and
-/// immediately dropped, so any request fails fast without real network use.
+/// A loopback URL on privileged port 1 (outside the OS ephemeral port range),
+/// which fails fast with `ECONNREFUSED` and cannot collide with concurrent
+/// `127.0.0.1:0` test listeners under parallel nextest execution.
 fn refused_token_url() -> Url {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
-    Url::parse(&format!("http://{addr}/oauth/token")).expect("token url")
+    Url::parse("http://127.0.0.1:1/oauth/token").expect("token url")
+}
+
+struct CountingCompatibilityKvStore {
+    inner: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+    reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl cc_lb_storage_api::AnthropicCompatibilityKvStore for CountingCompatibilityKvStore {
+    async fn put_codex_catalog(
+        &self,
+        write: &cc_lb_storage_api::CodexCatalogWrite<'_>,
+    ) -> StorageResult<bool> {
+        self.inner.put_codex_catalog(write).await
+    }
+
+    async fn put_compatibility_kv_value(
+        &self,
+        key: &str,
+        value: &str,
+        observed_at_unix_secs: u64,
+        source_url: Option<&str>,
+    ) -> StorageResult<()> {
+        self.inner
+            .put_compatibility_kv_value(key, value, observed_at_unix_secs, source_url)
+            .await
+    }
+
+    async fn put_compatibility_kv_failure(
+        &self,
+        key: &str,
+        attempted_at_unix_secs: u64,
+        error: &str,
+    ) -> StorageResult<()> {
+        self.inner
+            .put_compatibility_kv_failure(key, attempted_at_unix_secs, error)
+            .await
+    }
+
+    async fn get_compatibility_kv(
+        &self,
+        key: &str,
+    ) -> StorageResult<Option<cc_lb_storage_api::CompatibilityKvRecord>> {
+        if key == cc_lb_control::anthropic_compat::CLAUDE_CODE_LATEST_VERSION_KEY {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get_compatibility_kv(key).await
+    }
 }
 
 /// Counts `get_by_id` calls; `LazyRefresher::refresh_one` fetches the upstream
@@ -1639,6 +1696,342 @@ async fn poll_usage_persists_quota_and_cedar_ember_from_one_response() {
     let record = read_coupon(&fixture, upstream.id).await;
     assert!(record.status.is_none(), "malformed block clears the coupon");
     assert_eq!(record.epoch, Some(epoch));
+}
+
+#[tokio::test]
+async fn oauth_usage_tick_reuses_latest_version_across_concurrent_accounts() {
+    use cc_lb_control::anthropic_compat::{
+        CLAUDE_CODE_LATEST_VERSION_FALLBACK, CLAUDE_CODE_LATEST_VERSION_KEY,
+        CLAUDE_CODE_STABLE_VERSION_KEY, claude_code_user_agent,
+    };
+    use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
+    use cc_lb_scheduler::state_stores::OAuthUsagePollCursorsStore;
+    use cc_lb_scheduler::worker::{CronJob, SchedulerBackend};
+
+    const BEFORE: &str = "2.1.999";
+    const AFTER: &str = "2.1.1000";
+    const ACCOUNTS: usize = 9;
+    let fixture = DispatchFixture::new().await;
+    let storage = &fixture.storage;
+    let put_version =
+        |key, version| storage.put_compatibility_kv_value(key, version, 1_700_000_000, None);
+    put_version(CLAUDE_CODE_STABLE_VERSION_KEY, "2.1.274")
+        .await
+        .unwrap();
+    put_version(CLAUDE_CODE_LATEST_VERSION_KEY, BEFORE)
+        .await
+        .unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let cursors = match &fixture.dispatch.backend {
+        SchedulerBackend::Sqlite(sqlite) => OAuthUsagePollCursorsStore::new(sqlite.pool().clone()),
+        #[cfg(feature = "storage-postgres")]
+        SchedulerBackend::Postgres(_) => panic!("DispatchFixture uses SQLite"),
+    };
+    let mut accounts = Vec::new();
+    for _ in 0..ACCOUNTS {
+        let account =
+            create_usage_tick_account(&fixture, UpstreamKind::AnthropicOauth, &base_url).await;
+        cursors
+            .record_attempt(account, 1_700_000_000, 429)
+            .await
+            .unwrap();
+        accounts.push(account);
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let first_wave = Arc::new(tokio::sync::Barrier::new(8));
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let app_storage = storage.clone();
+    let app = axum::Router::new().route(
+        "/api/oauth/usage",
+        axum::routing::get(move |request: axum::extract::Request| {
+            let storage = app_storage.clone();
+            let tx = tx.clone();
+            let first_wave = first_wave.clone();
+            let first_tick_request = request_count.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if first_tick_request == 0 {
+                    storage
+                        .put_compatibility_kv_value(
+                            CLAUDE_CODE_LATEST_VERSION_KEY,
+                            AFTER,
+                            1_700_000_001,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                if first_tick_request < 8 {
+                    first_wave.wait().await;
+                }
+                tx.send(request.headers().clone()).unwrap();
+                http::StatusCode::FORBIDDEN
+            }
+        }),
+    );
+    let actual = async {
+        let tick = |tick_unix_secs| {
+            fixture.dispatch.dispatch_singleton(CronJob::OAuthUsagePoll(
+                OAuthUsagePollCronJob::new(tick_unix_secs),
+            ))
+        };
+        tick(1_700_000_000).await.unwrap();
+        assert_eq!(fixture.latest_version_reads.load(Ordering::Relaxed), 0);
+        assert!(rx.try_recv().is_err(), "backed-off accounts must not poll");
+        fixture.clock.advance_secs(121);
+
+        // The ninth poll cannot read the database before the first response, by
+        // which time the first wave has committed the next version.
+        for (reads, (time, expected)) in [(1_700_000_121, BEFORE), (1_700_000_181, AFTER)]
+            .into_iter()
+            .enumerate()
+        {
+            tick(time).await.unwrap();
+            let mut tokens = std::collections::HashSet::new();
+            for _ in 0..ACCOUNTS {
+                let headers = rx.try_recv().expect("each account must poll");
+                assert_eq!(
+                    headers[http::header::USER_AGENT],
+                    claude_code_user_agent(expected)
+                );
+                assert_eq!(headers["anthropic-beta"], "oauth-2025-04-20");
+                assert!(!headers.contains_key("anthropic-version"));
+                assert!(tokens.insert(headers[http::header::AUTHORIZATION].clone()));
+            }
+            assert!(rx.try_recv().is_err(), "no extra HTTP requests");
+            assert_eq!(
+                fixture.latest_version_reads.load(Ordering::Relaxed),
+                reads + 1
+            );
+        }
+
+        // A new tick distinguishes a missing row from a row with an empty value.
+        sqlx::query("DELETE FROM anthropic_compatibility_kv_v1 WHERE key = ?")
+            .bind(CLAUDE_CODE_LATEST_VERSION_KEY)
+            .execute(storage.pool())
+            .await
+            .unwrap();
+        tick(1_700_000_241).await.unwrap();
+        for _ in 0..ACCOUNTS {
+            assert_eq!(
+                rx.try_recv().unwrap()[http::header::USER_AGENT],
+                claude_code_user_agent(CLAUDE_CODE_LATEST_VERSION_FALLBACK)
+            );
+        }
+        storage
+            .put_compatibility_kv_value(CLAUDE_CODE_LATEST_VERSION_KEY, "", 1_700_000_121, None)
+            .await
+            .unwrap();
+        tick(1_700_000_301).await.unwrap();
+        for _ in 0..ACCOUNTS {
+            assert_eq!(rx.try_recv().unwrap()[http::header::USER_AGENT], "");
+        }
+
+        // Direct calls must remain independent and notice a KV update immediately.
+        for (reads, (time, version)) in [(1_700_000_181, BEFORE), (1_700_000_182, AFTER)]
+            .into_iter()
+            .enumerate()
+        {
+            storage
+                .put_compatibility_kv_value(CLAUDE_CODE_LATEST_VERSION_KEY, version, time, None)
+                .await
+                .unwrap();
+            fixture
+                .dispatch
+                .poll_usage(accounts[0], None)
+                .await
+                .unwrap();
+            assert_eq!(
+                rx.try_recv().unwrap()[http::header::USER_AGENT],
+                claude_code_user_agent(version)
+            );
+            assert_eq!(
+                fixture.latest_version_reads.load(Ordering::Relaxed),
+                reads + 5
+            );
+        }
+    };
+    tokio::select! {
+        result = axum::serve(listener, app) => panic!("usage fixture stopped: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), actual) => {
+            result.expect("usage fixture timed out");
+        },
+    }
+}
+
+#[tokio::test]
+async fn oauth_usage_tick_isolates_a_latest_version_lookup_failure() {
+    use cc_lb_control::anthropic_compat::{CLAUDE_CODE_LATEST_VERSION_KEY, claude_code_user_agent};
+    use cc_lb_scheduler::jobs::oauth_usage_poll::{
+        OAuthUsagePollCronJob, OAuthUsagePollObservation,
+    };
+    use cc_lb_scheduler::worker::CronJob;
+    use cc_lb_storage_api::AnthropicCompatibilityKvStore;
+
+    let fixture = DispatchFixture::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    sqlx::query("INSERT INTO anthropic_compatibility_kv_v1 (key, value) VALUES (?, 'bad-json')")
+        .bind(CLAUDE_CODE_LATEST_VERSION_KEY)
+        .execute(fixture.storage.pool())
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let tx = tx.clone();
+        async move {
+            let path = request.uri().path();
+            tx.send((path.to_owned(), request.headers().clone()))
+                .unwrap();
+            if path.ends_with(":retrieveUserQuotaSummary") {
+                http::StatusCode::TOO_MANY_REQUESTS
+            } else {
+                http::StatusCode::FORBIDDEN
+            }
+        }
+    });
+
+    let actual = async {
+        for kind in [
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::XaiOauth,
+        ] {
+            create_usage_tick_account(&fixture, kind, &base_url).await;
+        }
+        assert_eq!(
+            fixture
+                .dispatch
+                .poll_usage(Uuid::new_v4(), None)
+                .await
+                .unwrap(),
+            OAuthUsagePollObservation::Skip,
+        );
+
+        let check_non_anthropic_requests =
+            |rx: &mut tokio::sync::mpsc::UnboundedReceiver<(String, http::HeaderMap)>| {
+                let mut requests = std::collections::BTreeMap::new();
+                while let Ok((path, headers)) = rx.try_recv() {
+                    assert!(
+                        requests.insert(path, headers).is_none(),
+                        "unexpected repeat"
+                    );
+                }
+                assert_eq!(requests.len(), 5);
+                for (path, headers) in requests {
+                    if path.ends_with("/usage") {
+                        assert_eq!(headers[http::header::USER_AGENT], "codex-cli");
+                    } else if path.ends_with(":retrieveUserQuotaSummary") {
+                        assert_eq!(headers[http::header::USER_AGENT], "");
+                    } else {
+                        assert!(matches!(
+                            path.as_str(),
+                            "/v1/settings" | "/v1/user" | "/v1/billing"
+                        ));
+                    }
+                }
+            };
+        let tick = |time| {
+            fixture
+                .dispatch
+                .dispatch_singleton(CronJob::OAuthUsagePoll(OAuthUsagePollCronJob::new(time)))
+        };
+        tick(1_700_000_000).await.unwrap();
+        check_non_anthropic_requests(&mut rx);
+        assert_eq!(fixture.latest_version_reads.load(Ordering::Relaxed), 0);
+
+        let first =
+            create_usage_tick_account(&fixture, UpstreamKind::AnthropicOauth, &base_url).await;
+        create_usage_tick_account(&fixture, UpstreamKind::AnthropicOauth, &base_url).await;
+        let error = fixture.dispatch.poll_usage(first, None).await.unwrap_err();
+        assert!(matches!(
+            error, cc_lb_scheduler::error::SchedulerError::Job(message) if message.contains("serialization")
+        ));
+        fixture.clock.advance_secs(121);
+        tick(1_700_000_121).await.unwrap();
+        check_non_anthropic_requests(&mut rx);
+        assert_eq!(fixture.latest_version_reads.load(Ordering::Relaxed), 2);
+
+        const RECOVERED: &str = "2.1.999";
+        fixture
+            .storage
+            .put_compatibility_kv_value(
+                CLAUDE_CODE_LATEST_VERSION_KEY,
+                RECOVERED,
+                1_700_000_122,
+                None,
+            )
+            .await
+            .unwrap();
+        fixture.clock.advance_secs(121);
+        tick(1_700_000_242).await.unwrap();
+        let requests: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        let anthropic: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path == "/api/oauth/usage")
+            .collect();
+        assert_eq!(anthropic.len(), 2);
+        for (_, headers) in anthropic {
+            assert_eq!(
+                headers[http::header::USER_AGENT],
+                claude_code_user_agent(RECOVERED)
+            );
+        }
+        assert_eq!(fixture.refresh_entry_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.latest_version_reads.load(Ordering::Relaxed), 3);
+    };
+    tokio::select! {
+        result = axum::serve(listener, app) => panic!("usage fixture stopped: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), actual) => {
+            result.expect("usage fixture timed out");
+        },
+    }
+}
+
+async fn create_usage_tick_account(
+    fixture: &DispatchFixture,
+    kind: UpstreamKind,
+    base_url: &Url,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let bundle = OAuthTokenBundle {
+        access_token: format!("local-usage-test-{id}"),
+        refresh_token: String::new(),
+        expires_at_unix_secs: 1_700_003_600,
+        refresh_token_expires_at_unix_secs: None,
+        account_id: None,
+        project_id: (kind == UpstreamKind::GeminiOauth).then(|| "local-project".to_owned()),
+        oauth_profile: Default::default(),
+        scopes: Vec::new(),
+        never_refresh: true,
+    };
+    UpstreamStore::create(
+        fixture.storage.as_ref(),
+        UpstreamCreate {
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            id,
+            name: format!("local-usage-{id}"),
+            kind,
+            base_url: Some(base_url.clone()),
+            api_key_ciphertext: None,
+            oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                tokens: EncryptedOAuthTokens::encrypt(&fixture.aead, &bundle, id.as_bytes())
+                    .unwrap(),
+                never_refresh: true,
+            }),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .unwrap();
+    id
 }
 
 /// Fresh install before the first compat-refresh tick: the latest row is

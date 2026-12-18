@@ -3,8 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use async_trait::async_trait;
 use cc_lb_storage_api::{
     OverviewExcludedErrorBucket, RequestEvent, StorageError, StorageResult, UsageRollup,
-    UsageRollupResolution, UsageRollupRun, UsageRollupStore, UsageTokenInterval,
-    UsageTokenIntervalStore, UsageTokenIntervalSum, normalize_usage_rollup_dimension,
+    UsageRollupResolution, UsageRollupRun, UsageRollupStore, normalize_usage_rollup_dimension,
 };
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
@@ -18,7 +17,6 @@ const GEMINI_RECONCILIATION_ID: &str = "canonicalize_gemini_model_identity";
 const ROLLUP_BATCH_LIMIT: i64 = 10_000;
 const MINUTE_SECS: u64 = 60;
 const HOUR_SECS: u64 = 60 * 60;
-const TOKEN_INTERVAL_BATCH_SIZE: usize = 100;
 
 // Both keys are global-only. Empty holds unprocessed/unrecoverable old counts;
 // this key records retained legacy events without a captured upstream UUID.
@@ -91,7 +89,8 @@ impl RollupDelta {
         self.request_count = self.request_count.saturating_add(1);
         self.input_tokens = self
             .input_tokens
-            .saturating_add(event.input_tokens.unwrap_or(0));
+            .saturating_add(event.input_tokens.unwrap_or_default())
+            .saturating_add(event.tool_use_prompt_tokens.unwrap_or_default());
         self.output_tokens = self
             .output_tokens
             .saturating_add(event.output_tokens.unwrap_or(0));
@@ -271,11 +270,31 @@ impl UsageRollupStore for SqliteStorage {
         window_start_unix_secs: u64,
         window_end_unix_secs: u64,
     ) -> StorageResult<Vec<UsageRollup>> {
-        if window_end_unix_secs < window_start_unix_secs {
+        self.query_usage_rollups_filtered(
+            resolution,
+            window_start_unix_secs,
+            window_end_unix_secs,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn query_usage_rollups_filtered(
+        &self,
+        resolution: UsageRollupResolution,
+        window_start_unix_secs: u64,
+        window_end_unix_secs: u64,
+        upstream_ids: Option<&[Uuid]>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Vec<UsageRollup>> {
+        if window_end_unix_secs < window_start_unix_secs
+            || upstream_ids.is_some_and(<[_]>::is_empty)
+        {
             return Ok(Vec::new());
         }
 
-        let rows = sqlx::query(
+        let mut query = sqlx::QueryBuilder::<Sqlite>::new(
             "SELECT resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
               request_count, input_tokens, output_tokens, cache_creation_input_tokens, \
               cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, \
@@ -287,19 +306,55 @@ impl UsageRollupStore for SqliteStorage {
               cost_cache_creation_5m_micros, cost_cache_creation_1h_micros, \
               cost_cache_read_micros, cost_cache_write_30m_micros, cost_cache_write_12h_micros, \
               cost_components_event_count, priced_event_count, unpriced_event_count, unmetered_event_count, \
-              rollup.effective_cache_write_input_tokens \
-              FROM usage_rollups_v2 AS rollup \
-              WHERE rollup.resolution = ? AND rollup.bucket_start_unix_secs >= ? AND rollup.bucket_start_unix_secs < ? \
-              ORDER BY bucket_start_unix_secs ASC",
-        )
-        .bind(resolution.as_str())
-        .bind(u64_to_i64(window_start_unix_secs, "usage rollup range start")?)
-        .bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?)
-        .fetch_all(self.pool())
-        .await
-        .map_err(map_sqlx_error)?;
+              rollup.effective_cache_write_input_tokens FROM ",
+        );
+        if let Some(ids) = upstream_ids.filter(|ids| ids.len() > 1) {
+            // Drive one indexed range per upstream. Otherwise SQLite may scan the
+            // whole time window to preserve order. One JSON bind handles large fleets.
+            let ids = serde_json::to_string(ids).map_err(|error| StorageError::Fatal {
+                message: format!("encoding rollup upstream IDs: {error}"),
+            })?;
+            query
+                .push("(SELECT DISTINCT value FROM json_each(")
+                .push_bind(ids)
+                .push(")) AS scope CROSS JOIN usage_rollups_v2 AS rollup ON rollup.upstream_id = scope.value");
+        } else {
+            query.push("usage_rollups_v2 AS rollup");
+        }
+        query
+            .push(" WHERE rollup.resolution = ")
+            .push_bind(resolution.as_str());
+        query
+            .push(" AND rollup.bucket_start_unix_secs >= ")
+            .push_bind(u64_to_i64(
+                window_start_unix_secs,
+                "usage rollup range start",
+            )?);
+        query
+            .push(" AND rollup.bucket_start_unix_secs < ")
+            .push_bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?);
+        if let Some([id]) = upstream_ids {
+            query
+                .push(" AND rollup.upstream_id = ")
+                .push_bind(id.to_string());
+        }
+        if let Some(id) = principal_id {
+            query.push(" AND rollup.principal_id = ").push_bind(id);
+        }
+        query.push(" ORDER BY rollup.bucket_start_unix_secs ASC");
+        let rows = query
+            .build()
+            .fetch_all(self.pool())
+            .await
+            .map_err(map_sqlx_error)?;
 
-        rows.into_iter().map(row_to_usage_rollup).collect()
+        rows.into_iter()
+            .map(|row| {
+                row_to_usage_rollup(row).map_err(|error| StorageError::Corrupted {
+                    message: format!("decoding usage rollup: {error}"),
+                })
+            })
+            .collect()
     }
 
     async fn query_overview_excluded_error_buckets_in_range(
@@ -368,74 +423,6 @@ impl UsageRollupStore for SqliteStorage {
     }
 }
 
-#[async_trait]
-impl UsageTokenIntervalStore for SqliteStorage {
-    async fn sum_usage_tokens_for_intervals(
-        &self,
-        intervals: &[UsageTokenInterval],
-    ) -> StorageResult<Vec<UsageTokenIntervalSum>> {
-        let mut sums = Vec::with_capacity(intervals.len());
-        for (batch_index, batch) in intervals.chunks(TOKEN_INTERVAL_BATCH_SIZE).enumerate() {
-            let values = std::iter::repeat_n("(?, ?, ?, ?, ?)", batch.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "WITH intervals(ordinal, interval_id, upstream_id, start_unix_secs, end_unix_secs) \
-                 AS (VALUES {values}) \
-                 SELECT intervals.interval_id AS interval_id, \
-                        COALESCE(SUM(rollup.input_tokens + rollup.output_tokens + \
-                                     rollup.cache_creation_input_tokens + \
-                                     rollup.cache_read_input_tokens), 0) AS tokens \
-                 FROM intervals \
-                 LEFT JOIN usage_rollups_v2 rollup \
-                   ON rollup.upstream_id = intervals.upstream_id \
-                  AND rollup.resolution = 'minute' \
-                  AND rollup.bucket_start_unix_secs >= intervals.start_unix_secs \
-                  AND rollup.bucket_start_unix_secs <= intervals.end_unix_secs \
-                 GROUP BY intervals.ordinal, intervals.interval_id \
-                 ORDER BY intervals.ordinal ASC"
-            );
-            let mut query = sqlx::query(AssertSqlSafe(sql));
-            for (interval_index, interval) in batch.iter().enumerate() {
-                let ordinal = batch_index
-                    .checked_mul(TOKEN_INTERVAL_BATCH_SIZE)
-                    .and_then(|value| value.checked_add(interval_index))
-                    .and_then(|value| i64::try_from(value).ok())
-                    .ok_or_else(|| StorageError::Fatal {
-                        message:
-                            "usage token interval ordinal cannot be represented as sqlite INTEGER"
-                                .to_owned(),
-                    })?;
-                query = query
-                    .bind(ordinal)
-                    .bind(u64_to_i64(interval.interval_id, "usage token interval id")?)
-                    .bind(interval.upstream_id.to_string())
-                    .bind(u64_to_i64(
-                        interval.start_unix_secs,
-                        "usage token interval start",
-                    )?)
-                    .bind(u64_to_i64(
-                        interval.end_unix_secs,
-                        "usage token interval end",
-                    )?);
-            }
-            let rows = query.fetch_all(self.pool()).await.map_err(map_sqlx_error)?;
-            for row in rows {
-                sums.push(UsageTokenIntervalSum {
-                    interval_id: i64_to_u64(
-                        row.try_get("interval_id").map_err(map_sqlx_error)?,
-                        "usage token interval id",
-                    )?,
-                    tokens: i64_to_u64(
-                        row.try_get("tokens").map_err(map_sqlx_error)?,
-                        "usage token interval sum",
-                    )?,
-                });
-            }
-        }
-        Ok(sums)
-    }
-}
 async fn merge_stale_gemini_rollups(
     tx: &mut Transaction<'_, Sqlite>,
     nested: bool,
@@ -1003,6 +990,7 @@ async fn rollup_usage_once_inner(storage: &SqliteStorage) -> StorageResult<Usage
     let rows = sqlx::query(
         "SELECT id, ts, list_ts_ms, source_kind, event_kind, principal_id, upstream_id, \
          upstream_name, model, list_status, error_code, input_tokens, output_tokens, \
+         tool_use_prompt_tokens, \
          cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, \
          cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, \
          list_cost_input_micros, list_cost_output_micros, \
@@ -1022,6 +1010,7 @@ async fn rollup_usage_once_inner(storage: &SqliteStorage) -> StorageResult<Usage
         sqlx::query(
             "SELECT id, ts, list_ts_ms, source_kind, event_kind, principal_id, upstream_id, \
              upstream_name, model, list_status, error_code, input_tokens, output_tokens, \
+             tool_use_prompt_tokens, \
              cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, \
              cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, \
              list_cost_input_micros, list_cost_output_micros, \
@@ -1461,6 +1450,7 @@ fn rollup_event_from_row(
         })?,
         error_code: row.try_get("error_code").map_err(map_sqlx_error)?,
         input_tokens: optional_u64("input_tokens")?,
+        tool_use_prompt_tokens: optional_u64("tool_use_prompt_tokens")?,
         output_tokens: optional_u64("output_tokens")?,
         cache_creation_input_tokens: optional_u64("cache_creation_input_tokens")?,
         cache_read_input_tokens: optional_u64("cache_read_input_tokens")?,
@@ -1503,12 +1493,34 @@ fn rollup_event_from_row(
 
 fn event_has_positive_tokens(event: &RequestEvent) -> bool {
     event.input_tokens.unwrap_or(0) > 0
+        || event.tool_use_prompt_tokens.unwrap_or_default() > 0
         || event.output_tokens.unwrap_or(0) > 0
         || event.cache_creation_input_tokens.unwrap_or(0) > 0
         || event.cache_read_input_tokens.unwrap_or(0) > 0
         || event.cache_write_input_tokens.unwrap_or(0) > 0
         || event.cache_write_input_tokens_30m.unwrap_or(0) > 0
         || event.cache_write_input_tokens_12h.unwrap_or(0) > 0
+}
+
+#[cfg(test)]
+#[test]
+fn rollup_counts_tool_prompt_tokens_as_billable_input() {
+    let mut delta = RollupDelta::default();
+    delta.add_event(&RequestEvent {
+        input_tokens: Some(11),
+        output_tokens: Some(3),
+        tool_use_prompt_tokens: Some(7),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent {
+        tool_use_prompt_tokens: Some(5),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent::default());
+    assert_eq!(delta.input_tokens, 23);
+    assert_eq!(delta.output_tokens, 3);
+    assert_eq!(delta.unpriced_event_count, 2);
+    assert_eq!(delta.unmetered_event_count, 1);
 }
 
 fn is_overview_excluded_status(status: u16) -> bool {

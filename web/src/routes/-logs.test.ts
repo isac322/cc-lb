@@ -19,6 +19,29 @@ describe('logsSearchSchema', () => {
     expect(parsed.until_unix_secs).toBe(1700003600);
   });
 
+  it('keeps the harness and ignores retired identity controls in pasted URLs', () => {
+    expect(
+      logsSearchSchema.parse({
+        harness: 'codex',
+        harness_session_id: 'logical',
+        thread_id: 'raw',
+        request_kind: 'review',
+        missing_identity: 'session',
+      }),
+    ).toEqual({ harness: 'codex', session: 'raw' });
+  });
+
+  it.each(['', 123])(
+    'ignores invalid harness values (%j) without losing the session',
+    (harness) => {
+      const filters = logsSearchSchema.parse({ harness, session: 'thread-a' });
+      expect(buildLiveFilters(filters)).toMatchObject({
+        thread_id: 'thread-a',
+      });
+      expect(buildHistoricalFilters(filters)).not.toHaveProperty('harness');
+    },
+  );
+
   it('handles missing optional params', () => {
     const parsed = logsSearchSchema.parse({});
     expect(parsed.since_unix_secs).toBeUndefined();
@@ -163,6 +186,27 @@ describe('buildHistoricalFilters', () => {
     expect(buildLiveFilters(filters)).toEqual(live);
     expect(buildLiveFilters(filters)).not.toHaveProperty('status');
     expect(buildLiveFilters(filters)).not.toHaveProperty('session');
+  });
+
+  it('passes harness and the original session to history and the live stream', () => {
+    const parsed = logsSearchSchema.parse({
+      principal_id: 'p1',
+      harness: 'opencode',
+      session: 'Raw.Foo',
+      event_kind: 'messages',
+      since_unix_secs: 100,
+    });
+    const expected = {
+      principal_id: 'p1',
+      harness: 'opencode',
+      thread_id: 'Raw.Foo',
+      event_kind: 'messages',
+    };
+    expect(buildHistoricalFilters(parsed)).toEqual({
+      ...expected,
+      since_unix_secs: '100',
+    });
+    expect(buildLiveFilters(parsed)).toEqual(expected);
   });
 
   it('lists generation requests when the URL names no kind and every kind for all', () => {

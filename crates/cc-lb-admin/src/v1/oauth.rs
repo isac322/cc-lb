@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use axum::Router;
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -59,8 +61,8 @@ const PKCE_FLOW_TTL_SECS: u64 = 900;
 const METADATA_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_OAUTH_UPSTREAM_BASE_URL: &str = "https://api.anthropic.com";
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> crate::rbac::routes::ProtectedRouter {
+    crate::rbac::routes::ProtectedRouter::new()
         .route("/admin/v1/oauth/draft/start", post(start_oauth_draft))
         .route("/admin/v1/oauth/draft/complete", post(complete_oauth_draft))
         .route(
@@ -94,6 +96,90 @@ struct UpstreamOAuthStatusResponse {
     #[serde(flatten)]
     account_identity: OAuthAccountIdentity,
 }
+
+/// Inventory fields used by the reconnect classifier, without scopes or identity.
+#[derive(Debug, Serialize)]
+pub(super) struct OAuthReconnectProjection {
+    has_credentials: bool,
+    status: &'static str,
+    expires_at_unix_secs: Option<u64>,
+    refresh_token_present: bool,
+    refresh_token_expires_at_unix_secs: Option<u64>,
+    mode: Option<OAuthTokenMode>,
+    can_refresh: bool,
+}
+
+impl OAuthReconnectProjection {
+    fn unavailable(status: &'static str, has_credentials: bool) -> Self {
+        Self {
+            has_credentials,
+            status,
+            expires_at_unix_secs: None,
+            refresh_token_present: false,
+            refresh_token_expires_at_unix_secs: None,
+            mode: None,
+            can_refresh: false,
+        }
+    }
+
+    fn from_bundle(bundle: &OAuthTokenBundle, now: u64) -> Self {
+        Self {
+            has_credentials: true,
+            status: if bundle.expires_at_unix_secs <= now {
+                "expired"
+            } else {
+                "active"
+            },
+            expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
+            refresh_token_present: !bundle.refresh_token.is_empty(),
+            // A stored refresh deadline cannot drive warnings for access-only grants.
+            refresh_token_expires_at_unix_secs: if bundle.never_refresh {
+                None
+            } else {
+                bundle.refresh_token_expires_at_unix_secs
+            },
+            mode: Some(OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
+            can_refresh: !bundle.never_refresh,
+        }
+    }
+}
+
+fn read_oauth_bundle(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+) -> Result<OAuthTokenBundle, OAuthReconnectProjection> {
+    let Some(encrypted) = upstream.oauth_credentials.as_ref() else {
+        return Err(OAuthReconnectProjection::unavailable("missing", false));
+    };
+    encrypted
+        .decrypt(state.aead.as_ref(), upstream.id.as_bytes())
+        .map_err(|error| {
+            tracing::warn!(
+                error = %error,
+                upstream_id = %upstream.id,
+                "upstream oauth credential decrypt failed"
+            );
+            OAuthReconnectProjection::unavailable("corrupted", true)
+        })
+}
+
+pub(super) fn oauth_inventory_credential(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+    now: u64,
+) -> Option<(OAuthReconnectProjection, Option<OAuthTokenBundle>)> {
+    if upstream.kind.credential_kind() != cc_lb_domain::CredentialKind::Oauth {
+        return None;
+    }
+    Some(match read_oauth_bundle(state, upstream) {
+        Ok(bundle) => (
+            OAuthReconnectProjection::from_bundle(&bundle, now),
+            Some(bundle),
+        ),
+        Err(projection) => (projection, None),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum OAuthProvider {
@@ -1573,7 +1659,13 @@ async fn create_upstream_from_oauth_draft(
                 )
                 .await;
             }
-            publish_xai_onboarding_quota(storage.as_ref(), &created, &mut samples).await;
+            publish_xai_onboarding_quota(
+                storage.as_ref(),
+                &state.dynamic_view,
+                &created,
+                &mut samples,
+            )
+            .await;
         }
         if let Some(organization_record) = completion.organization_metadata_record.as_ref()
             && let Err(error) = storage.put_organization_metadata(organization_record).await
@@ -1915,99 +2007,37 @@ async fn get_oauth_status(
         Err(error) => return storage_error_response(&error),
     };
 
-    if !matches!(
-        upstream.kind,
-        UpstreamKind::AnthropicOauth
-            | UpstreamKind::OpenaiOauth
-            | UpstreamKind::GeminiOauth
-            | UpstreamKind::XaiOauth
-    ) {
-        return Json(UpstreamOAuthStatusResponse {
-            upstream_id: upstream.id.to_string(),
-            kind: upstream.kind,
-            has_credentials: false,
-            status: "wrong_kind",
-            expires_at_unix_secs: None,
-            refresh_token_present: false,
-            refresh_token_expires_at_unix_secs: None,
-            scopes: Vec::new(),
-            mode: None,
-            can_refresh: false,
-            account_identity: OAuthAccountIdentity::default(),
-        })
-        .into_response();
-    }
-
-    let Some(encrypted) = upstream.oauth_credentials.as_ref() else {
-        return Json(UpstreamOAuthStatusResponse {
-            upstream_id: upstream.id.to_string(),
-            kind: upstream.kind,
-            has_credentials: false,
-            status: "missing",
-            expires_at_unix_secs: None,
-            refresh_token_present: false,
-            refresh_token_expires_at_unix_secs: None,
-            scopes: Vec::new(),
-            mode: None,
-            can_refresh: false,
-            account_identity: OAuthAccountIdentity::default(),
-        })
-        .into_response();
+    let credentials = if upstream.kind.credential_kind() == cc_lb_domain::CredentialKind::Oauth {
+        read_oauth_bundle(&state, &upstream)
+    } else {
+        Err(OAuthReconnectProjection::unavailable("wrong_kind", false))
     };
-
-    match encrypted.decrypt(state.aead.as_ref(), upstream.id.as_bytes()) {
+    let (projection, scopes, account_identity) = match credentials {
         Ok(bundle) => {
             let account_identity =
                 provider_account_identity(storage.as_ref(), &upstream, &bundle).await;
-            let now = cc_lb_clock::unix_secs(state.clock.now());
-            let status = if bundle.expires_at_unix_secs <= now {
-                "expired"
-            } else {
-                "active"
-            };
-            Json(UpstreamOAuthStatusResponse {
-                upstream_id: upstream.id.to_string(),
-                kind: upstream.kind,
-                has_credentials: true,
-                status,
-                expires_at_unix_secs: Some(bundle.expires_at_unix_secs),
-                refresh_token_present: !bundle.refresh_token.is_empty(),
-                // The 30-day refresh-token clock is meaningless for a
-                // long-lived credential and must not drive a UI warning.
-                refresh_token_expires_at_unix_secs: if bundle.never_refresh {
-                    None
-                } else {
-                    bundle.refresh_token_expires_at_unix_secs
-                },
-                scopes: bundle.scopes,
-                mode: Some(OAuthTokenMode::from_never_refresh(bundle.never_refresh)),
-                can_refresh: !bundle.never_refresh,
-                account_identity,
-            })
-            .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = %error,
-                %upstream_id,
-                "upstream oauth credential decrypt failed"
+            let projection = OAuthReconnectProjection::from_bundle(
+                &bundle,
+                cc_lb_clock::unix_secs(state.clock.now()),
             );
-            Json(UpstreamOAuthStatusResponse {
-                upstream_id: upstream.id.to_string(),
-                kind: upstream.kind,
-                has_credentials: true,
-                status: "corrupted",
-                expires_at_unix_secs: None,
-                refresh_token_present: false,
-                refresh_token_expires_at_unix_secs: None,
-                scopes: Vec::new(),
-                mode: None,
-                can_refresh: false,
-                account_identity: OAuthAccountIdentity::default(),
-            })
-            .into_response()
+            (projection, bundle.scopes, account_identity)
         }
-    }
+        Err(projection) => (projection, Vec::new(), OAuthAccountIdentity::default()),
+    };
+    Json(UpstreamOAuthStatusResponse {
+        upstream_id: upstream.id.to_string(),
+        kind: upstream.kind,
+        has_credentials: projection.has_credentials,
+        status: projection.status,
+        expires_at_unix_secs: projection.expires_at_unix_secs,
+        refresh_token_present: projection.refresh_token_present,
+        refresh_token_expires_at_unix_secs: projection.refresh_token_expires_at_unix_secs,
+        scopes,
+        mode: projection.mode,
+        can_refresh: projection.can_refresh,
+        account_identity,
+    })
+    .into_response()
 }
 
 fn provider_metadata_records(
@@ -2041,13 +2071,23 @@ pub(super) async fn provider_account_identity(
         .await
         .ok()
         .flatten();
-    let (mut identity, metadata_generation) = oauth_account_from_bootstrap(
+    provider_account_identity_from_bootstrap(
+        upstream,
+        bundle,
         metadata
             .as_ref()
             .and_then(|record| record.raw_bootstrap.as_deref()),
-    );
+    )
+}
+
+pub(super) fn provider_account_identity_from_bootstrap(
+    upstream: &UpstreamRecord,
+    bundle: &OAuthTokenBundle,
+    raw_bootstrap: Option<&str>,
+) -> OAuthAccountIdentity {
     match upstream.kind {
         UpstreamKind::OpenaiOauth => {
+            let (mut identity, _) = oauth_account_from_bootstrap(raw_bootstrap);
             let claims = openai_identity_from_token(&bundle.access_token);
             let account_id = bundle
                 .account_id
@@ -2062,25 +2102,24 @@ pub(super) async fn provider_account_identity(
                 identity.plan = identity.plan.or(claims.plan);
             }
             identity.account_id = account_id;
+            identity
         }
-        UpstreamKind::XaiOauth => {
-            identity = metadata
-                .as_ref()
-                .and_then(|record| {
-                    XaiBootstrap::bound(
-                        record,
-                        bundle.account_id.as_deref(),
-                        upstream.oauth_token_generation,
-                    )
-                })
-                .map(|bootstrap| bootstrap.oauth_account)
-                .unwrap_or_else(|| {
-                    let mut claims = xai_identity_from_token(&bundle.access_token);
-                    claims.account_id.clone_from(&bundle.account_id);
-                    claims
-                });
-        }
+        UpstreamKind::XaiOauth => raw_bootstrap
+            .and_then(|raw| {
+                XaiBootstrap::bound_from_raw(
+                    raw,
+                    bundle.account_id.as_deref(),
+                    upstream.oauth_token_generation,
+                )
+            })
+            .map(|bootstrap| bootstrap.oauth_account)
+            .unwrap_or_else(|| {
+                let mut claims = xai_identity_from_token(&bundle.access_token);
+                claims.account_id.clone_from(&bundle.account_id);
+                claims
+            }),
         UpstreamKind::GeminiOauth => {
+            let (mut identity, metadata_generation) = oauth_account_from_bootstrap(raw_bootstrap);
             if !gemini_identity_is_bound(
                 &identity,
                 bundle.account_id.as_deref(),
@@ -2099,10 +2138,10 @@ pub(super) async fn provider_account_identity(
                     .map(str::to_owned)
             });
             identity.project_id = bundle.project_id.clone();
+            identity
         }
-        _ => {}
+        _ => oauth_account_from_bootstrap(raw_bootstrap).0,
     }
-    identity
 }
 
 #[allow(clippy::result_large_err)]
@@ -3711,7 +3750,8 @@ async fn complete_provider_oauth(
                 }
             }
             let mut samples = observation.quota_samples(upstream_id, observed_at);
-            publish_xai_onboarding_quota(storage, &updated, &mut samples).await;
+            publish_xai_onboarding_quota(storage, &state.dynamic_view, &updated, &mut samples)
+                .await;
         } else {
             let records = provider_metadata_records(
                 upstream_id,
@@ -3812,6 +3852,7 @@ async fn store_xai_onboarding_metadata(
 
 async fn publish_xai_onboarding_quota(
     storage: &dyn Storage,
+    dynamic_view: &cc_lb_control::DynamicViewHolder,
     upstream: &UpstreamRecord,
     samples: &mut [cc_lb_storage_api::SubscriptionQuotaSample],
 ) {
@@ -3821,11 +3862,20 @@ async fn publish_xai_onboarding_quota(
     for sample in &mut *samples {
         sample.upstream_id = upstream.id;
     }
-    if let Err(error) = storage
+    match storage
         .record_subscription_quota_poll(samples, &xai_quota_fence(upstream))
         .await
     {
-        tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+        Ok(true) => {
+            let view = dynamic_view.load();
+            for sample in samples {
+                view.subscription_quota_cache.upsert_observation(sample);
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+        }
     }
 }
 
@@ -4553,6 +4603,7 @@ mod tests {
             display_name: None,
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         };
         let state_token = "xai-draft-disconnect";
         let flow = InFlightPkce {

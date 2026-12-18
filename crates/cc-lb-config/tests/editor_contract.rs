@@ -85,6 +85,16 @@ fn environment_provenance_is_schema_filtered_and_excludes_secret_payload_envs() 
     if std::env::var_os(PROVENANCE_CHILD).is_some() {
         let overrides = Config::environment_overrides();
         assert!(overrides.iter().any(|entry| {
+            entry.path == "listener.public_proxy_url"
+                && entry.name == "CC_LB_LISTENER__PUBLIC_PROXY_URL"
+                && !entry.sensitive
+        }));
+        assert!(overrides.iter().any(|entry| {
+            entry.path == "proxy_keys.disabled"
+                && entry.name == "CC_LB_PROXY_KEYS__DISABLED"
+                && !entry.sensitive
+        }));
+        assert!(overrides.iter().any(|entry| {
             entry.path == "upstream_affinity.ttl_days"
                 && entry.name == "CC_LB_UPSTREAM_AFFINITY__TTL_DAYS"
                 && !entry.sensitive
@@ -123,6 +133,11 @@ fn environment_provenance_is_schema_filtered_and_excludes_secret_payload_envs() 
         .arg("editor_contract::environment_provenance_is_schema_filtered_and_excludes_secret_payload_envs")
         .env(PROVENANCE_CHILD, "1")
         .env("CC_LB_UPSTREAM_AFFINITY__TTL_DAYS", "30")
+        .env(
+            "CC_LB_LISTENER__PUBLIC_PROXY_URL",
+            "https://proxy.example.com",
+        )
+        .env("CC_LB_PROXY_KEYS__DISABLED", "true")
         .env(
             "CC_LB_UPSTREAM_AFFINITY__UNKNOWN_OPENAI_REASONING",
             "fail_closed",

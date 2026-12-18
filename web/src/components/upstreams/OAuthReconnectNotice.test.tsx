@@ -1,11 +1,7 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type * as OAuthReconnectModule from '../../lib/oauthReconnect';
-import {
-  type OAuthReconnectNudge,
-  useOAuthReconnectNudges,
-} from '../../lib/oauthReconnect';
+import { ApiError } from '../../lib/api';
 import type { Upstream } from '../../lib/queries';
 import { useUpstreams } from '../../lib/queries';
 import { OAuthReconnectSummary } from './OAuthReconnectNotice';
@@ -14,13 +10,6 @@ vi.mock('@tanstack/react-router', () => ({
   useNavigate: () => vi.fn(),
 }));
 
-vi.mock('../../lib/oauthReconnect', async (importOriginal) => {
-  const actual = await importOriginal<typeof OAuthReconnectModule>();
-  return {
-    ...actual,
-    useOAuthReconnectNudges: vi.fn(),
-  };
-});
 vi.mock('../../lib/queries', () => ({
   useUpstreams: vi.fn(),
 }));
@@ -59,37 +48,25 @@ const disabledOAuth = {
   name: 'Disabled OAuth',
   kind: 'anthropic_oauth',
   enabled: false,
-} as Upstream;
-
-const expiredNudge: OAuthReconnectNudge = {
-  reason: 'refresh_token_expired',
-  tone: 'danger',
-  label: 'Refresh token expired',
-  description: 'Reconnect the account.',
-  actionLabel: 'Reconnect',
-  expiresAt: null,
-};
-const enabledUnreadableOAuth = {
-  id: 'oauth-unreadable',
-  name: 'Unreadable OAuth',
-  kind: 'anthropic_oauth',
-  enabled: true,
-} as Upstream;
-
-const unreadableNudge: OAuthReconnectNudge = {
-  reason: 'credentials_unreadable',
-  tone: 'danger',
-  label: 'Stored credentials unreadable',
-  description: 'Reconnect the account.',
-  actionLabel: 'Reconnect',
-  expiresAt: null,
-};
-
-const healthy = {
-  nudges: new Map<string, OAuthReconnectNudge>(),
-  isPending: false,
-  isError: false,
-};
+  spec_revision: 1,
+  base_url: null,
+  warmup_enabled: false,
+  warmup_dialect_plugin: null,
+  status: {
+    last_apply_error: null,
+    last_apply_at_unix_secs: null,
+    last_warmup_at_unix_secs: null,
+  },
+  oauth_reconnect: {
+    status: 'active',
+    has_credentials: true,
+    expires_at_unix_secs: null,
+    refresh_token_present: true,
+    refresh_token_expires_at_unix_secs: 1,
+    mode: 'refreshing',
+    can_refresh: true,
+  },
+} satisfies Upstream;
 
 describe('OAuthReconnectSummary', () => {
   beforeEach(() => {
@@ -98,15 +75,9 @@ describe('OAuthReconnectSummary', () => {
       isPending: false,
       isError: false,
     } as never);
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue(healthy);
   });
 
   it('surfaces a disabled expired OAuth upstream in the overview', () => {
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue({
-      ...healthy,
-      nudges: new Map([[disabledOAuth.id, expiredNudge]]),
-    });
-
     render(<OAuthReconnectSummary />);
 
     expect(
@@ -122,48 +93,65 @@ describe('OAuthReconnectSummary', () => {
       id: 'gemini-oauth',
       name: 'Gemini OAuth',
       kind: 'gemini_oauth',
-    } as Upstream;
+    } satisfies Upstream;
     vi.mocked(useUpstreams).mockReturnValue({
       data: { upstreams: [disabledOAuth, geminiOAuth] },
       isPending: false,
       isError: false,
     } as never);
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue({
-      ...healthy,
-      nudges: new Map([[geminiOAuth.id, expiredNudge]]),
-    });
 
     render(<OAuthReconnectSummary provider="anthropic" />);
 
-    expect(screen.queryByText('1 OAuth connection needs attention')).toBeNull();
-    expect(vi.mocked(useOAuthReconnectNudges).mock.calls.at(-1)?.[0]).toEqual([
-      disabledOAuth,
-    ]);
+    expect(
+      screen.getByText('1 OAuth connection needs attention'),
+    ).toBeDefined();
+    expect(
+      screen.getByText('Refresh token expired: Disabled OAuth'),
+    ).toBeDefined();
+    expect(screen.queryByText(/Gemini OAuth/)).toBeNull();
   });
   it('puts terminal rejected credentials before ordinary danger in the overview', () => {
+    const unreadable = {
+      ...disabledOAuth,
+      id: 'oauth-unreadable',
+      name: 'Unreadable OAuth',
+      enabled: true,
+      oauth_reconnect: {
+        ...disabledOAuth.oauth_reconnect,
+        status: 'corrupted',
+      },
+    };
     vi.mocked(useUpstreams).mockReturnValue({
-      data: { upstreams: [disabledOAuth, enabledUnreadableOAuth] },
+      data: { upstreams: [unreadable, disabledOAuth] },
       isPending: false,
       isError: false,
     } as never);
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue({
-      ...healthy,
-      nudges: new Map<string, OAuthReconnectNudge>([
-        [disabledOAuth.id, { ...expiredNudge, reason: 'renewal_rejected' }],
-        [enabledUnreadableOAuth.id, unreadableNudge],
-      ]),
-    });
 
     render(<OAuthReconnectSummary />);
 
     expect(screen.getByText('Disabled OAuth, Unreadable OAuth')).toBeDefined();
   });
 
-  it('surfaces status query errors instead of claiming healthy', () => {
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue({
-      ...healthy,
+  it('stays quiet when the viewer may not read upstreams', () => {
+    vi.mocked(useUpstreams).mockReturnValue({
+      data: undefined,
+      isPending: false,
       isError: true,
-    });
+      error: new ApiError(403, 'forbidden', null, 'Permission required'),
+    } as never);
+
+    render(<OAuthReconnectSummary />);
+
+    expect(screen.queryByText('OAuth status check failed')).toBeNull();
+  });
+
+  it('still reports an upstream list that failed for another reason', () => {
+    vi.mocked(useUpstreams).mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+      error: new ApiError(500, 'internal', null, 'boom'),
+    } as never);
 
     render(<OAuthReconnectSummary />);
 
@@ -176,7 +164,6 @@ describe('OAuthReconnectSummary', () => {
       isPending: true,
       isError: false,
     } as never);
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue(healthy);
     const { rerender } = render(<OAuthReconnectSummary />);
     expect(screen.queryByText('OAuth status check failed')).toBeNull();
 
@@ -185,16 +172,26 @@ describe('OAuthReconnectSummary', () => {
       isPending: false,
       isError: false,
     } as never);
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue({
-      ...healthy,
-      nudges: new Map([[disabledOAuth.id, expiredNudge]]),
-    });
     rerender(<OAuthReconnectSummary />);
     expect(
       screen.getByText('Refresh token expired: Disabled OAuth'),
     ).toBeDefined();
 
-    vi.mocked(useOAuthReconnectNudges).mockReturnValue(healthy);
+    vi.mocked(useUpstreams).mockReturnValue({
+      data: {
+        upstreams: [
+          {
+            ...disabledOAuth,
+            oauth_reconnect: {
+              ...disabledOAuth.oauth_reconnect,
+              refresh_token_expires_at_unix_secs: null,
+            },
+          },
+        ],
+      },
+      isPending: false,
+      isError: false,
+    } as never);
     rerender(<OAuthReconnectSummary />);
     expect(
       screen.queryByText('Refresh token expired: Disabled OAuth'),

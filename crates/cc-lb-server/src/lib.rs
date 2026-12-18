@@ -7,6 +7,7 @@
 
 #[cfg(feature = "admin")]
 pub(crate) mod admin_ports;
+mod api_key_recovery;
 pub mod app;
 pub mod build_meta;
 pub(crate) mod cache_keepalive_enqueuer;
@@ -31,10 +32,10 @@ pub mod state_machine;
 pub use cc_lb_runtime_sync::storage_factory;
 pub mod subscription_quota_cache;
 pub mod tls;
+pub mod upstream_health_sync;
 pub mod validate;
 pub mod version;
 pub(crate) mod vertex_status;
-pub(crate) mod vertex_transport;
 pub mod warmup;
 pub mod wasm_host;
 

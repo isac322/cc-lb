@@ -83,6 +83,7 @@ pub(super) async fn responses_websocket_handler(
         state.body_caps.messages,
         slots,
     )
+    .with_session_byte_cap(state.body_caps.messages.saturating_mul(4))
     .with_provider(provider_scope.as_ref().map(|scope| scope.0.0))
     .with_codex_backend(codex_backend.is_some())
     .with_downstream_query(uri.query().and_then(|query| {
@@ -108,6 +109,7 @@ pub(super) struct WsProviderConnection {
     task: Option<JoinHandle<()>>,
     lane: Option<String>,
     _bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    _probe_guard: Option<cc_lb_engine::ProbeGuard>,
 }
 
 impl Drop for WsProviderConnection {
@@ -155,22 +157,53 @@ pub(super) struct WsConnectTimings {
     pub(super) connect_ms: Option<u64>,
 }
 
-fn acquire_websocket_breaker_permit(
+fn acquire_websocket_availability_permit(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
-) -> Result<cc_lb_engine::Permit, WebSocketError> {
-    let breaker = state.breaker_registry.breaker(
-        websocket_breaker_key(upstream_id),
-        state.breaker_config,
-        state.clock.clone(),
-    );
-    breaker.permit().map_err(|_| {
-        WebSocketError::new(
-            502,
-            "upstream_unavailable",
-            "provider WebSocket connection is unavailable",
-        )
-    })
+) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
+    acquire_websocket_availability_permit_with_panic(state, upstream_id, false, true, false)
+}
+
+fn acquire_websocket_availability_permit_with_panic(
+    state: &ProxyState,
+    upstream_id: uuid::Uuid,
+    allow_degraded_panic: bool,
+    allow_probe_claim: bool,
+    allow_probe_ready_without_claim: bool,
+) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
+    let availability = state.lifecycle.upstream_availability();
+    if availability.is_fast_all_healthy() {
+        return Ok(None);
+    }
+    let now_ms =
+        u64::try_from(cc_lb_clock::unix_millis(availability.clock().now())).unwrap_or(u64::MAX);
+    match availability.classify_lane_a(upstream_id, now_ms) {
+        cc_lb_engine::CandidateHealth::Healthy => Ok(None),
+        cc_lb_engine::CandidateHealth::ProbeReady => {
+            if allow_probe_claim && let Some(guard) = availability.try_begin_probe(upstream_id) {
+                Ok(Some(guard))
+            } else if allow_degraded_panic || allow_probe_ready_without_claim {
+                Ok(None)
+            } else {
+                Err(WebSocketError::new(
+                    502,
+                    "upstream_unavailable",
+                    "provider WebSocket connection is unavailable",
+                ))
+            }
+        }
+        cc_lb_engine::CandidateHealth::Degraded { .. } => {
+            if allow_degraded_panic {
+                Ok(None)
+            } else {
+                Err(WebSocketError::new(
+                    502,
+                    "upstream_unavailable",
+                    "provider WebSocket connection is unavailable",
+                ))
+            }
+        }
+    }
 }
 
 pub(super) const DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -184,6 +217,7 @@ pub(super) async fn connect_provider_websocket(
     upstream_id: uuid::Uuid,
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    record_rejection: &HandshakeRejectionRecorder<'_>,
 ) -> Result<
     (
         WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -193,37 +227,61 @@ pub(super) async fn connect_provider_websocket(
     ),
     WebSocketError,
 > {
-    let permit = acquire_websocket_breaker_permit(state, upstream_id)?;
-    connect_provider_websocket_with_permit(
-        permit,
-        state.body_caps.messages,
-        state.dns_resolver.clone(),
-        request,
-        bulkhead_guard,
-        DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT.min(state.upstream_connect_timeout),
-    )
-    .await
+    let probe_guard = acquire_websocket_availability_permit(state, upstream_id)?;
+    let (stream, headers, bulkhead_guard, timings, probe_guard) =
+        connect_provider_websocket_with_permit(
+            upstream_id,
+            state.lifecycle.upstream_availability(),
+            probe_guard,
+            state.body_caps.messages,
+            state.dns_resolver.clone(),
+            request,
+            bulkhead_guard,
+            DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT.min(state.upstream_connect_timeout),
+            record_rejection,
+        )
+        .await?;
+    if let Some(guard) = probe_guard {
+        guard.record_success();
+    }
+    Ok((stream, headers, bulkhead_guard, timings))
 }
 
-async fn connect_provider_websocket_with_permit(
-    permit: cc_lb_engine::Permit,
+enum WsDialOutcome {
+    Connected {
+        stream: Box<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+        headers: HeaderMap,
+        bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+        connect_timings: WsConnectTimings,
+        probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    },
+    UnauthorizedRetryable {
+        error: WebSocketError,
+        bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+        probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    },
+    Failed(WebSocketError),
+}
+
+/// Receives a provider handshake rejection's status and body and returns
+/// whether it durably stopped the upstream's API key.
+pub(super) type HandshakeRejectionRecorder<'a> = dyn Fn(u16, &[u8]) -> bool + Sync + 'a;
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_provider_websocket_attempt(
+    upstream_id: uuid::Uuid,
+    availability: &cc_lb_engine::UpstreamAvailability,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
     message_cap: usize,
     dns_resolver: cc_lb_engine::MetricDnsResolver,
     request: http::Request<()>,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
     connect_timeout: Duration,
-) -> Result<
-    (
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-        HeaderMap,
-        cc_lb_engine::OwnedBulkheadGuard,
-        WsConnectTimings,
-    ),
-    WebSocketError,
-> {
+    record_rejection: &HandshakeRejectionRecorder<'_>,
+) -> WsDialOutcome {
     let Some(host) = request.uri().host().map(str::to_owned) else {
-        drop(permit);
-        return Err(WebSocketError::new(
+        drop(probe_guard);
+        return WsDialOutcome::Failed(WebSocketError::new(
             502,
             "upstream_unavailable",
             "provider WebSocket connection failed",
@@ -238,8 +296,8 @@ async fn connect_provider_websocket_with_permit(
     });
     let ws_config = responses_websocket_config(message_cap);
     let Some(dial_deadline) = tokio::time::Instant::now().checked_add(connect_timeout) else {
-        drop(permit);
-        return Err(WebSocketError::new(
+        drop(probe_guard);
+        return WsDialOutcome::Failed(WebSocketError::new(
             502,
             "upstream_unavailable",
             "provider WebSocket connect timeout exceeds representable deadline",
@@ -294,48 +352,146 @@ async fn connect_provider_websocket_with_permit(
     match result {
         Ok(Ok((stream, response, connect_timings))) => {
             let (response_parts, _) = response.into_parts();
-            permit.record_success();
-            Ok((
-                stream,
-                response_parts.headers,
+            WsDialOutcome::Connected {
+                stream: Box::new(stream),
+                headers: response_parts.headers,
                 bulkhead_guard,
                 connect_timings,
-            ))
+                probe_guard,
+            }
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+            let retry_after = cc_lb_engine::parse_retry_after_from_headers(
+                response.headers(),
+                cc_lb_clock::unix_secs(availability.clock().now()) as i64,
+            );
+            let api_key_stopped = response.status().is_client_error()
+                && record_rejection(
+                    response.status().as_u16(),
+                    response.body().as_deref().unwrap_or_default(),
+                );
             let error = provider_websocket_error_from_http(*response);
-            if (500..=599).contains(&error.status) {
-                permit.record_failure();
-            } else if error.status == 429 {
-                drop(permit);
-            } else {
-                permit.record_success();
+            // A key the provider just declared invalid is never re-signed and redialed.
+            if error.status == 401 && !api_key_stopped {
+                return WsDialOutcome::UnauthorizedRetryable {
+                    error,
+                    bulkhead_guard,
+                    probe_guard,
+                };
             }
-            Err(error)
+            if (500..=599).contains(&error.status) {
+                if let Some(guard) = probe_guard {
+                    guard.record_overload(
+                        retry_after,
+                        cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                    );
+                } else {
+                    availability.record_overload(
+                        upstream_id,
+                        retry_after,
+                        cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                    );
+                }
+            } else {
+                drop(probe_guard);
+            }
+            WsDialOutcome::Failed(error)
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Url(_))) => {
-            drop(permit);
-            Err(WebSocketError::new(
+            drop(probe_guard);
+            WsDialOutcome::Failed(WebSocketError::new(
                 502,
                 "upstream_unavailable",
                 "provider WebSocket connection failed",
             ))
         }
         Ok(Err(_)) => {
-            permit.record_failure();
-            Err(WebSocketError::new(
+            if let Some(guard) = probe_guard {
+                guard.record_overload(None, cc_lb_engine::HealthDegradationReason::ConnectFailed);
+            } else {
+                availability.record_overload(
+                    upstream_id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::ConnectFailed,
+                );
+            }
+            WsDialOutcome::Failed(WebSocketError::new(
                 502,
                 "upstream_unavailable",
                 "provider WebSocket connection failed",
             ))
         }
         Err(_) => {
-            permit.record_failure();
-            Err(WebSocketError::new(
+            if let Some(guard) = probe_guard {
+                guard.record_overload(
+                    None,
+                    cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                );
+            } else {
+                availability.record_overload(
+                    upstream_id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                );
+            }
+            WsDialOutcome::Failed(WebSocketError::new(
                 504,
                 "upstream_unavailable",
                 "provider WebSocket connection timed out",
             ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_provider_websocket_with_permit(
+    upstream_id: uuid::Uuid,
+    availability: &cc_lb_engine::UpstreamAvailability,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
+    message_cap: usize,
+    dns_resolver: cc_lb_engine::MetricDnsResolver,
+    request: http::Request<()>,
+    bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    connect_timeout: Duration,
+    record_rejection: &HandshakeRejectionRecorder<'_>,
+) -> Result<
+    (
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+        HeaderMap,
+        cc_lb_engine::OwnedBulkheadGuard,
+        WsConnectTimings,
+        Option<cc_lb_engine::ProbeGuard>,
+    ),
+    WebSocketError,
+> {
+    match connect_provider_websocket_attempt(
+        upstream_id,
+        availability,
+        probe_guard,
+        message_cap,
+        dns_resolver,
+        request,
+        bulkhead_guard,
+        connect_timeout,
+        record_rejection,
+    )
+    .await
+    {
+        WsDialOutcome::Connected {
+            stream,
+            headers,
+            bulkhead_guard,
+            connect_timings,
+            probe_guard,
+        } => Ok((
+            *stream,
+            headers,
+            bulkhead_guard,
+            connect_timings,
+            probe_guard,
+        )),
+        WsDialOutcome::UnauthorizedRetryable { error, .. } | WsDialOutcome::Failed(error) => {
+            Err(error)
         }
     }
 }
@@ -468,8 +624,8 @@ async fn write_dispatched_frame(
         return (result.dispatches, result.errors);
     };
     let frame = match gateway.frame_for_send(&dispatch) {
-        Ok(frame) => match String::from_utf8(frame.to_vec()) {
-            Ok(frame) => UpstreamMessage::Text(frame.into()),
+        Ok(frame) => match frame.try_into() {
+            Ok(frame) => UpstreamMessage::Text(frame),
             Err(_) => {
                 let error = WebSocketError::new(
                     502,
@@ -612,8 +768,8 @@ async fn send_responses_dispatch(
             );
         }
         let frame = match gateway.frame_for_send(&dispatch) {
-            Ok(frame) => match String::from_utf8(frame.to_vec()) {
-                Ok(frame) => UpstreamMessage::Text(frame.into()),
+            Ok(frame) => match frame.try_into() {
+                Ok(frame) => UpstreamMessage::Text(frame),
                 Err(_) => {
                     return (
                         Vec::new(),
@@ -681,6 +837,10 @@ async fn send_responses_dispatch(
         ),
     };
     if let Some(error) = validation_error {
+        if error.is_local_admission_rejection() {
+            let ready = gateway.fail_dispatch(dispatch.turn_id, &error).await;
+            return (ready, vec![error]);
+        }
         let mut attempted = attempted_upstreams.clone();
         attempted.insert(upstream_id);
         return fail_dispatch_with_recovery_budget(
@@ -832,10 +992,12 @@ struct PendingConnect {
 struct ConnectedAttempt {
     upstream: UpstreamWsStream,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
     upstream_id: uuid::Uuid,
     upstream_name: String,
     lane: Option<String>,
     signer: Arc<dyn cc_lb_upstream::Signer>,
+    credential_revision: Option<u64>,
     prepare_signer_ms: f64,
     sign_ms: u64,
     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings,
@@ -855,10 +1017,7 @@ struct ConnectAttemptOutcome {
 }
 
 fn is_fatal_ws_connect_error(error: &WebSocketError) -> bool {
-    matches!(
-        error.code,
-        "authentication_error" | "reservation_expired" | "response_not_found" | "limit_rejected"
-    )
+    error.is_fatal_connect()
 }
 
 fn next_ws_candidate(
@@ -1409,8 +1568,38 @@ async fn advance_one_dispatch(
             ));
             continue;
         }
-        // Skip open circuit breakers without burning a retry slot or bulkhead/signing work.
-        let permit = match acquire_websocket_breaker_permit(state, candidate.upstream_id) {
+        let allow_degraded_panic = !pending.dispatch.has_explicit_affinity
+            && pending.attempts == 0
+            && !pending.remaining.is_empty()
+            && !state
+                .lifecycle
+                .upstream_availability()
+                .is_fast_all_healthy()
+            && {
+                let availability = state.lifecycle.upstream_availability();
+                let now_ms = u64::try_from(cc_lb_clock::unix_millis(availability.clock().now()))
+                    .unwrap_or(u64::MAX);
+                if pending.dispatch.is_prewarm {
+                    pending
+                        .remaining
+                        .iter()
+                        .all(|rem| !availability.is_candidate_healthy(rem.upstream_id, now_ms))
+                } else {
+                    pending
+                        .remaining
+                        .iter()
+                        .all(|rem| availability.is_candidate_degraded(rem.upstream_id, now_ms))
+                }
+            };
+        let allow_probe_ready_without_claim =
+            allow_degraded_panic || (pending.dispatch.is_prewarm && pending.remaining.is_empty());
+        let permit = match acquire_websocket_availability_permit_with_panic(
+            state,
+            candidate.upstream_id,
+            allow_degraded_panic,
+            !pending.dispatch.is_prewarm,
+            allow_probe_ready_without_claim,
+        ) {
             Ok(permit) => permit,
             Err(error) => {
                 pending.attempted_upstreams.insert(candidate.upstream_id);
@@ -1565,6 +1754,7 @@ async fn advance_one_dispatch(
 
             // External auth / quota checks and OAuth token refresh run off the relay
             // loop inside the bounded connect task.
+            let model = prepare_job.model().to_owned();
             let signed = match tokio::time::timeout_at(attempt_deadline, prepare_job.run()).await {
                 Ok(Ok(signed)) => signed,
                 Ok(Err(error)) => {
@@ -1588,7 +1778,8 @@ async fn advance_one_dispatch(
                     };
                 }
             };
-            let request = match responses_websocket_request(signed.url, signed.headers) {
+            let request = match responses_websocket_request(signed.url.clone(), signed.headers.clone())
+            {
                 Ok(request) => request,
                 Err(error) => {
                     drop(bulkhead_guard);
@@ -1619,27 +1810,46 @@ async fn advance_one_dispatch(
                     }),
                 };
             }
-            let result = connect_provider_websocket_with_permit(
+            let credential_revision = signed.credential_revision;
+            let record_rejection = |status: u16, body: &[u8]| {
+                credential_revision.is_some_and(|revision| {
+                    state.lifecycle.record_websocket_api_key_stop(
+                        upstream_id,
+                        revision,
+                        &model,
+                        status,
+                        body,
+                    )
+                })
+            };
+            let dial = connect_provider_websocket_attempt(
+                upstream_id,
+                state.lifecycle.upstream_availability(),
                 permit,
                 state.body_caps.messages,
                 state.dns_resolver.clone(),
                 request,
                 bulkhead_guard,
                 remaining_attempt.min(state.upstream_connect_timeout),
+                &record_rejection,
             )
-            .await
-            .map_err(|error| ConnectAttemptError::Dial {
-                error,
-                contacted_upstream: true,
-            })
-            .map(
-                |(upstream, _headers, bulkhead_guard, connect_timings)| ConnectedAttempt {
-                    upstream,
+            .await;
+            let result = match dial {
+                WsDialOutcome::Connected {
+                    stream,
+                    headers: _headers,
                     bulkhead_guard,
+                    connect_timings,
+                    probe_guard,
+                } => Ok(ConnectedAttempt {
+                    upstream: *stream,
+                    bulkhead_guard,
+                    probe_guard,
                     upstream_id,
                     upstream_name,
                     lane,
                     signer: signed.signer,
+                    credential_revision: signed.credential_revision,
                     prepare_signer_ms: signed.prepare_signer_ms,
                     sign_ms: signed.sign_ms,
                     dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
@@ -1648,8 +1858,119 @@ async fn advance_one_dispatch(
                         dns_ms: connect_timings.dns_ms,
                         connect_ms: connect_timings.connect_ms,
                     },
-                },
-            );
+                }),
+                WsDialOutcome::Failed(error) => Err(ConnectAttemptError::Dial {
+                    error,
+                    contacted_upstream: true,
+                }),
+                WsDialOutcome::UnauthorizedRetryable {
+                    error,
+                    bulkhead_guard,
+                    probe_guard,
+                } => {
+                    let retry_remaining =
+                        attempt_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if retry_remaining.is_zero() {
+                        drop(bulkhead_guard);
+                        drop(probe_guard);
+                        Err(ConnectAttemptError::Dial {
+                            error,
+                            contacted_upstream: true,
+                        })
+                    } else {
+                        match signed.resign_after_unauthorized(error.status, None).await {
+                            Ok(Some(retry_signed)) => {
+                                match responses_websocket_request(
+                                    retry_signed.url.clone(),
+                                    retry_signed.headers.clone(),
+                                ) {
+                                    Ok(retry_request) => match connect_provider_websocket_with_permit(
+                                        upstream_id,
+                                        state.lifecycle.upstream_availability(),
+                                        probe_guard,
+                                        state.body_caps.messages,
+                                        state.dns_resolver.clone(),
+                                        retry_request,
+                                        bulkhead_guard,
+                                        retry_remaining.min(state.upstream_connect_timeout),
+                                        &record_rejection,
+                                    )
+                                    .await
+                                    {
+                                        Ok((
+                                            upstream,
+                                            _headers,
+                                            bulkhead_guard,
+                                            connect_timings,
+                                            probe_guard,
+                                        )) => Ok(ConnectedAttempt {
+                                            upstream,
+                                            bulkhead_guard,
+                                            probe_guard,
+                                            upstream_id,
+                                            upstream_name,
+                                            lane,
+                                            signer: retry_signed.signer,
+                                            credential_revision: retry_signed
+                                                .credential_revision,
+                                            prepare_signer_ms: retry_signed.prepare_signer_ms,
+                                            sign_ms: retry_signed.sign_ms,
+                                            dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
+                                                connection_reused: Some(false),
+                                                bulkhead_wait_ms: Some(bulkhead_wait_ms),
+                                                dns_ms: connect_timings.dns_ms,
+                                                connect_ms: connect_timings.connect_ms,
+                                            },
+                                        }),
+                                        Err(retry_error) => {
+                                            if retry_error.status == 401 {
+                                                retry_signed
+                                                    .signer
+                                                    .on_retry_unauthorized(
+                                                        &cc_lb_upstream::UpstreamError::Unauthorized {
+                                                            status: StatusCode::UNAUTHORIZED,
+                                                            body: None,
+                                                        },
+                                                    )
+                                                    .await;
+                                            }
+                                            Err(ConnectAttemptError::Dial {
+                                                error: retry_error,
+                                                contacted_upstream: true,
+                                            })
+                                        }
+                                    },
+                                    Err(req_error) => {
+                                        drop(bulkhead_guard);
+                                        drop(probe_guard);
+                                        Err(ConnectAttemptError::Dial {
+                                            error: WebSocketError::new(
+                                                502,
+                                                "upstream_unavailable",
+                                                req_error,
+                                            ),
+                                            contacted_upstream: false,
+                                        })
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                drop(bulkhead_guard);
+                                drop(probe_guard);
+                                Err(ConnectAttemptError::Dial {
+                                    error,
+                                    contacted_upstream: true,
+                                })
+                            }
+                            Err(prepare_err) => {
+                                drop(bulkhead_guard);
+                                drop(probe_guard);
+                                Err(ConnectAttemptError::Prepare(prepare_err))
+                            }
+                        }
+                    }
+                }
+            };
             ConnectAttemptOutcome {
                 connection_id,
                 result,
@@ -1811,6 +2132,7 @@ async fn handle_connect_outcome(
                                 entry.dispatch.turn_id,
                                 attempt.upstream_id,
                                 attempt.signer,
+                                attempt.credential_revision,
                                 attempt.prepare_signer_ms,
                                 attempt.sign_ms,
                             );
@@ -1824,6 +2146,7 @@ async fn handle_connect_outcome(
                                     sink,
                                     task: None,
                                     _bulkhead_guard: attempt.bulkhead_guard,
+                                    _probe_guard: attempt.probe_guard,
                                 },
                             );
                             let reader_task = spawn_responses_provider_reader(
@@ -1984,6 +2307,17 @@ async fn handle_connect_outcome(
                         &headers,
                         pending.active_upstream_id,
                         state.clock.now(),
+                    );
+                }
+            } else if contacted_upstream && matches!(error.status, 503 | 529) {
+                gateway.record_session_overloaded_for_turn(
+                    pending.primary.dispatch.turn_id,
+                    pending.active_upstream_id,
+                );
+                for entry in &pending.waiters {
+                    gateway.record_session_overloaded_for_turn(
+                        entry.dispatch.turn_id,
+                        pending.active_upstream_id,
                     );
                 }
             }
@@ -2308,6 +2642,11 @@ async fn handle_ws_provider_event(
                     for retire_id in result.retire_connections {
                         connections.remove(&retire_id);
                     }
+                    if !gateway.connection_has_active_turn(connection_id)
+                        && let Some(conn) = connections.get_mut(&connection_id)
+                    {
+                        conn._probe_guard.take();
+                    }
                     dispatches.extend(result.dispatches);
                 }
                 Err(error) => {
@@ -2337,7 +2676,7 @@ async fn handle_ws_provider_event(
                         return false;
                     }
                     connections.remove(&connection_id);
-                    let result = gateway.connection_closed(connection_id, &error.message);
+                    let result = gateway.connection_closed_with_error(connection_id, &error);
                     let closes_with_upstream = gateway.closes_with_upstream(connection_id);
                     // A native error covers all affected turns. Without a turn it
                     // is only terminal for a session that closes with its upstream.
@@ -3625,6 +3964,7 @@ mod tests {
                 task: None,
                 lane: Some("pinned-lane".to_owned()),
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             },
         );
 
@@ -3750,6 +4090,7 @@ mod tests {
                 task: None,
                 lane: None,
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             },
         )]);
         let (mut downstream_sink, mut client, sink_server) = spawn_test_downstream_sink().await;
@@ -3874,6 +4215,124 @@ mod tests {
     ) {
         spawn_status_handshake_listener(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
             .await
+    }
+
+    #[tokio::test]
+    async fn provider_handshake_rejection_records_api_key_stop_without_resign() {
+        use cc_lb_storage_api::ApiKeyStopReason;
+
+        // The listener closes after writing, which delimits each body.
+        const INVALID: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Incorrect API key provided\",\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\"}}";
+        const BILLING: &[u8] = b"HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"You exceeded your current quota\",\"type\":\"insufficient_quota\",\"code\":\"insufficient_quota\"}}";
+        const MALFORMED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"Unknown parameter\",\"type\":\"invalid_request_error\",\"code\":\"unknown_parameter\"}}";
+        let (invalid, billing, malformed) = (INVALID, BILLING, MALFORMED);
+        // (case, response, revision offset of the signed credential, expected stop, resign allowed)
+        let cases = [
+            (
+                "invalid key",
+                invalid,
+                0,
+                Some(ApiKeyStopReason::Invalid),
+                false,
+            ),
+            (
+                "invalid key on a rotated credential",
+                invalid,
+                1,
+                None,
+                true,
+            ),
+            (
+                "billing stop",
+                billing,
+                0,
+                Some(ApiKeyStopReason::Billing),
+                false,
+            ),
+            ("malformed request", malformed, 0, None, false),
+        ];
+        for (case, response, stale_by, expected, resign_allowed) in cases {
+            let (addr, accepts, task) = spawn_status_handshake_listener(response).await;
+            let upstream = crate::app::tests::websocket_upstream(
+                1,
+                "api-key-stop",
+                url::Url::parse(&format!("http://{addr}/")).unwrap(),
+            );
+            let state = crate::app::tests::websocket_test_state(
+                vec![upstream.clone()],
+                cc_lb_domain::TerminalStrategy::FirstPick,
+                DrainController::new(),
+                Arc::new(crate::app::tests::WebSocketTestSignerFactory),
+                Arc::new(crate::app::tests::FixtureKeyStore),
+                vec!["*".to_owned()],
+            )
+            .await;
+            let request = responses_websocket_request(
+                url::Url::parse(&format!("ws://{addr}/v1/responses")).unwrap(),
+                HeaderMap::new(),
+            )
+            .expect("provider request builds");
+            let bulkhead = state
+                .websocket_bulkheads
+                .semaphore_only_bulkhead(
+                    websocket_breaker_key(upstream.id),
+                    state.websocket_bulkhead_config,
+                )
+                .acquire_owned()
+                .await
+                .expect("bulkhead permit");
+            let signed_revision = upstream.revision.wrapping_sub(stale_by);
+            let record_rejection = |status: u16, body: &[u8]| {
+                state.lifecycle.record_websocket_api_key_stop(
+                    upstream.id,
+                    signed_revision,
+                    "gpt-4.1",
+                    status,
+                    body,
+                )
+            };
+            let outcome = connect_provider_websocket_attempt(
+                upstream.id,
+                state.lifecycle.upstream_availability(),
+                None,
+                state.body_caps.messages,
+                state.dns_resolver.clone(),
+                request,
+                bulkhead,
+                Duration::from_secs(5),
+                &record_rejection,
+            )
+            .await;
+            match outcome {
+                WsDialOutcome::UnauthorizedRetryable { .. } => {
+                    assert!(
+                        resign_allowed,
+                        "{case}: a stopped key must not be re-signed"
+                    )
+                }
+                WsDialOutcome::Failed(error) => {
+                    assert!(!resign_allowed, "{case}: expected a resign opportunity");
+                    // Non-fatal, so the dispatcher may still fail over pre-commit.
+                    assert!(!is_fatal_ws_connect_error(&error), "{case}");
+                }
+                WsDialOutcome::Connected { .. } => panic!("{case}: handshake must be rejected"),
+            }
+            let stop = state
+                .lifecycle
+                .dynamic_view()
+                .load()
+                .api_key_stops
+                .pending()
+                .into_iter()
+                .find(|row| row.upstream_id == upstream.id);
+            assert_eq!(stop.as_ref().map(|stop| stop.reason), expected, "{case}");
+            assert_eq!(
+                accepts.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "{case}"
+            );
+            task.abort();
+        }
     }
 
     async fn ws_affinity_test_state(
@@ -4394,6 +4853,7 @@ mod tests {
                 task: None,
                 lane: None,
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             }
         }
         let mut connections = HashMap::new();
@@ -4720,6 +5180,7 @@ mod tests {
             task: None,
             lane: None,
             _bulkhead_guard: bulkhead,
+            _probe_guard: None,
         }
     }
 
@@ -6482,15 +6943,14 @@ mod tests {
             .await;
             let auth = state.lifecycle.authenticate(&headers).await.unwrap();
 
-            let breaker_c = state.breaker_registry.breaker(
-                websocket_breaker_key(up_c.id),
-                state.breaker_config,
-                state.clock.clone(),
-            );
-            for _ in 0..state.breaker_config.failures_to_open {
-                breaker_c.permit().unwrap().record_failure();
+            for _ in 0..3 {
+                state.lifecycle.record_upstream_overload(
+                    up_c.id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::Overload,
+                );
             }
-            assert!(acquire_websocket_breaker_permit(&state, up_c.id).is_err());
+            assert!(acquire_websocket_availability_permit(&state, up_c.id).is_err());
 
             let mut gateway = ResponsesWebSocketGateway::new(
                 state.lifecycle.clone(),
@@ -6615,16 +7075,6 @@ mod tests {
             )
             .await;
 
-            let breaker_b = state.breaker_registry.breaker(
-                websocket_breaker_key(up_b.id),
-                state.breaker_config,
-                state.clock.clone(),
-            );
-            for _ in 0..state.breaker_config.failures_to_open {
-                breaker_b.permit().unwrap().record_failure();
-            }
-            assert!(acquire_websocket_breaker_permit(&state, up_b.id).is_err());
-
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-api-key",
@@ -6659,6 +7109,14 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![up_a.id, up_b.id]
             );
+            for _ in 0..3 {
+                state.lifecycle.record_upstream_overload(
+                    up_b.id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::Overload,
+                );
+            }
+            assert!(acquire_websocket_availability_permit(&state, up_b.id).is_err());
             gateway.assign_connection(t_a.turn_id, 1, up_a.id, "api-a");
             gateway.commit_send_attempt(t_a.turn_id);
             gateway.sent(t_a.turn_id);

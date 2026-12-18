@@ -5,9 +5,9 @@ use std::{
 
 use async_trait::async_trait;
 use cc_lb_storage_api::{
-    OverviewExcludedErrorBucket, RequestEvent, RequestEventStore, StorageError, StorageResult,
-    UsageRollup, UsageRollupResolution, UsageRollupRun, UsageRollupStore,
-    normalize_usage_rollup_dimension,
+    OverviewExcludedErrorBucket, PricingCompletenessInput, PrincipalUsageScope,
+    PrincipalUsageTotal, RequestEvent, RequestEventStore, StorageError, StorageResult, UsageRollup,
+    UsageRollupResolution, UsageRollupRun, UsageRollupStore, normalize_usage_rollup_dimension,
 };
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
@@ -91,7 +91,8 @@ impl RollupDelta {
         self.request_count = self.request_count.saturating_add(1);
         self.input_tokens = self
             .input_tokens
-            .saturating_add(event.input_tokens.unwrap_or(0));
+            .saturating_add(event.input_tokens.unwrap_or_default())
+            .saturating_add(event.tool_use_prompt_tokens.unwrap_or_default());
         self.output_tokens = self
             .output_tokens
             .saturating_add(event.output_tokens.unwrap_or(0));
@@ -255,11 +256,31 @@ impl UsageRollupStore for PostgresStorage {
         window_start_unix_secs: u64,
         window_end_unix_secs: u64,
     ) -> StorageResult<Vec<UsageRollup>> {
-        if window_end_unix_secs < window_start_unix_secs {
+        self.query_usage_rollups_filtered(
+            resolution,
+            window_start_unix_secs,
+            window_end_unix_secs,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn query_usage_rollups_filtered(
+        &self,
+        resolution: UsageRollupResolution,
+        window_start_unix_secs: u64,
+        window_end_unix_secs: u64,
+        upstream_ids: Option<&[Uuid]>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Vec<UsageRollup>> {
+        if window_end_unix_secs < window_start_unix_secs
+            || upstream_ids.is_some_and(<[_]>::is_empty)
+        {
             return Ok(Vec::new());
         }
 
-        let rows = sqlx::query(
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(
             "SELECT resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
               request_count, input_tokens, output_tokens, cache_creation_input_tokens, \
               cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, \
@@ -274,17 +295,126 @@ impl UsageRollupStore for PostgresStorage {
               cost_components_event_count, priced_event_count, unpriced_event_count, unmetered_event_count, \
               rollup.effective_cache_write_input_tokens \
               FROM usage_rollups_v2 AS rollup \
-              WHERE rollup.resolution = $1 AND rollup.bucket_start_unix_secs >= $2 AND rollup.bucket_start_unix_secs < $3 \
-              ORDER BY bucket_start_unix_secs ASC",
-        )
-        .bind(resolution.as_str())
-        .bind(u64_to_i64(window_start_unix_secs, "usage rollup range start")?)
-        .bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
+              WHERE rollup.resolution = ",
+        );
+        query.push_bind(resolution.as_str());
+        query
+            .push(" AND rollup.bucket_start_unix_secs >= ")
+            .push_bind(u64_to_i64(
+                window_start_unix_secs,
+                "usage rollup range start",
+            )?);
+        query
+            .push(" AND rollup.bucket_start_unix_secs < ")
+            .push_bind(u64_to_i64(window_end_unix_secs, "usage rollup range end")?);
+        match upstream_ids {
+            Some([id]) => {
+                query.push(" AND rollup.upstream_id = ").push_bind(*id);
+            }
+            Some(ids) => {
+                query
+                    .push(" AND rollup.upstream_id = ANY(")
+                    .push_bind(ids)
+                    .push(")");
+            }
+            None => {}
+        }
+        if let Some(id) = principal_id {
+            query.push(" AND rollup.principal_id = ").push_bind(id);
+        }
+        query.push(" ORDER BY rollup.bucket_start_unix_secs ASC");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
 
-        rows.into_iter().map(row_to_usage_rollup).collect()
+        rows.into_iter()
+            .map(|row| {
+                row_to_usage_rollup(row).map_err(|error| StorageError::Corrupted {
+                    message: format!("decoding usage rollup: {error}"),
+                })
+            })
+            .collect()
+    }
+
+    async fn query_principal_usage_totals(
+        &self,
+        resolution: UsageRollupResolution,
+        window: (u64, u64),
+        scope: PrincipalUsageScope<'_>,
+        principal_id: Option<&str>,
+    ) -> StorageResult<Option<Vec<PrincipalUsageTotal>>> {
+        let (start, end) = window;
+        if end < start
+            || matches!(
+                scope,
+                PrincipalUsageScope::Upstreams([]) | PrincipalUsageScope::Partitioned([])
+            )
+        {
+            return Ok(Some(Vec::new()));
+        }
+
+        let mut query = sqlx::QueryBuilder::<Postgres>::new("SELECT rollup.principal_id, ");
+        if matches!(scope, PrincipalUsageScope::Partitioned(_)) {
+            query.push("scope.partition, ");
+        } else {
+            query.push("NULL::smallint AS partition, ");
+        }
+        query.push(PRINCIPAL_TOTALS_AGGREGATES);
+        query.push(" FROM usage_rollups_v2 AS rollup ");
+        if let PrincipalUsageScope::Partitioned(upstreams) = scope {
+            let (ids, partitions): (Vec<Uuid>, Vec<i16>) = upstreams.iter().copied().unzip();
+            query
+                .push("JOIN unnest(")
+                .push_bind(ids)
+                .push("::uuid[], ")
+                .push_bind(partitions)
+                .push(
+                    "::smallint[]) AS scope(upstream_id, partition) \
+                        ON scope.upstream_id = rollup.upstream_id ",
+                );
+        }
+        query
+            .push("WHERE rollup.resolution = ")
+            .push_bind(resolution.as_str())
+            .push(" AND rollup.bucket_start_unix_secs >= ")
+            .push_bind(u64_to_i64(start, "usage rollup range start")?)
+            .push(" AND rollup.bucket_start_unix_secs < ")
+            .push_bind(u64_to_i64(end, "usage rollup range end")?);
+        match scope {
+            PrincipalUsageScope::Upstreams([id]) => {
+                query.push(" AND rollup.upstream_id = ").push_bind(*id);
+            }
+            PrincipalUsageScope::Upstreams(ids) => {
+                query
+                    .push(" AND rollup.upstream_id = ANY(")
+                    .push_bind(ids)
+                    .push(")");
+            }
+            _ => {}
+        }
+        if let Some(id) = principal_id {
+            query.push(" AND rollup.principal_id = ").push_bind(id);
+        }
+        query.push(" GROUP BY rollup.principal_id");
+        if matches!(scope, PrincipalUsageScope::Partitioned(_)) {
+            query.push(", scope.partition");
+        }
+
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        let mut totals = Vec::with_capacity(rows.len());
+        for row in rows {
+            let Some(total) = row_to_principal_usage_total(&row)? else {
+                return Ok(None);
+            };
+            totals.push(total);
+        }
+        Ok(Some(totals))
     }
 
     async fn query_overview_excluded_error_buckets_in_range(
@@ -1013,7 +1143,15 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     // assigned at INSERT, visible at COMMIT), so a seq high-water-mark would skip
     // it forever. xmin never advances past an in-flight txn, so tx_id order does not.
     let rows = sqlx::query(
-        "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, list_status, input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h, list_cost_usd_micros, list_cost_input_micros, list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code FROM request_events_v1 \
+        "SELECT seq, tx_id::text AS tx_id_text, EXTRACT(EPOCH FROM ts)::bigint AS ts_secs, \
+          source_kind, event_kind, list_ts_ms, principal_id, upstream_id, upstream_name, model, \
+          list_status, input_tokens, tool_use_prompt_tokens, output_tokens, cache_creation_input_tokens, \
+          cache_read_input_tokens, cache_write_input_tokens, cache_write_input_tokens_30m, \
+          cache_write_input_tokens_12h, list_cost_usd_micros, list_cost_input_micros, \
+          list_cost_output_micros, list_cost_cache_creation_5m_micros, list_cost_cache_creation_1h_micros, \
+          list_cost_cache_read_micros, list_cost_cache_write_30m_micros, list_cost_cache_write_12h_micros, \
+          duration_ms, proxy_setup_ms, shape_ms, sign_ms, upstream_ttfb_ms, upstream_body_ms, error_code \
+          FROM request_events_v1 \
           WHERE (tx_id, seq) > ($1::xid8, $2) \
             AND tx_id < pg_snapshot_xmin(pg_current_snapshot()) \
           ORDER BY tx_id ASC, seq ASC LIMIT $3",
@@ -1074,6 +1212,11 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
                 .try_get::<Option<i64>, _>("input_tokens")
                 .map_err(map_sqlx_error)?
                 .map(|value| i64_to_u64(value, "request event input_tokens"))
+                .transpose()?,
+            tool_use_prompt_tokens: row
+                .try_get::<Option<i64>, _>("tool_use_prompt_tokens")
+                .map_err(map_sqlx_error)?
+                .map(|value| i64_to_u64(value, "request event tool_use_prompt_tokens"))
                 .transpose()?,
             output_tokens: row
                 .try_get::<Option<i64>, _>("output_tokens")
@@ -1735,8 +1878,30 @@ async fn rollup_usage_once_inner(storage: &PostgresStorage) -> StorageResult<Usa
     })
 }
 
+#[cfg(test)]
+#[test]
+fn rollup_counts_tool_prompt_tokens_as_billable_input() {
+    let mut delta = RollupDelta::default();
+    delta.add_event(&RequestEvent {
+        input_tokens: Some(11),
+        output_tokens: Some(3),
+        tool_use_prompt_tokens: Some(7),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent {
+        tool_use_prompt_tokens: Some(5),
+        ..RequestEvent::default()
+    });
+    delta.add_event(&RequestEvent::default());
+    assert_eq!(delta.input_tokens, 23);
+    assert_eq!(delta.output_tokens, 3);
+    assert_eq!(delta.unpriced_event_count, 2);
+    assert_eq!(delta.unmetered_event_count, 1);
+}
+
 fn event_has_positive_tokens(event: &RequestEvent) -> bool {
     event.input_tokens.unwrap_or(0) > 0
+        || event.tool_use_prompt_tokens.unwrap_or_default() > 0
         || event.output_tokens.unwrap_or(0) > 0
         || event.cache_creation_input_tokens.unwrap_or(0) > 0
         || event.cache_read_input_tokens.unwrap_or(0) > 0
@@ -1791,6 +1956,152 @@ fn resolve_upstream_identity(
         id: Uuid::nil(),
         name: event_upstream_name(event),
     }
+}
+
+// PostgreSQL promotes SUM(bigint) to numeric. Aggregate results can exceed
+// i64::MAX; integer text keeps the full precision without a decimal dependency.
+const PRINCIPAL_TOTALS_AGGREGATES: &str = "\
+    SUM(request_count)::text AS request_count,
+    SUM(input_tokens)::text AS input_tokens,
+    SUM(output_tokens)::text AS output_tokens,
+    SUM(cache_creation_input_tokens)::text AS cache_creation_input_tokens,
+    SUM(cache_read_input_tokens)::text AS cache_read_input_tokens,
+    SUM(cache_write_input_tokens)::text AS cache_write_input_tokens,
+    SUM(cache_write_input_tokens_30m)::text AS cache_write_input_tokens_30m,
+    SUM(cache_write_input_tokens_12h)::text AS cache_write_input_tokens_12h,
+    SUM(error_count)::text AS error_count,
+    SUM(latency_count)::text AS latency_count,
+    SUM(latency_ms_sum)::text AS latency_ms_sum,
+    MIN(latency_ms_min) AS latency_ms_min,
+    MAX(latency_ms_max) AS latency_ms_max,
+    SUM(proxy_setup_ms_count)::text AS proxy_setup_ms_count,
+    SUM(proxy_setup_ms_sum)::text AS proxy_setup_ms_sum,
+    SUM(shape_ms_count)::text AS shape_ms_count,
+    SUM(shape_ms_sum)::text AS shape_ms_sum,
+    SUM(sign_ms_count)::text AS sign_ms_count,
+    SUM(sign_ms_sum)::text AS sign_ms_sum,
+    SUM(upstream_ttfb_ms_count)::text AS upstream_ttfb_ms_count,
+    SUM(upstream_ttfb_ms_sum)::text AS upstream_ttfb_ms_sum,
+    SUM(upstream_body_ms_count)::text AS upstream_body_ms_count,
+    SUM(upstream_body_ms_sum)::text AS upstream_body_ms_sum,
+    SUM(virtual_cost_micros)::text AS virtual_cost_micros,
+    (SUM(cost_input_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_input_micros,
+    (SUM(cost_output_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_output_micros,
+    (SUM(cost_cache_creation_5m_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_cache_creation_5m_micros,
+    (SUM(cost_cache_creation_1h_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_cache_creation_1h_micros,
+    (SUM(cost_cache_read_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_cache_read_micros,
+    (SUM(cost_cache_write_30m_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_cache_write_30m_micros,
+    (SUM(cost_cache_write_12h_micros) FILTER (WHERE cost_components_event_count > 0))::text AS cost_cache_write_12h_micros,
+    SUM(priced_event_count)::text AS priced_event_count,
+    SUM(unpriced_event_count)::text AS unpriced_event_count,
+    SUM(unmetered_event_count)::text AS unmetered_event_count,
+    BOOL_OR(request_count = 0 AND
+        (priced_event_count > 0 OR unpriced_event_count > 0 OR unmetered_event_count > 0)) AS legacy_pricing,
+    BOOL_OR(LEAST(cache_write_input_tokens, cache_write_input_tokens_30m, cache_write_input_tokens_12h,
+        effective_cache_write_input_tokens, cost_input_micros, cost_output_micros,
+        cost_cache_creation_5m_micros, cost_cache_creation_1h_micros, cost_cache_read_micros,
+        cost_cache_write_30m_micros, cost_cache_write_12h_micros, cost_components_event_count,
+        priced_event_count, unpriced_event_count, unmetered_event_count) < 0) AS corrupted";
+
+fn row_to_principal_usage_total(row: &PgRow) -> StorageResult<Option<PrincipalUsageTotal>> {
+    if row
+        .try_get::<bool, _>("corrupted")
+        .map_err(map_sqlx_error)?
+    {
+        return Err(StorageError::Corrupted {
+            message: "negative value in usage rollup".to_owned(),
+        });
+    }
+    // The raw projection starts counting classifications after the first
+    // positive request count. The writer cannot produce this anomalous row.
+    if row
+        .try_get::<bool, _>("legacy_pricing")
+        .map_err(map_sqlx_error)?
+    {
+        return Ok(None);
+    }
+
+    let optional_sum = |column: &str| -> StorageResult<Option<u128>> {
+        row.try_get::<Option<&str>, _>(column)
+            .map_err(map_sqlx_error)?
+            .map(|text| {
+                text.parse().map_err(|error| StorageError::Corrupted {
+                    message: format!("decoding usage rollup total {column}: {error}"),
+                })
+            })
+            .transpose()
+    };
+    let required_sum = |column: &str| -> StorageResult<u128> {
+        optional_sum(column)?.ok_or_else(|| StorageError::Corrupted {
+            message: format!("missing usage rollup total {column}"),
+        })
+    };
+    let bound = |value: u128| value.min(u128::from(u64::MAX)) as u64;
+    let latency_bound = |column: &str| -> StorageResult<Option<u64>> {
+        row.try_get::<Option<i64>, _>(column)
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, column))
+            .transpose()
+    };
+
+    // The raw path saturates only component costs and classification counts.
+    // Leave other out-of-range sums to the raw path as well.
+    macro_rules! sum {
+        ($column:literal) => {
+            match u64::try_from(required_sum($column)?) {
+                Ok(sum) => sum,
+                Err(_) => return Ok(None),
+            }
+        };
+    }
+    macro_rules! nullable_sum {
+        ($column:literal) => {
+            match optional_sum($column)?.map(u64::try_from).transpose() {
+                Ok(sum) => sum,
+                Err(_) => return Ok(None),
+            }
+        };
+    }
+    Ok(Some(PrincipalUsageTotal {
+        principal_id: row.try_get("principal_id").map_err(map_sqlx_error)?,
+        partition: row.try_get("partition").map_err(map_sqlx_error)?,
+        pricing: PricingCompletenessInput {
+            request_count: sum!("request_count"),
+            virtual_cost_micros: sum!("virtual_cost_micros"),
+            priced_event_count: bound(required_sum("priced_event_count")?),
+            unpriced_event_count: bound(required_sum("unpriced_event_count")?),
+            unmetered_event_count: bound(required_sum("unmetered_event_count")?),
+        },
+        input_tokens: sum!("input_tokens"),
+        output_tokens: sum!("output_tokens"),
+        cache_creation_input_tokens: sum!("cache_creation_input_tokens"),
+        cache_read_input_tokens: sum!("cache_read_input_tokens"),
+        cache_write_input_tokens: nullable_sum!("cache_write_input_tokens"),
+        cache_write_input_tokens_30m: nullable_sum!("cache_write_input_tokens_30m"),
+        cache_write_input_tokens_12h: nullable_sum!("cache_write_input_tokens_12h"),
+        error_count: sum!("error_count"),
+        latency_count: sum!("latency_count"),
+        latency_ms_sum: sum!("latency_ms_sum"),
+        latency_ms_min: latency_bound("latency_ms_min")?,
+        latency_ms_max: latency_bound("latency_ms_max")?,
+        proxy_setup_ms_count: sum!("proxy_setup_ms_count"),
+        proxy_setup_ms_sum: sum!("proxy_setup_ms_sum"),
+        shape_ms_count: sum!("shape_ms_count"),
+        shape_ms_sum: sum!("shape_ms_sum"),
+        sign_ms_count: sum!("sign_ms_count"),
+        sign_ms_sum: sum!("sign_ms_sum"),
+        upstream_ttfb_ms_count: sum!("upstream_ttfb_ms_count"),
+        upstream_ttfb_ms_sum: sum!("upstream_ttfb_ms_sum"),
+        upstream_body_ms_count: sum!("upstream_body_ms_count"),
+        upstream_body_ms_sum: sum!("upstream_body_ms_sum"),
+        cost_input_micros: optional_sum("cost_input_micros")?.map(bound),
+        cost_output_micros: optional_sum("cost_output_micros")?.map(bound),
+        cost_cache_creation_5m_micros: optional_sum("cost_cache_creation_5m_micros")?.map(bound),
+        cost_cache_creation_1h_micros: optional_sum("cost_cache_creation_1h_micros")?.map(bound),
+        cost_cache_read_micros: optional_sum("cost_cache_read_micros")?.map(bound),
+        cost_cache_write_30m_micros: optional_sum("cost_cache_write_30m_micros")?.map(bound),
+        cost_cache_write_12h_micros: optional_sum("cost_cache_write_12h_micros")?.map(bound),
+    }))
 }
 
 fn row_to_usage_rollup(row: PgRow) -> StorageResult<UsageRollup> {

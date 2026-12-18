@@ -1,6 +1,6 @@
 # Federated Proxy Authentication (OIDC / WIF)
 
-`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token instead of storing long-lived static API keys.
+`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token (or authenticate transparently via an admin-configured `proxy_header`) instead of storing long-lived static API keys, and the resulting identity works across all proxied provider route families (`/v1/*`, `/anthropic/*`, `/openai/*`, `/gemini/*`, and `/xai/*` HTTP + WebSocket).
 
 For architecture and security invariants, see [ADR 0016](./adr/0016-federated-proxy-authentication-and-minimal-auth-cli.md).
 
@@ -17,13 +17,14 @@ Choose an IdP and gather its issuer and audience settings before registering it 
 | **Okta** | `https://<tenant>.okta.com/oauth2/default` | Discovery (none) | Native OIDC app client ID (matches ID token `aud` default) | `oidc` (`cc-lb-auth login`) |
 | **Microsoft Entra ID** | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Discovery (none) | App registration client ID (public client enabled) | `oidc` (`cc-lb-auth login`) |
 | **GitHub Actions (WIF)** | `https://token.actions.githubusercontent.com` | Discovery (none) | Your `cc-lb` audience string (e.g. proxy URL) | `assertion_file` / direct RFC 7523 POST |
-| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_command` (K8s symlink-safe) or regular rotated `assertion_file` |
+| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_file` pointing at the projected ServiceAccount token |
 
 Important notes:
 - **Interactive OIDC (`oidc` profiles)**: Create a **Public / Native Desktop client** with PKCE loopback redirect (`http://127.0.0.1`) or RFC 8628 Device Authorization enabled. By default, `cc-lb-auth` exchanges the OIDC ID token (for Okta and similar providers, set `audiences` on `cc-lb` to that native app's client ID).
 - **Identity key and verified email**: External identity uniqueness is keyed by `(issuer_url, sub)`. Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email = true` is explicitly set on the rule.
   - **Cloudflare Access tokens**: Standard Cloudflare Access application JWTs include `sub` and `email`, but omit `email_verified`. Either match on `sub_exact` / `sub_prefix` or explicitly set `allow_unverified_email = true` when your Cloudflare Access policy enforces verified identity upstream.
-- **Kubernetes projected ServiceAccount tokens**: Standard Kubernetes projected token mounts use an `AtomicWriter` symlink (`..data`), and on Unix `cc-lb-auth` opens `assertion_file` with `O_NOFOLLOW`. Instead of pointing `assertion_file` at a symlinked projected mount, use `assertion_command` (for example reading the projected file via a trusted command) or copy rotated tokens into a non-symlink regular file.
+  - **Machine / Service Tokens with empty `sub` (`fallback_subject_claim`)**: Cloudflare Access Service Tokens (under a `Service Auth` / `non_identity` policy) emit JWTs with an empty `sub` and populate `common_name` (for example `<client-id>.access`). By default (`fallback_subject_claim = None`), `cc-lb` rejects empty `sub` claims fail-closed. Set `fallback_subject_claim = "common_name"` on the issuer (case-sensitive top-level string claim; reserved standard JWT/identity claims such as `sub`, `email`, `groups` are disallowed) to fall back only when `sub` is empty. Tokens resolved via `fallback_subject_claim` can only match `explicit_principal` rules that set both `sub_exact` and `allow_fallback_subject = true`; existing `sub_exact` rules (default `allow_fallback_subject = false`), `jit_human` rules, and prefix/catch-all rules never match fallback tokens, preventing collisions with primary `sub` values. During rolling upgrades, upgrade every proxy and admin replica before configuring `fallback_subject_claim` so older replicas do not reject those tokens or overwrite the field on `PATCH`.
+- **Kubernetes projected ServiceAccount tokens**: Point `assertion_file` straight at the projected token path. Kubernetes publishes projected, ConfigMap, and Secret volume files through `AtomicWriter` symlinks (`token -> ..data/token`, `..data -> ..<timestamp>/`). `cc-lb-auth` follows those symlinks for its read-only inputs (`config.toml` and `assertion_file`) and rereads the assertion on every exchange, so kubelet token rotation is picked up without a restart. On Unix, `assertion_file` symlinks must be relative and stay inside the directory that contains the configured path, as Kubernetes mounts do. See [Kubernetes and GKE workloads](#kubernetes-and-gke-workloads).
 - **Signing keys lifecycle**: Public IdP keys are fetched dynamically via OIDC Discovery (`jwks_uri`), explicit `jwks_uri`, or `inline_jwks`. On a clean `cc-lb` deployment, the first active Ed25519 token-signing key is minted automatically on demand during the first successful token exchange (or proactively via `POST /admin/v1/federation/signing-keys/rotate`).
 
 ---
@@ -36,7 +37,7 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 1. Open **Federation** (`/federation`) in the Admin Web UI. The page separates daily operations (`Configuration` tab) from one-time setup (`Automated setup` tab, `?tab=setup`).
    - To bootstrap via an AI agent or `curl` snippets, open the **Automated setup** tab (or click **Set up with AI agent** in the empty state), select your IdP preset and mapping mode, and copy the generated prompt or commands.
-   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), claim filters, and `token_ttl_secs` (1–3600, default `900`).
+   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access, or optional `fallback_subject_claim` under **Advanced** for service tokens with empty `sub`), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange and records `(authority, subject)` bindings under `External Identities` and the principal's **Federation** section) or `explicit_principal` (binds to an existing principal via `target_principal_id`, shown under `Mapping Rules` on `/federation` and the target principal's **Federation** section on `/principals`), claim filters, and `token_ttl_secs` (1–3600, default `900`).
 2. Follow **User onboarding in Connect** (`/connect`) from the Federation tab bar (or sidebar `Use → Connect`), select **Federation**, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
 
 ### Option B: Admin REST API (`curl`)
@@ -158,6 +159,29 @@ When an identity-aware reverse proxy (such as Cloudflare Access / WARP or Google
 - **Upstream stripping & reserved names**: Every configured `proxy_header` is automatically stripped before upstream forwarding across all proxy paths; reserved auth/protocol headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `host`, etc.) cannot be configured.
 - **Exchange-only isolation**: Issuers without `proxy_header` accept assertions only on `POST /v1/oauth/token` / `POST /anthropic/v1/oauth/token`.
 
+### Rule selection
+
+The issuer's `audiences` list is the trust gate. After verifying the assertion, `cc-lb` checks the issuer's enabled rules against the verified claims.
+
+| Rule field | Match |
+| --- | --- |
+| `sub_exact` / `sub_prefix` | Exact subject or subject prefix. If both are set, both must match. |
+| `email` / `email_domain` | Case-insensitive email or domain. Requires a verified email unless `allow_unverified_email` is enabled. |
+| `groups_any` | The token must have at least one listed group. An empty list adds no restriction. |
+| `audiences_any` | The token's `aud` must contain at least one listed audience, whether `aud` is a string or an array. Each value must be in the issuer's `audiences`. An empty list adds no restriction. |
+| `exact_claims` | All listed claims must equal their configured scalar values. Use `audiences_any` for an array-valued `aud`. |
+| `allow_fallback_subject` | Opt-in boolean (default `false`) permitting empty-`sub` tokens resolved via the issuer's `fallback_subject_claim`. Requires `mapping_mode = "explicit_principal"` and a non-empty `sub_exact`. |
+
+`cc-lb` trims and deduplicates `audiences_any` and rejects blank entries. Remove or replace any rule references before removing an audience from the issuer.
+
+**Rolling upgrades:** Upgrade every proxy and admin replica before creating or editing any rule with `audiences_any`. Older replicas ignore the field when matching, and an older admin replica can drop it on `PATCH`. Before downgrading, disable every rule that relies on `audiences_any`, or remove the field from each affected rule after replacing it with filters that preserve access on the older version.
+
+For token exchange, an explicit `federation_rule_id` selects only that rule. It must belong to the issuer, be enabled, and match the assertion; otherwise the exchange is denied without trying another rule.
+
+Without a hint (including every `proxy_header` request), `cc-lb` picks the single most specific matching rule. A rule is strictly narrower if every token it matches also matches the broader rule, and the reverse is not true. For example, an exact subject under a matching subject prefix wins over the prefix; a constrained rule wins over a catch-all. Name order is for display only.
+
+If no rule matches, or if multiple rules remain after broader matches are removed, access is denied. Identical filters are ambiguous even when they map to the same principal. A token that carries both audiences can also match two incomparable rules that each list a different audience.
+
 ---
 
 ## 3. Install `cc-lb-auth` on workstations
@@ -206,7 +230,7 @@ cc-lb-auth --version
 
 ## 4. Configure `cc-lb-auth`
 
-`cc-lb-auth` resolves its configuration from `--config`, `CC_LB_AUTH_CONFIG`, `$XDG_CONFIG_HOME/cc-lb-auth/config.toml`, or `$HOME/.config/cc-lb-auth/config.toml`. On Unix, it refuses symlinks (`O_NOFOLLOW`) and group/world-writable permissions (`chmod 600` required). Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
+`cc-lb-auth` resolves its configuration from `--config`, `CC_LB_AUTH_CONFIG`, `$XDG_CONFIG_HOME/cc-lb-auth/config.toml`, or `$HOME/.config/cc-lb-auth/config.toml`. On Unix, the config must resolve to a regular file of at most 256 KiB, owned by the current user or by root (Kubernetes ConfigMap and Secret mounts are root-owned), and not group- or world-writable. Symlinks are followed for `config.toml` and `assertion_file` (at most 16 KiB) because both are only read. On Unix, `assertion_file` symlinks must be relative and resolve inside the directory that contains the configured path, as Kubernetes mounts do, so a replaced entry cannot redirect another readable file to the token endpoint. The lookup opens each step relative to an already opened directory without following links in the kernel, needs only search permission on directories on Linux and macOS, and restarts if a kubelet rotation removes a generation mid-lookup. On Windows, the resolved target must stay inside that directory, but this is checked by path before the open, and absolute link targets are allowed. Paths `cc-lb-auth` writes keep their protections: the token cache directory and files refuse symlinks (`O_NOFOLLOW`), and the `file-0600` keyring refuses a symlinked secret file on read and delete, while a write atomically replaces the directory entry without following it. Both require `0600` files in a `0700` directory owned by the current user. Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
 
 ### Mode A: Cloudflare Access (`assertion_command`)
 
@@ -241,7 +265,7 @@ cc-lb-auth login
 
 ### Mode C: Workload token (`assertion_file` / `assertion_command`)
 
-Use a regular non-symlink file path (for Kubernetes projected ServiceAccount mounts, use `assertion_command` instead because Kubernetes mounts projected files as symlinks):
+Point `assertion_file` at a file that your workload platform keeps fresh. Symlinks are followed, so Kubernetes projected ServiceAccount token mounts work as-is:
 
 ```toml
 default_profile = "default"
@@ -250,6 +274,111 @@ default_profile = "default"
 proxy_url = "https://proxy.example.com"
 assertion_file = "/var/run/secrets/oidc/token"
 ```
+
+### Kubernetes and GKE workloads
+
+Register the cluster's ServiceAccount issuer in `cc-lb` (for GKE, `https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>`) with an audience such as `cc-lb`. Then mount a projected token with that audience, the `cc-lb-auth` config from a ConfigMap, and a writable token cache:
+
+```yaml
+spec:
+  containers:
+    - name: agent
+      env:
+        - name: CC_LB_AUTH_CONFIG
+          value: /etc/cc-lb-auth/config.toml
+        - name: CC_LB_AUTH_CACHE_DIR
+          value: /var/cache/cc-lb/auth
+      volumeMounts:
+        - { name: cc-lb-token, mountPath: /var/run/secrets/cc-lb, readOnly: true }
+        - { name: cc-lb-auth, mountPath: /etc/cc-lb-auth, readOnly: true }
+        - { name: cc-lb-cache, mountPath: /var/cache/cc-lb }
+  volumes:
+    - name: cc-lb-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb, expirationSeconds: 3600, path: token }
+    - name: cc-lb-auth
+      configMap:
+        name: cc-lb-auth
+        defaultMode: 0444
+    - name: cc-lb-cache
+      emptyDir: {}
+```
+
+```toml
+# ConfigMap cc-lb-auth, key config.toml
+default_profile = "k8s"
+
+[profiles.k8s]
+proxy_url = "http://cc-lb.llm-proxy.svc.cluster.local:8080"
+allow_insecure_http = true
+assertion_file = "/var/run/secrets/cc-lb/token"
+```
+
+`cc-lb-auth` creates `CC_LB_AUTH_CACHE_DIR` as a `0700` directory on first use, so point it at a subdirectory of the `emptyDir` rather than the mount itself. For Claude Code in the container, set `apiKeyHelper` to `cc-lb-auth token` and `ANTHROPIC_BASE_URL` to the same proxy URL.
+
+`allow_insecure_http = true` permits `http://` for the cc-lb exchange endpoint (`proxy_url` and `token_endpoint`) only for loopback hosts and Kubernetes Service DNS names: `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`. Clusters with a custom DNS domain can use the `.svc` form, which the pod resolver's search path completes. OIDC issuer, authorization, device, and token endpoints receive refresh tokens and stay limited to loopback `http://`. IP addresses, external hostnames, and short names such as `http://cc-lb` stay rejected.
+
+Plain HTTP sends the federation assertion and the short-lived `cc-lb` bearer token unencrypted across the pod network. Anyone who can observe that traffic (a compromised node, a misconfigured CNI, or a sidecar that logs requests) can replay the token until it expires. The check matches the name, not the resolved address: an `ExternalName` Service with an allowed name can point off-cluster, and the credentials then leave the cluster in plaintext. Use the opt-in only when you control the Services in that namespace and the cluster network is trusted or encrypted underneath (for example a service mesh with mTLS); otherwise terminate TLS on the Service and keep `https://`.
+
+#### One ServiceAccount mapped to two principals
+
+For workloads that share one ServiceAccount but need different cc-lb policies, project one token per audience. This Pod spec assumes a ServiceAccount named `agent` in namespace `workloads` and mounts each token into the container that uses it:
+
+```yaml
+spec:
+  serviceAccountName: agent
+  automountServiceAccountToken: false
+  containers:
+    - name: build
+      image: example.com/build-agent:1
+      volumeMounts:
+        - { name: build-token, mountPath: /var/run/secrets/build, readOnly: true }
+    - name: review
+      image: example.com/review-agent:1
+      volumeMounts:
+        - { name: review-token, mountPath: /var/run/secrets/review, readOnly: true }
+  volumes:
+    - name: build-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb-build, expirationSeconds: 3600, path: token }
+    - name: review-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb-review, expirationSeconds: 3600, path: token }
+```
+
+Upgrade every proxy and admin replica before creating or editing these rules. Older replicas match without `audiences_any`, and older admin replicas can drop it on `PATCH`. Disable both rules before downgrading unless you have removed `audiences_any` and replaced it with filters that keep the two principals separate on the older version.
+
+Register both audiences on the same issuer and create two rules for existing principals:
+
+```toml
+[[federation.issuers]]
+name = "cluster"
+issuer_url = "https://<service-account-issuer>"
+audiences = ["cc-lb-build", "cc-lb-review"]
+
+[[federation.rules]]
+name = "build"
+issuer_id = "cluster"
+mapping_mode = "explicit_principal"
+target_principal_name = "build"
+[federation.rules.match_claims]
+sub_exact = "system:serviceaccount:workloads:agent"
+audiences_any = ["cc-lb-build"]
+
+[[federation.rules]]
+name = "review"
+issuer_id = "cluster"
+mapping_mode = "explicit_principal"
+target_principal_name = "review"
+[federation.rules.match_claims]
+sub_exact = "system:serviceaccount:workloads:agent"
+audiences_any = ["cc-lb-review"]
+```
+
+Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation. Both `build` and `review` list their targeting `explicit_principal` rule in their `/principals` **Federation** section (while `External Identities` tracks `jit_human` bindings).
 
 ### Write config safely (preserving existing profiles)
 
@@ -416,9 +545,67 @@ providers:
         maxTokens: 16384
 ```
 
-### OpenCode, SDKs, and `curl`
+### Codex CLI (`~/.codex/config.toml`)
 
-Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')`:
+Codex runs a provider `auth` command itself, sends its output as `Authorization: Bearer`, re-runs it every `refresh_interval_ms`, and re-runs it once on HTTP 401 (including before it reconnects the Responses WebSocket). `args` are passed without a shell, so use `/bin/sh -c` to expand `$HOME`. Do not combine `auth` with `env_key` or `experimental_bearer_token`.
+
+```toml
+model_provider = "cclb"
+
+[model_providers.cclb]
+name = "OpenAI"
+base_url = "https://proxy.example.com/openai/backend-api/codex"
+model_catalog_url = "https://proxy.example.com/openai/backend-api/codex/models"
+wire_api = "responses"
+supports_websockets = true
+
+[model_providers.cclb.auth]
+command = "/bin/sh"
+args = ["-c", "cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'"]
+timeout_ms = 15000
+refresh_interval_ms = 60000
+
+[model_providers.cclb.http_headers]
+x-openai-actor-authorization = "cclb"
+```
+
+### Gemini CLI
+
+Gemini CLI has no credential-helper setting. It reads `GEMINI_API_KEY` once at startup, so mint a fresh token for each launch and restart sessions that outlive the rule's `token_ttl_secs`. Set `security.auth.selectedType` to `gemini-api-key` in `~/.gemini/settings.json`; headless runs fail with `Invalid auth method selected.` without it.
+
+```sh
+gemini() {
+  GOOGLE_GEMINI_BASE_URL='https://proxy.example.com/gemini' \
+  GEMINI_API_KEY="$(cc-lb-auth token --force-refresh --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" \
+  command gemini "$@"
+}
+```
+
+### OpenCode 2.x
+
+OpenCode has no credential-helper setting either: `{env:...}` and `{file:...}` are substituted when the config loads, and the background service keeps that value. Point the providers at cc-lb in `~/.config/opencode/opencode.json` without an `apiKey`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "anthropic": { "settings": { "baseURL": "https://proxy.example.com/anthropic/v1" } },
+    "openai": { "settings": { "baseURL": "https://proxy.example.com/openai/v1" } },
+    "google": { "settings": { "baseURL": "https://proxy.example.com/gemini/v1beta" } },
+    "xai": { "settings": { "baseURL": "https://proxy.example.com/xai/v1" } }
+  }
+}
+```
+
+Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` whose `http.request` hook runs the helper for every model request whose URL starts with a cc-lb provider route, so the token never goes to another destination. Admin Web `/connect` → **OpenCode** generates the plugin for the selected profile.
+
+### SDKs
+
+None of the official SDKs runs a shell command by itself, but each takes a callback that runs before every request. Wire `cc-lb-auth token` into it instead of reading a token once at startup: `api_key=<callable>` (OpenAI Python) or `apiKey: async () => ...` (OpenAI and Anthropic TypeScript), `credentials=` returning `AccessToken(token=..., expires_at=0)` (Anthropic Python), and a request hook that sets `x-goog-api-key` (Google Gen AI: `httpx_client` event hook in Python, `httpOptions.fetch` in TypeScript, with API version `v1beta`). Admin Web `/connect` → **SDK** generates both languages.
+
+### xAI (`/xai/*`) and `curl`
+
+Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')` (or configure `proxy_header` mode with a placeholder key). The same credential or `proxy_header` authenticates Anthropic (`/anthropic/v1/*` / `/v1/*`), OpenAI (`/openai/v1/*`), Gemini (`/gemini/v1beta/*`), and xAI (`/xai/v1/responses` HTTP+WS, `/xai/v1/chat/completions`, `/xai/v1/models`). Note that overriding oh-my-pi's built-in `xai-oauth` provider against `https://proxy.example.com/xai/v1` also requires `auth: "apiKey"` and `api: "openai-responses"`.
 
 ```bash
 tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" && \
@@ -449,7 +636,7 @@ Steps:
 1. Ensure `cc-lb-auth` is installed and on `PATH` (download `install-auth.sh` / `install-auth.ps1` to a temporary file, or use `cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked` if no release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet), verify `--version`, and delete temporary installer files.
 2. Write the selected profile to `~/.config/cc-lb-auth/config.toml` (`chmod 600` on Unix; `$env:USERPROFILE\.config\cc-lb-auth\config.toml` + `CC_LB_AUTH_CONFIG` on Windows), refusing symlinks and preserving any existing `[profiles.*]`.
 3. If using `oidc`, run `cc-lb-auth login --config "$cfg" --profile <name>` (or `--device-code` if headless). Verify token exchange without printing any secret: run `cc-lb-auth token --config "$cfg" --profile <name> >/dev/null && cc-lb-auth status --config "$cfg" --profile <name>` (always put subcommand before flags; never pass `--format json` or echo raw tokens).
-4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token --config <cfg> --profile <name>"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `api: "anthropic-messages"`, `models`, `apiKey: "!cc-lb-auth token --config <cfg> --profile <name>"`, and `authHeader: true`) without overwriting unrelated settings.
+4. Merge client configuration without overwriting unrelated settings, using each client's native credential helper so the short-lived token refreshes during a session: `~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token --config <cfg> --profile <name>"` and `env.ANTHROPIC_BASE_URL`; `~/.codex/config.toml` with `[model_providers.<id>.auth]` running `/bin/sh -c "cc-lb-auth token ..."`; or `~/.omp/agent/models.yml` with `apiKey: "!cc-lb-auth token --config <cfg> --profile <name>"`. Gemini CLI has no helper, so launch it with a fresh `cc-lb-auth token --force-refresh` value.
 5. Report changed files and `cc-lb-auth status --config "$cfg" --profile <name>`.
 ```
 
@@ -462,7 +649,7 @@ Inputs (ask me if any value is missing before mutating state):
 - Admin API URL: `<your-cc-lb-admin-url>` (auth via `$CC_LB_ADMIN_TOKEN`)
 - Proxy URL: `<your-cc-lb-proxy-url>` (for token exchange verification and user handoff)
 - IdP issuer URL, audiences, and optional JWKS URI override
-- Claim matching criteria (`email_domain`, `groups_any`, `sub_exact`, `sub_prefix`, or `exact_claims`, plus `allow_unverified_email: true` if needed for Cloudflare Access) and mapping mode (`jit_human` or `explicit_principal`)
+- Claim matching criteria (`email`, `email_domain`, `groups_any`, `audiences_any`, `sub_exact`, `sub_prefix`, or `exact_claims`, plus `allow_unverified_email: true` if needed for Cloudflare Access) and mapping mode (`jit_human` or `explicit_principal`). Every `audiences_any` entry must be listed on the issuer.
 
 Steps:
 1. Inspect existing state (`GET /admin/v1/federation/issuers`, `/rules`, `/signing-keys`). Note that on a fresh deployment the first active Ed25519 key is minted on demand on first token exchange or via explicit `POST /admin/v1/federation/signing-keys/rotate`.
@@ -474,10 +661,13 @@ Steps:
 
 ## 7. Troubleshooting
 
-- **`refusing overly permissive file ... chmod 600 required`**: Fix permissions with `chmod 600 ~/.config/cc-lb-auth/config.toml`.
-- **`refusing symlink at path ...`**: Write config and any `assertion_file` as regular non-symlink files (for Kubernetes projected mounts, use `assertion_command`).
-- **`proxy_url must use https://`**: Remote endpoints require HTTPS. Loopback testing (`127.0.0.1` / `localhost`) requires `allow_insecure_http = true` in the profile.
+- **`refusing group/world-writable file` / `owned by uid ...`**: The config must not be group- or world-writable and must be owned by you or root. Fix it with `chmod 600 ~/.config/cc-lb-auth/config.toml` (or `defaultMode: 0444` on a ConfigMap volume).
+- **`refusing non-regular file ...`**: `config.toml` and `assertion_file` must resolve to regular files; directories, FIFOs, and devices are rejected even behind a symlink.
+- **`refusing symlink at ...` / `refusing non-directory or symlink at cache dir ...`**: The token cache directory and files, and the `file-0600` keyring secret file on read or delete, refuse symlinks. Point `--cache-dir` or `CC_LB_AUTH_CACHE_DIR` at a real `0700` directory.
+- **`refusing assertion_file ...: ... outside ...`**: The assertion symlink chain leaves the directory that contains the configured path, or (on Unix) a link uses an absolute target. Point `assertion_file` at the file inside its mount, or replace the link with a relative one that stays in that directory.
+- **`proxy_url must use https://`**: Remote endpoints require HTTPS. Set `allow_insecure_http = true` in the profile only for loopback testing (`127.0.0.1` / `localhost`) or an in-cluster Kubernetes Service name (`<service>.<namespace>.svc[.cluster.local]`).
 - **`invalid_grant` / `access_denied` on `POST /v1/oauth/token`**:
   - Verify the external token's `iss` and `aud` match the issuer's `issuer_url` and `audiences` (Okta ID tokens use the native client ID as `aud`).
   - For Cloudflare Access, set `jwks_uri` to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and remember Cloudflare Access tokens omit `email_verified` (use `sub_exact`/`sub_prefix` or explicitly set `allow_unverified_email: true`).
+  - If the exchange audit records ambiguous rule selection, inspect the candidate rule IDs and compare their filters. Remove duplicate rules or make overlapping filters strictly nested or disjoint. For exchange clients that intentionally use one matching rule, set `federation_rule_id`; direct `proxy_header` authentication does not accept a hint.
 - **Rotating Ed25519 signing keys without downtime**: Use **Rotate** on `/federation` (or `POST /admin/v1/federation/signing-keys/rotate`). The previous key moves to `verify_only` so existing tokens remain valid until expiry before you retire it.

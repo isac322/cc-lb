@@ -5,9 +5,10 @@ use anyhow::Result;
 use cc_lb_clock::SystemClock;
 use cc_lb_storage_api::{
     CacheKeepaliveEnqueueState, CacheKeepaliveEvidenceRow, CacheKeepaliveHitRefreshRequest,
-    CacheKeepaliveReplaceRequest, CacheKeepaliveSessionStatus, CacheKeepaliveSessionStore,
-    CacheKeepaliveTerminalReason, CacheTtl, MetaStore, RequestEvent, RequestEventStore,
-    cache_keepalive_job_key,
+    CacheKeepaliveReplaceRequest, CacheKeepaliveSessionReadStore, CacheKeepaliveSessionStatus,
+    CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason, CacheTtl, MetaStore, RequestEvent,
+    RequestEventStore, StorageError, cache_keepalive_job_key,
+    cache_keepalive_legacy_order_meta_key, cache_keepalive_order_meta_key,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use sqlx::PgPool;
@@ -33,6 +34,352 @@ fn cache_keepalive_postgres_conformance() {
         .expect("tokio runtime")
         .block_on(async move { run_conformance(&url).await })
         .expect("cache keepalive postgres conformance");
+}
+
+#[tokio::test]
+async fn large_payloads_preserve_generation_and_connection_reuse() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let isolated = crate::pg_test_support::IsolatedPg::create_templated(&url).await?;
+    let pool = isolated.pool(1).await?;
+    let storage = PostgresStorage::new(pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+            .fetch_one(&pool)
+            .await?;
+        const CUTOFF: usize = 64 * 1024;
+        for len in [CUTOFF - 1, CUTOFF, CUTOFF + 1, 1024 * 1024 + 1] {
+            let key = format!("large-{len}");
+            let bytes = vec![0xa5; len];
+            let request = replace_request(&key, &bytes, 100);
+            let first = storage
+                .replace_from_real_request_fenced(&request, None)
+                .await?
+                .unwrap();
+            assert_eq!(first.encrypted_payload, bytes);
+            let next = vec![0x5a; len];
+            assert!(
+                storage
+                    .update_cache_keepalive_payload(&key, first.generation, &next, 101)
+                    .await?
+            );
+            assert!(
+                storage
+                    .get_cache_keepalive_session_for_principal("other", &key)
+                    .await?
+                    .is_none()
+            );
+            let scoped = storage
+                .get_cache_keepalive_session_for_principal(&request.principal_id, &key)
+                .await?
+                .unwrap();
+            assert_eq!(scoped.encrypted_payload, next);
+            let mut hit = CacheKeepaliveHitRefreshRequest {
+                session_key_hash: key.clone(),
+                generation: first.generation,
+                cache_anchor_at_unix_secs: 150,
+                run_at_unix_secs: 420,
+                expires_at_unix_secs: 450,
+                encrypted_payload: None,
+                now_unix_secs: 151,
+            };
+            let renewed = storage.reschedule_after_cache_hit(&hit).await?.unwrap();
+            assert_eq!(renewed.encrypted_payload, next);
+            hit.encrypted_payload = Some(bytes.clone());
+            assert!(storage.reschedule_after_cache_hit(&hit).await?.is_none());
+            assert!(
+                !storage
+                    .update_cache_keepalive_payload(&key, first.generation, &bytes, 152)
+                    .await?
+            );
+            assert_eq!(
+                storage
+                    .get_cache_keepalive_session(&key)
+                    .await?
+                    .unwrap()
+                    .encrypted_payload,
+                next
+            );
+            hit.generation = renewed.generation;
+            assert_eq!(
+                storage
+                    .reschedule_after_cache_hit(&hit)
+                    .await?
+                    .unwrap()
+                    .encrypted_payload,
+                bytes
+            );
+            sqlx::query("UPDATE cache_keepalive_sessions SET config_snapshot = '{' WHERE session_key_hash = $1")
+                .bind(&key)
+                .execute(&pool)
+                .await?;
+            assert!(matches!(
+                storage.get_cache_keepalive_session(&key).await,
+                Err(StorageError::Corrupted { .. })
+            ));
+            assert_eq!(
+                sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid()")
+                    .fetch_one(&pool)
+                    .await?,
+                pid
+            );
+        }
+        Ok(())
+    }
+    .await;
+    pool.close().await;
+    isolated.drop().await?;
+    result
+}
+
+#[tokio::test]
+async fn completion_pair_rolls_back_both_counters_on_second_key_failure() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let first = "pair-rollback-first";
+        let first_meta = cache_keepalive_order_meta_key(first);
+        let second = "pair-rollback-second";
+        let second_meta = cache_keepalive_order_meta_key(second);
+        let exhausted = format!("{}:0", u64::MAX);
+        storage.put_meta_value(&second_meta, &exhausted).await?;
+        assert!(matches!(
+            storage
+                .allocate_cache_keepalive_completion_pair(second, first, 100, 200)
+                .await,
+            Err(StorageError::Fatal { message })
+                if message == "cache keepalive completion ticket overflow"
+        ));
+        assert_eq!(storage.get_meta_value(&first_meta).await?, None);
+        assert_eq!(
+            storage.get_meta_value(&second_meta).await?.as_deref(),
+            Some(exhausted.as_str())
+        );
+
+        let original = storage
+            .allocate_cache_keepalive_completion_ticket(first, 100, 200)
+            .await?;
+        let before = storage.get_meta_value(&first_meta).await?;
+        storage.put_meta_value(&second_meta, "malformed").await?;
+        assert!(
+            storage
+                .allocate_cache_keepalive_completion_pair(first, second, 101, 300)
+                .await
+                .is_err()
+        );
+        assert_eq!(storage.get_meta_value(&first_meta).await?, before);
+        assert_eq!(
+            storage.get_meta_value(&second_meta).await?.as_deref(),
+            Some("malformed")
+        );
+
+        let (next, following) = storage
+            .allocate_cache_keepalive_completion_pair(first, first, 102, 300)
+            .await?
+            .expect("PostgreSQL supports paired issuance");
+        assert_eq!(next.epoch, original.epoch);
+        assert_eq!(following.epoch, original.epoch);
+        assert_eq!(next.sequence, original.sequence + 1);
+        assert_eq!(following.sequence, original.sequence + 2);
+        Ok(())
+    }
+    .await;
+    fixture.drop_schema().await?;
+    result
+}
+
+#[tokio::test]
+async fn completion_pair_serializes_reverse_hot_keys_across_pools() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let other_pool = fixture.isolated.pool(4).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let left = "pair-hot-left";
+        let right = "pair-hot-right";
+        let seed = storage
+            .allocate_cache_keepalive_completion_ticket(left, 100, 400)
+            .await?;
+        let (right_start, left_start) = storage
+            .allocate_cache_keepalive_completion_pair(right, left, 101, 400)
+            .await?
+            .expect("PostgreSQL supports paired issuance");
+        assert_eq!(left_start.epoch, seed.epoch);
+        assert_eq!(left_start.sequence, 2);
+        assert_eq!(right_start.sequence, 1);
+
+        const LANES: usize = 8;
+        const ISSUANCES: usize = 8;
+        let barrier = Arc::new(tokio::sync::Barrier::new(LANES));
+        let mut tasks = tokio::task::JoinSet::new();
+        for lane in 0..LANES {
+            let pool = if lane.is_multiple_of(2) {
+                &fixture.pool
+            } else {
+                &other_pool
+            };
+            let storage = PostgresStorage::new(pool.clone(), Arc::new(SystemClock));
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let mut sequences = Vec::with_capacity(ISSUANCES);
+                for iteration in 0..ISSUANCES {
+                    let reverse = (lane + iteration).is_multiple_of(2);
+                    let (first, second) = if reverse {
+                        (right, left)
+                    } else {
+                        (left, right)
+                    };
+                    let (a, b) = storage
+                        .allocate_cache_keepalive_completion_pair(first, second, 102, 400)
+                        .await?
+                        .expect("PostgreSQL supports paired issuance");
+                    let (l, r) = if reverse { (b, a) } else { (a, b) };
+                    assert_eq!(l.epoch, left_start.epoch);
+                    assert_eq!(r.epoch, right_start.epoch);
+                    assert_eq!(l.sequence, r.sequence + 1);
+                    sequences.push(r.sequence);
+                }
+                Ok::<_, StorageError>(sequences)
+            });
+        }
+        let mut sequences = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut sequences = Vec::with_capacity(LANES * ISSUANCES);
+            while let Some(result) = tasks.join_next().await {
+                sequences.extend(result??);
+            }
+            Ok::<_, anyhow::Error>(sequences)
+        })
+        .await??;
+        sequences.sort_unstable();
+        assert!(sequences.into_iter().eq(2..=1 + (LANES * ISSUANCES) as u64));
+        assert!(
+            storage
+                .replace_from_real_request_fenced(
+                    &replace_request(right, b"superseded", 110),
+                    Some(right_start),
+                )
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+    .await;
+    other_pool.close().await;
+    fixture.drop_schema().await?;
+    result
+}
+
+#[tokio::test]
+async fn completion_pair_reads_legacy_floor_once_and_preserves_generation_fences() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        let left = "pair-legacy-left";
+        let right = "pair-legacy-right";
+        let legacy_key = cache_keepalive_legacy_order_meta_key(right);
+        let legacy_epoch = Uuid::from_u128(7);
+        let legacy = format!("v2:200:100:{legacy_epoch}:42:7");
+        storage.put_meta_value(&legacy_key, &legacy).await?;
+
+        let (right_early, left_early) = storage
+            .allocate_cache_keepalive_completion_pair(right, left, 100, 200)
+            .await?
+            .expect("PostgreSQL supports paired issuance");
+        assert_eq!(left_early.sequence, 1);
+        assert_eq!(right_early.sequence, 43);
+        assert_ne!(right_early.epoch, legacy_epoch);
+        assert_eq!(
+            storage
+                .get_meta_value(&cache_keepalive_order_meta_key(right))
+                .await?
+                .map(order_counters),
+            Some((43, 0))
+        );
+        assert_eq!(
+            storage.get_meta_value(&legacy_key).await?.as_deref(),
+            Some(legacy.as_str())
+        );
+
+        let mut generations = [0; 2];
+        for ((key, ticket), generation) in [(left, left_early), (right, right_early)]
+            .into_iter()
+            .zip(&mut generations)
+        {
+            let initial = storage
+                .replace_from_real_request_fenced(
+                    &replace_request(key, b"initial", 110),
+                    Some(ticket),
+                )
+                .await?
+                .expect("first pair may seed sessions");
+            *generation = initial.generation;
+        }
+        storage.put_meta_value(&legacy_key, "99:70").await?;
+        let (left_latest, right_latest) = storage
+            .allocate_cache_keepalive_completion_pair(left, right, 120, 300)
+            .await?
+            .expect("PostgreSQL supports paired issuance");
+
+        for ((key, early, latest), generation) in [
+            (left, left_early, left_latest),
+            (right, right_early, right_latest),
+        ]
+        .into_iter()
+        .zip(generations)
+        {
+            assert_eq!(latest.epoch, early.epoch);
+            assert_eq!(latest.sequence, early.sequence + 1);
+            assert_eq!(latest.valid_until_unix_secs, 300);
+            let current = storage
+                .replace_from_real_request_fenced(
+                    &replace_request(key, b"current", 130),
+                    Some(latest),
+                )
+                .await?
+                .expect("latest ticket may replace the session");
+            assert_eq!(current.generation, generation + 1);
+            assert!(
+                storage
+                    .replace_from_real_request_fenced(
+                        &replace_request(key, b"stale", 140),
+                        Some(early),
+                    )
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                !storage
+                    .update_cache_keepalive_payload(key, generation, b"stale", 141)
+                    .await?
+            );
+            assert_eq!(
+                storage.get_cache_keepalive_session(key).await?,
+                Some(current)
+            );
+        }
+        assert_eq!(
+            storage.get_meta_value(&legacy_key).await?.as_deref(),
+            Some("99:70")
+        );
+        Ok(())
+    }
+    .await;
+    fixture.drop_schema().await?;
+    result
 }
 
 #[tokio::test]
@@ -892,26 +1239,23 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
     .into_iter()
     .enumerate()
     {
-        for (case, offset_ms) in [
+        for (case_index, (case, offset_ms)) in [
             ("within", within_ms),
             ("boundary", ttl_ms),
             ("beyond", ttl_ms + 1),
-        ] {
-            let cycle = Uuid::from_u128(
-                100 + index as u128 * 3
-                    + match case {
-                        "within" => 0,
-                        "boundary" => 1,
-                        _ => 2,
-                    },
-            );
+            ("equal-start", 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cycle = Uuid::from_u128(100 + index as u128 * 4 + case_index as u128);
             let prefix_a = format!("{ttl}-{case}-a");
             let prefix_b = format!("{ttl}-{case}-b");
             for (suffix, kind, at, prefix) in [
                 ("renewal-a", "renewal", start_ms, &prefix_a),
                 ("renewal-b", "renewal", start_ms, &prefix_b),
-                ("a-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
-                ("z-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("2-duplicate", "follow_up", start_ms + offset_ms, &prefix_b),
+                ("10-earliest", "follow_up", start_ms + offset_ms, &prefix_a),
             ] {
                 let id = format!("{ttl}-{case}-{suffix}");
                 sqlx::query(
@@ -932,7 +1276,9 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
                 .bind(ttl)
                 .execute(storage.pool())
                 .await?;
-                if kind == "renewal" || (suffix == "a-earliest" && case != "beyond") {
+                if kind == "renewal"
+                    || (suffix == "10-earliest" && matches!(case, "within" | "boundary"))
+                {
                     expected.push(id);
                 }
             }
@@ -959,6 +1305,81 @@ async fn purge_expired_preserves_canonical_ttl_windows_and_deduplicates_siblings
         "inclusive TTL windows retain only the earliest matching proof per cycle"
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn purge_expired_protects_running_session_inserted_after_expiry_delete() -> Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL not set; requires isolated local/test postgres DSN");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    storage.initialize().await?;
+    let result: Result<()> = async {
+        storage
+            .replace_from_real_request_fenced(&replace_request("expired", b"payload", 0), None)
+            .await?;
+        sqlx::query(
+            "INSERT INTO cache_keepalive_evidence
+             (evidence_id, evidence_kind, request_start_ms, principal_id, upstream_id,
+              model, ttl, created_at_ms)
+             VALUES ('unmatched', 'follow_up', 1000, 'principal', $1, 'model', '5m', 1000)",
+        )
+        .bind(Uuid::from_u128(7))
+        .execute(storage.pool())
+        .await?;
+        sqlx::raw_sql(
+            "CREATE FUNCTION notify_expiry_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     PERFORM pg_notify('evidence_expiry_committed', '');
+                     RETURN NULL;
+                 END;
+             $$;
+             CREATE TRIGGER notify_expiry_delete AFTER DELETE ON cache_keepalive_sessions
+             FOR EACH STATEMENT EXECUTE FUNCTION notify_expiry_delete()",
+        )
+        .execute(storage.pool())
+        .await?;
+        let mut listener = sqlx::postgres::PgListener::connect_with(storage.pool()).await?;
+        listener.listen("evidence_expiry_committed").await?;
+
+        // Block the second purge statement until another connection commits a running
+        // session. PostgreSQL delivers the notification only after the first commit.
+        let mut writer = storage.pool().begin().await?;
+        sqlx::query("LOCK TABLE meta IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *writer)
+            .await?;
+        let purge =
+            async { Ok::<_, anyhow::Error>(storage.purge_cache_keepalive_expired(301).await?) };
+        let replace = async {
+            tokio::time::timeout(Duration::from_secs(5), listener.recv()).await??;
+            sqlx::query(
+                "INSERT INTO cache_keepalive_sessions
+                 (session_key_hash, principal_id, upstream_id, generation, refresh_count,
+                  first_scheduled_at, cache_anchor_at, run_at, ttl, status, enqueue_state,
+                  current_job_key, encrypted_payload, expires_at, created_at, updated_at)
+                 VALUES ('replacement', 'principal', $1, 1, 0, 301, 301, 301, '5m',
+                         'active', 'running', 'job', decode('', 'hex'), 601, 301, 301)",
+            )
+            .bind(Uuid::from_u128(7))
+            .execute(&mut *writer)
+            .await?;
+            writer.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (expired, ()) = tokio::try_join!(purge, replace)?;
+        assert_eq!(expired, 1);
+        let ids: Vec<String> =
+            sqlx::query_scalar("SELECT evidence_id FROM cache_keepalive_evidence")
+                .fetch_all(storage.pool())
+                .await?;
+        assert_eq!(ids, ["unmatched"]);
+        Ok(())
+    }
+    .await;
+    fixture.drop_schema().await?;
+    result
 }
 
 async fn purge_expired_prunes_unmatched_and_invalid_follow_ups_without_changing_count(
@@ -1046,6 +1467,14 @@ async fn purge_expired_prunes_unmatched_and_invalid_follow_ups_without_changing_
         .execute(storage.pool())
         .await?;
     }
+    let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_keepalive_evidence")
+        .fetch_one(storage.pool())
+        .await?;
+    assert_eq!(storage.purge_cache_keepalive_expired(0).await?, 0);
+    let protected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cache_keepalive_evidence")
+        .fetch_one(storage.pool())
+        .await?;
+    assert_eq!(protected, before);
     assert_eq!(storage.purge_cache_keepalive_expired(400).await?, 1);
     let ids: Vec<String> =
         sqlx::query_scalar("SELECT evidence_id FROM cache_keepalive_evidence ORDER BY evidence_id")
@@ -1157,6 +1586,7 @@ async fn purge_expired_preserves_follow_up_earliest_for_one_matching_cycle(
             2_000,
         ),
         ("multi-cycle-later-proof", None, "follow_up", 2_500),
+        ("multi-cycle-claimed", None, "follow_up", 2_501),
     ] {
         sqlx::query(
             "INSERT INTO cache_keepalive_evidence

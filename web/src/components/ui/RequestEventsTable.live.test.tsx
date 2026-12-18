@@ -317,7 +317,7 @@ describe('RequestEventsTable - Live & Outcomes', () => {
       expect(screen.queryByText('sess_123')).toBeNull();
     });
 
-    it('keeps requested Gemini thinking level when the final update adds observed service tier', async () => {
+    it('shows only the observed service tier badge in the table when the final update arrives', async () => {
       cleanup();
       const partialEvent = {
         event_id: 'evt_badges',
@@ -339,9 +339,9 @@ describe('RequestEventsTable - Live & Outcomes', () => {
         />,
       );
 
-      // No service_tier yet → no tier badge
+      // No service_tier yet → no tier badge; thinking level is never shown in the table.
       expect(screen.queryByText('priority')).toBeNull();
-      expect(screen.getByText('low')).toBeDefined();
+      expect(screen.queryByText('low')).toBeNull();
 
       // Rerender with final event that includes service_tier
       const finalEvent = {
@@ -360,9 +360,10 @@ describe('RequestEventsTable - Live & Outcomes', () => {
         />,
       );
 
-      // Tier badge appears; reasoning is never shown in the table
+      // Tier badge appears; reasoning is never shown in the table.
       expect(screen.getByText('priority')).toBeDefined();
-      expect(screen.getByText('low')).toBeDefined();
+      expect(screen.queryByText('low')).toBeNull();
+      expect(screen.queryByText('low · 8.2k')).toBeNull();
       expect(screen.queryByText('high · 8.2k')).toBeNull();
     });
 

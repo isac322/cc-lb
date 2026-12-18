@@ -115,7 +115,7 @@ describe('CreditStrip', () => {
       string,
       string,
       string | null,
-      'openai' | 'gemini' | undefined,
+      'openai' | 'gemini' | 'xai' | undefined,
     ]
   >([
     [
@@ -197,6 +197,22 @@ describe('CreditStrip', () => {
       'Verify project billing and account prerequisites to resume requests.',
       'https://ai.google.dev/gemini-api/docs/api-errors',
       'gemini',
+    ],
+    [
+      'xai_spending_limit',
+      'Spend limit reached',
+      'Seen',
+      'Raise the team spending limit in the xAI Console to resume requests.',
+      null,
+      'xai',
+    ],
+    [
+      'xai_zero_rpm',
+      'Account not funded (0 RPM)',
+      'Seen',
+      'Add credits or verify team billing in the xAI Console (0 RPM limit).',
+      null,
+      'xai',
     ],
   ])(
     'billing stop %s shows on Balance with a visible fix',

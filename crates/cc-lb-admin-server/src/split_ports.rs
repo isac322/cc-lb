@@ -848,8 +848,29 @@ mod tests {
         assert_eq!(err, "cancelled");
     }
 
-    #[tokio::test]
+    async fn assert_unstarted_warmup_status(
+        backend: &SchedulerBackend,
+        key: &str,
+        expected: TaskStatus,
+    ) {
+        let rows = backend
+            .get_adaptive_task_statuses_by_key(key)
+            .await
+            .expect("read warmup task status");
+        assert!(
+            matches!(rows.as_slice(), [row] if row.status == expected && row.attempts == 0),
+            "expected warmup task {key} to be {expected:?} with zero attempts, got {rows:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn split_manual_warmup_bounds_all_db_checks_within_deadline() {
+        // Keep Tokio from auto-advancing while real SQLite operations are pending.
+        let (hold_clock, release_clock) = tokio::sync::oneshot::channel::<()>();
+        let clock_guard = tokio::task::spawn_blocking(move || {
+            let _ = release_clock.blocking_recv();
+        });
+
         let dir = tempfile::TempDir::new().expect("tempdir");
         let sqlite_path = dir.path().join("split-warmup-deadline.sqlite");
         let database_url = format!("sqlite://{}", sqlite_path.display());
@@ -872,67 +893,62 @@ mod tests {
         .expect("open scheduler");
         let backend = scheduler.lazy_handle();
 
-        // 1. Without expiry advancement, timeout returns OutcomeUnknown bounded near timeout.
-        let warmup = SplitSchedulerManualWarmup::new(storage.clone(), backend.clone(), clock)
+        let warmup = SplitSchedulerManualWarmup::new(storage, backend.clone(), clock)
             .with_timeout(Duration::from_millis(60), Duration::from_millis(10));
-        let started = std::time::Instant::now();
-        let err = warmup
-            .fire_manual_warmup(
+
+        // Only advance to the bridge deadline once enqueue has been acknowledged
+        // and the wait for a result is pending.
+        let ticket = warmup
+            .enqueue_manual_warmup(
                 Uuid::new_v4(),
                 WarmupLane::Primary,
                 "holder:bounded".to_owned(),
                 1_800_000_000,
             )
             .await
-            .expect_err("unserviced warmup should return OutcomeUnknown");
+            .expect("enqueue unserviced warmup");
+        let deadline = ticket.deadline;
+        let key = ticket.idempotency_key.clone();
+        let wait = warmup.wait_manual_warmup(ticket);
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            result = &mut wait => panic!("unserviced warmup settled before deadline: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        tokio::time::advance(deadline - Instant::now()).await;
+        let err = wait.await.expect_err("unserviced warmup should time out");
         assert!(
-            matches!(err, SplitManualWarmupError::OutcomeUnknown(_)),
+            matches!(&err, SplitManualWarmupError::OutcomeUnknown(detail)
+                if detail.starts_with("manual warmup did not report a result before deadline")),
             "unexpected error: {err}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_unstarted_warmup_status(&backend, &key, TaskStatus::Pending).await;
 
-        // 2. When TestClock passes expiry before deadline while job stays Pending(0),
-        // returns ExpiredBeforeStart strictly within deadline.
-        let upstream_id = Uuid::new_v4();
-        let backend_watch = backend.clone();
-        let clock_advance = test_clock.clone();
-        let expirer = tokio::spawn(async move {
-            for _ in 0..100 {
-                let tasks = backend_watch
-                    .list_adaptive_tasks(&cc_lb_scheduler::worker::Filter {
-                        status: Some(TaskStatus::Pending),
-                        page: 1,
-                        page_size: Some(20),
-                    })
-                    .await
-                    .expect("list");
-                if tasks.iter().any(|row| {
-                    matches!(
-                        &row.args,
-                        AdaptiveJob::ManualWarmup(job) if job.upstream_id == upstream_id
-                    )
-                }) {
-                    clock_advance.advance_secs(5);
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        });
-        let started = std::time::Instant::now();
-        let expired_err = warmup
-            .fire_manual_warmup(
-                upstream_id,
+        // Expire an acknowledged, unstarted job while Tokio time stays frozen.
+        let ticket = warmup
+            .enqueue_manual_warmup(
+                Uuid::new_v4(),
                 WarmupLane::Primary,
                 "holder:expired".to_owned(),
                 1_800_000_000,
             )
             .await
+            .expect("enqueue expiring warmup");
+        let key = ticket.idempotency_key.clone();
+        assert_unstarted_warmup_status(&backend, &key, TaskStatus::Pending).await;
+        test_clock.advance_secs(1);
+        let err = warmup
+            .wait_manual_warmup(ticket)
+            .await
             .expect_err("expired unstarted warmup must return ExpiredBeforeStart");
         assert!(
-            matches!(expired_err, SplitManualWarmupError::ExpiredBeforeStart(_)),
-            "unexpected error: {expired_err}"
+            matches!(err, SplitManualWarmupError::ExpiredBeforeStart(_)),
+            "unexpected error: {err}"
         );
-        assert!(started.elapsed() < Duration::from_secs(2));
-        expirer.await.expect("expirer done");
+        assert_unstarted_warmup_status(&backend, &key, TaskStatus::Killed).await;
+
+        drop(hold_clock);
+        clock_guard.await.expect("release Tokio clock");
     }
 }

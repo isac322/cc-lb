@@ -551,7 +551,7 @@ where
     teardown
 }
 
-fn principal_create(index: usize) -> PrincipalCreate {
+pub(crate) fn principal_create(index: usize) -> PrincipalCreate {
     PrincipalCreate {
         name: format!("principal-{index:04}"),
         kind: PrincipalKind::Machine,

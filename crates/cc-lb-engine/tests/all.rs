@@ -22,6 +22,8 @@ mod case_insensitive;
 mod circuit_breaker_isolation;
 #[path = "closed_to_open_on_failures.rs"]
 mod closed_to_open_on_failures;
+#[path = "codex_model_tier_routing.rs"]
+mod codex_model_tier_routing;
 #[path = "concurrent_guard_smoke.rs"]
 mod concurrent_guard_smoke;
 #[path = "half_open_concurrent_only_one_probe.rs"]
@@ -146,5 +148,9 @@ mod task_23_no_hop_by_hop;
 mod tower_layer_round_trip;
 #[path = "upstream_affinity.rs"]
 mod upstream_affinity;
+#[path = "upstream_overload_simulation.rs"]
+mod upstream_overload_simulation;
 #[path = "upstream_rate_limit_cache.rs"]
 mod upstream_rate_limit_cache;
+#[path = "xai_tools_images.rs"]
+mod xai_tools_images;

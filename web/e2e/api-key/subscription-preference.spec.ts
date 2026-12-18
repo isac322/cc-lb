@@ -13,7 +13,7 @@ import type {
 } from '../../src/lib/queries';
 import { e2eState } from './harness';
 
-const PROVIDERS = ['anthropic', 'openai', 'gemini'] as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const WIDTHS = [390, 768, 1440] as const;
 const SWITCH_NAME = 'Prefer subscription upstreams';
@@ -77,22 +77,12 @@ async function withScenario(
   run: (scenario: Scenario) => Promise<void>,
 ): Promise<void> {
   const tag = `subscription-preference-${provider}-${randomUUID()}`;
+  // Visibility depends on the allowed upstream kind, not its connection
+  // status. Create only the spec so no provider credentials can be used.
   const upstream = await createJson<Upstream>(request, '/upstreams', {
     name: tag,
     kind: `${provider}_oauth`,
     warmup_enabled: false,
-    base_url: 'http://127.0.0.1:9',
-    ...(provider === 'anthropic'
-      ? {}
-      : {
-          oauth_token_bundle: {
-            access_token: 'test-access-token',
-            refresh_token: 'test-refresh-token',
-            expires_at_unix_secs: 4000000000,
-            scopes: [],
-          },
-        }),
-    ...(provider === 'gemini' ? { project_id: 'test-project' } : {}),
   });
   let createdPrincipalId: string | undefined;
   try {
@@ -178,6 +168,7 @@ async function openPrincipal(
   url.searchParams.set('provider', provider);
   url.searchParams.set('selectedId', principalId);
   await page.goto(url.toString());
+  await page.getByTestId('open-policy-drawer').click();
   await expect(
     page.getByRole('tab', { name: 'Basic', exact: true }),
   ).toHaveAttribute('aria-selected', 'true');
@@ -276,6 +267,7 @@ for (const provider of PROVIDERS) {
         const persisted = await scenario.chain();
 
         await page.reload();
+        await page.getByTestId('open-policy-drawer').click();
         await expectPersisted(page, scenario, true);
         expect(await scenario.chain()).toEqual(persisted);
         await expectNoHorizontalOverflow(page);

@@ -280,7 +280,6 @@ async fn spawn_listener(
         prompt_cache_observation_sink: Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         subscription_quota_routing_max_staleness_secs: 1800,
         key_store: None,
-        thread_sticky_subagent_latch: None,
         clock: Arc::new(cc_lb_clock::SystemClock),
         gemini_config: Some(fixture.gemini_config.clone()),
         antigravity_config: Some(fixture.antigravity_config.clone()),
@@ -485,6 +484,232 @@ async fn rebuild_failure_does_not_swap_view() {
     cancel.cancel();
     task.await.expect("listener exits");
 }
+#[tokio::test]
+async fn codex_catalog_notify_and_reconcile_recover_without_rebuilding() {
+    use cc_lb_aead::{EncryptedOAuthTokens, OAuthTokenBundle};
+    use cc_lb_control::{
+        CodexCapabilityTier, codex_model_catalog_meta_key, parse_codex_models_snapshot,
+    };
+    use cc_lb_storage_api::{
+        AnthropicCompatibilityKvStore as _, CodexCatalogWrite, OAuthTokensCreate,
+    };
+
+    let fixture = fixture().await;
+    let notifier = Arc::new(MockNotifier::new());
+    let cancel = CancellationToken::new();
+    let task = spawn_listener(
+        &fixture,
+        notifier.clone(),
+        cancel.clone(),
+        fixture.stores.clone(),
+    )
+    .await;
+    let upstream_id = Uuid::new_v4();
+    let encrypted = EncryptedOAuthTokens::encrypt(
+        &fixture.aead,
+        &OAuthTokenBundle {
+            account_id: Some("workspace".to_owned()),
+            access_token: "synthetic-access".to_owned(),
+            refresh_token: "synthetic-refresh".to_owned(),
+            project_id: None,
+            oauth_profile: Default::default(),
+            expires_at_unix_secs: 4_100_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            scopes: vec![],
+            never_refresh: true,
+        },
+        upstream_id.as_bytes(),
+    )
+    .expect("test token encrypted");
+    let upstream = UpstreamStore::create(
+        &*fixture.storage,
+        UpstreamCreate {
+            id: upstream_id,
+            name: "catalog-upstream".to_owned(),
+            kind: UpstreamKind::OpenaiOauth,
+            oauth_tokens: Some(OAuthTokensCreate {
+                tokens: encrypted,
+                never_refresh: true,
+            }),
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            base_url: None,
+            api_key_ciphertext: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("test upstream created");
+    let base_url = "https://chatgpt.com/backend-api/codex";
+    let snapshot = |model: &str, millis| {
+        let mut snapshot = parse_codex_models_snapshot(
+            upstream_id,
+            Some("workspace".to_owned()),
+            base_url.to_owned(),
+            100,
+            &serde_json::json!({"models":[{"slug":model}]}),
+        )
+        .expect("test catalog parses");
+        snapshot.observed_at_unix_millis = millis;
+        serde_json::to_string(&snapshot).expect("test catalog serializes")
+    };
+    let first = snapshot("initial", Some(100_000));
+    let epoch_key = format!("openai_limit_reset_epoch:{upstream_id}");
+    let write = CodexCatalogWrite {
+        upstream: &upstream,
+        reset_epoch_key: &epoch_key,
+        reset_epoch: None,
+        account_id: Some("workspace"),
+        source_url: base_url,
+        observed_at_unix_millis: 100_000,
+        value: &first,
+    };
+    assert!(
+        fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("SQLite fenced commit")
+    );
+    assert!(
+        !fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("identical write skipped")
+    );
+    let newer = snapshot("same-second", Some(100_010));
+    assert!(
+        fixture
+            .storage
+            .put_codex_catalog(&CodexCatalogWrite {
+                observed_at_unix_millis: 100_010,
+                value: &newer,
+                ..write
+            })
+            .await
+            .expect("SQLite changing write in same second")
+    );
+    assert!(
+        !fixture
+            .storage
+            .put_codex_catalog(&write)
+            .await
+            .expect("SQLite delayed same-second write rejected")
+    );
+    let generation = fixture.holder.generation() + 1;
+    notifier.send_for_upstream(ChangeChannel::Upstream, upstream_id);
+    wait_for_generation(&fixture.holder, generation).await;
+    let classify = |model| {
+        fixture
+            .holder
+            .load()
+            .codex_model_catalog_cache
+            .read()
+            .classify_candidate(upstream_id, model, None, 100)
+    };
+    assert_eq!(
+        classify("same-second"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    let key = codex_model_catalog_meta_key(upstream_id);
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("notice", None), 100, Some(base_url))
+        .await
+        .expect("commit notified snapshot");
+    notifier.send_for_upstream(ChangeChannel::CodexModelCatalog, upstream_id);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while classify("notice") != CodexCapabilityTier::ModelAndTierSupported {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("catalog notice hydrates peer");
+    assert_eq!(
+        classify("same-second"),
+        CodexCapabilityTier::ModelUnsupported
+    );
+    assert_eq!(fixture.holder.generation(), generation);
+
+    let reconciler = cc_lb_server::reconcile::Reconciler::new(
+        fixture.stores.clone(),
+        fixture.holder.clone(),
+        fixture.runtime.clone(),
+        fixture.aead.clone(),
+        None,
+        cancel.clone(),
+        fixture._dir.path().to_path_buf(),
+        fixture.quota_cache.clone(),
+        0,
+        Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
+        1800,
+        Arc::new(cc_lb_clock::SystemClock),
+        Some(fixture.gemini_config.clone()),
+        Some(fixture.antigravity_config.clone()),
+    );
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("missed", None), 100, Some(base_url))
+        .await
+        .expect("commit without notification");
+    assert_eq!(classify("missed"), CodexCapabilityTier::ModelUnsupported);
+    reconciler
+        .reconcile_once()
+        .await
+        .expect("catalog reconciliation");
+    assert_eq!(
+        classify("missed"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+    assert_eq!(fixture.holder.generation(), generation);
+
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, &snapshot("lagged", None), 100, Some(base_url))
+        .await
+        .expect("commit another catalog without notification");
+    // The fixture's current-thread runtime cannot drain the 64-slot ring
+    // during this synchronous burst. None of the notices requests a rebuild.
+    for _ in 0..65 {
+        notifier.send(ChangeChannel::UpstreamHealth);
+    }
+    wait_for_generation(&fixture.holder, generation + 1).await;
+    assert_eq!(
+        classify("lagged"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    fixture
+        .storage
+        .put_compatibility_kv_value(&key, "broken JSON", 100, Some(base_url))
+        .await
+        .expect("corrupt legacy row");
+    notifier.send_for_upstream(ChangeChannel::Upstream, upstream_id);
+    wait_for_generation(&fixture.holder, generation + 2).await;
+    assert_eq!(
+        classify("lagged"),
+        CodexCapabilityTier::ModelAndTierSupported
+    );
+
+    UpstreamStore::soft_delete(&*fixture.storage, upstream.id, upstream.revision)
+        .await
+        .expect("upstream deleted");
+    reconciler
+        .reconcile_once()
+        .await
+        .expect("deleted upstream reconciled");
+    assert_eq!(classify("lagged"), CodexCapabilityTier::Unknown);
+
+    cancel.cancel();
+    task.await.expect("listener stops");
+}
+
 #[tokio::test]
 async fn hydrate_notifications_refresh_peer_caches_without_view_rebuild() {
     let fixture = fixture().await;
@@ -708,7 +933,6 @@ async fn notify_listener_persists_across_repeated_subscribe_failures_and_channel
         prompt_cache_observation_sink: Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         subscription_quota_routing_max_staleness_secs: 1800,
         key_store: None,
-        thread_sticky_subagent_latch: None,
         gemini_config: Some(fixture.gemini_config.clone()),
         antigravity_config: Some(fixture.antigravity_config.clone()),
         clock: Arc::new(cc_lb_clock::SystemClock),
@@ -815,7 +1039,6 @@ async fn managed_key_change_notification_invalidates_key_store_immediately_witho
         prompt_cache_observation_sink: Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         subscription_quota_routing_max_staleness_secs: 1800,
         key_store: Some(Arc::clone(&key_store)),
-        thread_sticky_subagent_latch: None,
         clock: Arc::new(cc_lb_clock::SystemClock),
         gemini_config: Some(fixture.gemini_config.clone()),
         antigravity_config: Some(fixture.antigravity_config.clone()),
@@ -974,385 +1197,6 @@ async fn notify_rebuild_shares_rate_limit_cache_and_prevents_stale_db_regression
 }
 
 #[tokio::test]
-async fn thread_sticky_subagent_notification_warms_latch_and_overrides_negative() {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use axum::body::Body;
-    use bytes::Bytes;
-    use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
-    use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
-    use cc_lb_control::api_keys::principal_view::PrincipalView;
-    use cc_lb_control::{DynamicViewBuilder, new_in_memory_bus};
-    use cc_lb_domain::Upstream;
-    use cc_lb_engine::{
-        ApiKeyAwareSignerFactory, DispatchError, Lifecycle, LifecycleConfig,
-        ThreadStickySubagentLatch, UpstreamDispatch,
-    };
-    use cc_lb_lifecycle::LifecycleEvent;
-    use cc_lb_storage_api::{
-        PrincipalCreate, PrincipalKind, PrincipalStore, ThreadStickySubagentStore,
-    };
-    use cc_lb_upstream::{
-        RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
-        SigningCapability, UpstreamError,
-    };
-    use http::header::CONTENT_TYPE;
-    use http::{HeaderValue, Method, Request, Response, StatusCode};
-
-    struct StubSigner;
-
-    #[async_trait]
-    impl Signer for StubSigner {
-        async fn sign(
-            &self,
-            shaped: ShapedRequest,
-            capability: &mut SigningCapability,
-        ) -> Result<SignedRequest, SignerError> {
-            Ok(SignedRequest::from_shaped(shaped, capability))
-        }
-
-        async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
-            RetryDecision::Fail
-        }
-    }
-
-    struct StubSignerFactory;
-
-    impl ApiKeyAwareSignerFactory for StubSignerFactory {
-        fn with_router_choice(
-            &self,
-            _router_chosen_upstream_name: String,
-        ) -> Arc<dyn SignerFactory> {
-            Arc::new(Self)
-        }
-    }
-
-    #[async_trait]
-    impl SignerFactory for StubSignerFactory {
-        async fn build(&self, _upstream: &Upstream) -> Result<Arc<dyn Signer>, SignerError> {
-            Ok(Arc::new(StubSigner))
-        }
-    }
-
-    struct StubDispatch;
-
-    #[async_trait]
-    impl UpstreamDispatch for StubDispatch {
-        async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
-            let mut resp = Response::new(Body::from(Bytes::from_static(
-                br#"{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#,
-            )));
-            *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            Ok(resp)
-        }
-    }
-
-    struct CountingStickyStore {
-        rows: Mutex<HashMap<(String, String), u64>>,
-        lookups: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl ThreadStickySubagentStore for CountingStickyStore {
-        async fn seed_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-            ttl_secs: u64,
-        ) -> StorageResult<()> {
-            let expires_at = now_unix_secs.saturating_add(ttl_secs);
-            self.rows
-                .lock()
-                .expect("rows lock")
-                .entry((principal_id.to_owned(), observed_session_id.to_owned()))
-                .and_modify(|existing| *existing = (*existing).max(expires_at))
-                .or_insert(expires_at);
-            Ok(())
-        }
-
-        async fn is_thread_sticky_subagent(
-            &self,
-            principal_id: &str,
-            observed_session_id: &str,
-            now_unix_secs: u64,
-        ) -> StorageResult<Option<u64>> {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            Ok(self
-                .rows
-                .lock()
-                .expect("rows lock")
-                .get(&(principal_id.to_owned(), observed_session_id.to_owned()))
-                .copied()
-                .filter(|expires_at| *expires_at > now_unix_secs))
-        }
-
-        async fn purge_expired_thread_sticky_subagents(
-            &self,
-            _now_unix_secs: u64,
-            _batch_size: usize,
-        ) -> StorageResult<u64> {
-            Ok(0)
-        }
-    }
-
-    async fn send_main_and_read_kind(
-        lifecycle: &Lifecycle,
-        api_key: &str,
-        session_id: &str,
-        rx: &mut broadcast::Receiver<LifecycleEvent>,
-    ) -> Option<String> {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/v1/messages")
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("x-session-affinity", session_id)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Bytes::from_static(
-                br#"{"model":"claude-sonnet-4-6","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#,
-            ))
-            .expect("request builds");
-        let auth = lifecycle.authenticate(req.headers()).await.expect("auth");
-        let resp = lifecycle.handle(req, &auth).await.expect("handle");
-        assert_eq!(resp.status(), StatusCode::OK);
-        loop {
-            match rx.try_recv() {
-                Ok(LifecycleEvent::ParseCompleted {
-                    result: Ok(info), ..
-                }) => return info.request_kind,
-                Ok(_) => {}
-                Err(broadcast::error::TryRecvError::Empty) => return None,
-                Err(err) => panic!("unexpected lifecycle bus state: {err:?}"),
-            }
-        }
-    }
-
-    let fixture = fixture().await;
-    PrincipalStore::create(
-        &*fixture.storage,
-        PrincipalCreate {
-            name: "p-sticky-notify".to_owned(),
-            kind: PrincipalKind::Machine,
-            allowed_models: Vec::new(),
-            allowed_upstreams: Vec::new(),
-            default_limits: Vec::new(),
-            cache_keepalive: None,
-            openai_oauth_compat: None,
-        },
-        1,
-    )
-    .await
-    .expect("create principal");
-    let key_store = Arc::new(KeyStore::new(fixture.storage.clone()));
-    let (_record, plaintext) = key_store
-        .create(
-            "p-sticky-notify",
-            CreateParams {
-                label: "sticky".to_owned(),
-                description: None,
-                expires_at_unix_secs: None,
-                limit_overrides: Vec::new(),
-            },
-        )
-        .await
-        .expect("issue key");
-    let view = DynamicViewBuilder::new(0)
-        .signer_factory(Arc::new(StubSignerFactory))
-        .principal_view(Arc::new(PrincipalView::for_tests(
-            "p-sticky-notify",
-            true,
-            vec!["*".to_owned()],
-            Vec::new(),
-            HashMap::new(),
-        )))
-        .upstream_records(vec![UpstreamRecord {
-            id: Uuid::new_v4(),
-            name: "ant-sticky".to_owned(),
-            kind: UpstreamKind::AnthropicApiKey,
-            enabled: true,
-            revision: 1,
-            ..UpstreamRecord::default()
-        }])
-        .build();
-    fixture.holder.store(view);
-    let start_generation = fixture.holder.generation();
-
-    let latch = Arc::new(ThreadStickySubagentLatch::new());
-    let sticky_store = Arc::new(CountingStickyStore {
-        rows: Mutex::new(HashMap::new()),
-        lookups: AtomicUsize::new(0),
-    });
-    let bus = new_in_memory_bus();
-    let mut lifecycle_rx = bus.subscribe_lifecycle();
-    let authn = Arc::new(BuiltinAuthn::new(
-        Arc::clone(&key_store),
-        Arc::new(cc_lb_clock::SystemClock),
-    ));
-    let lifecycle = Lifecycle::new_with_dynamic_view(
-        authn,
-        fixture.holder.clone(),
-        Arc::new(StubDispatch),
-        LifecycleConfig::default(),
-        Arc::new(cc_lb_clock::SystemClock),
-    )
-    .with_event_bus(bus)
-    .with_thread_sticky_subagent_latch(Arc::clone(&latch))
-    .with_thread_sticky_subagent_store(sticky_store.clone());
-
-    let notifier = Arc::new(MockNotifier::new());
-    let cancel = CancellationToken::new();
-    let listener = Arc::new(NotifyListener::new(NotifyListenerParams {
-        notifier: notifier.clone(),
-        cancel: cancel.clone(),
-        holder: fixture.holder.clone(),
-        stores: fixture.stores.clone(),
-        runtime: fixture.runtime.clone(),
-        aead: fixture.aead.clone(),
-        data_dir: fixture._dir.path().to_path_buf(),
-        lazy_refresher: None,
-        subscription_quota_cache: fixture.quota_cache.clone(),
-        prompt_cache_grace_margin_secs: 0,
-        prompt_cache_observation_sink: Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
-        subscription_quota_routing_max_staleness_secs: 1800,
-        key_store: None,
-        thread_sticky_subagent_latch: Some(Arc::clone(&latch)),
-        clock: Arc::new(cc_lb_clock::SystemClock),
-        gemini_config: Some(fixture.gemini_config.clone()),
-        antigravity_config: Some(fixture.antigravity_config.clone()),
-    }));
-    let task = tokio::spawn(listener.run());
-    notifier.wait_for_subscriber().await;
-
-    let api_key = plaintext.expose();
-    assert_eq!(
-        send_main_and_read_kind(&lifecycle, api_key, "sess-sticky", &mut lifecycle_rx)
-            .await
-            .as_deref(),
-        Some("unknown")
-    );
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Negative L1 entry prevents duplicate L2 lookup.
-    assert_eq!(
-        send_main_and_read_kind(&lifecycle, api_key, "sess-sticky", &mut lifecycle_rx)
-            .await
-            .as_deref(),
-        Some("unknown")
-    );
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 1);
-
-    // Positive notification with stored expiry seeds L1 directly with 0 DB lookups.
-    let future_expiry = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
-    let _ = notifier.tx.send(ChangeEvent::new(
-        ChangeChannel::ThreadStickySubagent,
-        format!("p-sticky-notify\tsess-sticky\t{future_expiry}"),
-        std::time::UNIX_EPOCH,
-    ));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if send_main_and_read_kind(&lifecycle, api_key, "sess-sticky", &mut lifecycle_rx)
-                .await
-                .as_deref()
-                == Some("subagent")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("sticky subagent notification warms latch immediately");
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        fixture.holder.generation(),
-        start_generation,
-        "thread sticky subagent notification must not rebuild DynamicView"
-    );
-
-    // Notification without expiry (legacy 2-field payload) invalidates L1 and reloads expiry from DB.
-    assert_eq!(
-        send_main_and_read_kind(&lifecycle, api_key, "sess-sticky-legacy", &mut lifecycle_rx)
-            .await
-            .as_deref(),
-        Some("unknown")
-    );
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 2);
-    sticky_store.rows.lock().expect("rows lock").insert(
-        (
-            "p-sticky-notify".to_owned(),
-            "sess-sticky-legacy".to_owned(),
-        ),
-        future_expiry,
-    );
-    let _ = notifier.tx.send(ChangeEvent::new(
-        ChangeChannel::ThreadStickySubagent,
-        "p-sticky-notify\tsess-sticky-legacy",
-        std::time::UNIX_EPOCH,
-    ));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if send_main_and_read_kind(&lifecycle, api_key, "sess-sticky-legacy", &mut lifecycle_rx)
-                .await
-                .as_deref()
-                == Some("subagent")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("2-field sticky subagent notification invalidates negative L1 and reloads L2");
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 3);
-
-    // Empty-payload fallback clears negative L1 entries so L2 lookup succeeds on next request.
-    assert_eq!(
-        send_main_and_read_kind(&lifecycle, api_key, "sess-sticky-2", &mut lifecycle_rx)
-            .await
-            .as_deref(),
-        Some("unknown")
-    );
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 4);
-    sticky_store.rows.lock().expect("rows lock").insert(
-        ("p-sticky-notify".to_owned(), "sess-sticky-2".to_owned()),
-        future_expiry,
-    );
-    let _ = notifier.tx.send(ChangeEvent::new(
-        ChangeChannel::ThreadStickySubagent,
-        "",
-        std::time::UNIX_EPOCH,
-    ));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if send_main_and_read_kind(&lifecycle, api_key, "sess-sticky-2", &mut lifecycle_rx)
-                .await
-                .as_deref()
-                == Some("subagent")
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("empty sticky subagent notification clears negative L1 entries");
-    assert_eq!(sticky_store.lookups.load(Ordering::SeqCst), 5);
-    assert_eq!(fixture.holder.generation(), start_generation);
-
-    cancel.cancel();
-    task.await.expect("listener task exits cleanly");
-}
-
-#[tokio::test]
 async fn warmup_only_notify_listener_ignores_plugin_chain_and_rebuilds_on_upstream() {
     let fixture = fixture().await;
     let start = fixture.holder.generation();
@@ -1373,7 +1217,6 @@ async fn warmup_only_notify_listener_ignores_plugin_chain_and_rebuilds_on_upstre
             prompt_cache_observation_sink: Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
             subscription_quota_routing_max_staleness_secs: 1800,
             key_store: None,
-            thread_sticky_subagent_latch: None,
             clock: Arc::new(cc_lb_clock::SystemClock),
             gemini_config: Some(fixture.gemini_config.clone()),
             antigravity_config: Some(fixture.antigravity_config.clone()),

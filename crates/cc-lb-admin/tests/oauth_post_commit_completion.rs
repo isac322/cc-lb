@@ -110,7 +110,7 @@ async fn harness_with_scheduler(
         aead: Arc::new(AeadService::from_master_key(MASTER_KEY)),
         lifecycle: None,
         dynamic_view: holder.clone(),
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: Some(rebinder),
         scheduler,
         admin_auth: admin_test_common::static_token_auth("test-token"),

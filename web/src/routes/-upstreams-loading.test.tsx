@@ -14,16 +14,20 @@ import {
   type UpstreamConnectTarget,
 } from '../components/upstreams/connect/UpstreamConnectDialog';
 import * as api from '../lib/api';
+import { AuthSessionProvider } from '../lib/authSession';
 import type { CouponInventoryResponse } from '../lib/couponInventory';
 import type { Upstream } from '../lib/queries';
 import * as queries from '../lib/queries';
 import { pendingQuery } from '../lib/test-utils/hook-results';
+import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
 import { Route } from './upstreams';
 
 let searchState: {
   selectedId?: string;
   action?: 'new' | 'reconnect';
+  wifIdentity?: string;
+  wifProvider?: 'anthropic' | 'openai' | 'gemini' | 'xai';
   q?: string;
 } = {};
 const navigateMock = vi.fn();
@@ -53,6 +57,7 @@ vi.mock('../lib/queries', async () => {
     useCreateFromOauthDraft: vi.fn(),
     useCreateUpstream: vi.fn(),
     useDeleteUpstream: vi.fn(),
+    useInstallUpstreamApiKey: vi.fn(),
     useOAuthComplete: vi.fn(),
     useOAuthStart: vi.fn(),
     usePrincipalNameMap: vi.fn(),
@@ -63,6 +68,7 @@ vi.mock('../lib/queries', async () => {
     useTriggerSubscriptionMetadataRefresh: vi.fn(),
     useUpdateUpstreamWarmupSettings: vi.fn(),
     useUpstreamOAuthStatus: vi.fn(),
+    useUpstreamCatalog: vi.fn(),
     useUpstreamSubscriptionMetadata: vi.fn(),
     useUpstreamKeyUsage: vi.fn(),
     useUpstreams: vi.fn(),
@@ -292,24 +298,53 @@ function metadataData(target: Upstream, plan: string, accountEmail: string) {
   };
 }
 
-function oauthStatusData(
-  target: Upstream,
-  scope: string,
-  overrides: Record<string, unknown> = {},
-) {
+function oauthProjection(
+  overrides: Partial<api.OAuthReconnectProjection> = {},
+): api.OAuthReconnectProjection {
   return {
-    upstream_id: target.id,
-    kind: target.kind,
     has_credentials: true,
-    status: 'valid',
+    status: 'active',
     expires_at_unix_secs: 2_000_000_000,
     refresh_token_present: true,
     refresh_token_expires_at_unix_secs: 2_100_000_000,
     mode: 'refreshing',
     can_refresh: true,
+    ...overrides,
+  };
+}
+
+function oauthStatusData(
+  target: Upstream,
+  scope: string,
+  overrides: Partial<api.UpstreamOAuthStatusResponse> = {},
+): api.UpstreamOAuthStatusResponse {
+  return {
+    ...oauthProjection(),
+    upstream_id: target.id,
+    kind: target.kind,
     scopes: [scope],
     ...overrides,
   };
+}
+
+function mockOAuthCredential(
+  target: Upstream,
+  scope: string,
+  overrides: Partial<api.OAuthReconnectProjection> = {},
+  otherUpstreams: readonly Upstream[] = [apiKeyUpstream],
+) {
+  const projection = oauthProjection(overrides);
+  vi.mocked(queries.useUpstreams).mockReturnValue(
+    queryResult({
+      upstreams: [
+        { ...target, oauth_reconnect: projection },
+        ...otherUpstreams,
+      ],
+    }),
+  );
+  vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
+    queryResult(oauthStatusData(target, scope, projection)),
+  );
 }
 
 function usageData(key: string, bucketTokens: number, costMicros: number) {
@@ -371,10 +406,10 @@ function mutationResult() {
     reset: vi.fn(),
   };
 }
-function routeElement() {
+function routeElement(client = queryClient) {
   Object.assign(Route, { useSearch: () => searchState });
   return (
-    <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={client}>
       <Component />
     </QueryClientProvider>
   );
@@ -385,7 +420,8 @@ function renderRoute() {
 }
 
 function statusNoticeNamed(title: string): HTMLElement {
-  const titleNode = screen.getByText(title, { exact: true });
+  const detail = screen.getByTestId('upstream-detail-pane');
+  const titleNode = within(detail).getByText(title, { exact: true });
   const notice = titleNode.closest('[role="status"]');
   if (!(notice instanceof HTMLElement)) {
     throw new Error(`Status notice not found: ${title}`);
@@ -470,8 +506,7 @@ async function openCreateToSignIn() {
 async function continueToSignIn() {
   const dialog = screen.getByRole('dialog', { name: 'New upstream' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: /Subscription/ }));
   // The 'Link valid for' timer only renders once the draft session is ready.
   await within(dialog).findByText(/Link valid for/);
   return dialog;
@@ -578,6 +613,9 @@ beforeEach(() => {
   vi.mocked(queries.useCreateUpstream).mockReturnValue(
     mutationResult() as never,
   );
+  vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue(
+    mutationResult() as never,
+  );
   vi.mocked(queries.useStartOauthDraft).mockReturnValue(
     mutationResult() as never,
   );
@@ -653,17 +691,6 @@ describe('/upstreams disabled list rows', () => {
 });
 
 describe('/upstreams provider account metadata', () => {
-  function mockPlanSearchApi(metadata: () => api.SubscriptionMetadataResponse) {
-    const metadataUrl = `/admin/v1/upstreams/${upstream.id}/subscription-metadata`;
-    return vi.spyOn(api, 'getJson').mockImplementation(async (path) => {
-      if (path === metadataUrl) return metadata();
-      if (path === '/admin/v1/upstreams/limit-resets') {
-        return { upstreams: [] } satisfies CouponInventoryResponse;
-      }
-      throw new Error(`Unexpected plan-search GET: ${path}`);
-    });
-  }
-
   function setSearchVisibility(state: DocumentVisibilityState) {
     Object.defineProperty(document, 'visibilityState', {
       value: state,
@@ -672,53 +699,113 @@ describe('/upstreams provider account metadata', () => {
     document.dispatchEvent(new Event('visibilitychange'));
   }
 
-  async function renderBackfillingPlanSearch(initialPlan: string | null) {
+  async function renderPlanInventory(
+    initialPlan: Upstream['subscription_plan'],
+    initialGrant = true,
+  ) {
     vi.useFakeTimers();
     act(() => setSearchVisibility('visible'));
     const actualQueries =
       await vi.importActual<typeof queries>('../lib/queries');
+    vi.mocked(queries.useUpstreams).mockImplementation(
+      actualQueries.useUpstreams,
+    );
     vi.mocked(queries.useUpstreamSubscriptionMetadata).mockImplementation(
       actualQueries.useUpstreamSubscriptionMetadata,
     );
     searchState = { q: 'Google AI Ultra' };
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      queryResult({
-        upstreams: [
-          { ...upstream, kind: 'gemini_oauth' },
-          ...Array.from({ length: 7 }, (_, index) => ({
-            ...apiKeyUpstream,
-            id: `backfill-api-${index}`,
-            name: `Backfill backup ${index}`,
-          })),
-        ],
-      }),
-    );
-    const initial: api.SubscriptionMetadataResponse = {
-      upstream_id: upstream.id,
-      subscription_metadata: null,
-      organization_metadata: null,
-      plan: initialPlan,
-      plan_name: null,
-    };
-    let currentMetadata = initial;
-    const getMetadata = mockPlanSearchApi(() => currentMetadata);
+    let plan:
+      | Upstream['subscription_plan']
+      | Promise<Upstream['subscription_plan']> = initialPlan;
+    let granted = initialGrant;
+    const inventoryUrl = '/admin/v1/upstreams';
     const metadataUrl = `/admin/v1/upstreams/${upstream.id}/subscription-metadata`;
-    const metadataRequestCount = () =>
-      getMetadata.mock.calls.filter(([path]) => path === metadataUrl).length;
-    const rendered = renderRoute();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(metadataRequestCount()).toBe(1);
-    expect(screen.queryByRole('button', { name: /OAuth Primary/ })).toBeNull();
-    return {
-      metadataRequestCount,
-      backfill: () => {
-        currentMetadata = {
-          ...initial,
-          plan: 'g1-ultra-tier',
-          plan_name: 'Google AI Ultra',
+    const get = vi.spyOn(api, 'getJson').mockImplementation(async (path) => {
+      if (path === inventoryUrl) {
+        const projected = await plan;
+        return {
+          upstreams: [
+            {
+              ...upstream,
+              kind: 'gemini_oauth',
+              ...(projected === undefined
+                ? {}
+                : { subscription_plan: projected }),
+            },
+            ...Array.from({ length: 7 }, (_, index) => ({
+              ...upstream,
+              kind: 'gemini_oauth',
+              id: `backfill-oauth-${index}`,
+              name: `Backfill backup ${index}`,
+            })),
+          ],
         };
+      }
+      if (path === metadataUrl) {
+        if (!granted) {
+          throw new api.ApiError(403, 'forbidden', null, 'Permission required');
+        }
+        const detailPlan = await plan;
+        return {
+          upstream_id: upstream.id,
+          subscription_metadata: null,
+          organization_metadata: null,
+          account_email: 'detail-only@example.com',
+          plan: detailPlan?.plan,
+          plan_name: detailPlan?.plan_name,
+        } satisfies api.SubscriptionMetadataResponse;
+      }
+      if (path === '/admin/v1/upstreams/limit-resets') {
+        return { upstreams: [] } satisfies CouponInventoryResponse;
+      }
+      throw new Error(`Unexpected plan-search GET: ${path}`);
+    });
+    function tree(mayReadAccount: boolean) {
+      return (
+        <AuthSessionProvider
+          session={{
+            ...ENROLLED_SESSION_POLICY,
+            authority: 'https://access.example.test',
+            subject: 'operator',
+            kind: 'human',
+            provider_id: 'test',
+            email: null,
+            display_name: null,
+            mode: 'enforce',
+            permissions: mayReadAccount
+              ? ['upstreams:read', 'upstreams:read_account']
+              : ['upstreams:read'],
+            expires_at_unix_secs: null,
+            auth_mode: 'external',
+          }}
+          refreshSession={async () => {}}
+        >
+          {routeElement()}
+        </AuthSessionProvider>
+      );
+    }
+    const rendered = render(tree(granted));
+    const advance = async (ms = 1) => {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ms);
+      });
+    };
+    await advance();
+    return {
+      advance,
+      inventoryCount: () =>
+        get.mock.calls.filter(([path]) => path === inventoryUrl).length,
+      metadataPaths: () =>
+        get.mock.calls
+          .map(([path]) => path)
+          .filter((path) => path.endsWith('/subscription-metadata')),
+      metadataUrl,
+      setPlan: (value: typeof plan) => {
+        plan = value;
+      },
+      rerender: (mayReadAccount = granted) => {
+        granted = mayReadAccount;
+        rendered.rerender(tree(granted));
       },
       dispose: () => {
         rendered.unmount();
@@ -727,56 +814,127 @@ describe('/upstreams provider account metadata', () => {
     };
   }
 
-  test.each([null, 'free-tier'])(
-    'finds a hidden row when its initially %s plan is backfilled on the metadata cadence',
-    async (initialPlan) => {
-      const search = await renderBackfillingPlanSearch(initialPlan);
+  const ultraPlan = { plan: 'g1-ultra-tier', plan_name: 'Google AI Ultra' };
+  const inventoryInterval = queries.POLLING_INTERVALS.UPSTREAMS_MS;
+  const planRow = () => screen.queryByRole('button', { name: /OAuth Primary/ });
+
+  test('polls the inventory for backfill and fetches account detail only when selected', async () => {
+    const inventory = await renderPlanInventory(null);
+    try {
+      expect(planRow()).toBeNull();
+      expect(inventory.inventoryCount()).toBe(1);
+      expect(inventory.metadataPaths()).toEqual([]);
+      inventory.setPlan(ultraPlan);
+      await inventory.advance(inventoryInterval);
+      expect(
+        within(screen.getByRole('button', { name: /OAuth Primary/ })).getByText(
+          'Google AI Ultra',
+        ),
+      ).toBeDefined();
+      expect(inventory.inventoryCount()).toBe(2);
+      expect(inventory.metadataPaths()).toEqual([]);
+
+      searchState.selectedId = upstream.id;
+      inventory.rerender();
+      await inventory.advance();
+      expect(screen.getByText('detail-only@example.com')).toBeDefined();
+      expect(inventory.metadataPaths()).toEqual([inventory.metadataUrl]);
+
+      inventory.rerender(false);
+      expect(screen.queryByText('detail-only@example.com')).toBeNull();
+    } finally {
+      inventory.dispose();
+    }
+  });
+
+  test('pauses inventory polling while hidden and refreshes plan search on return', async () => {
+    const inventory = await renderPlanInventory({ plan: 'free-tier' });
+    try {
+      act(() => setSearchVisibility('hidden'));
+      inventory.setPlan(ultraPlan);
+      await inventory.advance(inventoryInterval * 3);
+      expect(inventory.inventoryCount()).toBe(1);
+      expect(planRow()).toBeNull();
+
+      act(() => setSearchVisibility('visible'));
+      await inventory.advance();
+      expect(
+        within(screen.getByRole('button', { name: /OAuth Primary/ })).getByText(
+          'Google AI Ultra',
+        ),
+      ).toBeDefined();
+      expect(inventory.inventoryCount()).toBe(2);
+      expect(inventory.metadataPaths()).toEqual([]);
+    } finally {
+      inventory.dispose();
+    }
+  });
+
+  test.each([undefined, null])(
+    'clears the plan when a later inventory response has projection %s',
+    async (nextPlan) => {
+      const inventory = await renderPlanInventory(ultraPlan);
       try {
-        search.backfill();
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(
-            queries.POLLING_INTERVALS.UPSTREAM_SUB_META_MS + 1,
-          );
-        });
-        const row = screen.getByRole('button', { name: /OAuth Primary/ });
-        expect(within(row).getByText('Google AI Ultra')).toBeDefined();
-        expect(search.metadataRequestCount()).toBe(2);
-        expect(searchState.q).toBe('Google AI Ultra');
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(
-            queries.POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
-          );
-        });
-        expect(search.metadataRequestCount()).toBe(3);
+        expect(planRow()).not.toBeNull();
+        const pending = Promise.withResolvers<Upstream['subscription_plan']>();
+        inventory.setPlan(pending.promise);
+        await inventory.advance(inventoryInterval);
+        expect(planRow()).not.toBeNull();
+        pending.resolve(nextPlan);
+        await inventory.advance();
+        expect(planRow()).toBeNull();
+
+        searchState = {};
+        inventory.rerender();
+        expect(
+          within(
+            screen.getByRole('button', { name: /OAuth Primary/ }),
+          ).getByText('Subscription'),
+        ).toBeDefined();
+        expect(inventory.metadataPaths()).toEqual([]);
       } finally {
-        search.dispose();
+        inventory.dispose();
       }
     },
   );
 
-  test('pauses hidden-row metadata polling while the document is hidden and refetches on return', async () => {
-    const search = await renderBackfillingPlanSearch(null);
+  test('a viewer gets no fleet detail GETs and retains the selected account denial', async () => {
+    const inventory = await renderPlanInventory(undefined, false);
     try {
-      act(() => setSearchVisibility('hidden'));
-      search.backfill();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(
-          queries.POLLING_INTERVALS.UPSTREAM_SUB_META_MS * 3,
-        );
-      });
-      expect(search.metadataRequestCount()).toBe(1);
+      expect(planRow()).toBeNull();
+      expect(inventory.metadataPaths()).toEqual([]);
+
+      searchState = { selectedId: upstream.id };
+      inventory.rerender();
+      await inventory.advance();
+      expect(inventory.metadataPaths()).toEqual([inventory.metadataUrl]);
       expect(
-        screen.queryByRole('button', { name: /OAuth Primary/ }),
-      ).toBeNull();
-      act(() => setSearchVisibility('visible'));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      const row = screen.getByRole('button', { name: /OAuth Primary/ });
-      expect(within(row).getByText('Google AI Ultra')).toBeDefined();
-      expect(search.metadataRequestCount()).toBe(2);
+        within(screen.getByTestId('upstream-metadata-strip')).getByText(
+          'Permission required',
+        ),
+      ).toBeDefined();
+      expect(screen.queryByText('detail-only@example.com')).toBeNull();
     } finally {
-      search.dispose();
+      inventory.dispose();
+    }
+  });
+
+  test('clears a projected search match on grant loss before another list response', async () => {
+    const inventory = await renderPlanInventory(ultraPlan);
+    try {
+      expect(planRow()).not.toBeNull();
+      inventory.rerender(false);
+      expect(planRow()).toBeNull();
+      searchState = {};
+      inventory.rerender(false);
+      expect(
+        within(screen.getByRole('button', { name: /OAuth Primary/ })).getByText(
+          'Subscription',
+        ),
+      ).toBeDefined();
+      expect(inventory.metadataPaths()).toEqual([]);
+    } finally {
+      inventory.dispose();
     }
   });
 
@@ -786,10 +944,6 @@ describe('/upstreams provider account metadata', () => {
       'Claude Ultra',
       {
         organization_metadata: {
-          ...subscriptionMetadataResponse(upstream, {
-            email: 'operator@example.com',
-            uuid: 'cold-plan-account',
-          }).organization_metadata,
           organization_type: 'claude_max',
           rate_limit_tier: 'default_claude_max_20x',
         },
@@ -803,67 +957,13 @@ describe('/upstreams provider account metadata', () => {
       { plan: 'g1-ultra-tier', plan_name: 'Google AI Ultra' },
     ],
   ] as const)(
-    'resolves a cold %s plan search before its row mounts',
-    async (kind, label, metadata) => {
-      searchState = { q: label };
-      vi.mocked(queries.useUpstreams).mockReturnValue(
-        queryResult({
-          upstreams: [
-            { ...upstream, kind },
-            ...Array.from({ length: 7 }, (_, index) => ({
-              ...apiKeyUpstream,
-              id: `cold-api-${index}`,
-              name: `Cold backup ${index}`,
-            })),
-          ],
-        }),
-      );
-      const getMetadata = mockPlanSearchApi(() => ({
-        upstream_id: upstream.id,
-        subscription_metadata: null,
-        organization_metadata: null,
-        ...metadata,
-      }));
-      renderRoute();
-      expect(
-        await screen.findByRole('button', { name: new RegExp(upstream.name) }),
-      ).toBeDefined();
-      expect(
-        screen.queryByRole('button', { name: /Cold backup 0/ }),
-      ).toBeNull();
-      expect(getMetadata).toHaveBeenCalledWith(
-        `/admin/v1/upstreams/${upstream.id}/subscription-metadata`,
-        { signal: expect.any(AbortSignal) },
-      );
-    },
-  );
-
-  test.each([
-    [
-      'anthropic_oauth',
-      'Claude Ultra',
-      {
-        organization_metadata: {
-          organization_type: 'claude_max',
-          rate_limit_tier: 'default_claude_max_20x',
-        },
-      },
-    ],
-    ['openai_oauth', 'ChatGPT Pro 200', { plan: 'pro' }],
-    [
-      'gemini_oauth',
-      'Google AI Ultra',
-      { plan: 'g1-ultra-tier', plan_name: 'Google AI Ultra' },
-    ],
-  ] as const)(
-    'finds %s by the same cached plan shown in its row',
+    'finds %s by the projected plan shown in its row',
     (kind, label, metadata) => {
-      const target = { ...upstream, kind };
       searchState = { q: label };
       vi.mocked(queries.useUpstreams).mockReturnValue(
         queryResult({
           upstreams: [
-            target,
+            { ...upstream, kind, subscription_plan: metadata },
             ...Array.from({ length: 7 }, (_, index) => ({
               ...apiKeyUpstream,
               id: `api-${index}`,
@@ -872,23 +972,9 @@ describe('/upstreams provider account metadata', () => {
           ],
         }),
       );
-      const response = {
-        upstream_id: target.id,
-        subscription_metadata: null,
-        organization_metadata: null,
-        ...metadata,
-      };
-      queryClient.setQueryData(
-        queries.qk.upstreamSubscriptionMetadata(target.id),
-        response,
-      );
-      vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-        queryResult(response),
-      );
       renderRoute();
-      expect(
-        screen.getByRole('button', { name: new RegExp(upstream.name) }),
-      ).toBeDefined();
+      const row = screen.getByRole('button', { name: /OAuth Primary/ });
+      expect(within(row).getByText(label)).toBeDefined();
       expect(screen.queryByRole('button', { name: /Backup 0/ })).toBeNull();
       expect(screen.getByText('Showing 1 of 8')).toBeDefined();
     },
@@ -951,7 +1037,9 @@ describe('/upstreams provider account metadata', () => {
     'keeps %s list caption and detail badge consistent',
     (kind, label, metadata) => {
       vi.mocked(queries.useUpstreams).mockReturnValue(
-        queryResult({ upstreams: [{ ...upstream, kind }] }),
+        queryResult({
+          upstreams: [{ ...upstream, kind, subscription_plan: metadata }],
+        }),
       );
       vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
         queryResult({
@@ -1175,6 +1263,10 @@ describe('/upstreams Gemini list geometry', () => {
       id: 'gemini-1',
       name: 'Google AI Ultra',
       kind: 'gemini_oauth',
+      subscription_plan: {
+        plan: 'g1-ultra-tier',
+        plan_name: 'Google AI Ultra',
+      },
     };
     const geminiApiKey: Upstream = {
       ...apiKeyUpstream,
@@ -1184,15 +1276,6 @@ describe('/upstreams Gemini list geometry', () => {
     };
     vi.mocked(queries.useUpstreams).mockReturnValue(
       queryResult({ upstreams: [gemini, geminiApiKey, upstream] }),
-    );
-    vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
-      queryResult({
-        upstream_id: gemini.id,
-        organization_metadata: null,
-        subscription_metadata: null,
-        plan: 'g1-ultra-tier',
-        plan_name: 'Google AI Ultra',
-      }),
     );
     vi.mocked(queries.useSubscriptionQuotaLatest).mockReturnValue(
       queryResult({
@@ -1958,8 +2041,14 @@ describe('/upstreams refresh retention', () => {
 });
 
 describe('/upstreams mutation pending UX', () => {
-  test('create pending locks resubmission and modal dismissal while showing progress', async () => {
-    const create = vi.fn().mockReturnValue(inFlight());
+  test('creating an API-key upstream locks the modal through credential installation', async () => {
+    const shell = Promise.withResolvers<Upstream>();
+    const create = vi.fn().mockReturnValue(shell.promise);
+    const install = vi.fn().mockReturnValue(inFlight());
+    vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue({
+      ...mutationResult(),
+      mutateAsync: install,
+    } as never);
     vi.mocked(queries.useCreateUpstream).mockReturnValue({
       mutate: vi.fn(),
       mutateAsync: create,
@@ -1983,9 +2072,7 @@ describe('/upstreams mutation pending UX', () => {
 
     let dialog = screen.getByRole('dialog', { name: 'New upstream' });
     fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
     fireEvent.change(within(dialog).getByPlaceholderText(/sk-ant-/), {
       target: { value: 'sk-ant-api03-test' },
     });
@@ -2026,10 +2113,8 @@ describe('/upstreams mutation pending UX', () => {
     expect(create).toHaveBeenCalledWith({
       name: 'api-key-primary',
       kind: 'anthropic_api_key',
-      base_url: null,
-      api_key_value: 'sk-ant-api03-test',
-      workspace_id: null,
     });
+    expect(install).not.toHaveBeenCalled();
 
     vi.mocked(queries.useCreateUpstream).mockReturnValue({
       mutate: vi.fn(),
@@ -2067,6 +2152,37 @@ describe('/upstreams mutation pending UX', () => {
     fireEvent.click(adding);
     fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(create).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog', { name: 'New upstream' })).toBeDefined();
+
+    await act(async () => {
+      shell.resolve(apiKeyUpstream);
+    });
+    expect(install).toHaveBeenCalledExactlyOnceWith({
+      id: apiKeyUpstream.id,
+      spec_revision: apiKeyUpstream.spec_revision,
+      body: {
+        api_key_value: 'sk-ant-api03-test',
+        clear_workspace_id: true,
+        skip_preflight: undefined,
+      },
+    });
+
+    vi.mocked(queries.useCreateUpstream).mockReturnValue(
+      mutationResult() as never,
+    );
+    vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue({
+      ...mutationResult(),
+      mutateAsync: install,
+      isPending: true,
+    } as never);
+    view.rerender(routeElement());
+
+    expect(
+      within(dialog)
+        .getByTestId('upstream-connect-submit')
+        .hasAttribute('disabled'),
+    ).toBe(true);
+    fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(screen.getByRole('dialog', { name: 'New upstream' })).toBeDefined();
   });
 
@@ -2237,23 +2353,15 @@ describe('/upstreams mutation pending UX', () => {
   });
 
   test('OAuth start shows progress and completion locks the authorization modal', async () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: {
-        upstream_id: upstream.id,
-        kind: upstream.kind,
-        has_credentials: false,
-        status: 'missing',
-        expires_at_unix_secs: null,
-        refresh_token_present: false,
-        refresh_token_expires_at_unix_secs: null,
-        mode: null,
-        can_refresh: false,
-        scopes: [],
-      },
-      isLoading: false,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
+    mockOAuthCredential(upstream, 'user:inference', {
+      has_credentials: false,
+      status: 'missing',
+      expires_at_unix_secs: null,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+      mode: null,
+      can_refresh: false,
+    });
     // The session auto-starts when the dialog opens, so deferred promises let
     // the test observe the in-flight phases deterministically.
     const startResolution = Promise.withResolvers<{
@@ -2445,23 +2553,9 @@ describe('/upstreams mutation pending UX', () => {
 
 describe('/upstreams OAuth card', () => {
   function mockOAuthStatus(refreshTokenExpiresAt: number | null) {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: {
-        upstream_id: upstream.id,
-        kind: upstream.kind,
-        has_credentials: true,
-        status: 'valid',
-        expires_at_unix_secs: 2_000_000_000,
-        refresh_token_present: true,
-        refresh_token_expires_at_unix_secs: refreshTokenExpiresAt,
-        mode: 'refreshing',
-        can_refresh: true,
-        scopes: ['user:inference'],
-      },
-      isLoading: false,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
+    mockOAuthCredential(upstream, 'user:inference', {
+      refresh_token_expires_at_unix_secs: refreshTokenExpiresAt,
+    });
   }
 
   test('shows the refresh-token expiry as a relative time when known', () => {
@@ -2493,17 +2587,9 @@ describe('/upstreams OAuth card', () => {
   ])(
     'shows an observed non-terminal renewal failure %s as retrying',
     (last_apply_error) => {
-      mockOAuthStatus(2_100_000_000);
-      vi.mocked(queries.useUpstreams).mockReturnValue(
-        queryResult({
-          upstreams: [
-            {
-              ...upstream,
-              status: { ...upstream.status, last_apply_error },
-            },
-            apiKeyUpstream,
-          ],
-        }),
+      mockOAuthCredential(
+        { ...upstream, status: { ...upstream.status, last_apply_error } },
+        'user:inference',
       );
 
       renderRoute();
@@ -2533,16 +2619,12 @@ describe('/upstreams OAuth card', () => {
   });
 
   test('an expired access token without renewal is an expired login', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          status: 'expired',
-          expires_at_unix_secs: Math.floor(Date.now() / 1000) - 1,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      status: 'expired',
+      expires_at_unix_secs: Math.floor(Date.now() / 1000) - 1,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+    });
     renderRoute();
 
     expect(screen.getByTestId('oauth-current-status').textContent).toBe(
@@ -2582,18 +2664,14 @@ describe('/upstreams OAuth card', () => {
   });
 
   test('unreadable stored credentials remain a reconnect error', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          status: 'corrupted',
-          expires_at_unix_secs: null,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-          mode: null,
-          can_refresh: false,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      status: 'corrupted',
+      expires_at_unix_secs: null,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+      mode: null,
+      can_refresh: false,
+    });
     renderRoute();
 
     expect(screen.getByTestId('oauth-current-status').textContent).toBe(
@@ -2606,39 +2684,44 @@ describe('/upstreams OAuth card', () => {
     ).toBeDefined();
   });
 
-  test('a known terminal failure outranks a failed credential recheck', () => {
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue({
-      data: oauthStatusData(upstream, 'user:inference'),
-      isPending: false,
-      isError: true,
-    } as never);
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      queryResult({
-        upstreams: [
+  test.each([true, false])(
+    'a known terminal failure outranks a failed credential read (cached detail: %s)',
+    (cached) => {
+      mockOAuthCredential(
+        {
+          ...upstream,
+          status: { ...upstream.status, last_apply_error: 'status_401' },
+        },
+        'user:inference',
+      );
+      vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
+        queryResult(
+          cached ? oauthStatusData(upstream, 'user:inference') : undefined,
           {
-            ...upstream,
-            status: { ...upstream.status, last_apply_error: 'status_401' },
+            isError: true,
+            error: new api.ApiError(500, 'internal', null, 'Unavailable'),
           },
-          apiKeyUpstream,
-        ],
-      }),
-    );
-    renderRoute();
+        ),
+      );
+      renderRoute();
 
-    expect(screen.getByTestId('oauth-current-status').textContent).toBe(
-      'Reconnect required',
-    );
-    expect(
-      within(screen.getByRole('alert')).getByRole('button', {
-        name: 'Reconnect',
-      }),
-    ).toBeDefined();
-  });
+      expect(screen.getByTestId('oauth-current-status').textContent).toBe(
+        'Reconnect required',
+      );
+      expect(
+        within(screen.getByRole('alert')).getByRole('button', {
+          name: 'Reconnect',
+        }),
+      ).toBeDefined();
+      expect(
+        screen.getByText(/Credential status could not be loaded/),
+      ).toBeDefined();
+    },
+  );
 
   test.each(['status_400', 'status_401', 'refresh_token_expired'])(
     'a terminal renewal failure %s stays actionable until the live record clears',
     (last_apply_error) => {
-      mockOAuthStatus(2_100_000_000);
       // The runtime /status snapshot reports no error; only the upstream
       // record's live last_apply_error drives the classifier.
       vi.mocked(queries.useStatus).mockReturnValue({
@@ -2661,12 +2744,7 @@ describe('/upstreams OAuth card', () => {
         ...upstream,
         status: { ...upstream.status, last_apply_error },
       };
-      vi.mocked(queries.useUpstreams).mockReturnValue({
-        data: { upstreams: [failingUpstream, apiKeyUpstream] },
-        isLoading: false,
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
+      mockOAuthCredential(failingUpstream, 'user:inference');
 
       const view = renderRoute();
 
@@ -2680,12 +2758,7 @@ describe('/upstreams OAuth card', () => {
           : 'Reconnect required',
       );
 
-      vi.mocked(queries.useUpstreams).mockReturnValue({
-        data: { upstreams: [upstream, apiKeyUpstream] },
-        isLoading: false,
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
+      mockOAuthCredential(upstream, 'user:inference');
       view.rerender(routeElement());
 
       expect(screen.queryByRole('alert')).toBeNull();
@@ -2699,7 +2772,7 @@ describe('/upstreams OAuth card', () => {
 describe('/upstreams essential provider connection facts', () => {
   function mockProviderCredential(
     kind: 'openai_oauth' | 'gemini_oauth',
-    overrides: Record<string, unknown> = {},
+    overrides: Partial<api.OAuthReconnectProjection> = {},
     lastApplyError: string | null = null,
   ) {
     const subscription: Upstream = {
@@ -2707,9 +2780,6 @@ describe('/upstreams essential provider connection facts', () => {
       kind,
       status: { ...upstream.status, last_apply_error: lastApplyError },
     };
-    vi.mocked(queries.useUpstreams).mockReturnValue(
-      queryResult({ upstreams: [subscription] }),
-    );
     vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
       queryResult({
         organization_metadata: null,
@@ -2720,14 +2790,15 @@ describe('/upstreams essential provider connection facts', () => {
         plan: kind === 'openai_oauth' ? 'team' : 'standard-tier',
       }),
     );
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(subscription, 'openid profile email', {
-          expires_at_unix_secs: NOW_UNIX_SECS + 3600,
-          refresh_token_expires_at_unix_secs: null,
-          ...overrides,
-        }),
-      ),
+    mockOAuthCredential(
+      subscription,
+      'openid profile email',
+      {
+        expires_at_unix_secs: NOW_UNIX_SECS + 3600,
+        refresh_token_expires_at_unix_secs: null,
+        ...overrides,
+      },
+      [],
     );
   }
 
@@ -3005,16 +3076,12 @@ describe('/upstreams long-lived OAuth credential', () => {
 
   test('keeps the healthy Long-lived badge when the stored refresh-token clock has lapsed', () => {
     const now = Math.floor(Date.now() / 1000);
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 330 * 24 * 60 * 60,
-          refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 330 * 24 * 60 * 60,
+      refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
+    });
 
     renderRoute();
 
@@ -3188,17 +3255,13 @@ describe('/upstreams long-lived OAuth credential', () => {
 
   test('nudges reconnect on the access-token clock and ignores the stored refresh token', () => {
     const now = Math.floor(Date.now() / 1000);
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 10 * 24 * 60 * 60,
-          refresh_token_present: false,
-          refresh_token_expires_at_unix_secs: null,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 10 * 24 * 60 * 60,
+      refresh_token_present: false,
+      refresh_token_expires_at_unix_secs: null,
+    });
 
     renderRoute();
 
@@ -3216,16 +3279,12 @@ describe('/upstreams long-lived OAuth credential', () => {
     );
 
     cleanup();
-    vi.mocked(queries.useUpstreamOAuthStatus).mockReturnValue(
-      queryResult(
-        oauthStatusData(upstream, 'user:inference', {
-          mode: 'long_lived_365d',
-          can_refresh: false,
-          expires_at_unix_secs: now + 330 * 24 * 60 * 60,
-          refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
-        }),
-      ),
-    );
+    mockOAuthCredential(upstream, 'user:inference', {
+      mode: 'long_lived_365d',
+      can_refresh: false,
+      expires_at_unix_secs: now + 330 * 24 * 60 * 60,
+      refresh_token_expires_at_unix_secs: now - 24 * 60 * 60,
+    });
 
     renderRoute();
 
@@ -3338,18 +3397,81 @@ describe('/upstreams reconnect identity check', () => {
     expect(within(dialog).getByRole('button', { name: 'Done' })).toBeDefined();
   });
 
-  test('confirms when the reconnect returns the same Claude account', async () => {
+  test('confirms the same Claude account and updates the inventory after reconnect refresh', async () => {
     mockConnectedUpstream(ALICE);
     mockReconnectExchange();
-    vi.mocked(api.triggerSubscriptionMetadataRefresh).mockResolvedValue(
-      subscriptionMetadataResponse(upstream, ALICE),
+    const actualQueries =
+      await vi.importActual<typeof queries>('../lib/queries');
+    vi.mocked(queries.useUpstreams).mockImplementation(
+      actualQueries.useUpstreams,
+    );
+    vi.mocked(queries.useOAuthComplete).mockImplementation(
+      actualQueries.useOAuthComplete,
+    );
+    const postJson = api.postJson;
+    vi.spyOn(api, 'postJson').mockImplementation(
+      async (path, body, options) => {
+        if (path === `/admin/v1/upstreams/${upstream.id}/oauth/complete`) {
+          return {
+            upstream_id: upstream.id,
+            expires_at_unix_secs: NOW_UNIX_SECS + 3_600,
+            access_token_fingerprint: 'fp',
+            mode: 'long_lived_365d',
+            long_lived_fallback: false,
+            fallback_reason: null,
+            granted_expires_in_secs: null,
+          };
+        }
+        return postJson(path, body, options);
+      },
+    );
+    let plan = 'claude_pro';
+    const getJson = api.getJson;
+    const get = vi
+      .spyOn(api, 'getJson')
+      .mockImplementation(async (path, options) => {
+        if (path === '/admin/v1/upstreams') {
+          return {
+            upstreams: [
+              {
+                ...upstream,
+                oauth_reconnect: oauthProjection(),
+                subscription_plan: {
+                  organization_metadata: {
+                    organization_type: plan,
+                    rate_limit_tier: null,
+                  },
+                },
+              },
+            ],
+          };
+        }
+        if (path === '/admin/v1/upstreams/limit-resets') {
+          return { upstreams: [] } satisfies CouponInventoryResponse;
+        }
+        return getJson(path, options);
+      });
+    vi.mocked(api.triggerSubscriptionMetadataRefresh).mockImplementation(
+      async () => {
+        plan = 'claude_max';
+        return subscriptionMetadataResponse(upstream, ALICE);
+      },
     );
 
-    renderRoute();
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 10_000 } },
+    });
+    render(routeElement(client));
+    const row = await screen.findByRole('button', { name: /OAuth Primary/ });
+    expect(within(row).getByText('Claude Pro')).toBeDefined();
     const dialog = await openReconnectDialog();
     pasteStep(dialog);
     await within(dialog).findByText('Reconnected');
 
+    expect(await within(row).findByText('Claude Max')).toBeDefined();
+    expect(
+      get.mock.calls.filter(([path]) => path === '/admin/v1/upstreams'),
+    ).toHaveLength(2);
     expect(within(dialog).getByText(/Same account as before/)).toBeDefined();
     expect(within(dialog).queryByText(/different Claude account/)).toBeNull();
     // The success step hands the operator a focused Done button (jsdom cannot

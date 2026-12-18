@@ -85,71 +85,105 @@ pub(crate) async fn get_upstream_usage(
     };
     let storage = storage(&state)?;
     let record = load_api_key_or_provider_upstream(storage, &id).await?;
-    let details = storage.get_api_key_details(record.id).await?;
-    let (provenance, provider, provider_report_state, project_id) = match record.kind {
-        UpstreamKind::OpenaiApiKey => {
-            let provenance = derive_openai_provenance(&record, details.as_ref());
-            (
-                provenance,
-                Some(Provider::Openai),
+    let (details, provenance, provider, provider_report_state, project_id) = if record
+        .credential_mode
+        == cc_lb_domain::CredentialMode::Wif
+    {
+        let provider = match record.kind {
+            UpstreamKind::OpenaiApiKey => Some(Provider::Openai),
+            UpstreamKind::GeminiApiKey | UpstreamKind::VertexCredential => Some(Provider::Gemini),
+            _ => None,
+        };
+        let project_id = match (&record.kind, &record.vertex) {
+            (UpstreamKind::VertexCredential, Some(vertex)) => match &vertex.target {
+                cc_lb_domain::VertexTarget::Regional { project_id, .. } => {
+                    Some(project_id.to_string())
+                }
+                cc_lb_domain::VertexTarget::Express => None,
+            },
+            _ => None,
+        };
+        (
+            None,
+            Provenance::estimated(None),
+            provider,
+            Some(ProviderReportState::NotApplicable),
+            project_id,
+        )
+    } else {
+        let details = storage.get_api_key_details(record.id).await?;
+        let (provenance, provider, provider_report_state, project_id) = match record.kind {
+            UpstreamKind::OpenaiApiKey => {
+                let provenance = derive_openai_provenance(&record, details.as_ref());
+                (
+                    provenance,
+                    Some(Provider::Openai),
+                    provider_report_state_for_response(record.kind, details.as_ref()),
+                    details
+                        .as_ref()
+                        .and_then(|details| details.project_id.clone()),
+                )
+            }
+            UpstreamKind::GeminiApiKey => (
+                derive_gemini_provenance(),
+                Some(Provider::Gemini),
+                Some(
+                    provider_report_state_for_response(record.kind, details.as_ref())
+                        .unwrap_or(ProviderReportState::NotApplicable),
+                ),
+                details
+                    .as_ref()
+                    .and_then(|details| details.project_id.clone()),
+            ),
+            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => (
+                derive_gemini_provenance(),
+                Some(Provider::Gemini),
+                Some(ProviderReportState::NotApplicable),
+                details
+                    .as_ref()
+                    .and_then(|details| details.project_id.clone()),
+            ),
+            UpstreamKind::AnthropicApiKey => (
+                derive_provenance(
+                    record
+                        .base_url
+                        .as_ref()
+                        .is_none_or(|url| state.anthropic_org_api.applies_to(url)),
+                    &record,
+                    details.as_ref(),
+                ),
+                None,
                 provider_report_state_for_response(record.kind, details.as_ref()),
                 details
                     .as_ref()
                     .and_then(|details| details.project_id.clone()),
-            )
-        }
-        UpstreamKind::GeminiApiKey => (
-            derive_gemini_provenance(),
-            Some(Provider::Gemini),
-            Some(
-                provider_report_state_for_response(record.kind, details.as_ref())
-                    .unwrap_or(ProviderReportState::NotApplicable),
             ),
-            details
-                .as_ref()
-                .and_then(|details| details.project_id.clone()),
-        ),
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => (
-            derive_gemini_provenance(),
-            Some(Provider::Gemini),
-            Some(ProviderReportState::NotApplicable),
-            details
-                .as_ref()
-                .and_then(|details| details.project_id.clone()),
-        ),
-        UpstreamKind::AnthropicApiKey => (
-            derive_provenance(
-                record
-                    .base_url
+            // xAI exposes no usage-report API; the card shows cc-lb's own estimate.
+            UpstreamKind::XaiApiKey => (
+                Provenance::estimated(None),
+                Some(Provider::Xai),
+                Some(ProviderReportState::NotApplicable),
+                None,
+            ),
+            UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth => (
+                Provenance::estimated(None),
+                None,
+                Some(ProviderReportState::NotApplicable),
+                details
                     .as_ref()
-                    .is_none_or(|url| state.anthropic_org_api.applies_to(url)),
-                &record,
-                details.as_ref(),
+                    .and_then(|details| details.project_id.clone()),
             ),
-            None,
-            provider_report_state_for_response(record.kind, details.as_ref()),
-            details
-                .as_ref()
-                .and_then(|details| details.project_id.clone()),
-        ),
-        // xAI exposes no usage-report API; the card shows cc-lb's own estimate.
-        UpstreamKind::XaiApiKey => (
-            Provenance::estimated(None),
-            Some(Provider::Xai),
-            Some(ProviderReportState::NotApplicable),
-            None,
-        ),
-        UpstreamKind::AnthropicOauth
-        | UpstreamKind::OpenaiOauth
-        | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => (
-            Provenance::estimated(None),
-            None,
-            Some(ProviderReportState::NotApplicable),
-            details
-                .as_ref()
-                .and_then(|details| details.project_id.clone()),
-        ),
+        };
+        (
+            details,
+            provenance,
+            provider,
+            provider_report_state,
+            project_id,
+        )
     };
 
     let now_unix_secs = cc_lb_clock::unix_secs(state.clock.now());
@@ -590,10 +624,12 @@ async fn estimated_month(
     month_end_unix_secs: u64,
 ) -> Result<MonthTotals, UpstreamError> {
     let rollups = storage
-        .query_usage_rollups_in_range(
+        .query_usage_rollups_filtered(
             UsageRollupResolution::Hour,
             start_unix_secs,
             month_end_unix_secs,
+            Some(std::slice::from_ref(&upstream_id)),
+            None,
         )
         .await?;
     let mut totals = MonthTotals {
@@ -602,10 +638,7 @@ async fn estimated_month(
         cost_usd_micros: 0,
         pricing: PricingCompletenessInput::default(),
     };
-    for rollup in rollups
-        .iter()
-        .filter(|rollup| rollup.upstream_id == upstream_id)
-    {
+    for rollup in &rollups {
         totals.tokens = [
             rollup.input_tokens,
             rollup.output_tokens,

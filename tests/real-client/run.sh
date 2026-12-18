@@ -455,12 +455,15 @@ def wait_ports(targets):
 
 wait_ports([(fake_port, fake_pkg, 10), (proxy_port, "cc-lb", 11), (admin_port, "cc-lb-admin", 12)])
 
-def post_json(path, payload, out_name):
+def send_json(path, payload, out_name, *, method="POST", if_match=None):
+    headers = {"Authorization": "Bearer admin-token", "Content-Type": "application/json"}
+    if if_match is not None:
+        headers["If-Match"] = if_match
     req = urllib.request.Request(
         f"http://127.0.0.1:{admin_port}{path}",
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Authorization": "Bearer admin-token", "Content-Type": "application/json"},
-        method="POST",
+        headers=headers,
+        method=method,
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -475,22 +478,33 @@ def post_json(path, payload, out_name):
     (tmp_dir / out_name).write_bytes(body)
     return code, body
 
-p_code, p_body = post_json("/admin/v1/principals", {"name": "api-key", "kind": "machine", "allowed_models": ["*"]}, "admin-principal.json")
+p_code, p_body = send_json("/admin/v1/principals", {"name": "api-key", "kind": "machine", "allowed_models": ["*"]}, "admin-principal.json")
 if p_code not in (201, 409):
     print(f"BOOTSTRAP_ERR:register principal expected 201 or 409, got {p_code}", file=sys.stderr)
     sys.exit(13)
 
-u_code, _ = post_json(
+u_code, u_body = send_json(
     "/admin/v1/upstreams",
-    {"name": "real_client", "kind": "anthropic_api_key", "base_url": f"http://127.0.0.1:{fake_port}", "api_key_value": "sk-ant-test"},
+    {"name": "real_client", "kind": "anthropic_api_key"},
     "admin-upstream.json",
 )
-if u_code not in (201, 409):
-    print(f"BOOTSTRAP_ERR:register upstream expected 201 or 409, got {u_code}", file=sys.stderr)
+if u_code != 201:
+    print(f"BOOTSTRAP_ERR:register upstream expected 201, got {u_code}", file=sys.stderr)
+    sys.exit(14)
+upstream = json.loads(u_body)
+install_code, _ = send_json(
+    f"/admin/v1/upstreams/{upstream['id']}/api-key",
+    {"api_key_value": "sk-ant-test", "base_url": f"http://127.0.0.1:{fake_port}"},
+    "admin-upstream-key.json",
+    method="PUT",
+    if_match=f'W/"{upstream["spec_revision"]}"',
+)
+if install_code != 200:
+    print(f"BOOTSTRAP_ERR:install upstream key expected 200, got {install_code}", file=sys.stderr)
     sys.exit(14)
 
 principal_id = json.loads(p_body)["id"]
-k_code, k_body = post_json(f"/admin/v1/principals/{principal_id}/keys", {"label": "real-client"}, "admin-key.json")
+k_code, k_body = send_json(f"/admin/v1/principals/{principal_id}/keys", {"label": "real-client"}, "admin-key.json")
 if k_code < 200 or k_code >= 300:
     print(f"BOOTSTRAP_ERR:issue key expected 2xx, got {k_code}", file=sys.stderr)
     sys.exit(15)

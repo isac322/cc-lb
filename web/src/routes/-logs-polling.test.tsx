@@ -950,6 +950,34 @@ describe('logs polling surfaces', () => {
     ).toBe('true');
   });
 
+  test('keeps harness and session filters in history, histogram, and live queries', async () => {
+    const expected = {
+      principal_id: 'p1',
+      harness: 'codex',
+      thread_id: 'thread-raw',
+    };
+    routeState.search = {
+      principal_id: 'p1',
+      harness: 'codex',
+      session: 'thread-raw',
+      event_kind: 'all',
+    };
+    routeState.recent = {
+      data: pageFromEvents([]),
+      isPlaceholderData: false,
+      isPending: false,
+      refetch: vi.fn(),
+    };
+
+    renderLogs();
+
+    await waitFor(() => {
+      expect(routeState.recentCalls.at(-1)?.filters).toMatchObject(expected);
+      expect(routeState.histogramCalls.at(-1)).toMatchObject(expected);
+      expect(routeState.liveCalls.at(-1)).toMatchObject(expected);
+    });
+  });
+
   test('lists generation requests when the URL names no kind', async () => {
     routeState.search = {};
     routeState.recent = {

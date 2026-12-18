@@ -24,6 +24,48 @@ const ALLOW_H1_FILES = new Set([
   'src/components/AuthRequiredGate.tsx',
 ]);
 const ALLOW_2XS_FILES = new Set(['src/components/layout/Sidebar.tsx']);
+const ALLOW_PAGE_SHELL_FILES = new Set(['src/components/ui/PageFrame.tsx']);
+const ALLOW_PAGE_HEADER_FILES = new Set([
+  'src/components/ui/PageFrame.tsx',
+  'src/components/ui/EntityList.tsx',
+  'src/components/ui/primitives.tsx',
+]);
+const ALLOW_TABS_TRAILING_FILES = new Set([
+  'src/components/ui/PageFrame.tsx',
+  'src/components/ui/Tabs.tsx',
+]);
+const ALLOW_DIALOG_PRIMITIVE_FILES = new Set([
+  'src/components/ui/primitives.tsx',
+  'src/components/CommandPalette.tsx',
+  'src/components/layout/AppShell.tsx',
+]);
+const VALID_FRAME_KINDS = new Set(['document', 'console', 'split']);
+const REQUIRED_INVARIANT_IDS = [
+  'FR1',
+  'FR2',
+  'FR3',
+  'FR4',
+  'H1',
+  'H2',
+  'H3',
+  'T1',
+  'T2',
+  'T3',
+  'T4',
+  'T5',
+  'T6',
+  'L1',
+  'L2',
+  'S1',
+  'S2',
+  'N1',
+  'D1',
+  'D2',
+  'D3',
+  'D4',
+  'D5',
+  'D6',
+];
 
 const IGNORE_COMMENT_RE = /(?:\/\/|\/\*)\s*ui-check-ignore:\s*\S/;
 const PALETTE_COLOR_RE =
@@ -80,6 +122,16 @@ const BANNED_CLASS_RULES = [
     name: 'banned-hex-color',
     re: HEX_COLOR_RE,
     hint: 'Use semantic theme tokens from src/index.css instead of hex color literals in TSX/TS.',
+  },
+  {
+    name: 'banned-interpolate-size',
+    re: /\binterpolate-size\b/,
+    hint: 'Do not animate height/intrinsic sizing with interpolate-size (Invariant D5).',
+  },
+  {
+    name: 'banned-layout-transition',
+    re: /\btransition-\[[^\]]*(?:height|max-h|width|top|bottom|left|right)[^\]]*\]/,
+    hint: 'Animate only color, opacity, and transform; never layout geometry (Invariant D5).',
   },
 ];
 
@@ -145,22 +197,126 @@ function reportCompiledPatternHits({
   }
 }
 
-function discoverRoutePaths(webDir) {
+export function discoverRoutePaths(webDir) {
   const routesDir = path.join(webDir, 'src', 'routes');
   if (!existsSync(routesDir)) return [];
   const routes = [];
-  for (const entry of readdirSync(routesDir, { withFileTypes: true })) {
-    if (!entry.isFile() || !entry.name.endsWith('.tsx')) continue;
-    if (entry.name.startsWith('__') || entry.name.startsWith('-')) continue;
-    if (/\.(test|spec)\.tsx$/.test(entry.name)) continue;
-    const stem = entry.name.slice(0, -'.tsx'.length);
-    if (stem === 'index') {
-      routes.push('/');
-    } else {
-      routes.push(`/${stem.replaceAll('.', '/')}`);
+  const walk = (dirAbs, prefixSegments) => {
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      if (entry.name.startsWith('__') || entry.name.startsWith('-')) continue;
+      const abs = path.join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs, [...prefixSegments, entry.name]);
+        continue;
+      }
+      if (!entry.isFile() || !/\.(?:ts|tsx)$/.test(entry.name)) continue;
+      if (/\.(?:test|spec)\.(?:ts|tsx)$/.test(entry.name)) continue;
+      const stem = entry.name.replace(/\.(?:ts|tsx)$/, '');
+      const parts = [...prefixSegments, ...stem.split('.')].filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (parts.length === 1 && (last === 'index' || last === 'route')) {
+        routes.push('/');
+      } else if (last === 'index' || last === 'route') {
+        routes.push(`/${parts.slice(0, -1).join('/')}`);
+      } else {
+        routes.push(`/${parts.join('/')}`);
+      }
     }
+  };
+  walk(routesDir, []);
+  return Array.from(new Set(routes)).sort();
+}
+
+/**
+ * Inspect top-level property keys (and object spreads) inside compiled
+ * `jsx*(Component, { ... })` calls so TypeScript generics, nested JSX props,
+ * and comments cannot fool or bypass prop checks.
+ */
+function findTopLevelJsxProps(compiled, componentNames) {
+  const hits = [];
+  const callRe = new RegExp(
+    `\\bjsx[A-Za-z0-9_]*\\(\\s*(${componentNames.join('|')})\\s*,\\s*`,
+    'g',
+  );
+  for (const m of compiled.matchAll(callRe)) {
+    const component = m[1];
+    let i = (m.index ?? 0) + m[0].length;
+    if (compiled[i] !== '{') {
+      // e.g. `jsx(DocumentFrame, props)` or `Object.assign(...)` -> spread/dynamic props
+      hits.push({ component, hasSpread: true, keys: new Set() });
+      continue;
+    }
+    i += 1;
+    let depth = 1;
+    let inStr = null;
+    let escaped = false;
+    let expectKey = true;
+    let hasSpread = false;
+    const keys = new Set();
+    while (i < compiled.length && depth > 0) {
+      const ch = compiled[i];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === inStr) {
+          inStr = null;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        if (depth === 1 && expectKey) {
+          const end = compiled.indexOf(ch, i + 1);
+          if (end > i) {
+            keys.add(compiled.slice(i + 1, end));
+            expectKey = false;
+            i = end + 1;
+            continue;
+          }
+        }
+        inStr = ch;
+        i += 1;
+        continue;
+      }
+      if (ch === '{' || ch === '(' || ch === '[') {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '}' || ch === ')' || ch === ']') {
+        depth -= 1;
+        i += 1;
+        continue;
+      }
+      if (depth === 1) {
+        if (ch === ',') {
+          expectKey = true;
+          i += 1;
+          continue;
+        }
+        if (expectKey && compiled.startsWith('...', i)) {
+          hasSpread = true;
+          expectKey = false;
+          i += 3;
+          continue;
+        }
+        if (expectKey && /[A-Za-z_$]/.test(ch)) {
+          const keyMatch = /^[A-Za-z_$][A-Za-z0-9_$-]*/.exec(compiled.slice(i));
+          if (keyMatch) {
+            keys.add(keyMatch[0]);
+            expectKey = false;
+            i += keyMatch[0].length;
+            continue;
+          }
+        }
+      }
+      i += 1;
+    }
+    hits.push({ component, hasSpread, keys });
   }
-  return routes.sort();
+  return hits;
 }
 
 function parseFrontmatter(markdown) {
@@ -287,11 +443,42 @@ function checkDocsAndParity(rootDir, errors) {
           }
         }
       }
+
+      // FR2: Every route file must declare its frame kind in DESIGN.md `frames:` frontmatter.
+      if (!fm?.frames || typeof fm.frames !== 'object') {
+        errors.push(
+          'web/DESIGN.md YAML frontmatter is missing `frames` route-to-frame map (Invariant FR2).',
+        );
+      } else {
+        const frameMap = fm.frames;
+        const routeSet = new Set(routes);
+        for (const route of routes) {
+          const kind = frameMap[route];
+          if (typeof kind !== 'string' || !VALID_FRAME_KINDS.has(kind)) {
+            errors.push(
+              `web/DESIGN.md frontmatter \`frames\` must declare \`${route}\` as document | console | split (got ${JSON.stringify(kind)}). Invariant FR2.`,
+            );
+          }
+        }
+        for (const declared of Object.keys(frameMap)) {
+          if (!routeSet.has(declared)) {
+            errors.push(
+              `web/DESIGN.md frontmatter \`frames\` declares unknown route \`${declared}\` with no matching file under web/src/routes/. Invariant FR2.`,
+            );
+          }
+        }
+      }
     }
 
     for (const route of routes) {
       if (!designMd.includes(`\`${route}\``)) {
         errors.push(`web/DESIGN.md must document route contract for \`${route}\`.`);
+      }
+    }
+
+    for (const id of REQUIRED_INVARIANT_IDS) {
+      if (!new RegExp(`\\b${id}\\b`).test(designMd)) {
+        errors.push(`web/DESIGN.md must document layout invariant \`${id}\`.`);
       }
     }
 
@@ -366,9 +553,147 @@ function checkWebSourceStatic(rootDir, errors) {
         lineRe: /<h1\b/,
         relPath,
         ruleName: 'banned-raw-h1',
-        hint: 'Render page headings through <PageHeader> (src/components/ui/primitives.tsx).',
+        hint: 'Render page headings through a PageFrame (DocumentFrame/ConsoleFrame) or EntityList. Invariant H1.',
         errors,
       });
+    }
+
+    // FR1 / S1: Page-shell tokens and legacy PageContainer/FullPage are banned outside PageFrame.tsx.
+    if (!ALLOW_PAGE_SHELL_FILES.has(relPath)) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /(?:^|[\s"'`:])(?:h-shell|max-w-\[90rem\]|max-w-\[120rem\])(?=[\s"'`]|$)/,
+        relPath,
+        ruleName: 'no-page-shell-bypass',
+        hint: 'Page width and h-shell belong to DocumentFrame, ConsoleFrame, or SplitFrame (src/components/ui/PageFrame.tsx). Invariant FR1/S1.',
+        errors,
+      });
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bjsx[A-Za-z0-9_]*\(\s*(?:PageContainer|FullPage)\b/,
+        lineRe: /<(?:PageContainer|FullPage)\b/,
+        relPath,
+        ruleName: 'banned-legacy-frame',
+        hint: 'PageContainer and FullPage are removed; use DocumentFrame or ConsoleFrame (src/components/ui/PageFrame.tsx). Invariant FR1.',
+        errors,
+      });
+    }
+
+    // FR1 / H3: Closed frames forbid top-level className, style, and JSX spread props
+    // (parsed on compiled JSX so `<DocumentFrame<T>>` generics and nested props are handled accurately).
+    for (const hit of findTopLevelJsxProps(compiled, [
+      'DocumentFrame',
+      'ConsoleFrame',
+      'SplitFrame',
+    ])) {
+      if (hit.hasSpread || hit.keys.has('className') || hit.keys.has('style')) {
+        const lineIdx = rawLines.findIndex(
+          (l) => !isStandaloneCommentLine(l) && l.includes(`<${hit.component}`),
+        );
+        const loc = lineIdx >= 0 ? `${relPath}:${lineIdx + 1}` : relPath;
+        errors.push(
+          `${loc} [frame-closed-props] <${hit.component}> does not accept className, style, or spread props; page geometry is owned by PageFrame.tsx. Invariant FR1.`,
+        );
+      }
+    }
+
+    // H1 / H2: Only PageFrame and EntityList may render <PageHeader> (prevents in-flow div wrappers).
+    if (!ALLOW_PAGE_HEADER_FILES.has(relPath)) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bjsx[A-Za-z0-9_]*\(\s*PageHeader\b/,
+        lineRe: /<PageHeader\b/,
+        relPath,
+        ruleName: 'pageheader-owner',
+        hint: 'Do not render or wrap <PageHeader> directly; pass `title` to DocumentFrame or ConsoleFrame. Invariant H1/H2.',
+        errors,
+      });
+    }
+
+    // T1 / T6 / L1: Page-level Tabs `trailing` slot is owned exclusively by PageFrame.tsx
+    // (parsed on compiled JSX so nested self-closing elements inside `items` never hide `trailing`).
+    if (!ALLOW_TABS_TRAILING_FILES.has(relPath)) {
+      for (const hit of findTopLevelJsxProps(compiled, ['Tabs'])) {
+        if (hit.keys.has('trailing') || hit.hasSpread) {
+          const lineIdx = rawLines.findIndex(
+            (l) => !isStandaloneCommentLine(l) && l.includes('<Tabs'),
+          );
+          const loc = lineIdx >= 0 ? `${relPath}:${lineIdx + 1}` : relPath;
+          errors.push(
+            `${loc} [page-tabs-trailing-owner] In-content <Tabs> must not pass \`trailing\` or unresolved prop spreads; page-level tabs with a cross-route link must use DocumentFrame \`tabs.trailingLink\`. Invariant T1/T6/L1.`,
+          );
+        }
+      }
+    }
+
+    // D1: Prevent direct BaseDialog.Popup / BaseAlertDialog.Popup bypass outside primitives.
+    if (!ALLOW_DIALOG_PRIMITIVE_FILES.has(relPath)) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bjsx[A-Za-z0-9_]*\(\s*Base(?:Alert)?Dialog\.Popup\b/,
+        lineRe: /<Base(?:Alert)?Dialog\.Popup\b/,
+        relPath,
+        ruleName: 'dialog-primitive-owner',
+        hint: 'Use <Modal> or <ConfirmDialog> from src/components/ui/primitives.tsx. Invariant D1.',
+        errors,
+      });
+    }
+
+    // D2 / D3: Modal & ConfirmDialog in primitives must center via Base UI Viewport with grid chrome slots.
+    if (relPath === 'src/components/ui/primitives.tsx') {
+      if (raw.includes('-translate-y-1/2')) {
+        errors.push(
+          `${relPath} [dialog-no-center-translate] Do not vertically center dialogs with -translate-y-1/2; use BaseDialog.Viewport flex centering. Invariant D2.`,
+        );
+      }
+      for (const requiredToken of [
+        'BaseDialog.Viewport',
+        'BaseAlertDialog.Viewport',
+        'data-slot="dialog-header"',
+        'data-slot="dialog-body"',
+        'data-slot="dialog-footer"',
+        'grid-rows-[auto_minmax(0,1fr)_auto]',
+      ]) {
+        if (!raw.includes(requiredToken)) {
+          errors.push(
+            `${relPath} [dialog-slots-required] Missing ${requiredToken} on Modal/ConfirmDialog. Invariant D2/D3.`,
+          );
+        }
+      }
+    }
+
+    // D1 / D4: Connect wizard files must rely on Modal layout="wizard" rather than ad-hoc min-h-[Nrem] hacks.
+    if (relPath.startsWith('src/components/upstreams/connect/')) {
+      reportCompiledPatternHits({
+        compiled,
+        rawLines,
+        re: /\bmin-h-\[\d+rem\]/,
+        relPath,
+        ruleName: 'wizard-no-adhoc-min-height',
+        hint: 'Use <Modal layout="wizard" size="lg"> with <WizardBody> instead of ad-hoc min-h-[Nrem] wrappers. Invariant D1/D4.',
+        errors,
+      });
+    }
+
+    // L2: Prevent height overrides on SECTION_LINK_CLASS across single- or multi-line
+    // class expressions without false-flagging child icons on the same JSX line.
+    const sectionLinkHeightRe =
+      /(?:\b(?:cx|clsx)\([^)]*(?:\bSECTION_LINK_CLASS\b[^)]*\b(?:h|min-h|max-h)-|\b(?:h|min-h|max-h)-[^)]*\bSECTION_LINK_CLASS\b)|`[^`]*(?:\$\{\s*SECTION_LINK_CLASS\s*\}[^`]*\b(?:h|min-h|max-h)-|\b(?:h|min-h|max-h)-[^`]*\$\{\s*SECTION_LINK_CLASS\s*\})[^`]*`)/;
+    if (sectionLinkHeightRe.test(compiled)) {
+      const lineIdx = rawLines.findIndex(
+        (l, idx) =>
+          !isStandaloneCommentLine(l) &&
+          !hasIgnoreComment(rawLines, idx) &&
+          l.includes('SECTION_LINK_CLASS'),
+      );
+      const loc = lineIdx >= 0 ? `${relPath}:${lineIdx + 1}` : relPath;
+      errors.push(
+        `${loc} [section-link-no-height] Do not override height on SECTION_LINK_CLASS (collides with max-md:min-h-11); tab bar links use DocumentFrame \`tabs.trailingLink\`. Invariant L2.`,
+      );
     }
   }
 }

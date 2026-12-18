@@ -1,38 +1,30 @@
 import { Link } from '@tanstack/react-router';
 import { ArrowUpRight, MoreHorizontal, PanelLeft, Star } from 'lucide-react';
-import { useId, useMemo } from 'react';
+import { useId } from 'react';
 import { useDesignNavigation } from '../../designs/registry';
 import type { NavGroup, NavItem } from '../../designs/types';
 import {
   type OAuthReconnectNudge,
   useOAuthReconnectNudges,
 } from '../../lib/oauthReconnect';
-import { isOAuthUpstreamKind } from '../../lib/providers';
 import { useUpstreams } from '../../lib/queries';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { cx, IconButton } from '../ui/primitives';
 
 /**
  * Reconnect nudges for all OAuth upstreams: the one source for the
- * sidebar badge and the document-title count. Shares query keys with every
- * other OAuth status consumer, so extra callers add no requests.
+ * sidebar badge and the document-title count. Uses the shared inventory query.
  */
 export function useUpstreamOAuthAttention(): {
   nudges: ReadonlyMap<string, OAuthReconnectNudge>;
   stale: boolean;
 } {
   const upstreams = useUpstreams();
-  const oauthUpstreams = useMemo(
-    () =>
-      (upstreams.data?.upstreams ?? []).filter((u) =>
-        isOAuthUpstreamKind(u.kind),
-      ),
-    [upstreams.data],
+  const { nudges, isPending, isError } = useOAuthReconnectNudges(
+    upstreams.data?.upstreams,
+    upstreams.error,
   );
-  const { nudges, isPending, isError } =
-    useOAuthReconnectNudges(oauthUpstreams);
-  const stale =
-    upstreams.isPending || upstreams.isError || isPending || isError;
+  const stale = isPending || isError;
   return { nudges, stale };
 }
 

@@ -20,14 +20,15 @@ import {
 } from 'react';
 import * as z from 'zod';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
+import { HarnessLogo } from '../components/ui/HarnessLogo';
+import { ConsoleFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   buttonClassName,
   cx,
   Field,
-  FullPage,
   INPUT_SM_CLASS,
-  PageHeader,
   SegmentedControl,
   type SegmentedOption,
 } from '../components/ui/primitives';
@@ -38,10 +39,13 @@ import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
 import { TimeRangeStrip } from '../components/ui/TimeRangeStrip';
 import {
   eventTime,
+  isPermissionDenied,
   type RequestEvent,
   type RequestEventKind,
   RequestEventKindSchema,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
+import { HARNESS_LABELS, harnessLabel } from '../lib/harnessIdentity';
 import {
   GENERATION_REQUEST_EVENT_KINDS,
   LOG_STATUS_FILTER_VALUES,
@@ -111,6 +115,11 @@ export const logsSearchSchema = z
     principal_id: z.string().optional(),
     upstream_id: z.string().optional(),
     session: z.string().optional(),
+    harness: z.string().min(1).optional().catch(undefined),
+    thread_id: z.string().min(1).optional().catch(undefined),
+    harness_session_id: z.undefined().catch(undefined).optional(),
+    request_kind: z.undefined().catch(undefined).optional(),
+    missing_identity: z.undefined().catch(undefined).optional(),
     model: z.string().optional(),
     status: z.enum(LOG_STATUS_FILTER_VALUES).optional(),
     // Absent/invalid kind means all generation endpoints, across providers.
@@ -128,6 +137,10 @@ export const logsSearchSchema = z
     until_unix_secs: unixSecondsSearchParam,
   })
   .transform((filters) => {
+    // Normalize links from the previous raw-thread picker. The router
+    // merges validated search with the URL, including unrecognized keys.
+    filters.session ??= filters.thread_id;
+    filters.thread_id = undefined;
     if (
       filters.since_unix_secs != null &&
       filters.until_unix_secs != null &&
@@ -230,6 +243,7 @@ function resetRowsScroll(el: HTMLElement | null) {
 }
 
 function LogsPage() {
+  const canTail = useOrdinaryPermission()('request_events:get');
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const { session: sessionFilter } = filters;
@@ -265,6 +279,7 @@ function LogsPage() {
     filters.principal_id,
     filters.upstream_id,
     filters.session,
+    filters.harness,
     filters.model,
     filters.status,
     eventKindFilter,
@@ -453,6 +468,7 @@ function LogsPage() {
     filters.principal_id,
     filters.upstream_id,
     filters.session,
+    filters.harness,
     filters.model,
     filters.status,
     // The raw param: the default kind is not an applied filter, `all` is.
@@ -488,6 +504,15 @@ function LogsPage() {
               upstreams.data?.upstreams.find(
                 (u) => u.id === filters.upstream_id,
               )?.name ?? filters.upstream_id,
+          },
+        ]
+      : []),
+    ...(filters.harness
+      ? [
+          {
+            key: 'harness' as const,
+            label: 'Harness',
+            value: harnessLabel(filters.harness),
           },
         ]
       : []),
@@ -537,13 +562,16 @@ function LogsPage() {
   ];
   const panelFilterCount = filterChips.length + (hasCustomRange ? 1 : 0);
 
+  if (isPermissionDenied(feed.error)) {
+    return (
+      <ConsoleFrame title="Logs">
+        <PermissionState />
+      </ConsoleFrame>
+    );
+  }
+
   return (
-    // Same content width and side padding as PageContainer pages (plugins,
-    // settings, audit); FullPage keeps the viewport-fit console with the rows
-    // scrolling inside the card. The overrides are `lg:` variants so they win
-    // over FullPage's base classes; below `lg` the viewport is narrower anyway.
-    <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
-      <PageHeader title="Logs" />
+    <ConsoleFrame title="Logs">
       {/* Filters and the density strip sit on the ground; only the table
           keeps a flat surface. */}
       <div className="flex flex-col gap-3 shrink-0">
@@ -638,11 +666,13 @@ function LogsPage() {
                 )}
                 onPressedChange={setUserRequestedTailing}
                 pressed={effectiveTailing}
-                disabled={filters.until_unix_secs != null}
+                disabled={!canTail || filters.until_unix_secs != null}
                 title={
-                  filters.until_unix_secs != null
-                    ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
-                    : undefined
+                  !canTail
+                    ? 'Your current permissions allow request history only.'
+                    : filters.until_unix_secs != null
+                      ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
+                      : undefined
                 }
               >
                 <span
@@ -704,6 +734,16 @@ function LogsPage() {
               options={upstreamSelectOptions}
               onChange={(v) => setFilter('upstream_id', v)}
               allLabel="All upstreams"
+              className={FILTER_CONTROL_WIDTH}
+            />
+          </Field>
+          <Field label="Harness">
+            <Select
+              size="sm"
+              value={filters.harness ?? ''}
+              options={HARNESS_OPTIONS}
+              onChange={(v) => setFilter('harness', v)}
+              allLabel="All harnesses"
               className={FILTER_CONTROL_WIDTH}
             />
           </Field>
@@ -796,6 +836,7 @@ function LogsPage() {
 
       <RequestEventsFeed
         feed={feed}
+        useLogicalSession
         onPageChange={() => resetRowsScroll(scrollContainerRef.current)}
         tableContainerRef={scrollContainerRef}
         onAnchorRange={focusAround}
@@ -807,17 +848,30 @@ function LogsPage() {
         emptyAction={emptyCopy.action}
         emptyHeadingLevel={2}
       />
-    </FullPage>
+    </ConsoleFrame>
   );
 }
 
 const FILTER_CONTROL_WIDTH = 'w-full md:w-40';
+
+const HARNESS_OPTIONS: SelectOption[] = Object.entries(HARNESS_LABELS).map(
+  ([value, label]) => ({
+    value,
+    label: (
+      <span className="inline-flex items-center gap-2 align-middle">
+        <HarnessLogo harness={value} />
+        {label}
+      </span>
+    ),
+  }),
+);
 
 interface FilterChipSpec {
   key:
     | 'principal_id'
     | 'upstream_id'
     | 'session'
+    | 'harness'
     | 'model'
     | 'status'
     | 'event_kind';

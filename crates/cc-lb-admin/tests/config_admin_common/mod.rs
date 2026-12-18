@@ -111,7 +111,7 @@ pub fn test_state_with_clock(
         aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
         lifecycle: None,
         dynamic_view,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth(TOKEN),

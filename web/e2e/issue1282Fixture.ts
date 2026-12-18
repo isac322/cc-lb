@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 export const PRINCIPAL_ID = 'openai-principal';
 export const principal = {
@@ -112,6 +113,7 @@ export async function installFixtures(
         display_name: 'E2E operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/health' || pathname === '/admin/v1/status') {
@@ -164,6 +166,15 @@ export async function installFixtures(
     }
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(pathname)) {
       return json({ keys: [] });
+    }
+    if (pathname === '/admin/v1/federation/issuers') {
+      return json({ issuers: [] });
+    }
+    if (pathname === '/admin/v1/federation/rules') {
+      return json({ rules: [] });
+    }
+    if (pathname === '/admin/v1/federation/identities') {
+      return json({ identities: [] });
     }
     if (pathname === '/admin/v1/dashboard/usage') {
       return json({

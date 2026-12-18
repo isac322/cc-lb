@@ -7,7 +7,7 @@ import { OnboardingLink } from './OnboardingLink';
 export function UpstreamsListEmpty({
   onCreate,
 }: {
-  readonly onCreate: () => void;
+  readonly onCreate?: () => void;
 }) {
   return (
     <EmptyState
@@ -15,13 +15,15 @@ export function UpstreamsListEmpty({
       title="No upstreams yet"
       description="An upstream is a provider credential the pool routes requests through. Nothing can be proxied until one exists."
       action={
-        <Button
-          variant="primary"
-          iconLeft={<Plus className="w-3 h-3" />}
-          onClick={onCreate}
-        >
-          New upstream
-        </Button>
+        onCreate ? (
+          <Button
+            variant="primary"
+            iconLeft={<Plus className="w-3 h-3" />}
+            onClick={onCreate}
+          >
+            New upstream
+          </Button>
+        ) : undefined
       }
     />
   );
@@ -35,7 +37,7 @@ export function UpstreamsListEmpty({
 export function PrincipalsListEmpty({
   onCreate,
 }: {
-  readonly onCreate: () => void;
+  readonly onCreate?: () => void;
 }) {
   const upstreams = useUpstreams();
   const needsUpstream = upstreams.data?.upstreams.length === 0;
@@ -44,12 +46,14 @@ export function PrincipalsListEmpty({
       headingLevel={2}
       title="No principals yet"
       description={
-        needsUpstream
-          ? 'A principal is a client identity with its own proxy keys and limits. Add an upstream first so its requests have somewhere to go.'
-          : 'A principal is a client identity with its own proxy keys and limits. Create one, then issue it a key.'
+        !onCreate
+          ? 'Principals are client identities with their own proxy keys and limits.'
+          : needsUpstream
+            ? 'A principal is a client identity with its own proxy keys and limits. Add an upstream first so its requests have somewhere to go.'
+            : 'A principal is a client identity with its own proxy keys and limits. Create one, then issue it a key.'
       }
       action={
-        needsUpstream ? (
+        !onCreate ? undefined : needsUpstream ? (
           <div className="flex flex-col items-center gap-3">
             <OnboardingLink target="new-upstream">
               Add an upstream first

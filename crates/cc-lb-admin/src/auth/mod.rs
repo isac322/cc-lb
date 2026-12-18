@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use cc_lb_config::{AdminAuthConfig, AdminAuthProviderConfig};
@@ -18,15 +18,12 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 
-pub use authorize::{AdminAction, authorize};
+pub(crate) use authorize::{AuthLayerState, ViewAsRole, WriteAdmission, record_policy_decision};
 pub use identity::{AdminActorKind, AdminIdentity};
 
 use self::cloudflare_access::CloudflareAccessProvider;
 use self::static_token::StaticTokenProvider;
-use crate::{
-    AdminState,
-    audit::{AdminAuditEvent, record_admin_audit, record_auth_rejected_with_suppressed},
-};
+use crate::audit::record_auth_rejected_with_suppressed;
 
 const MAX_CONCURRENT_REJECT_SLEEPS: usize = 64;
 const REJECT_SLEEP_DURATION: Duration = Duration::from_millis(100);
@@ -200,6 +197,7 @@ pub enum AdminAuthMode {
 pub struct AdminAuthenticator {
     providers: Vec<Arc<dyn AdminAuthProvider>>,
     rejection_guard: AuthRejectionGuard,
+    policy_audit_slots: Arc<Semaphore>,
 }
 
 impl AdminAuthenticator {
@@ -207,6 +205,7 @@ impl AdminAuthenticator {
         Self {
             providers,
             rejection_guard: AuthRejectionGuard::default_guard(),
+            policy_audit_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECT_AUDITS)),
         }
     }
 
@@ -319,12 +318,13 @@ pub fn build_providers(
         .collect()
 }
 
-pub async fn require_admin_auth(
-    State(state): State<AdminState>,
+pub(crate) async fn require_admin_auth(
+    State(layer): State<AuthLayerState>,
     mut request: Request,
     next: Next,
 ) -> Response {
-    let identity = match state.admin_auth.authenticate(request.headers()).await {
+    let state = &layer.admin;
+    let mut identity = match state.admin_auth.authenticate(request.headers()).await {
         Ok(identity) => identity,
         Err(error) => {
             let guard = &state.admin_auth.rejection_guard;
@@ -345,7 +345,7 @@ pub async fn require_admin_auth(
                 match tokio::time::timeout(
                     REJECT_AUDIT_WRITE_TIMEOUT,
                     record_auth_rejected_with_suppressed(
-                        &state,
+                        state,
                         request.method(),
                         request.uri().path(),
                         error.reason(),
@@ -387,38 +387,8 @@ pub async fn require_admin_auth(
         }
     };
 
-    let action = if request.method() == Method::GET || request.method() == Method::HEAD {
-        AdminAction::Read
-    } else {
-        AdminAction::Write
-    };
-    if let Err(error) = authorize(&identity, action) {
-        if let Err(audit_error) = record_admin_audit(
-            &state,
-            AdminAuditEvent {
-                identity: Some(&identity),
-                system_component: None,
-                action: "authz_denied",
-                route: request.uri().path(),
-                target_principal_id: None,
-                target_upstream: None,
-                api_key_id: None,
-                status: StatusCode::FORBIDDEN.as_u16(),
-                payload: Some(json!({
-                    "method": request.method().as_str(),
-                    "reason": error.reason(),
-                })),
-            },
-        )
-        .await
-        {
-            tracing::warn!(
-                error = %audit_error,
-                reason = error.reason(),
-                "admin authorization denial audit write failed"
-            );
-        }
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
+    if let Err(error) = authorize::authorize(&layer, &mut identity, &mut request).await {
+        return error.into_response();
     }
 
     request.extensions_mut().insert(identity);

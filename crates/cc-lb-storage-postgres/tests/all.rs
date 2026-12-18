@@ -22,6 +22,8 @@ mod hook_metadata_mode_backfill;
 mod migration_versions;
 #[path = "oauth_pkce.rs"]
 mod oauth_pkce;
+#[path = "online_unrouted_index.rs"]
+mod online_unrouted_index;
 #[path = "overview_error_attribution_migration.rs"]
 mod overview_error_attribution_migration;
 #[path = "pg_test_support.rs"]
@@ -50,6 +52,8 @@ mod request_events_thinking_budget_tokens;
 mod request_events_tool_use_prompt_tokens;
 #[path = "router_singleton_dropped.rs"]
 mod router_singleton_dropped;
+#[path = "thread_sticky_subagent_drop_migration.rs"]
+mod thread_sticky_subagent_drop_migration;
 #[path = "upstream_affinity.rs"]
 mod upstream_affinity;
 #[path = "usage_rollup_pricing_completeness_migration.rs"]

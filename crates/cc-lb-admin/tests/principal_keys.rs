@@ -227,7 +227,10 @@ async fn key_revoke_records_concrete_actor_aware_audit_without_secrets() {
 
 #[tokio::test]
 async fn key_list_reports_last_used_from_persisted_request_events() {
-    let server = admin_test_common::spawn_admin_server().await;
+    const UNTIL: u64 = 1_800_000_000;
+    const SINCE: u64 = UNTIL - 30 * 24 * 60 * 60;
+    let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(UNTIL));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
     let (_, _, principal) = server
         .client
         .post_json(
@@ -247,41 +250,95 @@ async fn key_list_reports_last_used_from_persisted_request_events() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
     let key_id = issued["key_id"].as_str().unwrap();
-    let event_ts = cc_lb_clock::unix_secs(std::time::SystemTime::now());
-    let event_ts_ms = event_ts.saturating_mul(1_000);
+    let route = format!("/admin/v1/principals/{principal_id}/keys");
+    let append_event = |ts| {
+        let storage = &server.storage;
+        async move {
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000),
+                    request_id: format!("req-admin-key-usage-{ts}"),
+                    event_id: Some(format!("admin-key-usage-{ts}")),
+                    principal_id: Some(principal_id.to_owned()),
+                    key_id: Some(key_id.to_owned()),
+                    status: 200,
+                    duration_ms: 10,
+                    ..Default::default()
+                })
+                .await
+                .expect("append request event");
+        }
+    };
 
-    server
-        .storage
-        .append_request_event(&RequestEvent {
-            ts: event_ts,
-            ts_ms: Some(event_ts_ms),
-            request_id: "req-admin-key-usage-a".to_owned(),
-            event_id: Some("0193a7b8-1234-7e2f-9012-adminkey0001".to_owned()),
-            principal_id: Some(principal_id.to_owned()),
-            key_id: Some(key_id.to_owned()),
-            input_tokens: Some(10),
-            cache_creation_input_tokens: Some(20),
-            cache_read_input_tokens: Some(30),
-            output_tokens: Some(40),
-            cost_usd_micros: Some(50),
-            status: 200,
-            duration_ms: 10,
-            ..Default::default()
-        })
-        .await
-        .expect("append request event");
+    append_event(SINCE - 1).await;
+    append_event(UNTIL + 1).await;
+    let (status, _, body) = server.client.get(&route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["keys"][0]["key_id"], key_id);
+    assert!(body["keys"][0].get("last_used_at_unix_secs").is_none());
 
-    let (status, _, keys_body) = server
+    append_event(SINCE).await;
+    let (status, _, body) = server.client.get(&route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["keys"][0]["last_used_at_unix_secs"], SINCE);
+
+    append_event(UNTIL).await;
+    let (status, _, issued_unused) = server
         .client
-        .get(&format!("/admin/v1/principals/{principal_id}/keys"))
+        .post_json(&route, json!({ "label": "unused" }))
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unused_key_id = issued_unused["key_id"].as_str().unwrap();
+    let (status, _, body) = server.client.get(&route).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let used = keys.iter().find(|key| key["key_id"] == key_id).unwrap();
+    let unused = keys
+        .iter()
+        .find(|key| key["key_id"] == unused_key_id)
+        .unwrap();
+    assert_eq!(used["last_used_at_unix_secs"], UNTIL);
+    assert!(unused.get("last_used_at_unix_secs").is_none());
+
+    let revoked_route = format!("{route}?status=revoked");
+    let (status, _, body) = server.client.get(&revoked_route).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["keys"], json!([]));
+    let entries = server
+        .storage
+        .query_recent_audit(
+            AuditQueryScope::Principal(principal_id),
+            0,
+            u64::MAX,
+            100,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(entries.iter().any(|entry| {
+        entry.admin_action.as_deref() == Some("principal_keys_list")
+            && entry.route == route
+            && entry.status == StatusCode::OK.as_u16()
+            && entry
+                .payload
+                .as_ref()
+                .and_then(|payload| payload["status"].as_str())
+                == Some("revoked")
+    }));
+
+    let (status, _, _) = server
+        .client
+        .post_json(&format!("{route}/{key_id}/revoke"), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK);
-    let keys = keys_body["keys"].as_array().unwrap();
-    let key = keys
-        .iter()
-        .find(|entry| entry["key_id"] == key_id)
-        .expect("issued key is listed");
-    assert_eq!(key["last_used_at_unix_secs"], event_ts);
+    let (status, _, body) = server.client.get(&revoked_route).await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key_id"], key_id);
+    assert_eq!(keys[0]["last_used_at_unix_secs"], UNTIL);
 }
 
 async fn wait_for_audit_action(
@@ -429,7 +486,7 @@ async fn list_keys_queries_target_principal_without_scanning_all_keys() {
         warmup_window_verifier: None,
         limit_reset_usage_refresh: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: admin_test_common::static_token_auth("test-token"),
@@ -463,4 +520,70 @@ async fn list_keys_queries_target_principal_without_scanning_all_keys() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0]["label"], "target-key");
     let _ = KeyStatus::Active;
+}
+
+#[tokio::test]
+async fn proxy_keys_disabled_blocks_issue_while_preserving_list_and_revoke() {
+    let mut config = cc_lb_config::Config::default();
+    config.proxy_keys.disabled = true;
+    let server = admin_test_common::spawn_admin_server_with_config(config).await;
+
+    let (_, _, principal) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({ "name": "blocked-keys", "kind": "machine", "allowed_models": [], "default_limits": [] }),
+        )
+        .await;
+    let principal_id = principal["id"].as_str().unwrap();
+
+    // Seed a pre-existing active key directly in storage to simulate a key issued before disabling.
+    let key_store = admin_test_common::key_store(server.storage.clone());
+    let (_existing_record, existing_plaintext) = key_store
+        .create(
+            principal_id,
+            cc_lb_control::api_keys::key_store::CreateParams {
+                label: "pre-existing".to_owned(),
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Vec::new(),
+            },
+        )
+        .await
+        .expect("seed pre-existing key");
+    let (existing_key_id, _) = cc_lb_control::api_keys::secret::parse(existing_plaintext.expose())
+        .expect("parse seeded key");
+
+    // Issuing a new key is blocked with 403 proxy_keys_disabled.
+    let (status, _, issue_body) = server
+        .client
+        .post_json(
+            &format!("/admin/v1/principals/{principal_id}/keys"),
+            json!({ "label": "blocked-new" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(issue_body["error"], "proxy_keys_disabled");
+
+    // Pre-existing active key remains listed and unrevoked.
+    let (status, _, list_body) = server
+        .client
+        .get(&format!("/admin/v1/principals/{principal_id}/keys"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = list_body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key_id"], existing_key_id);
+    assert!(keys[0]["revoked_at_unix_secs"].is_null());
+
+    // Operators can still manually revoke an existing key while proxy keys are disabled.
+    let (status, _, revoke_body) = server
+        .client
+        .post_json(
+            &format!("/admin/v1/principals/{principal_id}/keys/{existing_key_id}/revoke"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke_body["key_id"], existing_key_id);
 }

@@ -31,7 +31,7 @@ fn next_poll_delay(base: Duration, consecutive_empty_ranges: u32) -> Duration {
 
 pub struct StorageTailPoller<S: RequestEventStore + ?Sized> {
     storage: Arc<S>,
-    tx: broadcast::Sender<StorageTailUpdate>,
+    tx: broadcast::Sender<Arc<StorageTailUpdate>>,
     poll_interval: Duration,
     last_seen: AtomicU64,
 }
@@ -42,7 +42,7 @@ where
 {
     pub fn spawn(
         storage: Arc<S>,
-        tx: broadcast::Sender<StorageTailUpdate>,
+        tx: broadcast::Sender<Arc<StorageTailUpdate>>,
         poll_interval: Duration,
         initial_cursor: u64,
         shutdown_rx: watch::Receiver<bool>,
@@ -117,10 +117,13 @@ where
         if rows.is_empty() {
             return PollOutcome::EmptyRange;
         }
+        // Advance the tail even without listeners; reconnects backfill from storage.
         let last_delivered = rows.last().map(|(cursor, _)| *cursor);
         for (cursor, event) in rows {
             record_lag(&event);
-            let _ = self.tx.send(StorageTailUpdate { cursor, event });
+            if self.tx.receiver_count() > 0 {
+                let _ = self.tx.send(Arc::new(StorageTailUpdate { cursor, event }));
+            }
         }
         if let Some(cursor) = last_delivered {
             self.last_seen.store(cursor, Ordering::SeqCst);
@@ -262,6 +265,7 @@ mod tests {
             )],
         ));
         let (tx, mut rx) = broadcast::channel(8);
+        let mut other_rx = tx.subscribe();
         let poller = StorageTailPoller {
             storage: Arc::clone(&store),
             tx,
@@ -274,6 +278,38 @@ mod tests {
         let delivered = rx.try_recv().expect("row delivered");
         assert_eq!(delivered.cursor, 40);
         assert_eq!(poller.last_seen.load(Ordering::SeqCst), 40);
+        assert!(Arc::ptr_eq(
+            &delivered,
+            &other_rx.try_recv().expect("same row delivered to peer")
+        ));
+    }
+
+    #[tokio::test]
+    async fn poll_progresses_without_subscribers_and_late_subscribers_get_only_new_rows() {
+        let store = Arc::new(MockTailStore::new(
+            11,
+            vec![(11, RequestEvent::default()), (12, RequestEvent::default())],
+        ));
+        let (tx, initial_rx) = broadcast::channel(8);
+        drop(initial_rx);
+        let poller = StorageTailPoller {
+            storage: Arc::clone(&store),
+            tx,
+            poll_interval: Duration::from_millis(50),
+            last_seen: AtomicU64::new(10),
+        };
+
+        assert_eq!(poller.poll_once().await, PollOutcome::Delivered);
+
+        let mut rx = poller.tx.subscribe();
+        store.current_cursor.store(12, Ordering::SeqCst);
+        assert_eq!(poller.poll_once().await, PollOutcome::Delivered);
+        let delivered = rx.try_recv().expect("new row delivered after subscribing");
+        assert_eq!(delivered.cursor, 12);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 
     #[tokio::test]

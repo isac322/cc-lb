@@ -20,6 +20,8 @@ pub enum BillingStopKind {
     OpenaiOrganizationUsageLimitExceeded,
     GeminiPaymentRequired,
     GeminiFailedPrecondition,
+    XaiSpendingLimit,
+    XaiZeroRpm,
 }
 
 impl BillingStopKind {
@@ -39,12 +41,20 @@ impl BillingStopKind {
             }
             Self::GeminiPaymentRequired => "gemini_payment_required",
             Self::GeminiFailedPrecondition => "gemini_failed_precondition",
+            Self::XaiSpendingLimit => "xai_spending_limit",
+            Self::XaiZeroRpm => "xai_zero_rpm",
         }
     }
 }
 
 /// Maps a proxied request's final status and provider error fields to a billing stop.
 /// Vertex records do not treat generic `FAILED_PRECONDITION` as billing.
+///
+/// This is the diagnostic (display) classifier. Routing exclusion reuses it
+/// for Gemini payment-required and xAI spending-limit stops through
+/// `crate::api_key_stop::classify`, which applies stricter Anthropic
+/// envelope/prefix matching and never stops on Gemini `FAILED_PRECONDITION`
+/// or xAI zero-RPM.
 pub fn classify_billing_stop(
     kind: cc_lb_storage_api::UpstreamKind,
     status: u16,
@@ -97,7 +107,18 @@ pub fn classify_billing_stop(
                 _ => None,
             }
         }
-        cc_lb_storage_api::Provider::Xai => None,
+        cc_lb_storage_api::Provider::Xai => {
+            let is_spending_limit =
+                cc_lb_provider_xai::error::is_xai_spending_limit_code(error_code)
+                    || cc_lb_provider_xai::error::is_xai_spending_limit_code(error_type);
+            let is_zero_rpm =
+                message.is_some_and(cc_lb_provider_xai::error::xai_error_has_zero_rpm);
+            match status {
+                403 if is_spending_limit => Some(BillingStopKind::XaiSpendingLimit),
+                429 if is_zero_rpm => Some(BillingStopKind::XaiZeroRpm),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -322,5 +343,48 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn classifies_xai_spending_limit_and_zero_rpm_billing_stops() {
+        for kind in [
+            cc_lb_storage_api::UpstreamKind::XaiApiKey,
+            cc_lb_storage_api::UpstreamKind::XaiOauth,
+        ] {
+            assert_eq!(
+                classify_billing_stop(
+                    kind,
+                    403,
+                    None,
+                    Some("spending-limit"),
+                    Some("Team spending limit reached"),
+                ),
+                Some(BillingStopKind::XaiSpendingLimit)
+            );
+            assert_eq!(
+                classify_billing_stop(
+                    kind,
+                    403,
+                    Some("personal-team-blocked:spending-limit"),
+                    None,
+                    None,
+                ),
+                Some(BillingStopKind::XaiSpendingLimit)
+            );
+            assert_eq!(
+                classify_billing_stop(
+                    kind,
+                    429,
+                    None,
+                    None,
+                    Some("Too many requests\nRequests per Minute (actual/limit): 0 / 0"),
+                ),
+                Some(BillingStopKind::XaiZeroRpm)
+            );
+            assert_eq!(
+                classify_billing_stop(kind, 429, None, None, Some("Rate limit reached: 60 rpm")),
+                None
+            );
+        }
     }
 }

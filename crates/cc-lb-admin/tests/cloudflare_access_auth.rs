@@ -16,8 +16,8 @@ use wiremock::{
     matchers::{method, path},
 };
 
-const ACCESS_HEADER: &str = "cf-access-jwt-assertion";
-const ACCESS_AUDIENCE: &str = "admin-audience";
+pub(crate) const ACCESS_HEADER: &str = "cf-access-jwt-assertion";
+pub(crate) const ACCESS_AUDIENCE: &str = "admin-audience";
 const TEST_RSA_N: &str = "w63MnzLXxLyjN_x5_44pkBeNkbY5kg88mwirAa7lzgrYjSRy36qTl8c7rXSMxhh9Qns9RDBNMQRRxcmAdv-zsBtSrwehh30yDBog01zPJ_hB3vKYDL8OW6t830A0FNzyEHWLxwNXKMpO5vaVvyWLWGZcIXLnnuY_0g9fAvvjk1LoAF8W15YuoT7LagXSxwUwBErlScqEjeHETG0cTc7r5764EiFDcVn7QpIU2OKN-B_ackbzoFSQzRJ4DgOaMJCRHoDrsq3F3q-LmaFE2oJ2NuLqwM-kYt7k-P2kXiD2J39fH6IHmnY1cRrHIQp6jtFaGImArK_mtGyAbPF2lCS9JQ";
 const TEST_RSA_E: &str = "AQAB";
 const TEST_PRIVATE_KEY_PKCS8_BASE64: &str = concat!(
@@ -49,14 +49,14 @@ const TEST_PRIVATE_KEY_PKCS8_BASE64: &str = concat!(
     "Ru1/xX6fklokVrNAjgSdXyo="
 );
 
-struct JwtFixture {
+pub(crate) struct JwtFixture {
     _mock_server: MockServer,
     issuer: String,
     signing_key: RsaKeyPair,
 }
 
 impl JwtFixture {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let mock_server = MockServer::start().await;
         let issuer = mock_server.uri();
         let private_key = STANDARD
@@ -87,7 +87,7 @@ impl JwtFixture {
         }
     }
 
-    fn token(
+    pub(crate) fn token(
         &self,
         subject: &str,
         email: Option<&str>,
@@ -137,40 +137,48 @@ impl JwtFixture {
         format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(signature))
     }
 
-    fn authenticator(&self, include_static_token: bool) -> Arc<AdminAuthenticator> {
-        self.authenticator_with_team_domain(self.issuer.clone(), include_static_token)
+    fn auth_config(team_domain: String, include_static_token: bool) -> AdminAuthConfig {
+        let mut providers = vec![AdminAuthProviderConfig::CloudflareAccess {
+            id: "cloudflare".to_owned(),
+            team_domain,
+            audiences: vec![ACCESS_AUDIENCE.to_owned()],
+            header: ACCESS_HEADER.to_owned(),
+        }];
+        if include_static_token {
+            providers.push(admin_test_common::static_token_config());
+        }
+        AdminAuthConfig { providers }
     }
 
-    fn authenticator_with_team_domain(
+    pub(crate) async fn server(
         &self,
+        include_static_token: bool,
+    ) -> admin_test_common::SpawnedAdminServer {
+        Self::server_for_domain(self.issuer.clone(), include_static_token).await
+    }
+
+    async fn server_for_domain(
         team_domain: String,
         include_static_token: bool,
-    ) -> Arc<AdminAuthenticator> {
-        let mut providers = if include_static_token {
-            vec![admin_test_common::static_token_provider("test-token")]
-        } else {
-            Vec::new()
-        };
-        providers.extend(
-            build_providers(&AdminAuthConfig {
-                providers: vec![AdminAuthProviderConfig::CloudflareAccess {
-                    id: "cloudflare".to_owned(),
-                    team_domain,
-                    audiences: vec![ACCESS_AUDIENCE.to_owned()],
-                    header: ACCESS_HEADER.to_owned(),
-                }],
-            })
-            .expect("Cloudflare provider builds"),
-        );
-        Arc::new(AdminAuthenticator::new(providers))
+    ) -> admin_test_common::SpawnedAdminServer {
+        let mut providers = build_providers(&Self::auth_config(team_domain.clone(), false))
+            .expect("Cloudflare provider builds");
+        if include_static_token {
+            providers.push(admin_test_common::static_token_provider("test-token"));
+        }
+        let profile = Self::auth_config(team_domain, include_static_token);
+        admin_test_common::spawn_admin_server_with_profile(
+            Arc::new(AdminAuthenticator::new(providers)),
+            profile,
+        )
+        .await
     }
 }
 
 #[tokio::test]
 async fn cloudflare_access_maps_identities_and_rejects_invalid_claims() {
     let fixture = JwtFixture::new().await;
-    let server =
-        admin_test_common::spawn_admin_server_with_auth(fixture.authenticator(false)).await;
+    let server = fixture.server(false).await;
     let now = unix_secs();
 
     let human_token = fixture.token(
@@ -199,10 +207,8 @@ async fn cloudflare_access_maps_identities_and_rejects_invalid_claims() {
     let (status, _, _) = session_with_token(&server.client, &array_audience_token).await;
     assert_eq!(status, axum::http::StatusCode::OK);
 
-    let trailing_slash_server = admin_test_common::spawn_admin_server_with_auth(
-        fixture.authenticator_with_team_domain(format!("{}/", fixture.issuer), false),
-    )
-    .await;
+    let trailing_slash_server =
+        JwtFixture::server_for_domain(format!("{}/", fixture.issuer), false).await;
     let (status, _, normalized) =
         session_with_token(&trailing_slash_server.client, &human_token).await;
     assert_eq!(status, axum::http::StatusCode::OK);
@@ -256,7 +262,7 @@ async fn cloudflare_access_maps_identities_and_rejects_invalid_claims() {
 #[tokio::test]
 async fn missing_cloudflare_header_is_recorded_as_auth_rejected() {
     let fixture = JwtFixture::new().await;
-    let server = admin_test_common::spawn_admin_server_with_auth(fixture.authenticator(true)).await;
+    let server = fixture.server(true).await;
 
     let (status, _, _) = server
         .client
@@ -312,8 +318,7 @@ async fn invalid_claims_and_oversized_kid_skip_jwks_fetch_and_unknown_kids_throt
         issuer: issuer.clone(),
         signing_key,
     };
-    let server =
-        admin_test_common::spawn_admin_server_with_auth(fixture.authenticator(false)).await;
+    let server = fixture.server(false).await;
     let now = unix_secs();
 
     let sign_custom = |kid: &str, iss: &str, aud: Value, exp: u64| {
@@ -405,7 +410,7 @@ async fn session_with_token(
         .await
 }
 
-fn unix_secs() -> u64 {
+pub(crate) fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock is after Unix epoch")

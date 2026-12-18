@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cc_lb_storage_api::{
-    FederationIssuerCreate, FederationJitTemplate, FederationMappingMode, FederationMatchClaims,
-    FederationRuleCreate, FederationSigningKeyCreate, FederationStore, PrincipalCreate,
-    PrincipalKind, PrincipalStore,
+    AuditStore, FederationIssuerCreate, FederationJitTemplate, FederationMappingMode,
+    FederationMatchClaims, FederationRuleCreate, FederationSigningKeyCreate, FederationStore,
+    PrincipalCreate, PrincipalKind, PrincipalStore,
     principal::{Limit, LimitKind},
 };
 use ring::rand::SystemRandom;
@@ -97,8 +97,179 @@ async fn exchange_token(
 }
 
 #[tokio::test]
+async fn federation_exchange_rule_specificity() {
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+    let idp = MockOidcIdp::new("k8s-key", "https://k8s.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: None,
+                name: "k8s".into(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: None,
+                fallback_subject_claim: None,
+                audiences: vec!["a".into(), "b".into()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .expect("create issuer");
+    for (name, subject, audience, ttl) in [
+        ("00-catch-all", None, None, 900),
+        (
+            "10-specific",
+            Some("system:serviceaccount:ci:build"),
+            None,
+            600,
+        ),
+        ("20-tie", Some("system:serviceaccount:ci:deploy"), None, 600),
+        ("30-tie", Some("system:serviceaccount:ci:deploy"), None, 600),
+        (
+            "40-for-b",
+            Some("system:serviceaccount:ci:audience"),
+            Some("b"),
+            300,
+        ),
+        (
+            "50-for-a",
+            Some("system:serviceaccount:ci:audience"),
+            Some("a"),
+            450,
+        ),
+    ] {
+        let principal = client
+            .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+            .bearer_auth(server.admin_token)
+            .json(&json!({"name": name, "kind": "machine"}))
+            .send()
+            .await
+            .expect("create target principal")
+            .error_for_status()
+            .expect("target principal created")
+            .json::<Value>()
+            .await
+            .expect("principal response");
+        let principal_id = principal["id"]
+            .as_str()
+            .expect("principal ID")
+            .parse()
+            .expect("UUID");
+        server
+            .storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some(name.into()),
+                    issuer_id: issuer.id.clone(),
+                    name: name.into(),
+                    match_claims: FederationMatchClaims {
+                        sub_exact: subject.map(str::to_owned),
+                        audiences_any: audience.map(str::to_owned).into_iter().collect(),
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                    target_principal_id: Some(principal_id),
+                    jit_template: None,
+                    token_ttl_secs: ttl,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                now,
+            )
+            .await
+            .expect("create rule");
+    }
+    let url = format!("http://{}/v1/oauth/token", server.proxy_addr);
+    let mut denied_body = None;
+    for (subject, aud, hint, ttl) in [
+        ("deploy", json!(["a"]), None, None),
+        ("build", json!(["a"]), None, Some(600)),
+        ("audience", json!(["a"]), None, Some(450)),
+        ("audience", json!("a"), None, Some(450)),
+        ("audience", json!(["a", "b"]), None, None),
+        ("audience", json!(["a", "b"]), Some("40-for-b"), Some(300)),
+        ("audience", json!(["a"]), Some("40-for-b"), None),
+    ] {
+        let assertion = idp.sign_assertion(json!({
+            "iss": idp.issuer, "aud": aud, "email": "ci@example.test",
+            "sub": format!("system:serviceaccount:ci:{subject}"), "exp": now + 1200, "iat": now
+        }));
+        let mut request = url::form_urlencoded::Serializer::new(String::new());
+        request
+            .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+            .append_pair("assertion", &assertion);
+        if let Some(hint) = hint {
+            request.append_pair("federation_rule_id", hint);
+        }
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(request.finish())
+            .send()
+            .await
+            .expect("exchange request");
+        assert_eq!(
+            resp.status(),
+            if ttl.is_some() { 200 } else { 403 },
+            "{subject}: {aud}"
+        );
+        let body: Value = resp.json().await.expect("exchange response");
+        if let Some(ttl) = ttl {
+            assert_eq!(body["expires_in"], ttl);
+        } else {
+            assert_eq!(body["error"], "access_denied");
+            if let Some(previous) = &denied_body {
+                assert_eq!(&body, previous);
+            } else {
+                denied_body = Some(body);
+            }
+        }
+    }
+    let audits = server
+        .storage
+        .query_recent_audit(
+            cc_lb_storage_api::AuditQueryScope::All,
+            0,
+            u64::MAX,
+            50,
+            true,
+        )
+        .await
+        .expect("read denial audit");
+    let ambiguous = audits
+        .iter()
+        .filter_map(|entry| entry.payload.as_ref())
+        .find(|payload| {
+            payload["outcome"] == "ambiguous_rule"
+                && payload["candidate_rule_ids"] == json!(["20-tie", "30-tie"])
+        });
+    assert!(
+        ambiguous.is_some(),
+        "expected ambiguous denial audit with only the tied candidates"
+    );
+}
+
+#[tokio::test]
 async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
-    let server = common::spawn_inprocess_server().await;
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
     let client = reqwest::Client::new();
     let now = now_unix_secs();
 
@@ -113,6 +284,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -226,6 +398,10 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
         &ci_assertion,
     )
     .await;
+    let after_exchange_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time")
+        .as_secs();
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers()
@@ -236,7 +412,24 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
     let token_body: Value = resp.json().await.expect("token json");
     let ci_jwt = token_body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(token_body["token_type"], "Bearer");
-    assert_eq!(token_body["expires_in"], 900);
+    // `expires_in` is computed as `exp - response_now` after the prepared audit
+    // write, so crossing a wall-clock second boundary yields `exp - (iat + Δ)`.
+    // Assert the exact JWT TTL (`exp - iat == 900`) and that `expires_in` lies
+    // within `[exp - after_exchange_now, 900]`.
+    let jwt_payload_b64 = ci_jwt.split('.').nth(1).expect("jwt payload segment");
+    let jwt_payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(jwt_payload_b64)
+        .expect("decode jwt payload");
+    let jwt_claims: Value = serde_json::from_slice(&jwt_payload_bytes).expect("parse jwt claims");
+    let jwt_iat = jwt_claims["iat"].as_u64().expect("jwt iat");
+    let jwt_exp = jwt_claims["exp"].as_u64().expect("jwt exp");
+    assert_eq!(jwt_exp - jwt_iat, 900);
+    let expires_in = token_body["expires_in"].as_u64().expect("expires_in u64");
+    let min_expires_in = jwt_exp.saturating_sub(after_exchange_now);
+    assert!(
+        (min_expires_in..=900).contains(&expires_in),
+        "expires_in ({expires_in}) out of exact wall-clock bound [{min_expires_in}, 900] (iat={jwt_iat}, exp={jwt_exp}, after={after_exchange_now})"
+    );
 
     // Also test /anthropic/v1/oauth/token alias.
     let resp_alias = exchange_token(
@@ -627,6 +820,7 @@ async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1128,32 +1322,25 @@ async fn federated_websocket_handshake_and_revocation() {
     let client = reqwest::Client::new();
     let now = now_unix_secs();
 
-    // Create OpenAI OAuth upstream targeting mock WS backend.
-    let create_upstream = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    let upstream_id = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "ws-oauth",
             "kind": "openai_oauth",
             "base_url": fake_ws.base,
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-test",
-                "scopes": [],
-                "never_refresh": true
-            },
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_upstream.status(), 201);
-    let upstream_id = create_upstream.json::<Value>().await.unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true
+        })),
+    )
+    .await;
     let upstream_uuid = uuid::Uuid::parse_str(&upstream_id).unwrap();
 
     let idp = MockOidcIdp::new("idp-ws", "https://ws-idp.example.test");
@@ -1167,6 +1354,7 @@ async fn federated_websocket_handshake_and_revocation() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1352,6 +1540,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
             jwks_uri: None,
             inline_jwks: Some(idp.inline_jwks_json()),
             proxy_header: None,
+            fallback_subject_claim: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
         }],
@@ -1361,6 +1550,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
             name: "boot-rule".to_owned(),
             match_claims: cc_lb_config::FederationMatchClaimsConfig {
                 email_domain: Some("example.test".to_owned()),
+                audiences_any: vec![" cc-lb ".to_owned(), "cc-lb".to_owned()],
                 ..Default::default()
             },
             mapping_mode: cc_lb_config::FederationMappingModeConfig::JitHuman,
@@ -1423,6 +1613,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
     assert_eq!(issuer.revision, 1);
     assert!(!rule.enabled);
     assert_eq!(rule.revision, 1);
+    assert_eq!(rule.match_claims.audiences_any, ["cc-lb"]);
 }
 
 #[cfg(feature = "postgres")]
@@ -2143,7 +2334,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             "name": "iap-proxy-idp",
             "issuer_url": iap_idp.issuer,
             "inline_jwks": iap_idp.inline_jwks_json(),
-            "audiences": ["https://cc-lb-proxy.example.test"],
+            "audiences": ["https://cc-lb-proxy.example.test", "other-proxy"],
             "proxy_header": "X-Goog-IAP-Jwt-Assertion",
             "enabled": true,
         }))
@@ -2164,6 +2355,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             "name": "01-iap-jit-users",
             "match_claims": {
                 "email_domain": "runbear.test",
+                "audiences_any": ["https://cc-lb-proxy.example.test"],
                 "allow_unverified_email": true,
             },
             "mapping_mode": "jit_human",
@@ -2179,6 +2371,28 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .await
         .expect("create iap jit rule");
     assert_eq!(rule_resp.status(), 201);
+    let alternate = client
+        .post(format!(
+            "http://{}/admin/v1/federation/rules",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "iap-alternate-rule",
+            "issuer_id": "iap-proxy-idp",
+            "name": "00-iap-alternate",
+            "match_claims": {
+                "email_domain": "runbear.test",
+                "allow_unverified_email": true,
+                "audiences_any": ["other-proxy"],
+            },
+            "mapping_mode": "explicit_principal",
+            "target_principal_id": static_principal_id,
+        }))
+        .send()
+        .await
+        .expect("create alternate audience rule");
+    assert_eq!(alternate.status(), 201);
 
     // Also create an exchange-only issuer (no proxy_header) + matching rule to confirm it cannot be
     // abused via proxy headers.
@@ -2204,7 +2418,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
 
     let alice_iap_jwt = iap_idp.sign_assertion(json!({
         "iss": iap_idp.issuer,
-        "aud": "https://cc-lb-proxy.example.test",
+        "aud": ["https://cc-lb-proxy.example.test"],
         "sub": "alice-sub-1",
         "email": "alice@runbear.test",
         "exp": now + 900,
@@ -2658,4 +2872,700 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             && bob_name.len() == "bob@runbear.test-".len() + 8,
         "colliding JIT principal name must disambiguate cleanly, got {bob_name}",
     );
+}
+
+#[tokio::test]
+async fn federated_xai_http_and_websocket_work_with_jwt_and_proxy_header() {
+    use axum::{
+        Router,
+        extract::{
+            Request, State,
+            ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade},
+        },
+        response::IntoResponse,
+        routing::post,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{Message as ClientWsMessage, client::IntoClientRequest};
+
+    type XaiRecordedCall = (String, String, Option<String>);
+
+    #[derive(Clone, Default)]
+    struct XaiFakeState(Arc<Mutex<Vec<XaiRecordedCall>>>);
+
+    async fn xai_http_responses(
+        State(state): State<XaiFakeState>,
+        req: Request,
+    ) -> impl IntoResponse {
+        let iap_hdr = req
+            .headers()
+            .get("x-goog-iap-jwt-assertion")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        state
+            .0
+            .lock()
+            .unwrap()
+            .push(("HTTP".to_owned(), auth, iap_hdr));
+        axum::Json(json!({
+            "id": "resp_xai_fed_http",
+            "object": "response",
+            "status": "completed",
+            "model": "grok-4.7",
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 5,
+                "total_tokens": 17,
+                "cost_in_usd_ticks": 120_000
+            }
+        }))
+    }
+
+    async fn xai_ws_responses(
+        State(state): State<XaiFakeState>,
+        headers: axum::http::HeaderMap,
+        ws: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        let iap_hdr = headers
+            .get("x-goog-iap-jwt-assertion")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        ws.on_upgrade(move |mut socket: WebSocket| async move {
+            if let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await {
+                state
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(("WS".to_owned(), auth, iap_hdr));
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        r#"{"type":"response.created","response":{"id":"resp_xai_fed_ws","object":"response","status":"in_progress"}}"#.into(),
+                    ))
+                    .await;
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        r#"{"type":"response.completed","response":{"id":"resp_xai_fed_ws","object":"response","status":"completed","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}}"#.into(),
+                    ))
+                    .await;
+            }
+        })
+    }
+
+    let xai_state = XaiFakeState::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/v1/responses",
+            post(xai_http_responses).get(xai_ws_responses),
+        )
+        .with_state(xai_state.clone());
+    let fake_task = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    let upstream_id: uuid::Uuid = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
+            "name": "xai-fed-test",
+            "kind": "xai_api_key",
+            "base_url": format!("http://{fake_addr}"),
+        }),
+        common::FixtureCredential::ApiKey("xai-upstream-secret-key"),
+    )
+    .await
+    .parse()
+    .unwrap();
+
+    let idp = MockOidcIdp::new("idp-xai", "https://xai-idp.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: Some("xai-idp".to_owned()),
+                name: "xai-idp".to_owned(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: Some("x-goog-iap-jwt-assertion".to_owned()),
+                fallback_subject_claim: None,
+                audiences: vec!["https://cc-lb.local".to_owned()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let principal = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "xai-fed-user".to_owned(),
+            kind: PrincipalKind::Human,
+            allowed_models: vec![],
+            allowed_upstreams: vec![upstream_id],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    server
+        .storage
+        .create_federation_rule(
+            FederationRuleCreate {
+                id: Some("xai-fed-rule".to_owned()),
+                issuer_id: issuer.id.clone(),
+                name: "xai-fed-rule".to_owned(),
+                match_claims: FederationMatchClaims {
+                    sub_exact: Some("xai-fed-sub".to_owned()),
+                    ..Default::default()
+                },
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(principal.id),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "xai-fed-sub",
+        "exp": now + 600,
+    }));
+    let jwt = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &assertion,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1) HTTP POST /xai/v1/responses via Bearer federated JWT
+    let http_jwt = client
+        .post(format!("http://{}/xai/v1/responses", server.proxy_addr))
+        .bearer_auth(&jwt)
+        .json(&json!({"model": "grok-4.7", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_jwt.status(), 200);
+
+    // 2) HTTP POST /xai/v1/responses via IAP/WARP proxy_header + placeholder key "warp"
+    let http_iap = client
+        .post(format!("http://{}/xai/v1/responses", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("x-goog-iap-jwt-assertion", &assertion)
+        .json(&json!({"model": "grok-4.7", "input": "hi iap"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_iap.status(), 200);
+
+    // 3) WebSocket GET /xai/v1/responses via Bearer federated JWT and proxy_header
+    for use_proxy_header in [false, true] {
+        let mut ws_req = format!("ws://{}/xai/v1/responses", server.proxy_addr)
+            .into_client_request()
+            .unwrap();
+        if use_proxy_header {
+            ws_req
+                .headers_mut()
+                .insert("authorization", "Bearer warp".parse().unwrap());
+            ws_req
+                .headers_mut()
+                .insert("x-goog-iap-jwt-assertion", assertion.parse().unwrap());
+        } else {
+            ws_req
+                .headers_mut()
+                .insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+        }
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(ws_req),
+        )
+        .await
+        .expect("xai ws connect timeout")
+        .unwrap();
+        socket
+            .send(ClientWsMessage::Text(
+                r#"{"type":"response.create","model":"grok-4.7","input":"ws hi"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let f1 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("xai ws frame1")
+            .unwrap()
+            .unwrap();
+        let f2 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("xai ws frame2")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(f1, ClientWsMessage::Text(_)));
+        assert!(matches!(f2, ClientWsMessage::Text(_)));
+    }
+
+    let recorded = xai_state.0.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    for (transport, auth, iap) in &recorded {
+        assert_eq!(
+            auth, "Bearer xai-upstream-secret-key",
+            "unexpected auth for {transport}"
+        );
+        assert!(iap.is_none(), "proxy_header leaked to upstream {transport}");
+    }
+    fake_task.abort();
+}
+
+#[tokio::test]
+async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
+    let recorder = fake_anthropic::RequestRecorder::new();
+    let server = common::spawn_inprocess_server_with_fake_config(
+        "",
+        fake_anthropic::AppConfig {
+            recorder: recorder.clone(),
+            ..fake_anthropic::AppConfig::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    let svc_principal_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "homelab-service-token",
+            "kind": "machine",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svc_principal_resp.status(), 201);
+    let svc_principal_id = svc_principal_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let primary_principal_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "alice-primary-principal",
+            "kind": "machine",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(primary_principal_resp.status(), 201);
+    let primary_principal_id = primary_principal_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let idp = MockOidcIdp::new("cf-kid-1", "https://team.cloudflareaccess.com");
+
+    // 1. Start with fallback_subject_claim omitted (None -> fail-closed) and proxy_header enabled.
+    let issuer_resp = client
+        .post(format!(
+            "http://{}/admin/v1/federation/issuers",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "cf-access",
+            "name": "cf-access",
+            "issuer_url": idp.issuer,
+            "inline_jwks": idp.inline_jwks_json(),
+            "proxy_header": "cf-access-jwt-assertion",
+            "audiences": ["cf-aud-tag"],
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issuer_resp.status(), 201);
+    let issuer_json: Value = issuer_resp.json().await.unwrap();
+    let mut issuer_rev = issuer_json["revision"].as_u64().unwrap();
+
+    // Add both a JIT human rule (even with sub_exact!) and an explicit_principal prefix rule
+    // to prove fallback-subject tokens never match either.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-jit-human",
+                "issuer_id": "cf-access",
+                "name": "00-cf-jit",
+                "match_claims": {
+                    "sub_exact": "svc-123.access",
+                    "allow_unverified_email": true,
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": { "name_source": "sub" },
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-human-domain",
+                "issuer_id": "cf-access",
+                "name": "01-cf-human-domain",
+                "match_claims": {
+                    "email_domain": "example.com",
+                    "allow_unverified_email": true,
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": { "name_source": "email" },
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-svc-prefix",
+                "issuer_id": "cf-access",
+                "name": "02-cf-svc-prefix",
+                "match_claims": { "sub_prefix": "svc-" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": svc_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    // Existing explicit_principal + sub_exact rule without allow_fallback_subject (default false)
+    // must keep matching primary `sub` tokens but must NEVER accept fallback-subject tokens.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-primary-alice",
+                "issuer_id": "cf-access",
+                "name": "02b-cf-primary-alice",
+                "match_claims": { "sub_exact": "alice-primary" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": primary_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    let service_token_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "",
+        "common_name": "svc-123.access",
+        "type": "app",
+        "exp": now + 600,
+        "iat": now,
+    }));
+
+    // With fallback_subject_claim = None, both token exchange and proxy_header reject.
+    let denied_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(denied_ex.status(), 400);
+
+    let denied_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_hdr.status(), 401);
+
+    // 2. Enable fallback_subject_claim = "common_name" -> still denied (403) while only jit_human
+    //    and explicit_principal(sub_prefix) rules exist.
+    let patch_enable = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/cf-access",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", format!("W/\"{issuer_rev}\""))
+        .json(&json!({ "fallback_subject_claim": "common_name" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_enable.status(), 200);
+    issuer_rev = patch_enable.json::<Value>().await.unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+
+    let denied_no_exact_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(denied_no_exact_ex.status(), 403);
+
+    let denied_no_exact_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_no_exact_hdr.status(), 403);
+
+    // 2b. Collision check: an empty-sub fallback token whose common_name matches an existing
+    //     primary `sub_exact` rule (`alice-primary`, allow_fallback_subject = false) is REJECTED
+    //     on both exchange and proxy_header paths, whereas a real primary `sub` token succeeds.
+    let colliding_fallback_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "",
+        "common_name": "alice-primary",
+        "type": "app",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let denied_colliding_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &colliding_fallback_jwt,
+    )
+    .await;
+    assert_eq!(denied_colliding_ex.status(), 403);
+
+    let denied_colliding_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &colliding_fallback_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_colliding_hdr.status(), 403);
+
+    let real_primary_alice_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "alice-primary",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let ok_primary_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &real_primary_alice_jwt,
+    )
+    .await;
+    assert_eq!(ok_primary_ex.status(), 200);
+
+    // 3. Add explicit_principal rule with sub_exact AND allow_fallback_subject: true ->
+    //    both RFC 7523 exchange and proxy_header succeed, and cf-access-jwt-assertion is stripped upstream.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-svc-exact",
+                "issuer_id": "cf-access",
+                "name": "03-cf-svc-exact",
+                "match_claims": {
+                    "sub_exact": "svc-123.access",
+                    "allow_fallback_subject": true,
+                },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": svc_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    let ok_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(ok_ex.status(), 200);
+    let fed_bearer = ok_ex.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ok_bearer_msg = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth(&fed_bearer)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer_msg.status(), 200);
+
+    let ok_hdr_msg = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_hdr_msg.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 2);
+    for req in recorder.snapshot() {
+        if req.path.starts_with("/v1/messages") {
+            assert!(
+                req.header("cf-access-jwt-assertion").is_none(),
+                "proxy_header must be stripped before upstream forwarding"
+            );
+        }
+    }
+
+    // 4. Normal human token on the same issuer keeps primary `sub` and works with `jit_human`
+    //    even if `common_name` is also present.
+    let human_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "human-alice",
+        "common_name": "svc-123.access",
+        "email": "alice@example.com",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let ok_human = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &human_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_human.status(), 200);
+
+    // 5. Clearing fallback_subject_claim via PATCH invalidates proxy_header_cache immediately.
+    let patch_clear = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/cf-access",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", format!("W/\"{issuer_rev}\""))
+        .json(&json!({ "fallback_subject_claim": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_clear.status(), 200);
+
+    let after_clear = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_clear.status(), 401);
 }

@@ -1,4 +1,6 @@
-use super::cache::request_service_tier;
+use std::borrow::Cow;
+
+use super::cache::{gemini_generation_config, request_service_tier};
 use super::*;
 
 pub(super) fn use_image_rates_for_admission(
@@ -7,7 +9,13 @@ pub(super) fn use_image_rates_for_admission(
 ) -> bool {
     matches!(
         capability,
-        Some(ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiChatCompletions)
+        Some(
+            ProviderCapability::OpenaiResponses
+                | ProviderCapability::OpenaiChatCompletions
+                | ProviderCapability::XaiResponses
+                | ProviderCapability::XaiChatCompletions
+                | ProviderCapability::XaiImages
+        )
     ) || (capability == Some(ProviderCapability::OpenaiImages)
         && matches!(path, "/v1/images/edits" | "/v1/images/variations"))
 }
@@ -25,6 +33,67 @@ pub(super) fn admission_fanout_multiplier(
     }
 }
 
+fn admission_model_is_optional(capability: Option<ProviderCapability>) -> bool {
+    matches!(
+        capability,
+        Some(
+            ProviderCapability::AnthropicModels
+                | ProviderCapability::OpenaiModels
+                | ProviderCapability::GeminiModels
+                | ProviderCapability::GeminiOpenaiModels
+                | ProviderCapability::XaiModels
+                | ProviderCapability::XaiImageModels
+                | ProviderCapability::XaiVideoPoll
+                | ProviderCapability::XaiTts
+                | ProviderCapability::OpenaiModerations
+                | ProviderCapability::OpenaiCodexAuxiliary
+                | ProviderCapability::OpenaiRealtimeHangup
+        )
+    )
+}
+
+/// Native Gemini operations prefer the canonical fallback; other operations
+/// prefer the body model.
+pub(super) fn admission_model_for_request<'a>(
+    value: Option<&'a Value>,
+    fallback_model: &'a str,
+    capability: Option<ProviderCapability>,
+) -> Cow<'a, str> {
+    let body_model = value
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .filter(|model| !model.is_empty());
+    let fallback = (!fallback_model.is_empty()).then_some(fallback_model);
+    let native_gemini = matches!(
+        capability,
+        Some(
+            ProviderCapability::GeminiGenerateContent
+                | ProviderCapability::GeminiCountTokens
+                | ProviderCapability::GeminiCachedContentsCreate
+                | ProviderCapability::GeminiEmbedContent
+                | ProviderCapability::GeminiPredict
+        )
+    );
+    let model = if native_gemini {
+        fallback.or(body_model)
+    } else {
+        body_model.or(fallback)
+    }
+    .unwrap_or_else(|| {
+        if admission_model_is_optional(capability) {
+            ""
+        } else {
+            "unknown"
+        }
+    });
+    let model = if capability.is_some_and(|capability| capability.provider() == Provider::Gemini) {
+        canonical_gemini_model_id(model)
+    } else {
+        model
+    };
+    Cow::Borrowed(model)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct LimitRequest {
     pub(super) model: String,
@@ -33,16 +102,62 @@ pub(super) struct LimitRequest {
     pub(super) local_cache_input: Option<cc_lb_pricing::LocalCacheInputEstimate>,
     pub(super) estimated_cache_tokens: u64,
     pub(super) can_cross_cache_cliff: bool,
+    /// The request carries a request-level prompt-cache hint whose cached
+    /// prefix is part of this request's own input, so cache pricing is
+    /// bounded by the body estimate instead of the opaque worst case.
+    pub(super) body_bounded_cache_hint: bool,
     pub(super) use_image_rates: bool,
     pub(super) stream: bool,
     pub(super) service_tier: Option<String>,
     pub(super) fanout_multiplier: i64,
+    pub(super) xai_image_count: Option<u64>,
+    pub(super) xai_image_quality: Option<String>,
+    pub(super) xai_image_resolution: Option<String>,
+    pub(super) xai_image_size: Option<String>,
+    pub(super) xai_unbounded_server_side_tools: bool,
 }
+pub(super) fn extract_requested_max_tokens(
+    value: Option<&Value>,
+    capability: Option<ProviderCapability>,
+) -> Option<i64> {
+    match capability {
+        Some(ProviderCapability::OpenaiResponses | ProviderCapability::XaiResponses) => value
+            .and_then(|v| v.get("max_output_tokens"))
+            .and_then(Value::as_i64),
+        Some(ProviderCapability::AnthropicMessages) => value
+            .and_then(|v| v.get("max_tokens"))
+            .and_then(Value::as_i64),
+        Some(ProviderCapability::AnthropicComplete) => value
+            .and_then(|v| v.get("max_tokens_to_sample"))
+            .and_then(Value::as_i64),
+        Some(
+            ProviderCapability::OpenaiChatCompletions
+            | ProviderCapability::GeminiOpenaiChatCompletions
+            | ProviderCapability::XaiChatCompletions,
+        ) => value.and_then(|v| {
+            ["max_completion_tokens", "max_tokens"]
+                .into_iter()
+                .filter_map(|key| v.get(key).and_then(Value::as_i64))
+                .max()
+        }),
+        Some(ProviderCapability::OpenaiCompletions) => value
+            .and_then(|v| v.get("max_tokens"))
+            .and_then(Value::as_i64),
+        Some(ProviderCapability::GeminiGenerateContent) => value
+            .and_then(gemini_generation_config)
+            .and_then(|config| {
+                config
+                    .get("maxOutputTokens")
+                    .or_else(|| config.get("max_output_tokens"))
+            })
+            .and_then(Value::as_i64),
+        // xAI compaction generates output and has no request field to bound it.
+        Some(ProviderCapability::XaiResponsesCompact) => None,
+        _ => Some(0),
+    }
+}
+
 impl LimitRequest {
-    /// Native Gemini operations use the normalized canonical model. Other
-    /// operations prefer the body's model and use the canonical fallback only
-    /// when that field is absent. Catalog/default-moderation operations have no
-    /// model; required-model operations retain the existing `unknown` sentinel.
     pub(super) fn from_value(
         value: Option<&Value>,
         fallback_model: &str,
@@ -53,77 +168,8 @@ impl LimitRequest {
         let anthropic_input = value
             .filter(|_| capability == Some(ProviderCapability::AnthropicMessages))
             .map(|value| estimate_anthropic_input(value, breakpoints));
-        let body_model = value
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
-            .filter(|model| !model.is_empty());
-        let native_gemini = matches!(
-            capability,
-            Some(
-                ProviderCapability::GeminiGenerateContent
-                    | ProviderCapability::GeminiCountTokens
-                    | ProviderCapability::GeminiCachedContentsCreate
-                    | ProviderCapability::GeminiEmbedContent
-                    | ProviderCapability::GeminiPredict
-            )
-        );
-        let model_optional = matches!(
-            capability,
-            Some(
-                ProviderCapability::AnthropicModels
-                    | ProviderCapability::OpenaiModels
-                    | ProviderCapability::GeminiModels
-                    | ProviderCapability::GeminiOpenaiModels
-                    | ProviderCapability::XaiModels
-                    | ProviderCapability::OpenaiModerations
-                    | ProviderCapability::OpenaiCodexAuxiliary
-            )
-        );
-        let fallback = (!fallback_model.is_empty()).then_some(fallback_model);
-        let model = if native_gemini {
-            fallback.or(body_model)
-        } else {
-            body_model.or(fallback)
-        }
-        .unwrap_or(if model_optional { "" } else { "unknown" });
-        let model = if capability
-            .is_some_and(|capability| capability.provider() == cc_lb_domain::Provider::Gemini)
-        {
-            canonical_gemini_model_id(model)
-        } else {
-            model
-        };
-        let max_tokens = match capability {
-            Some(ProviderCapability::OpenaiResponses | ProviderCapability::XaiResponses) => value
-                .and_then(|v| v.get("max_output_tokens"))
-                .and_then(Value::as_i64),
-            Some(ProviderCapability::AnthropicMessages) => value
-                .and_then(|v| v.get("max_tokens"))
-                .and_then(Value::as_i64),
-            Some(ProviderCapability::AnthropicComplete) => value
-                .and_then(|v| v.get("max_tokens_to_sample"))
-                .and_then(Value::as_i64),
-            Some(
-                ProviderCapability::OpenaiChatCompletions
-                | ProviderCapability::GeminiOpenaiChatCompletions
-                | ProviderCapability::XaiChatCompletions,
-            ) => value.and_then(|v| {
-                ["max_completion_tokens", "max_tokens"]
-                    .into_iter()
-                    .filter_map(|key| v.get(key).and_then(Value::as_i64))
-                    .max()
-            }),
-            Some(ProviderCapability::OpenaiCompletions) => value
-                .and_then(|v| v.get("max_tokens"))
-                .and_then(Value::as_i64),
-            Some(ProviderCapability::GeminiGenerateContent) => value
-                .and_then(|v| v.get("generationConfig"))
-                .and_then(|config| config.get("maxOutputTokens"))
-                .and_then(Value::as_i64),
-            // xAI compaction generates output and has no request field to bound it.
-            Some(ProviderCapability::XaiResponsesCompact) => None,
-            _ => Some(0),
-        };
+        let model = admission_model_for_request(value, fallback_model, capability);
+        let max_tokens = extract_requested_max_tokens(value, capability);
         let fanout_multiplier = match capability {
             Some(capability) if capability.is_chat_completions_wire() => {
                 // xAI receives `n` unchanged and is not subject to Codex fanout limits.
@@ -150,16 +196,30 @@ impl LimitRequest {
                     .saturating_add(input.cache_prefix_1h_tokens);
                 i64::try_from(whole).unwrap_or(i64::MAX)
             })
-            .or_else(|| value.and_then(|value| estimate_provider_input(value, model, capability)))
+            .or_else(|| {
+                value.and_then(|value| estimate_provider_input(value, model.as_ref(), capability))
+            })
             .or_else(|| value.map(estimate_input_tokens))
-            .unwrap_or(if model_optional {
-                0
-            } else {
-                DEFAULT_MAX_INPUT_ESTIMATE
+            .unwrap_or_else(|| {
+                if admission_model_is_optional(capability) {
+                    0
+                } else {
+                    DEFAULT_MAX_INPUT_ESTIMATE
+                }
             });
         let local_cache_input = anthropic_input.filter(|_| !breakpoints.is_empty());
+        let xai_image_facts = (capability == Some(ProviderCapability::XaiImages))
+            .then(|| crate::xai::request::inspect_xai_image_request(value));
+        let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
+            crate::xai::request::requests_unbounded_server_side_tools(cap, value)
+        });
+        let can_cross_cache_cliff =
+            breakpoints.is_empty() && value.is_some_and(request_can_cross_cache_cliff);
+        let body_bounded_cache_hint = breakpoints.is_empty()
+            && !can_cross_cache_cliff
+            && value.is_some_and(request_has_body_bounded_cache_hint);
         Self {
-            model: model.to_owned(),
+            model: model.into_owned(),
             max_tokens,
             input_tokens_estimate,
             local_cache_input,
@@ -168,8 +228,8 @@ impl LimitRequest {
                 .map(|bp| bp.prefix_bytes.as_token_estimate())
                 .max()
                 .unwrap_or(0),
-            can_cross_cache_cliff: breakpoints.is_empty()
-                && value.is_some_and(request_can_cross_cache_cliff),
+            can_cross_cache_cliff,
+            body_bounded_cache_hint,
             use_image_rates,
             stream: value
                 .and_then(|v| v.get("stream"))
@@ -179,6 +239,17 @@ impl LimitRequest {
                 .and_then(|value| request_service_tier(value, capability))
                 .map(str::to_owned),
             fanout_multiplier,
+            xai_image_count: xai_image_facts.as_ref().map(|facts| facts.image_count),
+            xai_image_quality: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.quality.clone()),
+            xai_image_resolution: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.resolution.clone()),
+            xai_image_size: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.size.clone()),
+            xai_unbounded_server_side_tools,
         }
     }
 }
@@ -223,15 +294,26 @@ pub(super) fn estimate_input_tokens(value: &Value) -> i64 {
         "systemInstruction",
         "contents",
     ] {
-        if let Some(selected) = value.get(key) {
+        let selected = if key == "systemInstruction" {
+            value.get(key).or_else(|| value.get("system_instruction"))
+        } else {
+            value.get(key)
+        };
+        if let Some(selected) = selected {
             collect_input_bytes(selected, &mut nodes, &mut bytes);
         }
     }
     if let Some(request) = value.get("generateContentRequest") {
-        for key in ["tools", "contents", "systemInstruction"] {
+        for key in ["tools", "contents"] {
             if let Some(selected) = request.get(key) {
                 collect_input_bytes(selected, &mut nodes, &mut bytes);
             }
+        }
+        if let Some(system) = request
+            .get("systemInstruction")
+            .or_else(|| request.get("system_instruction"))
+        {
+            collect_input_bytes(system, &mut nodes, &mut bytes);
         }
     }
     i64::try_from(bytes / 4)
@@ -239,18 +321,75 @@ pub(super) fn estimate_input_tokens(value: &Value) -> i64 {
         .max(DEFAULT_MAX_INPUT_ESTIMATE)
 }
 
+#[cfg(test)]
+#[test]
+fn gemini_snake_case_admission_limits_match_camel_case() {
+    use serde_json::json;
+
+    let text = "abcd".repeat(DEFAULT_MAX_INPUT_ESTIMATE as usize + 32);
+    let camel = json!({
+        "systemInstruction": {"parts": [{"text": &text}]},
+        "generationConfig": {"maxOutputTokens": 512}
+    });
+    let snake = json!({
+        "system_instruction": {"parts": [{"text": &text}]},
+        "generation_config": {"max_output_tokens": 512}
+    });
+    let capability = Some(ProviderCapability::GeminiGenerateContent);
+    assert_eq!(
+        extract_requested_max_tokens(Some(&snake), capability),
+        Some(512)
+    );
+    assert_eq!(
+        estimate_input_tokens(&snake),
+        DEFAULT_MAX_INPUT_ESTIMATE + 32
+    );
+    assert_eq!(estimate_input_tokens(&snake), estimate_input_tokens(&camel));
+    let estimate = |body| {
+        LimitRequest::from_value(Some(body), "gemini-4", capability, &[], false)
+            .input_tokens_estimate
+    };
+    assert_eq!(estimate(&snake), estimate(&camel));
+    assert!(estimate(&snake) > DEFAULT_MAX_INPUT_ESTIMATE);
+}
+
+/// Request fields that reference provider-held content outside the request
+/// body, so the billed prompt cannot be bounded from the body alone.
+const OPAQUE_CACHE_REFERENCE_FIELDS: [&str; 4] = [
+    "previous_response_id",
+    "conversation",
+    "cachedContent",
+    "container",
+];
+
+/// Request-level prompt-cache hints. They select or retain a cached prefix of
+/// this request's own input and never add provider-held content to the prompt.
+const BODY_BOUNDED_CACHE_HINT_FIELDS: [&str; 3] = [
+    "prompt_cache_key",
+    "prompt_cache_options",
+    "prompt_cache_retention",
+];
+
+fn has_non_null_field(value: &Value, fields: &[&str]) -> bool {
+    fields
+        .iter()
+        .any(|key| value.get(*key).is_some_and(|v| !v.is_null()))
+}
+
+pub(super) fn request_has_body_bounded_cache_hint(value: &Value) -> bool {
+    has_non_null_field(value, &BODY_BOUNDED_CACHE_HINT_FIELDS)
+}
+
 pub(super) fn request_can_cross_cache_cliff(value: &Value) -> bool {
-    if [
-        "previous_response_id",
-        "conversation",
-        "cachedContent",
-        "container",
-        "prompt_cache_key",
-        "prompt_cache_options",
-        "prompt_cache_retention",
-    ]
-    .iter()
-    .any(|key| value.get(*key).is_some_and(|v| !v.is_null()))
+    if has_non_null_field(value, &OPAQUE_CACHE_REFERENCE_FIELDS) {
+        return true;
+    }
+    // A hint bounds the prompt by the body only when no typed position pulls in
+    // provider-held input (stored prompts, `item_reference`, `file_id`,
+    // `comparison_response_id`, container or vector-store references); the
+    // body cannot size those, so the hint keeps the opaque bound.
+    if request_has_body_bounded_cache_hint(value)
+        && crate::upstream_affinity::openai_responses_has_account_owned_reference(value)
     {
         return true;
     }
@@ -361,200 +500,210 @@ pub(super) fn attach_limit_headers_from_record(
     }
 }
 
+pub(super) struct AdmissionRejectionDescriptor {
+    pub(super) status: StatusCode,
+    pub(super) client_error_type: &'static str,
+    pub(super) client_message: String,
+    pub(super) error_code: &'static str,
+    pub(super) limit_kind: Option<&'static str>,
+    pub(super) should_retry: Option<&'static str>,
+    pub(super) retry_after_seconds: Option<u64>,
+    pub(super) limit_violation: Option<&'static str>,
+    pub(super) terminal_classification: Option<TerminalClassification>,
+    pub(super) ws_origin: WebSocketErrorOrigin,
+}
+
+impl AdmissionRejectionDescriptor {
+    fn local(
+        classification: TerminalClassification,
+        error_code: &'static str,
+        client_error_type: &'static str,
+        client_message: impl Into<String>,
+        ws_origin: WebSocketErrorOrigin,
+    ) -> Self {
+        Self {
+            status: classification.status,
+            client_error_type,
+            client_message: client_message.into(),
+            error_code,
+            limit_kind: None,
+            should_retry: None,
+            retry_after_seconds: None,
+            limit_violation: None,
+            terminal_classification: Some(classification),
+            ws_origin,
+        }
+    }
+
+    fn unavailable(client_message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            client_error_type: "server_error",
+            client_message: client_message.into(),
+            error_code: error_codes::LIMIT_UNAVAILABLE,
+            limit_kind: None,
+            should_retry: None,
+            retry_after_seconds: None,
+            limit_violation: None,
+            terminal_classification: None,
+            ws_origin: WebSocketErrorOrigin::LocalLimitUnavailable,
+        }
+    }
+
+    fn with_limit(
+        mut self,
+        kind: LimitKind,
+        should_retry: &'static str,
+        retry_after_seconds: Option<u64>,
+    ) -> Self {
+        self.limit_kind = Some(limit_kind_name(kind));
+        self.should_retry = Some(should_retry);
+        self.retry_after_seconds = retry_after_seconds;
+        self.limit_violation = Some(audit_limit_kind_name(kind));
+        self
+    }
+}
+
+pub(super) fn classify_limit_rejection(
+    reason: &RejectReason,
+    model: &str,
+    principal_id: &str,
+) -> AdmissionRejectionDescriptor {
+    use RejectReason::*;
+    use WebSocketErrorOrigin::{LocalAuth, LocalPolicyOrValidation, LocalQuotaLimit};
+
+    let quota = |message, kind, retry_after_seconds| {
+        AdmissionRejectionDescriptor::local(
+            TerminalClassification::LIMIT_REJECTED,
+            error_codes::LIMIT_REJECTED,
+            "rate_limit_error",
+            message,
+            LocalQuotaLimit,
+        )
+        .with_limit(kind, "true", Some(retry_after_seconds))
+    };
+    let output_cap = |message| {
+        AdmissionRejectionDescriptor::local(
+            TerminalClassification::OUTPUT_CAP_EXCEEDED,
+            error_codes::OUTPUT_CAP_EXCEEDED,
+            "invalid_request_error",
+            message,
+            LocalPolicyOrValidation,
+        )
+    };
+
+    match reason {
+        ModelNotAllowed => AdmissionRejectionDescriptor::local(
+            TerminalClassification::MODEL_NOT_ALLOWED,
+            error_codes::MODEL_NOT_ALLOWED,
+            "forbidden",
+            format!("model {model} not allowed for principal {principal_id}"),
+            LocalPolicyOrValidation,
+        ),
+        PrincipalDisabled => AdmissionRejectionDescriptor::local(
+            TerminalClassification::PRINCIPAL_DISABLED,
+            error_codes::PRINCIPAL_DISABLED,
+            "forbidden",
+            "principal disabled",
+            LocalAuth,
+        ),
+        PrincipalMissing => AdmissionRejectionDescriptor::local(
+            TerminalClassification::PRINCIPAL_MISSING_FORBIDDEN,
+            error_codes::PRINCIPAL_MISSING,
+            "forbidden",
+            "principal missing",
+            LocalAuth,
+        ),
+        KeyRevoked => AdmissionRejectionDescriptor::local(
+            TerminalClassification::KEY_REVOKED,
+            error_codes::KEY_REVOKED,
+            "authentication_error",
+            "api key revoked",
+            LocalAuth,
+        ),
+        Expired => AdmissionRejectionDescriptor::local(
+            TerminalClassification::KEY_EXPIRED,
+            error_codes::KEY_EXPIRED,
+            "authentication_error",
+            "api key expired",
+            LocalAuth,
+        ),
+        InvalidOutputCap { requested } => output_cap(format!(
+            "requested output token bound {requested} must be zero or greater"
+        )),
+        OutputCapExceeded { cap, requested } => output_cap(format!(
+            "max_tokens {requested} exceeds key output limit {cap}"
+        )),
+        OutputCapRequired { cap } => output_cap(format!(
+            "provider output limit is required for configured cap {cap}"
+        )),
+        RequestsRateLimit => quota("requests/window cap exceeded", LimitKind::Requests, 60),
+        TokenRateLimit { kind } => quota("token/window cap exceeded", *kind, 60),
+        CostRateLimit => quota("cost/window cap exceeded", LimitKind::CostUsd, 60),
+        ConcurrentRateLimit => quota("concurrent request cap exceeded", LimitKind::Concurrent, 1),
+        Unsatisfiable {
+            kind,
+            cap,
+            requested,
+        } => AdmissionRejectionDescriptor::local(
+            TerminalClassification::LIMIT_UNSATISFIABLE,
+            error_codes::LIMIT_UNSATISFIABLE,
+            "rate_limit_error",
+            format!(
+                "requested {} reservation {requested} cannot fit configured cap {cap}",
+                limit_kind_name(*kind)
+            ),
+            LocalPolicyOrValidation,
+        )
+        .with_limit(*kind, "false", None),
+        ConcurrentLimitUnavailable => AdmissionRejectionDescriptor::unavailable(
+            "concurrent request limit backend unavailable",
+        )
+        .with_limit(LimitKind::Concurrent, "true", Some(1)),
+        CostUnavailable => AdmissionRejectionDescriptor::unavailable(format!(
+            "cost limits unavailable for model {model}"
+        )),
+        UnsupportedLimitWindow { window_secs } => AdmissionRejectionDescriptor::unavailable(
+            format!("API key limit window {window_secs}s is unsupported"),
+        ),
+    }
+}
+
 pub(super) fn limit_rejection_response(
     capability: ProviderCapability,
     reason: RejectReason,
     model: &str,
     principal_id: &str,
-    retry_after_seconds: Option<u64>,
-) -> Response<Body> {
-    let should_retry = match &reason {
-        RejectReason::Unsatisfiable { .. } => Some("false"),
-        RejectReason::RequestsRateLimit
-        | RejectReason::TokenRateLimit { .. }
-        | RejectReason::CostRateLimit
-        | RejectReason::ConcurrentRateLimit
-        | RejectReason::ConcurrentLimitUnavailable => Some("true"),
-        _ => None,
-    };
-    let (status, error_type, message, limit_kind) = match reason {
-        RejectReason::ModelNotAllowed => (
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            format!("model {model} not allowed for principal {principal_id}"),
-            None,
-        ),
-        RejectReason::Expired => (
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "api key expired".to_owned(),
-            None,
-        ),
-        RejectReason::KeyRevoked => (
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "api key revoked".to_owned(),
-            None,
-        ),
-        RejectReason::PrincipalDisabled => (
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "principal disabled".to_owned(),
-            None,
-        ),
-        RejectReason::PrincipalMissing => (
-            StatusCode::FORBIDDEN,
-            "forbidden",
-            "principal missing".to_owned(),
-            None,
-        ),
-        RejectReason::RequestsRateLimit => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "requests/window cap exceeded".to_owned(),
-            Some("requests"),
-        ),
-        RejectReason::TokenRateLimit { kind } => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "token/window cap exceeded".to_owned(),
-            Some(limit_kind_name(kind)),
-        ),
-        RejectReason::CostRateLimit => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "cost/window cap exceeded".to_owned(),
-            Some("cost_usd"),
-        ),
-        RejectReason::ConcurrentRateLimit => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "concurrent request cap exceeded".to_owned(),
-            Some("concurrent"),
-        ),
-        RejectReason::ConcurrentLimitUnavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "concurrent request limit backend unavailable".to_owned(),
-            Some("concurrent"),
-        ),
-        RejectReason::Unsatisfiable {
-            kind,
-            cap,
-            requested,
-        } => (
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            format!(
-                "requested {} reservation {requested} cannot fit configured cap {cap}",
-                limit_kind_name(kind)
-            ),
-            Some(limit_kind_name(kind)),
-        ),
-        RejectReason::CostUnavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            format!("cost limits unavailable for model {model}"),
-            None,
-        ),
-        RejectReason::UnsupportedLimitWindow { window_secs } => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            format!("API key limit window {window_secs}s is unsupported"),
-            None,
-        ),
-        RejectReason::InvalidOutputCap { requested } => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("requested output token bound {requested} must be zero or greater"),
-            None,
-        ),
-        RejectReason::OutputCapExceeded { cap, requested } => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("max_tokens {requested} exceeds key output limit {cap}"),
-            None,
-        ),
-        RejectReason::OutputCapRequired { cap } => (
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            format!("provider output limit is required for configured cap {cap}"),
-            None,
-        ),
-    };
-
+) -> (Response<Body>, AdmissionRejectionDescriptor) {
+    let rejection = classify_limit_rejection(&reason, model, principal_id);
     let mut response = Response::new(Body::from(provider_error_body_with_retry_after(
         capability,
-        status,
-        error_type,
-        &message,
-        limit_kind,
-        retry_after_seconds,
+        rejection.status,
+        rejection.client_error_type,
+        &rejection.client_message,
+        rejection.limit_kind,
+        rejection.retry_after_seconds,
     )));
-    *response.status_mut() = status;
+    *response.status_mut() = rejection.status;
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
-    if let Some(value) = should_retry {
+    if let Some(value) = rejection.should_retry {
         response
             .headers_mut()
             .insert("x-should-retry", HeaderValue::from_static(value));
     }
-    if matches!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    ) && let Some(value) =
-        retry_after_seconds.and_then(|sec| HeaderValue::from_str(&sec.to_string()).ok())
+    if let Some(value) = rejection
+        .retry_after_seconds
+        .and_then(|sec| HeaderValue::from_str(&sec.to_string()).ok())
     {
         response.headers_mut().insert(RETRY_AFTER, value);
     }
-    response
+    (response, rejection)
 }
 
-pub(super) fn limit_retry_after_secs(reason: RejectReason) -> Option<u64> {
-    match reason {
-        RejectReason::ConcurrentRateLimit | RejectReason::ConcurrentLimitUnavailable => Some(1),
-        RejectReason::RequestsRateLimit
-        | RejectReason::TokenRateLimit { .. }
-        | RejectReason::CostRateLimit => Some(60),
-        RejectReason::PrincipalMissing
-        | RejectReason::PrincipalDisabled
-        | RejectReason::KeyRevoked
-        | RejectReason::Expired
-        | RejectReason::ModelNotAllowed
-        | RejectReason::CostUnavailable
-        | RejectReason::UnsupportedLimitWindow { .. }
-        | RejectReason::InvalidOutputCap { .. }
-        | RejectReason::OutputCapExceeded { .. }
-        | RejectReason::OutputCapRequired { .. }
-        | RejectReason::Unsatisfiable { .. } => None,
-    }
-}
-
-pub(super) fn limit_violation_name(reason: &RejectReason) -> Option<&'static str> {
-    match reason {
-        RejectReason::RequestsRateLimit => Some("Requests"),
-        RejectReason::TokenRateLimit { kind } | RejectReason::Unsatisfiable { kind, .. } => {
-            Some(audit_limit_kind_name(*kind))
-        }
-        RejectReason::CostRateLimit => Some("CostUsd"),
-        RejectReason::ConcurrentRateLimit => Some("Concurrent"),
-        RejectReason::ConcurrentLimitUnavailable => Some("Concurrent"),
-        RejectReason::PrincipalMissing
-        | RejectReason::PrincipalDisabled
-        | RejectReason::KeyRevoked
-        | RejectReason::Expired
-        | RejectReason::ModelNotAllowed
-        | RejectReason::CostUnavailable
-        | RejectReason::UnsupportedLimitWindow { .. }
-        | RejectReason::InvalidOutputCap { .. }
-        | RejectReason::OutputCapExceeded { .. }
-        | RejectReason::OutputCapRequired { .. } => None,
-    }
-}
-
-pub(super) fn audit_limit_kind_name(kind: LimitKind) -> &'static str {
+fn audit_limit_kind_name(kind: LimitKind) -> &'static str {
     match kind {
         LimitKind::InputTokens => "InputTokens",
         LimitKind::OutputTokens => "OutputTokens",
@@ -565,7 +714,7 @@ pub(super) fn audit_limit_kind_name(kind: LimitKind) -> &'static str {
     }
 }
 
-pub(super) fn limit_kind_name(kind: LimitKind) -> &'static str {
+fn limit_kind_name(kind: LimitKind) -> &'static str {
     match kind {
         LimitKind::InputTokens => "input_tokens",
         LimitKind::OutputTokens => "output_tokens",
@@ -751,6 +900,12 @@ mod limit_request_estimate_tests {
             ProviderCapability::OpenaiModerations,
             ProviderCapability::OpenaiModels,
             ProviderCapability::GeminiModels,
+            ProviderCapability::XaiModels,
+            ProviderCapability::XaiImageModels,
+            ProviderCapability::XaiImages,
+            ProviderCapability::XaiVideos,
+            ProviderCapability::XaiVideoPoll,
+            ProviderCapability::XaiTts,
         ] {
             let request = LimitRequest::from_value(
                 Some(&json!({"max_tokens": 99, "max_output_tokens": 88})),
@@ -798,6 +953,10 @@ mod limit_request_estimate_tests {
             ProviderCapability::GeminiOpenaiModels,
             ProviderCapability::OpenaiModerations,
             ProviderCapability::OpenaiCodexAuxiliary,
+            ProviderCapability::XaiModels,
+            ProviderCapability::XaiImageModels,
+            ProviderCapability::XaiVideoPoll,
+            ProviderCapability::XaiTts,
         ] {
             let request = LimitRequest::from_value(None, "", Some(capability), &[], false);
             assert_eq!(request.model, "", "{capability:?}");
@@ -841,8 +1000,13 @@ mod limit_request_estimate_tests {
             ProviderCapability::GeminiEmbedContent,
             ProviderCapability::GeminiPredict,
         ] {
-            let request =
-                LimitRequest::from_value(Some(&body), "path-model", Some(capability), &[], false);
+            let request = LimitRequest::from_value(
+                Some(&body),
+                "models/path-model",
+                Some(capability),
+                &[],
+                false,
+            );
             assert_eq!(request.model, "path-model");
         }
         for capability in [

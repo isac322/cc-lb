@@ -30,9 +30,7 @@ use cc_lb_event_pipeline::{
     spawn_lifecycle_limit_reconcile_subscriber, spawn_lifecycle_subscription_quota_subscriber,
 };
 use cc_lb_lifecycle::{LifecycleEvent, LimitDecisionKind};
-use cc_lb_signer_anthropic_key::{
-    AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory,
-};
+use cc_lb_signers::{AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory};
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
@@ -89,9 +87,24 @@ enum Reply {
         content_type: &'static str,
         body: Bytes,
     },
+    DelayedJson(StatusCode, &'static str, &'static [u8]),
+    /// A JSON body sent with a `Content-Encoding`.
+    EncodedBody {
+        status: StatusCode,
+        content_encoding: &'static str,
+        body: Bytes,
+    },
+    /// A response whose body fails before yielding any byte.
+    BodyError(StatusCode),
     Transport,
     /// An SSE 200 that yields `first`, then the upstream connection resets.
     SseThenDisconnect(Bytes),
+    /// An SSE 200 (chunked, without Content-Length) that yields `chunk` and
+    /// holds upstream EOF open until `release_eof` is notified.
+    SseHoldEof {
+        chunk: Bytes,
+        release_eof: Arc<tokio::sync::Notify>,
+    },
     /// A response whose body is never-ending: `chunks_before_stall` 64 KiB
     /// chunks, then it stalls forever.
     Unending {
@@ -576,6 +589,46 @@ impl UpstreamDispatch for ScriptedDispatch {
                     .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
                 return Ok(response);
             }
+            Reply::DelayedJson(status, content_type, bytes) => {
+                let stream = async_stream::stream! {
+                    tokio::task::yield_now().await;
+                    yield Ok::<_, std::io::Error>(Bytes::from_static(&bytes[..10]));
+                    tokio::task::yield_now().await;
+                    yield Ok(Bytes::from_static(&bytes[10..]));
+                    tokio::task::yield_now().await;
+                };
+                return Ok(Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(Body::from_stream(stream))
+                    .unwrap());
+            }
+            Reply::EncodedBody {
+                status,
+                content_encoding,
+                body,
+            } => {
+                let mut response = Response::new(Body::from(body));
+                *response.status_mut() = status;
+                let headers = response.headers_mut();
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                headers.insert(
+                    http::header::CONTENT_ENCODING,
+                    HeaderValue::from_static(content_encoding),
+                );
+                return Ok(response);
+            }
+            Reply::BodyError(status) => {
+                let stream = async_stream::stream! {
+                    yield Err::<Bytes, std::io::Error>(std::io::Error::other("body reset"));
+                };
+                let mut response = Response::new(Body::from_stream(stream));
+                *response.status_mut() = status;
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                return Ok(response);
+            }
             Reply::Transport => {
                 return Err(DispatchError::Transport {
                     source: Box::new(std::io::Error::other("connection reset")),
@@ -597,6 +650,17 @@ impl UpstreamDispatch for ScriptedDispatch {
                 let stream = async_stream::stream! {
                     yield Ok::<Bytes, std::io::Error>(first);
                     yield Err(std::io::Error::other("upstream connection reset"));
+                };
+                let mut response = Response::new(Body::from_stream(stream));
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                return Ok(response);
+            }
+            Reply::SseHoldEof { chunk, release_eof } => {
+                let stream = async_stream::stream! {
+                    yield Ok::<Bytes, std::io::Error>(chunk);
+                    release_eof.notified().await;
                 };
                 let mut response = Response::new(Body::from_stream(stream));
                 response
@@ -1407,6 +1471,9 @@ async fn xai_credential_errors_fail_over_only_within_xai() {
             false,
         ),
         (StatusCode::UNAUTHORIZED, b"{}".as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"spending-limit","error":"Monthly spend limit reached"}"#.as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"personal-team-blocked:spending-limit"}"#.as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"permission-denied","error":"Forbidden"}"#.as_slice(), false),
         (StatusCode::UPGRADE_REQUIRED, b"{}".as_slice(), false),
     ] {
         let fixture = Fixture::new(vec![
@@ -1500,6 +1567,278 @@ async fn assert_xai_chat_settlement(
     assert_eq!(usage.input_tokens, 196);
     assert_eq!(usage.output_tokens, output_tokens);
     assert_eq!(usage.thinking_tokens, reasoning_tokens);
+}
+
+#[tokio::test]
+async fn xai_streaming_http_responses_records_session_hint_for_followup() {
+    use cc_lb_storage_api::{UpstreamCreate, UpstreamStore};
+
+    let sse_ok = concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+    );
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(TestClock::new_at_secs(NOW)))
+            .await
+            .expect("in-memory sqlite"),
+    );
+    storage.initialize().await.expect("sqlite initializes");
+    for (id, name) in [(1_u128, "xai-first"), (2_u128, "xai-second")] {
+        UpstreamStore::create(
+            storage.as_ref(),
+            UpstreamCreate {
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                id: Uuid::from_u128(id),
+                name: name.to_owned(),
+                kind: UpstreamKind::XaiApiKey,
+                base_url: Some(Url::parse(&format!("http://{name}.invalid/")).unwrap()),
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .expect("upstream record creates");
+    }
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai-first", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::Body {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"code":"resource-exhausted","error":"rate limit"}"#),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+        TestUpstream::new(2, "xai-second", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_upstream_affinity_store(storage.clone()));
+
+    let make_req = || {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .header("x-grok-conv-id", "xai-stream-conv-1")
+            .body(Bytes::from_static(
+                br#"{"model":"grok-4.7","stream":true,"input":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("xAI streaming request builds");
+        req.extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        req
+    };
+
+    // First request hits xai-first (429) -> fails over to xai-second (200 SSE response.completed)
+    let (status1, body1) = fixture.send_request(make_req()).await;
+    assert_eq!(status1, StatusCode::OK, "{body1:?}");
+    let body1_str = std::str::from_utf8(&body1).expect("utf-8 SSE body");
+    assert!(body1_str.contains("resp_stream_1"), "{body1_str}");
+    assert!(!body1_str.contains("affinity"), "{body1_str}");
+    assert_eq!(fixture.hosts(), vec![host("xai-first"), host("xai-second")]);
+
+    // Follow-up HTTP request with same x-grok-conv-id must steer straight to xai-second via recorded session hint.
+    let (status2, body2) = fixture.send_request(make_req()).await;
+    assert_eq!(status2, StatusCode::OK, "{body2:?}");
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("xai-first"), host("xai-second"), host("xai-second")]
+    );
+}
+
+#[tokio::test]
+async fn xai_streaming_http_responses_records_session_hint_on_completed_before_eof() {
+    use cc_lb_storage_api::{UpstreamCreate, UpstreamStore};
+    use http_body_util::BodyExt as _;
+
+    let sse_ok = concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_chunked_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+    );
+    let release_eof = Arc::new(tokio::sync::Notify::new());
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(TestClock::new_at_secs(NOW)))
+            .await
+            .expect("in-memory sqlite"),
+    );
+    storage.initialize().await.expect("sqlite initializes");
+    for (id, name) in [(1_u128, "xai-first"), (2_u128, "xai-second")] {
+        UpstreamStore::create(
+            storage.as_ref(),
+            UpstreamCreate {
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                id: Uuid::from_u128(id),
+                name: name.to_owned(),
+                kind: UpstreamKind::XaiApiKey,
+                base_url: Some(Url::parse(&format!("http://{name}.invalid/")).unwrap()),
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .expect("upstream record creates");
+    }
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai-first", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::Body {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"code":"resource-exhausted","error":"rate limit"}"#),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+        TestUpstream::new(2, "xai-second", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::SseHoldEof {
+                chunk: Bytes::from_static(sse_ok.as_bytes()),
+                release_eof: Arc::clone(&release_eof),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_upstream_affinity_store(storage.clone()));
+
+    let make_req = || {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .header("x-grok-conv-id", "xai-stream-pre-eof-conv")
+            .body(Bytes::from_static(
+                br#"{"model":"grok-4.7","stream":true,"input":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("xAI streaming request builds");
+        req.extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        req
+    };
+
+    let req1 = make_req();
+    let auth = fixture
+        .lifecycle
+        .authenticate(req1.headers())
+        .await
+        .expect("request authenticates");
+    let resp1 = fixture
+        .lifecycle
+        .handle(req1, &auth)
+        .await
+        .expect("lifecycle handles request");
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let mut body1 = resp1.into_body();
+    let mut seen_completed = false;
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), body1.frame())
+        .await
+        .expect("chunk arrives before upstream EOF")
+    {
+        let frame = frame.expect("stream frame ok");
+        if let Some(data) = frame.data_ref() {
+            let text = std::str::from_utf8(data).expect("utf-8 SSE chunk");
+            if text.contains("response.completed") {
+                seen_completed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        seen_completed,
+        "client must observe response.completed before upstream EOF"
+    );
+
+    // Upstream EOF is still held open; follow-up turn must already use the session hint.
+    let (status2, body2) = fixture.send_request(make_req()).await;
+    assert_eq!(status2, StatusCode::OK, "{body2:?}");
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("xai-first"), host("xai-second"), host("xai-second")]
+    );
+
+    release_eof.notify_waiters();
+    drop(body1);
+}
+
+#[tokio::test]
+async fn xai_terminal_code_only_403_preserves_error_code_for_billing_stop()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cc_lb_control::anthropic_api_key::{BillingStopKind, classify_billing_stop};
+
+    let dir = tempfile::tempdir()?;
+    let storage = sqlite_storage(&dir).await?;
+    let mut test_bus =
+        TestLifecycleBus::new().with_assembler(storage.clone() as Arc<dyn StorageTrait>);
+    let mut update_rx = test_bus.bus.subscribe();
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+            status: StatusCode::FORBIDDEN,
+            content_type: "application/json",
+            body: Bytes::from_static(br#"{"code":"personal-team-blocked:spending-limit"}"#),
+        }]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_event_bus(test_bus.bus_arc()));
+
+    let mut req = openai_responses_request();
+    req.extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, body) = fixture.send_request(req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body,
+        br#"{"code":"personal-team-blocked:spending-limit"}"#.as_slice()
+    );
+
+    test_bus.shutdown().await;
+    wait_for_final_request_event(&mut update_rx).await;
+    let events = stored_request_events(storage.as_ref()).await?;
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event.status, 403);
+    assert_eq!(
+        event.upstream_error_code.as_deref(),
+        Some("personal-team-blocked:spending-limit")
+    );
+    assert_eq!(
+        classify_billing_stop(
+            UpstreamKind::XaiApiKey,
+            event.status,
+            event.upstream_error_type.as_deref(),
+            event.upstream_error_code.as_deref(),
+            event.upstream_error_message.as_deref(),
+        ),
+        Some(BillingStopKind::XaiSpendingLimit)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1624,7 +1963,7 @@ async fn failover_signer_build_failure_does_not_inherit_prior_attempt()
 }
 
 #[tokio::test]
-async fn no_failover_on_400_5xx_529_transport() {
+async fn no_failover_on_400_500_transport() {
     let cases = [
         (
             Reply::Status(StatusCode::BAD_REQUEST),
@@ -1633,10 +1972,6 @@ async fn no_failover_on_400_5xx_529_transport() {
         (
             Reply::Status(StatusCode::INTERNAL_SERVER_ERROR),
             StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-        (
-            Reply::Status(StatusCode::from_u16(529).expect("529 is a valid status")),
-            StatusCode::from_u16(529).expect("529 is a valid status"),
         ),
         (Reply::Transport, StatusCode::BAD_GATEWAY),
     ];
@@ -1651,6 +1986,21 @@ async fn no_failover_on_400_5xx_529_transport() {
         assert_eq!(status, expected_status);
         assert_eq!(fixture.hosts(), vec![host("oauth")]);
     }
+}
+
+#[tokio::test]
+async fn failover_on_529_overloaded_status() {
+    let fixture = Fixture::new(vec![
+        oauth(1, "oauth").replies(vec![Reply::Status(
+            StatusCode::from_u16(529).expect("529 is a valid status"),
+        )]),
+        api_key(2, "key"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("oauth"), host("key")]);
 }
 
 #[derive(Default)]
@@ -1838,6 +2188,7 @@ fn policy_limit_cost_estimator() -> Arc<dyn LimitCostEstimator> {
                 output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: Default::default(),
             },
         )]),
@@ -2060,6 +2411,7 @@ fn openai_ultrafast_limit_estimator() -> Arc<dyn LimitCostEstimator> {
                 output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: std::collections::BTreeMap::from([(
                     "ultrafast".to_owned(),
                     cc_lb_pricing::TierRate {
@@ -3515,7 +3867,7 @@ async fn responses_websocket_output_cap_rejects_missing_max_output_tokens_before
         .await
         .expect_err("missing max_output_tokens must be rejected");
     assert_eq!(error.status, 400);
-    assert_eq!(error.code, "limit_rejected");
+    assert_eq!(error.code, "output_cap_exceeded");
     assert_eq!(error.stream_id.as_deref(), Some("main"));
     assert!(
         dispatch.hosts.lock().unwrap().is_empty(),
@@ -5228,4 +5580,422 @@ async fn responses_websocket_interrupt_rejects_invalid_and_unowned_targets_and_r
         .unwrap_err();
     assert_eq!(closed_err.status, 400);
     assert_eq!(closed_err.code, "response_not_found");
+}
+
+// QA: API-key stops. An explicit billing or invalid-key rejection excludes
+// the key for this and every later request; ordinary and malformed 4xx bodies
+// relay unchanged and never stop a key.
+
+const CREDIT_BALANCE_BODY: &[u8] = br#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#;
+const ANTHROPIC_BILLING_402_BODY: &[u8] =
+    br#"{"type":"error","error":{"type":"billing_error","message":"billing issue"}}"#;
+const OPENAI_INVALID_KEY_BODY: &[u8] = br#"{"error":{"message":"Incorrect API key provided.","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+
+fn json_reply(status: StatusCode, body: &'static [u8]) -> Reply {
+    Reply::Body {
+        status,
+        content_type: "application/json",
+        body: Bytes::from_static(body),
+    }
+}
+
+fn api_key_stop(fixture: &Fixture, id: u128) -> Option<cc_lb_storage_api::ApiKeyStop> {
+    fixture
+        .dynamic_view
+        .load()
+        .api_key_stops
+        .pending()
+        .into_iter()
+        .find(|stop| stop.upstream_id == Uuid::from_u128(id))
+}
+
+#[tokio::test]
+async fn billing_400_stops_key_and_later_requests_skip_it() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![json_reply(
+            StatusCode::BAD_REQUEST,
+            CREDIT_BALANCE_BODY,
+        )]),
+        api_key(2, "key-b"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    let stop = api_key_stop(&fixture, 1).expect("billing stop recorded");
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+    assert_eq!(stop.revision, 1);
+    assert_eq!(stop.model, "claude-test");
+    assert!(api_key_stop(&fixture, 2).is_none());
+
+    // key-a has no scripted failure left: dispatching to it again would
+    // succeed, so only the stop keeps the next request away from it.
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("key-a"), host("key-b"), host("key-b")]
+    );
+}
+
+#[tokio::test]
+async fn delayed_event_stream_billing_error_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::DelayedJson(
+            StatusCode::BAD_REQUEST,
+            "text/event-stream",
+            CREDIT_BALANCE_BODY,
+        )]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
+async fn delayed_quota_without_a_peer_stops_the_key() {
+    let body = br#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#;
+    for content_type in ["application/json", "text/event-stream"] {
+        let fixture = Fixture::new(vec![openai_api_key(1, "key-a").replies(vec![
+            Reply::DelayedJson(StatusCode::TOO_MANY_REQUESTS, content_type, body),
+        ])]);
+        let (status, relayed) = fixture.send_request(openai_responses_request()).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(relayed.as_ref(), body);
+        assert_eq!(
+            api_key_stop(&fixture, 1).unwrap().reason,
+            cc_lb_storage_api::ApiKeyStopReason::Billing
+        );
+        assert_eq!(
+            fixture.send_request(openai_responses_request()).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    }
+}
+
+#[tokio::test]
+async fn event_stream_labeled_billing_json_fails_over_before_relay() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::Body {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "text/event-stream",
+            body: Bytes::from_static(CREDIT_BALANCE_BODY),
+        }]),
+        api_key(2, "key-b"),
+    ]);
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert_eq!(
+        api_key_stop(&fixture, 1).unwrap().reason,
+        cc_lb_storage_api::ApiKeyStopReason::Billing
+    );
+}
+
+#[tokio::test]
+async fn ordinary_and_malformed_400_relay_unchanged_without_stop() {
+    for body in [
+        br#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: Field required"}}"#.as_slice(),
+        b"credit balance is too low (not json)".as_slice(),
+        br#"{"type":"error","error":{"type":"invalid_request_error","message":"credit balance"#.as_slice(),
+    ] {
+        let fixture = Fixture::new(vec![
+            api_key(1, "key-a").replies(vec![Reply::Body {
+                status: StatusCode::BAD_REQUEST,
+                content_type: "application/json",
+                body: Bytes::from_static(body),
+            }]),
+            api_key(2, "key-b"),
+        ]);
+
+        let (status, relayed) = fixture.send().await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(relayed, Bytes::from_static(body));
+        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+        assert!(api_key_stop(&fixture, 1).is_none());
+    }
+}
+
+#[tokio::test]
+async fn sole_billing_400_relays_native_429_with_retry_after() {
+    let fixture = Fixture::new(vec![api_key(1, "key-a").replies(vec![json_reply(
+        StatusCode::BAD_REQUEST,
+        CREDIT_BALANCE_BODY,
+    )])]);
+    let request = messages_request(Bytes::from_static(REQUEST_BODY));
+    let auth = fixture
+        .lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("test request authenticates");
+    let response = fixture
+        .lifecycle
+        .handle(request, &auth)
+        .await
+        .expect("lifecycle handles request");
+    let (status, headers, body) = collect_body(response).await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("300")
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&body).expect("native JSON error");
+    assert_eq!(envelope["type"], "error");
+    assert_eq!(envelope["error"]["type"], "rate_limit_error");
+    assert!(
+        !String::from_utf8_lossy(&body).contains("credit balance is too low"),
+        "the provider body is not echoed"
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+
+    // Even as the only candidate, the stopped key is never dispatched again.
+    let (status, _body) = fixture.send().await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("key-a")]);
+}
+
+#[tokio::test]
+async fn billing_402_exhaustion_keeps_provider_status_and_stops_every_key() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![json_reply(
+            StatusCode::PAYMENT_REQUIRED,
+            ANTHROPIC_BILLING_402_BODY,
+        )]),
+        api_key(2, "key-b").replies(vec![json_reply(
+            StatusCode::PAYMENT_REQUIRED,
+            ANTHROPIC_BILLING_402_BODY,
+        )]),
+    ]);
+
+    let (status, body) = fixture.send().await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(body, Bytes::from_static(ANTHROPIC_BILLING_402_BODY));
+    assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
+    assert!(api_key_stop(&fixture, 1).is_some());
+    assert!(api_key_stop(&fixture, 2).is_some());
+}
+
+#[tokio::test]
+async fn openai_invalid_key_401_stops_key_and_later_requests_skip_it() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![json_reply(
+            StatusCode::UNAUTHORIZED,
+            OPENAI_INVALID_KEY_BODY,
+        )]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let stop = api_key_stop(&fixture, 1).expect("invalid stop recorded");
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Invalid);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![
+            host("openai-key-1"),
+            host("openai-key-2"),
+            host("openai-key-2")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn gzip_encoded_invalid_key_401_is_classified() {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(OPENAI_INVALID_KEY_BODY)
+        .expect("gzip encodes");
+    let compressed = Bytes::from(encoder.finish().expect("gzip finishes"));
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![Reply::EncodedBody {
+            status: StatusCode::UNAUTHORIZED,
+            content_encoding: "gzip",
+            body: compressed,
+        }]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Invalid)
+    );
+}
+
+#[tokio::test]
+async fn generic_401_fails_over_without_stopping_key() {
+    let fixture = Fixture::new(vec![
+        api_key(1, "key-a").replies(vec![Reply::Status(StatusCode::UNAUTHORIZED)]),
+        api_key(2, "key-b"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api_key_stop(&fixture, 1).is_none());
+
+    let (status, _body) = fixture.send().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("key-a"), host("key-b"), host("key-a")]
+    );
+}
+
+#[tokio::test]
+async fn openai_billing_429_stops_key_across_requests() {
+    const BILLING_BODY: &[u8] = br#"{"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota."}}"#;
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1").replies(vec![json_reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            BILLING_BODY,
+        )]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![
+            host("openai-key-1"),
+            host("openai-key-2"),
+            host("openai-key-2")
+        ]
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 1).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+}
+
+/// A stored key's 429 body is observed off the failover path: a stalled body
+/// never spends the collection deadline before the fallback is dispatched.
+#[tokio::test(start_paused = true)]
+async fn stalled_api_key_429_fails_over_without_waiting_for_body() {
+    for chunks_before_stall in [0, 1] {
+        let probe = BodyProbe::default();
+        let fixture = Fixture::new(vec![
+            openai_api_key(1, "openai-key-1").replies(vec![Reply::Unending {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                chunks_before_stall,
+                probe: probe.clone(),
+            }]),
+            openai_api_key(2, "openai-key-2"),
+        ]);
+
+        let started = tokio::time::Instant::now();
+        let (status, _body) = tokio::time::timeout(
+            Duration::from_secs(600),
+            fixture.send_request(openai_responses_request()),
+        )
+        .await
+        .expect("the stalled 429 body never holds the fallback");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "chunks {chunks_before_stall}: fallback waited {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            fixture.hosts(),
+            vec![host("openai-key-1"), host("openai-key-2")]
+        );
+        assert!(api_key_stop(&fixture, 1).is_none());
+    }
+}
+
+#[tokio::test]
+async fn api_key_429_body_error_still_fails_over() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1")
+            .replies(vec![Reply::BodyError(StatusCode::TOO_MANY_REQUESTS)]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("openai-key-1"), host("openai-key-2")]
+    );
+    assert!(api_key_stop(&fixture, 1).is_none());
+}
+
+#[tokio::test]
+async fn ordinary_openai_429_is_not_a_billing_stop() {
+    const RATE_BODY: &[u8] = br#"{"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#;
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key-1")
+            .replies(vec![json_reply(StatusCode::TOO_MANY_REQUESTS, RATE_BODY)]),
+        openai_api_key(2, "openai-key-2"),
+    ]);
+
+    let (status, _body) = fixture.send_request(openai_responses_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(api_key_stop(&fixture, 1).is_none());
+}
+
+#[tokio::test]
+async fn xai_spending_limit_403_stops_key_within_xai() {
+    let fixture = Fixture::new(vec![
+        openai_api_key(1, "openai-key"),
+        TestUpstream::new(2, "xai-first", UpstreamKind::XaiApiKey).replies(vec![json_reply(
+            StatusCode::FORBIDDEN,
+            br#"{"code":"spending-limit","error":"Monthly spend limit reached"}"#,
+        )]),
+        TestUpstream::new(3, "xai-second", UpstreamKind::XaiApiKey),
+    ]);
+    let xai_request = || {
+        let mut request = openai_responses_request();
+        request
+            .extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        request
+    };
+
+    let (status, _body) = fixture.send_request(xai_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _body) = fixture.send_request(xai_request()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("xai-first"), host("xai-second"), host("xai-second")]
+    );
+    assert_eq!(
+        api_key_stop(&fixture, 2).map(|stop| stop.reason),
+        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+    );
+}
+
+#[tokio::test]
+async fn wif_api_key_rejection_is_not_stopped() {
+    let mut wif = api_key(1, "key-a").replies(vec![json_reply(
+        StatusCode::BAD_REQUEST,
+        CREDIT_BALANCE_BODY,
+    )]);
+    wif.record.credential_mode = cc_lb_domain::CredentialMode::Wif;
+    let fixture = Fixture::new(vec![wif, api_key(2, "key-b")]);
+
+    let (status, body) = fixture.send().await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, Bytes::from_static(CREDIT_BALANCE_BODY));
+    assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    assert!(api_key_stop(&fixture, 1).is_none());
 }

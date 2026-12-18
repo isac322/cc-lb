@@ -11,7 +11,7 @@ use cc_lb_domain::{
     OpenaiOauthCompatPolicy,
 };
 use serde_json::{Map, Value, json};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -467,12 +467,18 @@ pub struct ChatStreamTranslator {
     created: i64,
     model: String,
     index: u32,
+    stream: bool,
     stop: Vec<String>,
     role_sent: bool,
     held: String,
     content: String,
     refusal: String,
+    streamed_text_by_item: HashMap<String, String>,
+    streamed_text_order: Vec<(String, usize)>,
+    streamed_refusal_by_item: HashMap<String, String>,
+    streamed_refusal_order: Vec<(String, usize)>,
     tool_calls: Vec<ToolCall>,
+    output_items: BTreeMap<usize, Value>,
     stopped: bool,
     terminal_seen: bool,
     finish_reason: Option<&'static str>,
@@ -488,12 +494,18 @@ impl ChatStreamTranslator {
             created,
             model: plan.model.clone(),
             index,
+            stream: plan.stream,
             stop: plan.stop.clone(),
             role_sent: false,
             held: String::new(),
             content: String::new(),
             refusal: String::new(),
+            streamed_text_by_item: HashMap::new(),
+            streamed_text_order: Vec::new(),
+            streamed_refusal_by_item: HashMap::new(),
+            streamed_refusal_order: Vec::new(),
             tool_calls: Vec::new(),
+            output_items: BTreeMap::new(),
             stopped: false,
             terminal_seen: false,
             finish_reason: None,
@@ -517,6 +529,25 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    let key = event
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !key.is_empty() && !self.streamed_text_by_item.contains_key(&key) {
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_text_order.push((key.clone(), output_index));
+                    }
+                    self.streamed_text_by_item
+                        .entry(key)
+                        .or_default()
+                        .push_str(delta);
+                }
                 self.push_text(delta)
             }
             "response.refusal.delta" => {
@@ -524,15 +555,45 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    let key = event
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !key.is_empty() && !self.streamed_refusal_by_item.contains_key(&key) {
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_refusal_order
+                            .push((key.clone(), output_index));
+                    }
+                    self.streamed_refusal_by_item
+                        .entry(key)
+                        .or_default()
+                        .push_str(delta);
+                }
                 self.refusal.push_str(delta);
                 self.delta_chunk(json!({"refusal": delta}))
             }
             "response.output_item.added" => self.push_tool_start(event),
+            "response.output_item.done" => {
+                if let Some(item) = event.get("item") {
+                    let index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(self.output_items.len());
+                    self.output_items.insert(index, item.clone());
+                }
+                Vec::new()
+            }
             "response.function_call_arguments.delta" => self.push_tool_args(event),
             "response.completed" | "response.incomplete" => {
                 self.terminal_seen = true;
-                self.record_terminal(event);
-                Vec::new()
+                self.record_terminal(event)
             }
             "response.failed" | "error" => {
                 self.terminal_seen = true;
@@ -546,6 +607,16 @@ impl ChatStreamTranslator {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Completion id echoed in every chunk.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Creation timestamp echoed in every chunk.
+    pub(crate) fn created(&self) -> i64 {
+        self.created
     }
 
     /// The output reached a stop sequence; the caller may end the upstream request.
@@ -614,6 +685,10 @@ impl ChatStreamTranslator {
         let Some(item) = event.get("item") else {
             return Vec::new();
         };
+        self.push_tool_call_item(item)
+    }
+
+    fn push_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return Vec::new();
         }
@@ -656,7 +731,7 @@ impl ChatStreamTranslator {
         )
     }
 
-    fn record_terminal(&mut self, event: &Value) {
+    fn record_terminal(&mut self, event: &Value) -> Vec<Value> {
         let response = event.get("response");
         self.usage = response.and_then(|response| response.get("usage")).cloned();
         let reason = response
@@ -668,6 +743,186 @@ impl ChatStreamTranslator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
+        let terminal_output = response
+            .and_then(|response| response.get("output"))
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty());
+        let fallback_items: Vec<(usize, Value)> = match terminal_output {
+            Some(items) => items.iter().cloned().enumerate().collect(),
+            None => std::mem::take(&mut self.output_items).into_iter().collect(),
+        };
+        if fallback_items.is_empty() {
+            return Vec::new();
+        }
+        if !self.stream {
+            return self.reconcile_buffered_terminal_items(&fallback_items);
+        }
+        let mut remaining_anon_text = self.streamed_text_by_item.remove("").unwrap_or_default();
+        let mut remaining_anon_refusal =
+            self.streamed_refusal_by_item.remove("").unwrap_or_default();
+        let mut chunks = Vec::new();
+        for (_, item) in &fallback_items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    let item_id = string_field(item, "id");
+                    let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                    if !item_text.is_empty() {
+                        let suffix = match self.streamed_text_by_item.get(&item_id) {
+                            Some(already) => item_text.strip_prefix(already.as_str()),
+                            None => {
+                                Some(reconcile_anon_prefix(&mut remaining_anon_text, &item_text))
+                            }
+                        };
+                        if let Some(suffix) = suffix
+                            && !suffix.is_empty()
+                        {
+                            chunks.extend(self.push_text(suffix));
+                            if self.stopped {
+                                return chunks;
+                            }
+                        }
+                    }
+                    if !item_refusal.is_empty() {
+                        let suffix = match self.streamed_refusal_by_item.get(&item_id) {
+                            Some(already) => item_refusal.strip_prefix(already.as_str()),
+                            None => Some(reconcile_anon_prefix(
+                                &mut remaining_anon_refusal,
+                                &item_refusal,
+                            )),
+                        };
+                        if let Some(suffix) = suffix
+                            && !suffix.is_empty()
+                        {
+                            self.refusal.push_str(suffix);
+                            chunks.extend(self.delta_chunk(json!({"refusal": suffix})));
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    chunks.extend(self.reconcile_tool_call_item(item));
+                }
+                _ => {}
+            }
+        }
+        chunks
+    }
+
+    fn reconcile_buffered_terminal_items(
+        &mut self,
+        fallback_items: &[(usize, Value)],
+    ) -> Vec<Value> {
+        let mut has_terminal_text = false;
+        let mut has_terminal_refusal = false;
+        let mut terminal_message_ids = std::collections::HashSet::new();
+        for (_, item) in fallback_items {
+            if item.get("type").and_then(Value::as_str) == Some("message") {
+                let item_id = string_field(item, "id");
+                if !item_id.is_empty() {
+                    terminal_message_ids.insert(item_id);
+                }
+                let (text, refusal) = extract_message_text_and_refusal(item);
+                if !text.is_empty() {
+                    has_terminal_text = true;
+                }
+                if !refusal.is_empty() {
+                    has_terminal_refusal = true;
+                }
+            }
+        }
+        enum BufferedItem<'a> {
+            MissingText(String),
+            MissingRefusal(String),
+            Terminal(&'a Value),
+        }
+        let mut ordered: BTreeMap<(usize, u8, usize), BufferedItem<'_>> = BTreeMap::new();
+        if has_terminal_text {
+            for (seq, (id, output_index)) in self.streamed_text_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(text) = self.streamed_text_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 0, seq),
+                        BufferedItem::MissingText(text.clone()),
+                    );
+                }
+            }
+            self.content.clear();
+            self.held.clear();
+        }
+        if has_terminal_refusal {
+            for (seq, (id, output_index)) in self.streamed_refusal_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(refusal) = self.streamed_refusal_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 1, seq),
+                        BufferedItem::MissingRefusal(refusal.clone()),
+                    );
+                }
+            }
+            self.refusal.clear();
+        }
+        for (seq, (output_index, item)) in fallback_items.iter().enumerate() {
+            ordered.insert((*output_index, 2, seq), BufferedItem::Terminal(item));
+        }
+        let mut chunks = Vec::new();
+        for entry in ordered.into_values() {
+            match entry {
+                BufferedItem::MissingText(text) => {
+                    chunks.extend(self.push_text(&text));
+                    if self.stopped {
+                        return chunks;
+                    }
+                }
+                BufferedItem::MissingRefusal(refusal) => {
+                    self.refusal.push_str(&refusal);
+                    chunks.extend(self.delta_chunk(json!({"refusal": refusal})));
+                }
+                BufferedItem::Terminal(item) => match item.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                        if !item_text.is_empty() {
+                            chunks.extend(self.push_text(&item_text));
+                            if self.stopped {
+                                return chunks;
+                            }
+                        }
+                        if !item_refusal.is_empty() {
+                            self.refusal.push_str(&item_refusal);
+                            chunks.extend(self.delta_chunk(json!({"refusal": item_refusal})));
+                        }
+                    }
+                    Some("function_call") => {
+                        chunks.extend(self.reconcile_tool_call_item(item));
+                    }
+                    _ => {}
+                },
+            }
+        }
+        chunks
+    }
+
+    fn reconcile_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
+        let item_id = string_field(item, "id");
+        let call_id = string_field(item, "call_id");
+        let existing_index = self.tool_calls.iter().position(|existing| {
+            (!item_id.is_empty() && existing.item_id == item_id)
+                || (!call_id.is_empty() && existing.call_id == call_id)
+        });
+        let Some(index) = existing_index else {
+            return self.push_tool_call_item(item);
+        };
+        let args = string_field(item, "arguments");
+        if let Some(suffix) = args.strip_prefix(&self.tool_calls[index].arguments)
+            && !suffix.is_empty()
+        {
+            let suffix = suffix.to_owned();
+            self.tool_calls[index].arguments.push_str(&suffix);
+            return self.delta_chunk(
+                json!({"tool_calls": [{"index": index, "function": {"arguments": suffix}}]}),
+            );
+        }
+        Vec::new()
     }
 
     fn finish_reason_value(&self) -> &'static str {
@@ -733,6 +988,46 @@ impl ChatStreamTranslator {
         }
         Value::Object(message)
     }
+}
+
+fn extract_message_text_and_refusal(item: &Value) -> (String, String) {
+    let mut item_text = String::new();
+    let mut item_refusal = String::new();
+    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        item_text.push_str(text);
+                    }
+                }
+                Some("refusal") => {
+                    if let Some(refusal) = part.get("refusal").and_then(Value::as_str) {
+                        item_refusal.push_str(refusal);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (item_text, item_refusal)
+}
+
+fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> &'a str {
+    if remaining.is_empty() {
+        return item_text;
+    }
+    if let Some(rest) = remaining.strip_prefix(item_text) {
+        *remaining = rest.to_owned();
+        return "";
+    }
+    if let Some(suffix) = item_text.strip_prefix(remaining.as_str()) {
+        remaining.clear();
+        return suffix;
+    }
+    // Streaming mode cannot prepend bytes before already-flushed deltas; skip
+    // unmatched earlier items rather than emitting them out of order.
+    ""
 }
 
 fn string_field(value: &Value, key: &str) -> String {
@@ -853,133 +1148,14 @@ pub fn usage_chunk(completion_id: &str, created: i64, model: &str, usage: &Value
     })
 }
 
-/// Stateful per-request Responses-to-Chat SSE translator.
-pub(crate) struct ChatSseTransformHook {
-    state: Mutex<ChatHookState>,
-}
-
-struct ChatHookState {
-    plan: ChatPlan,
-    translator: ChatStreamTranslator,
-    finalized: bool,
-}
-
-impl ChatSseTransformHook {
-    /// Creates a streaming translator for one chat choice.
-    pub(crate) fn new(plan: ChatPlan) -> Self {
-        let (completion_id, created) = new_identity();
-        let translator = ChatStreamTranslator::new(&plan, completion_id, created, 0);
-        Self {
-            state: Mutex::new(ChatHookState {
-                plan,
-                translator,
-                finalized: false,
-            }),
-        }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ChatHookState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether the upstream body can be closed after the latest event.
-    pub(crate) fn should_stop_upstream(&self) -> bool {
-        self.lock_state().finalized
-    }
-
-    /// Emits a public error event when upstream EOF preceded a terminal event.
-    pub(crate) fn truncated_error_event(&self) -> Option<cc_lb_upstream::SseEvent> {
-        let mut state = self.lock_state();
-        if state.finalized || state.translator.terminal_seen() {
-            return None;
-        }
-        state.finalized = true;
-        Some(json_sse_event(&json!({
-            "error": {
-                "message": "upstream response ended before a terminal event",
-                "type": "server_error",
-                "param": null,
-                "code": "server_error"
-            }
-        })))
-    }
-}
-
-impl cc_lb_upstream::SseEventTransformHook for ChatSseTransformHook {
-    fn transform_sse_event(
-        &self,
-        request: cc_lb_upstream::TransformSseEventRequest,
-    ) -> Result<cc_lb_upstream::TransformSseEventResult, cc_lb_upstream::ResponseTransformError>
-    {
-        let mut state = self.lock_state();
-        if state.finalized {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Drop);
-        }
-        if request.event.data == Bytes::from_static(b"[DONE]") {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Drop);
-        }
-        let event = sonic_rs::from_slice::<Value>(&request.event.data).map_err(|error| {
-            cc_lb_upstream::ResponseTransformError::Runtime {
-                reason: format!("invalid Responses SSE event: {error}"),
-            }
-        })?;
-        let chunks = state.translator.push(&event);
-        if state.translator.failure().is_some() {
-            state.finalized = true;
-            return Ok(cc_lb_upstream::TransformSseEventResult::Replace {
-                events: vec![failure_sse_event(&event)],
-            });
-        }
-
-        let terminal = state.translator.terminal_seen();
-        let stopped = state.translator.stopped();
-        let mut output = chunks
-            .into_iter()
-            .map(|chunk| json_sse_event(&chunk))
-            .collect::<Vec<_>>();
-        if terminal || stopped {
-            output.extend(
-                state
-                    .translator
-                    .finish()
-                    .into_iter()
-                    .map(|chunk| json_sse_event(&chunk)),
-            );
-            if terminal
-                && state.plan.include_usage
-                && let Some(usage) = state.translator.usage()
-            {
-                output.push(json_sse_event(&usage_chunk(
-                    &state.translator.id,
-                    state.translator.created,
-                    &state.plan.model,
-                    &usage,
-                )));
-            }
-            output.push(cc_lb_upstream::SseEvent {
-                event: String::new(),
-                data: Bytes::from_static(b"[DONE]"),
-            });
-            state.finalized = true;
-        }
-        if output.is_empty() {
-            Ok(cc_lb_upstream::TransformSseEventResult::Drop)
-        } else {
-            Ok(cc_lb_upstream::TransformSseEventResult::Replace { events: output })
-        }
-    }
-}
-
-fn json_sse_event(value: &Value) -> cc_lb_upstream::SseEvent {
+pub(crate) fn json_sse_event(value: &Value) -> cc_lb_upstream::SseEvent {
     cc_lb_upstream::SseEvent {
         event: String::new(),
         data: Bytes::from(serde_json::to_vec(value).unwrap_or_default()),
     }
 }
 
-fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
+pub(crate) fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
     let mut aggregator = crate::openai_compat::response::SseAggregator::new(None);
     aggregator.push(event);
     let body = match aggregator.finish() {
@@ -998,22 +1174,6 @@ fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
         event: String::new(),
         data: Bytes::from(body),
     }
-}
-/// Formats one unnamed compatibility SSE event for EOF error delivery.
-pub(crate) fn sse_event_bytes(event: &cc_lb_upstream::SseEvent) -> Bytes {
-    let mut output = Vec::new();
-    if !event.event.is_empty() {
-        output.extend_from_slice(b"event: ");
-        output.extend_from_slice(event.event.as_bytes());
-        output.extend_from_slice(b"\n");
-    }
-    for line in event.data.split(|byte| *byte == b'\n') {
-        output.extend_from_slice(b"data: ");
-        output.extend_from_slice(line);
-        output.extend_from_slice(b"\n");
-    }
-    output.extend_from_slice(b"\n");
-    Bytes::from(output)
 }
 /// Error encountered while merging buffered chat fan-out responses.
 #[derive(Debug)]
@@ -1037,20 +1197,17 @@ pub(crate) fn chat_completions_from_sse_bodies(
 
     for (index, body) in bodies.iter().enumerate() {
         let mut translator = ChatStreamTranslator::new(plan, id.clone(), created, index as u32);
-        for payload in sse_payloads(body) {
-            if payload == b"[DONE]" {
-                continue;
-            }
-            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+        for frame in buffered_sse_frames(body) {
+            let crate::sse_frame::SsePayload::Json(event) = frame.payload() else {
                 continue;
             };
             if translator.failure().is_none() {
-                stream_chunks.extend(translator.push(&event));
+                stream_chunks.extend(translator.push(event));
             }
             if translator.failure().is_some() {
                 return Err(ChatSseMergeError::Failed {
                     attempt_index: index,
-                    event,
+                    event: event.clone(),
                 });
             }
         }
@@ -1102,64 +1259,26 @@ pub(crate) fn chat_completions_from_sse_bodies(
     Ok(output)
 }
 
-pub(crate) fn sse_payloads(body: &[u8]) -> Vec<Vec<u8>> {
-    let mut payloads = Vec::new();
-    let mut start = 0;
-    while start < body.len() {
-        let Some(end) = sse_event_end(&body[start..]) else {
-            break;
-        };
-        let frame_end = start + end;
-        if let Some(payload) = sse_data(&body[start..frame_end]) {
-            payloads.push(payload);
-        }
-        start = frame_end;
-    }
-    if start < body.len()
-        && let Some(payload) = sse_data(&body[start..])
-    {
-        payloads.push(payload);
-    }
-    payloads
-}
-
-pub(crate) fn sse_event_end(buffer: &[u8]) -> Option<usize> {
-    let lf = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    let (index, width) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
-            }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    Some(index + width)
-}
-
-pub(crate) fn sse_data(frame: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(frame).ok()?;
-    let mut data = Vec::new();
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some(value) = line.strip_prefix("data:") else {
-            continue;
-        };
-        if !data.is_empty() {
-            data.push(b'\n');
-        }
-        data.extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
-    }
-    (!data.is_empty()).then_some(data)
+/// Decodes a complete buffered SSE body into parsed frames.
+///
+/// A trailing unterminated block is dispatched as if the body ended with a
+/// blank line, matching how buffered (non-streaming) bodies are consumed.
+pub(crate) fn buffered_sse_frames(body: &[u8]) -> Vec<crate::sse_frame::ParsedSseFrame> {
+    let (frames, tail) = cc_lb_upstream::decode_sse_events(body);
+    let tail_frames = tail
+        .filter(|tail| !tail.iter().all(u8::is_ascii_whitespace))
+        .map(|tail| {
+            let mut terminated = Vec::with_capacity(tail.len() + 2);
+            terminated.extend_from_slice(&tail);
+            terminated.extend_from_slice(b"\n\n");
+            cc_lb_upstream::decode_sse_events(&terminated).0
+        })
+        .unwrap_or_default();
+    frames
+        .into_iter()
+        .chain(tail_frames)
+        .map(crate::sse_frame::ParsedSseFrame::parse)
+        .collect()
 }
 
 /// Responses usage and service tier extracted from Responses SSE events.
@@ -1191,11 +1310,8 @@ pub(crate) fn responses_usage_from_sse_with_policy(
     let mut total = None;
     let mut service_tier: Option<String> = None;
     let mut service_tier_source = crate::usage_parser::ServiceTierSource::None;
-    for payload in sse_payloads(body) {
-        if payload == b"[DONE]" {
-            continue;
-        }
-        let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+    for frame in buffered_sse_frames(body) {
+        let crate::sse_frame::SsePayload::Json(event) = frame.payload() else {
             continue;
         };
         if let Some(usage) = event
@@ -1211,7 +1327,7 @@ pub(crate) fn responses_usage_from_sse_with_policy(
                     policy,
                 );
             }
-            if let Some(tier) = crate::usage_parser::service_tier_from_envelope(&event) {
+            if let Some(tier) = crate::usage_parser::service_tier_from_envelope(event) {
                 crate::usage_parser::merge_service_tier_slot(
                     &mut service_tier,
                     &mut service_tier_source,
@@ -1224,7 +1340,7 @@ pub(crate) fn responses_usage_from_sse_with_policy(
                 Some(existing) => add_responses_usage(existing, usage),
                 None => total = Some(usage.clone()),
             }
-        } else if let Some(tier) = crate::usage_parser::service_tier_from_envelope(&event) {
+        } else if let Some(tier) = crate::usage_parser::service_tier_from_envelope(event) {
             crate::usage_parser::merge_service_tier_slot(
                 &mut service_tier,
                 &mut service_tier_source,
@@ -1583,18 +1699,6 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     }
 
     #[test]
-    fn chat_hook_reports_truncated_stream() {
-        let hook = ChatSseTransformHook::new(plan(&[]));
-        let event = hook.truncated_error_event().expect("truncated event");
-        assert!(event.event.is_empty());
-        assert_eq!(
-            sonic_rs::from_slice::<Value>(&event.data).expect("error JSON")["error"]["type"],
-            "server_error"
-        );
-        assert!(hook.should_stop_upstream());
-        assert!(hook.truncated_error_event().is_none());
-    }
-    #[test]
     fn fanout_stream_emits_usage_then_done() {
         let plan = ChatPlan {
             n: 2,
@@ -1659,5 +1763,218 @@ data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\
         assert!(first_id.starts_with("chatcmpl-"));
         assert!(first_created > 0);
         assert!(second_created >= first_created);
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_text_and_tool_calls_from_completed_output_without_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from completed\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from completed");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":1}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_from_output_item_done_when_completed_output_empty() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from item done\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from item done");
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_does_not_duplicate_output_when_deltas_were_received() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"streamed\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "streamed");
+    }
+
+    #[test]
+    fn chat_from_sse_terminal_backfill_stops_after_stop_sequence() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&["STOP"])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"before STOP after\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "before ");
+        assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_tool_arguments_when_added_without_argument_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":42}\"}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":42}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_terminal_tool_call_after_streamed_text() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"thinking...\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"thinking...\"}]},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"run\",\"arguments\":\"{\\\"ok\\\":true}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "thinking...");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_2"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"ok\":true}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_reconciles_partial_tool_args_and_separate_terminal_message_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"first \"}\n\n\
+data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"q\\\":\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first \"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":99}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "first second");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":99}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_reconciles_partial_text_delta_suffix_within_same_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hello\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "hello world");
+    }
+
+    #[test]
+    fn chat_from_sse_consumes_anonymous_delta_prefix_once_across_terminal_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "hellohello world"
+        );
+    }
+
+    #[test]
+    fn chat_from_sse_recovers_earlier_terminal_item_when_anonymous_delta_matches_later_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_streamed_item_absent_from_terminal_output() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"streamed \"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"terminal\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "streamed terminal"
+        );
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_orders_missing_streamed_item_by_output_index() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":1,\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_output_item_done_index_with_streamed_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0\",\"output_index\":0,\"delta\":\"zero-\"}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"delta\":\"one-\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"two\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "zero-one-two");
     }
 }

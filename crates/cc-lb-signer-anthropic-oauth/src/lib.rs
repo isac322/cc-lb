@@ -22,6 +22,7 @@ use uuid::Uuid;
 const OAUTH_EXPIRY_SKEW_SECS: u64 = 30;
 pub const REFRESH_SOFT_BUFFER_SECS: u64 = 300;
 const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
+const ANTHROPIC_CLAUDE_CODE_BETA: &str = "claude-code-20250219";
 /// `last_apply_error` for a credential rejected with HTTP 401;
 /// `refresh_requires_reconnect` treats it as reconnect-required.
 const REJECTED_STATUS_401_REASON: &str = "status_401";
@@ -829,34 +830,47 @@ fn storage_error_to_signer(source: StorageError) -> SignerError {
 }
 
 fn merge_anthropic_beta(headers: &mut HeaderMap) -> Result<(), SignerError> {
-    let mut flags = Vec::new();
-    for value in headers.get_all("anthropic-beta") {
-        let value = value
-            .to_str()
-            .map_err(|source| SignerError::SigningFailed {
-                reason: source.to_string(),
-            })?;
-        for flag in value
-            .split(',')
-            .map(str::trim)
-            .filter(|flag| !flag.is_empty())
-        {
-            if !flags.iter().any(|existing| existing == flag) {
-                flags.push(flag.to_owned());
+    let header_value = {
+        let mut header_count = 0usize;
+        let mut flags: Vec<&str> = Vec::new();
+        for value in headers.get_all("anthropic-beta") {
+            header_count += 1;
+            let value = value
+                .to_str()
+                .map_err(|source| SignerError::SigningFailed {
+                    reason: source.to_string(),
+                })?;
+            for flag in value
+                .split(',')
+                .map(str::trim)
+                .filter(|flag| !flag.is_empty())
+            {
+                if !flags.contains(&flag) {
+                    flags.push(flag);
+                }
             }
         }
-    }
 
-    if !flags.iter().any(|flag| flag == ANTHROPIC_OAUTH_BETA) {
-        flags.push(ANTHROPIC_OAUTH_BETA.to_owned());
-    }
+        let has_oauth = flags.contains(&ANTHROPIC_OAUTH_BETA);
+        if has_oauth && header_count == 1 {
+            return Ok(());
+        }
+
+        if flags.is_empty() {
+            HeaderValue::from_static(ANTHROPIC_OAUTH_BETA)
+        } else {
+            if !has_oauth {
+                let insert_at = usize::from(flags[0] == ANTHROPIC_CLAUDE_CODE_BETA);
+                flags.insert(insert_at, ANTHROPIC_OAUTH_BETA);
+            }
+            let value = flags.join(",");
+            HeaderValue::from_str(&value).map_err(|source| SignerError::SigningFailed {
+                reason: source.to_string(),
+            })?
+        }
+    };
 
     headers.remove("anthropic-beta");
-    let value = flags.join(", ");
-    let header_value =
-        HeaderValue::from_str(&value).map_err(|source| SignerError::SigningFailed {
-            reason: source.to_string(),
-        })?;
     headers.insert("anthropic-beta", header_value);
     Ok(())
 }
@@ -950,6 +964,9 @@ mod tests {
                 warmup_dialect_plugin: None,
                 last_warmup_at_unix_secs: None,
                 workspace_id: create.workspace_id,
+                credential_mode: Default::default(),
+                wif_config: None,
+                wif_config_hash: None,
             };
             records.push(record.clone());
             Ok(record)
@@ -1418,6 +1435,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn merge_anthropic_beta_prepends_oauth_when_claude_code_is_not_first() {
+        let signer = persisted_signer().await;
+
+        let signed = sign_request(
+            signer.as_ref(),
+            shaped_request_with_beta(Some(HAIKU_CLIENT_BETA_FLAGS_WITHOUT_OAUTH)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(anthropic_beta(&signed), MERGED_HAIKU_CLIENT_BETA_FLAGS);
+    }
+
+    #[tokio::test]
     async fn merge_anthropic_beta_no_duplicate_when_oauth_already_present_persisted_signer() {
         let signer = persisted_signer().await;
 
@@ -1434,8 +1465,44 @@ mod tests {
         );
     }
 
-    const CLIENT_BETA_FLAGS_WITHOUT_OAUTH: &str = "claude-code-20250219, interleaved-thinking-2025-05-14, context-management-2025-06-27, prompt-caching-scope-2026-01-05, effort-2025-11-24, structured-outputs-2025-12-15";
-    const MERGED_CLIENT_BETA_FLAGS: &str = "claude-code-20250219, interleaved-thinking-2025-05-14, context-management-2025-06-27, prompt-caching-scope-2026-01-05, effort-2025-11-24, structured-outputs-2025-12-15, oauth-2025-04-20";
+    #[tokio::test]
+    async fn merge_anthropic_beta_preserves_exact_native_header_when_oauth_present() {
+        let signer = persisted_signer().await;
+        let native = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14";
+
+        let signed = sign_request(signer.as_ref(), shaped_request_with_beta(Some(native)))
+            .await
+            .unwrap();
+
+        assert_eq!(anthropic_beta(&signed), native);
+    }
+
+    #[tokio::test]
+    async fn merge_anthropic_beta_consolidates_repeated_headers_when_oauth_on_second_line() {
+        let signer = persisted_signer().await;
+        let mut shaped = shaped_request();
+        shaped
+            .headers_mut()
+            .append("anthropic-beta", "claude-code-20250219".parse().unwrap());
+        shaped
+            .headers_mut()
+            .append("anthropic-beta", "oauth-2025-04-20".parse().unwrap());
+
+        let signed = sign_request(signer.as_ref(), shaped).await.unwrap();
+
+        let values: Vec<&str> = signed
+            .headers()
+            .get_all("anthropic-beta")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, vec!["claude-code-20250219,oauth-2025-04-20"]);
+    }
+
+    const CLIENT_BETA_FLAGS_WITHOUT_OAUTH: &str = "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,structured-outputs-2025-12-15";
+    const MERGED_CLIENT_BETA_FLAGS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,structured-outputs-2025-12-15";
+    const HAIKU_CLIENT_BETA_FLAGS_WITHOUT_OAUTH: &str = "interleaved-thinking-2025-05-14,context-management-2025-06-27,claude-code-20250219,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20";
+    const MERGED_HAIKU_CLIENT_BETA_FLAGS: &str = "oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,claude-code-20250219,thinking-token-count-2026-05-13,advanced-tool-use-2025-11-20";
 
     async fn persisted_signer() -> Arc<dyn Signer> {
         let clock = test_clock();

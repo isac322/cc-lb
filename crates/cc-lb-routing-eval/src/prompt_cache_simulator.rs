@@ -29,6 +29,7 @@ mod optimized;
 
 pub use optimized::{
     PromptCacheAnalysisExecutor, PromptCacheAnalysisOutput, PromptCacheAnalysisTimings,
+    RoutingPromptCacheAnalysisOutput,
 };
 /// Estimator identity of every [`PrefixBytes`] value this simulator produces.
 pub const V3_TOKEN_ESTIMATE_SOURCE: &str = PrefixBytes::ESTIMATE_SOURCE;
@@ -175,6 +176,29 @@ struct V3StructuralAnalysis<'a> {
     blocks: Vec<CacheBlockRef<'a>>,
     breakpoints: Vec<V3StructuralBreakpoint>,
     literal_breakpoints: Vec<V3StructuralBreakpoint>,
+    has_billing_header: bool,
+}
+
+#[derive(Default)]
+struct V3BorrowedAnalysis<'a> {
+    blocks: Vec<CacheBlockRef<'a>>,
+    breakpoints: Vec<V3PromptCacheBreakpoint>,
+    literal_breakpoints: Vec<V3PromptCacheBreakpoint>,
+    has_billing_header: bool,
+}
+
+impl V3BorrowedAnalysis<'_> {
+    fn into_owned(self) -> V3PromptCacheAnalysis {
+        V3PromptCacheAnalysis {
+            blocks: self
+                .blocks
+                .into_iter()
+                .map(CacheBlockRef::into_owned)
+                .collect(),
+            breakpoints: self.breakpoints,
+            literal_breakpoints: self.literal_breakpoints,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -221,15 +245,19 @@ impl CacheBlockRef<'_> {
     }
 
     fn is_billing_header(&self) -> bool {
-        self.source == V3PromptCacheBlockSource::System
-            && self.path == "system[0]"
-            && matches!(self.value, CacheBlockValueRef::Json(value)
-                if value.get("type").and_then(Value::as_str) == Some("text")
-                    && value
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| text.starts_with("x-anthropic-billing-header:")))
+        matches!(self.value, CacheBlockValueRef::Json(value)
+            if is_billing_header(self.source, &self.path, value))
     }
+}
+
+fn is_billing_header(source: V3PromptCacheBlockSource, path: &str, value: &Value) -> bool {
+    source == V3PromptCacheBlockSource::System
+        && path == "system[0]"
+        && value.get("type").and_then(Value::as_str) == Some("text")
+        && value
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.starts_with("x-anthropic-billing-header:"))
 }
 
 struct SerializationScratch {
@@ -604,6 +632,17 @@ pub fn analyze_v3_prompt_cache_with_policy(
     canonical_model: &str,
     policy: PromptCachePolicy,
 ) -> (V3PromptCacheAnalysis, Duration) {
+    (
+        analyze_reference(value, canonical_model, policy).into_owned(),
+        Duration::ZERO,
+    )
+}
+
+fn analyze_reference<'a>(
+    value: &'a Value,
+    canonical_model: &str,
+    policy: PromptCachePolicy,
+) -> V3BorrowedAnalysis<'a> {
     let mut serialization_scratch = SerializationScratch::default();
     let Some(structural) = analyze_v3_prompt_cache_structure(
         value,
@@ -611,39 +650,19 @@ pub fn analyze_v3_prompt_cache_with_policy(
         policy,
         &mut serialization_scratch,
     ) else {
-        return (unanalyzable_prompt_cache(), Duration::ZERO);
+        return V3BorrowedAnalysis::default();
     };
-    let mut tokenization_duration = Duration::ZERO;
     let prefix_bytes = structural
         .breakpoints
         .iter()
         .map(|breakpoint| {
-            let (bytes, duration) = breakpoint_prefix_bytes(
+            count_prefix_bytes(
                 canonical_model,
-                &structural.blocks,
-                breakpoint.block_index as usize,
-                &mut serialization_scratch,
-            );
-            tokenization_duration = tokenization_duration.saturating_add(duration);
-            bytes
+                &structural.blocks[..=breakpoint.block_index as usize],
+            )
         })
         .collect();
-    (
-        finish_structural_analysis(structural, prefix_bytes, canonical_model)
-            .unwrap_or_else(unanalyzable_prompt_cache),
-        tokenization_duration,
-    )
-}
-
-pub(super) fn analyze_v3_prompt_cache_with_tokenize_duration(
-    value: &Value,
-    canonical_model: &str,
-) -> (V3PromptCacheAnalysis, Duration) {
-    analyze_v3_prompt_cache_with_policy(
-        value,
-        canonical_model,
-        PromptCachePolicy::AnthropicOfficial,
-    )
+    finish_structural_analysis(structural, prefix_bytes, canonical_model).unwrap_or_default()
 }
 
 fn analyze_v3_prompt_cache_structure<'a>(
@@ -668,27 +687,28 @@ fn analyze_v3_prompt_cache_structure<'a>(
         serialization_scratch,
     );
     let breakpoints = structural_breakpoints(&blocks, resolved, &chain);
-    let literal_breakpoints = if policy == PromptCachePolicy::AnthropicOfficial
-        && blocks.iter().any(CacheBlockRef::is_billing_header)
-    {
-        let literal_resolved =
-            resolve_breakpoints(value, &blocks, PromptCachePolicy::Literal).unwrap_or_default();
-        let literal_chain = PromptCachePrefixChain::from_request_blocks(
-            PromptCacheSimulatorKey::seed(canonical_model),
-            &blocks,
-            &salts,
-            &digests,
-            PromptCachePolicy::Literal,
-            serialization_scratch,
-        );
-        structural_breakpoints(&blocks, literal_resolved, &literal_chain)
-    } else {
-        Vec::new()
-    };
+    let has_billing_header = blocks.iter().any(CacheBlockRef::is_billing_header);
+    let literal_breakpoints =
+        if policy == PromptCachePolicy::AnthropicOfficial && has_billing_header {
+            let literal_resolved =
+                resolve_breakpoints(value, &blocks, PromptCachePolicy::Literal).unwrap_or_default();
+            let literal_chain = PromptCachePrefixChain::from_request_blocks(
+                PromptCacheSimulatorKey::seed(canonical_model),
+                &blocks,
+                &salts,
+                &digests,
+                PromptCachePolicy::Literal,
+                serialization_scratch,
+            );
+            structural_breakpoints(&blocks, literal_resolved, &literal_chain)
+        } else {
+            Vec::new()
+        };
     Some(V3StructuralAnalysis {
         blocks,
         breakpoints,
         literal_breakpoints,
+        has_billing_header,
     })
 }
 
@@ -715,20 +735,20 @@ fn structural_breakpoints<'a>(
         .collect()
 }
 
-fn finish_structural_analysis(
-    structural: V3StructuralAnalysis<'_>,
+fn finish_structural_analysis<'a>(
+    structural: V3StructuralAnalysis<'a>,
     prefix_bytes: Vec<PrefixBytes>,
     canonical_model: &str,
-) -> Option<V3PromptCacheAnalysis> {
+) -> Option<V3BorrowedAnalysis<'a>> {
     let V3StructuralAnalysis {
         blocks,
         breakpoints,
         literal_breakpoints,
+        has_billing_header,
     } = structural;
     if breakpoints.len() != prefix_bytes.len() {
         return None;
     }
-    let mut scratch = SerializationScratch::default();
     let literal_prefix_bytes = literal_breakpoints
         .iter()
         .map(|breakpoint| {
@@ -738,11 +758,7 @@ fn finish_structural_analysis(
                 .and_then(|position| prefix_bytes.get(position).copied())
                 .unwrap_or_else(|| {
                     let index = breakpoint.block_index as usize;
-                    prefix_bytes_of(serialized_prefix(
-                        canonical_model,
-                        blocks.get(..=index).unwrap_or(&[]),
-                        &mut scratch,
-                    ))
+                    count_prefix_bytes(canonical_model, blocks.get(..=index).unwrap_or(&[]))
                 })
         })
         .collect::<Vec<_>>();
@@ -774,19 +790,12 @@ fn finish_structural_analysis(
             lookback_prefixes: breakpoint.lookback_prefixes,
         })
         .collect();
-    Some(V3PromptCacheAnalysis {
-        blocks: blocks.into_iter().map(CacheBlockRef::into_owned).collect(),
+    Some(V3BorrowedAnalysis {
+        blocks,
         breakpoints,
         literal_breakpoints,
+        has_billing_header,
     })
-}
-
-fn unanalyzable_prompt_cache() -> V3PromptCacheAnalysis {
-    V3PromptCacheAnalysis {
-        blocks: Vec::new(),
-        breakpoints: Vec::new(),
-        literal_breakpoints: Vec::new(),
-    }
 }
 
 fn resolve_breakpoints<'a>(
@@ -978,27 +987,29 @@ fn block_digest(block: &CacheBlockRef<'_>, scratch: &mut SerializationScratch) -
     digest
 }
 
-fn breakpoint_prefix_bytes(
-    canonical_model: &str,
-    blocks: &[CacheBlockRef<'_>],
-    breakpoint_index: usize,
-    scratch: &mut SerializationScratch,
-) -> (PrefixBytes, Duration) {
-    let bytes = serialized_prefix(canonical_model, &blocks[..=breakpoint_index], scratch);
-    let prefix_bytes = prefix_bytes_of(bytes);
-    scratch.clear_for_reuse();
-    (prefix_bytes, Duration::ZERO)
+fn count_prefix_bytes(canonical_model: &str, blocks: &[CacheBlockRef<'_>]) -> PrefixBytes {
+    let mut counter = 0_u64;
+    let result = serde_json::to_writer(
+        ByteCounter(&mut counter),
+        &PrefixSerializer {
+            model: canonical_model,
+            blocks,
+        },
+    );
+    PrefixBytes::new(if result.is_ok() { counter } else { 0 })
 }
 
-fn serialized_prefix<'a>(
-    canonical_model: &str,
-    blocks: &[CacheBlockRef<'_>],
-    scratch: &'a mut SerializationScratch,
-) -> &'a [u8] {
-    scratch.serialize(&PrefixSerializer {
-        model: canonical_model,
-        blocks,
-    })
+struct ByteCounter<'a>(&'a mut u64);
+
+impl std::io::Write for ByteCounter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        *self.0 = self.0.saturating_add(bytes.len() as u64);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 #[cfg(any(test, feature = "test-utils"))]
 pub fn cacheable_breakpoint_prefix_keys(
@@ -1053,7 +1064,21 @@ fn cacheable_breakpoint_prefix_keys_with_filter(
     token_threshold: usize,
     tokenize_ambiguous: bool,
 ) -> (Vec<String>, Duration) {
-    let mut scratch = SerializationScratch::default();
+    eligible_prefix_keys(breakpoints, token_threshold, tokenize_ambiguous, |index| {
+        Some(OwnedPrefixSerializer {
+            model: canonical_model,
+            blocks: analysis.blocks.get(..=index)?,
+        })
+    })
+}
+
+fn eligible_prefix_keys<T: Serialize>(
+    breakpoints: &[V3PromptCacheBreakpoint],
+    token_threshold: usize,
+    tokenize_ambiguous: bool,
+    prefix: impl Fn(usize) -> Option<T>,
+) -> (Vec<String>, Duration) {
+    let mut scratch = None;
     let mut tokenization_duration = Duration::ZERO;
     let keys = breakpoints
         .iter()
@@ -1066,11 +1091,9 @@ fn cacheable_breakpoint_prefix_keys_with_filter(
                             return None;
                         }
                         let block_index = usize::try_from(breakpoint.block_index).ok()?;
-                        let blocks = analysis.blocks.get(..=block_index)?;
-                        let bytes = scratch.serialize(&OwnedPrefixSerializer {
-                            model: canonical_model,
-                            blocks,
-                        });
+                        let prefix = prefix(block_index)?;
+                        let scratch = scratch.get_or_insert_with(SerializationScratch::default);
+                        let bytes = scratch.serialize(&prefix);
                         debug_assert_eq!(prefix_bytes_of(bytes), breakpoint.prefix_bytes);
                         let started = Instant::now();
                         let accepted =

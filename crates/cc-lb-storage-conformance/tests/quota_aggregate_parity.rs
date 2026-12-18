@@ -8,12 +8,11 @@ use cc_lb_storage_api::{
     MetaStore, SubscriptionQuotaCheckpointRangeQuery, SubscriptionQuotaProviderLotQuery,
     SubscriptionQuotaSample, SubscriptionQuotaSampleKind, SubscriptionQuotaSource,
     SubscriptionQuotaSourceMerge, SubscriptionQuotaStatus, SubscriptionQuotaWindow,
-    UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore, UsageTokenInterval,
-    UsageTokenIntervalStore,
+    UpstreamSubscriptionQuotaAggregateStore, UpstreamSubscriptionQuotaStore,
 };
 use cc_lb_storage_postgres::PostgresStorage;
 use cc_lb_storage_sqlite::open_sqlite;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -32,7 +31,6 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
     );
     let sqlite_storage = open_sqlite(&sqlite_url, Arc::new(SystemClock)).await?;
     sqlite_storage.initialize().await?;
-    let sqlite_pool = SqlitePool::connect(&sqlite_url).await?;
     let upstream_id = Uuid::from_u128(7);
     let absent = absent_sample(upstream_id, 150_000, 6, SubscriptionQuotaSource::Api);
     postgres_storage
@@ -61,14 +59,6 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
     sqlite_storage
         .record_subscription_quota_samples(&samples)
         .await?;
-    for (bucket, tokens) in [
-        (60, [1, 2, 3, 4]),
-        (120, [5, 6, 7, 8]),
-        (180, [9, 10, 11, 12]),
-    ] {
-        insert_postgres_rollup(&postgres.pool, upstream_id, bucket, tokens).await?;
-        insert_sqlite_rollup(&sqlite_pool, upstream_id, bucket, tokens).await?;
-    }
     let range_query = SubscriptionQuotaCheckpointRangeQuery {
         upstream_ids: vec![upstream_id],
         windows: vec![SubscriptionQuotaWindow::FiveHour],
@@ -91,20 +81,6 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
         source_merge: SubscriptionQuotaSourceMerge::Merged,
         evaluation_unix_secs: 180,
     };
-    let intervals = [
-        UsageTokenInterval {
-            interval_id: 1,
-            upstream_id,
-            start_unix_secs: 60,
-            end_unix_secs: 120,
-        },
-        UsageTokenInterval {
-            interval_id: 2,
-            upstream_id,
-            start_unix_secs: 180,
-            end_unix_secs: 180,
-        },
-    ];
     let postgres_bytes = serde_json::to_vec(&(
         postgres_storage
             .list_subscription_quota_slim_checkpoints(range_query.clone())
@@ -114,9 +90,6 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
             .await?,
         postgres_storage
             .list_latest_subscription_quota_for_upstreams(&[upstream_id])
-            .await?,
-        postgres_storage
-            .sum_usage_tokens_for_intervals(&intervals)
             .await?,
     ))?;
     let sqlite_bytes = serde_json::to_vec(&(
@@ -129,11 +102,38 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
         sqlite_storage
             .list_latest_subscription_quota_for_upstreams(&[upstream_id])
             .await?,
-        sqlite_storage
-            .sum_usage_tokens_for_intervals(&intervals)
-            .await?,
     ))?;
     assert_eq!(postgres_bytes, sqlite_bytes);
+    // A live snapshot needs just one raw observation per source at the cutoff,
+    // not all the checkpoints from the provider's window.
+    let mut postgres_current = postgres_storage
+        .list_latest_subscription_quota_checkpoints(
+            &[upstream_id],
+            &[SubscriptionQuotaWindow::FiveHour],
+            75_000,
+        )
+        .await?;
+    let mut sqlite_current = sqlite_storage
+        .list_latest_subscription_quota_checkpoints(
+            &[upstream_id],
+            &[SubscriptionQuotaWindow::FiveHour],
+            75_000,
+        )
+        .await?;
+    postgres_current.sort_by_key(|sample| sample.source.as_str());
+    sqlite_current.sort_by_key(|sample| sample.source.as_str());
+    assert_eq!(postgres_current, sqlite_current);
+    assert_eq!(
+        postgres_current
+            .iter()
+            .map(|sample| (sample.source, sample.sample_id))
+            .collect::<Vec<_>>(),
+        vec![
+            (SubscriptionQuotaSource::Api, Uuid::from_u128(9)),
+            (SubscriptionQuotaSource::Header, Uuid::from_u128(4)),
+        ]
+    );
+
     let latest = postgres_storage
         .list_latest_subscription_quota_for_upstreams(&[upstream_id])
         .await?;
@@ -148,7 +148,6 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
                     && sample.resets_at_unix_secs.is_none()
             })
     );
-    sqlite_pool.close().await;
     postgres.drop_schema().await
 }
 
@@ -220,54 +219,6 @@ fn sample(
         credits: None,
         ingested_at_unix_millis: observed_at_unix_millis,
     }
-}
-
-async fn insert_postgres_rollup(
-    pool: &PgPool,
-    upstream_id: Uuid,
-    bucket_start_unix_secs: i64,
-    tokens: [i64; 4],
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO usage_rollups_v2 \
-         (resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
-          input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, updated_at) \
-         VALUES ('minute', $1, 'principal', $2, 'upstream', $3, $4, $5, $6, $7, NOW())",
-    )
-    .bind(bucket_start_unix_secs)
-    .bind(upstream_id)
-    .bind(format!("model-{bucket_start_unix_secs}"))
-    .bind(tokens[0])
-    .bind(tokens[1])
-    .bind(tokens[2])
-    .bind(tokens[3])
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn insert_sqlite_rollup(
-    pool: &SqlitePool,
-    upstream_id: Uuid,
-    bucket_start_unix_secs: i64,
-    tokens: [i64; 4],
-) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO usage_rollups_v2 \
-         (resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
-          input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens, updated_at) \
-         VALUES ('minute', ?, 'principal', ?, 'upstream', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
-    )
-    .bind(bucket_start_unix_secs)
-    .bind(upstream_id.to_string())
-    .bind(format!("model-{bucket_start_unix_secs}"))
-    .bind(tokens[0])
-    .bind(tokens[1])
-    .bind(tokens[2])
-    .bind(tokens[3])
-    .execute(pool)
-    .await?;
-    Ok(())
 }
 
 struct PostgresFixture {

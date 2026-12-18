@@ -529,6 +529,7 @@ async function runProviderRegression(spec, workDir, offset, selectedUpstream) {
   const validKey = readFileSync(keyPath, 'utf8').trim();
   const requestSpec = providerRegressionRequest(spec);
   const upstreamPath = `/admin/v1/upstreams/${encodeURIComponent(selectedUpstream)}`;
+  const destinationPath = `${upstreamPath}/destination`;
   const currentUpstream = await adminRequest(adminUrl, adminToken, upstreamPath);
   if (currentUpstream.status !== 200 || typeof currentUpstream.json?.base_url !== 'string') {
     report.status = 'FAIL';
@@ -542,6 +543,13 @@ async function runProviderRegression(spec, workDir, offset, selectedUpstream) {
   const relay = http.createServer((req, res) => {
     req.on('data', () => {});
     req.on('end', () => {
+      const requestPath = new URL(req.url, 'http://loopback').pathname;
+      if ((req.method === 'GET' && requestPath === '/models') ||
+          (req.method === 'POST' && requestPath.endsWith(':fetchAvailableModels'))) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{}');
+        return;
+      }
       report.relay.requests += 1;
       res.writeHead(200, {
         'cache-control': 'no-cache',
@@ -618,8 +626,8 @@ async function runProviderRegression(spec, workDir, offset, selectedUpstream) {
     const patched = await adminRequest(
       adminUrl,
       adminToken,
-      upstreamPath,
-      'PATCH',
+      destinationPath,
+      'PUT',
       { base_url: relayBaseUrl },
       { 'if-match': etag },
     );
@@ -663,8 +671,8 @@ async function runProviderRegression(spec, workDir, offset, selectedUpstream) {
       const restored = await adminRequest(
         adminUrl,
         adminToken,
-        upstreamPath,
-        'PATCH',
+        destinationPath,
+        'PUT',
         { base_url: originalBaseUrl },
         { 'if-match': restoreEtag },
       );

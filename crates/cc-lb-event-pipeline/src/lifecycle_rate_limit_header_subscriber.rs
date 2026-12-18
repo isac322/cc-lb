@@ -283,6 +283,18 @@ fn header_map_from_snapshot(snapshot: &HeaderSnapshot) -> HeaderMap {
         };
         map.insert(header_name, header_value);
     }
+    for (name, value) in &snapshot.provider_headers {
+        if !(name.starts_with("x-ratelimit-") || name.starts_with("ratelimit-")) {
+            continue;
+        }
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        let Ok(header_value) = HeaderValue::from_str(value) else {
+            continue;
+        };
+        map.insert(header_name, header_value);
+    }
     if let Some(retry_after) = snapshot.retry_after.as_deref()
         && let Ok(value) = HeaderValue::from_str(retry_after)
     {
@@ -500,5 +512,59 @@ mod tests {
 
         assert!(cache.read().snapshots.is_empty());
         assert!(sink_rx.try_recv().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn provider_headers_ingest_xai_rate_limits_while_excluding_codex_headers() {
+        let (tx, rx) = mpsc::channel(16);
+        let upstream_id = Uuid::from_u128(3);
+        let cache = Arc::new(RwLock::new(UpstreamRateLimitCache::default()));
+        let (sink, mut sink_rx) = UpstreamRateLimitSink::with_capacity(16);
+        let handle = spawn_lifecycle_rate_limit_header_subscriber(rx, cache.clone(), Some(sink));
+
+        let headers = HeaderSnapshot {
+            provider_headers: BTreeMap::from([
+                ("x-ratelimit-limit-requests".to_owned(), "60".to_owned()),
+                ("x-ratelimit-remaining-requests".to_owned(), "59".to_owned()),
+                ("x-ratelimit-limit-tokens".to_owned(), "500000".to_owned()),
+                (
+                    "x-ratelimit-remaining-tokens".to_owned(),
+                    "499900".to_owned(),
+                ),
+                ("x-codex-primary-used-percent".to_owned(), "42".to_owned()),
+            ]),
+            ..Default::default()
+        };
+        tx.send(LifecycleEvent::UpstreamAttempt {
+            event_id: eid("xai-rate"),
+            attempt_num: 1,
+            upstream_id,
+        })
+        .await
+        .unwrap();
+        tx.send(response_started("xai-rate", headers))
+            .await
+            .unwrap();
+        drop(tx);
+        handle.shutdown().await;
+
+        let cache_guard = cache.read();
+        let snapshots = cache_guard.snapshots.get(&upstream_id).unwrap();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.iter().any(|s| {
+            s.kind == RateLimitKind::Requests && s.limit == Some(60) && s.remaining == Some(59)
+        }));
+        assert!(snapshots.iter().any(|s| {
+            s.kind == RateLimitKind::Tokens
+                && s.limit == Some(500000)
+                && s.remaining == Some(499900)
+        }));
+        drop(cache_guard);
+
+        let mut sink_records = Vec::new();
+        while let Ok(record) = sink_rx.try_recv() {
+            sink_records.push(record);
+        }
+        assert_eq!(sink_records.len(), 2);
     }
 }

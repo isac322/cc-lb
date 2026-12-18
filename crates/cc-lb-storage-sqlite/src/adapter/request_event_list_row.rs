@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use cc_lb_storage_api::{
     RequestEventKind, RequestEventListItem, RequestProtocol, StorageError, StorageResult,
 };
@@ -31,6 +33,7 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
         thread_id: row.thread_id,
         observed_session_id: row.observed_session_id,
         request_kind: row.request_kind,
+        harness_identity: row.harness_identity.into_identity(),
         claude_agent_id: row.claude_agent_id,
         claude_parent_agent_id: row.claude_parent_agent_id,
         parent_session_id: row.parent_session_id,
@@ -180,6 +183,10 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
             .cache_read_input_tokens
             .map(|value| i64_to_u64(value, "request event list cache_read_input_tokens"))
             .transpose()?,
+        tool_use_prompt_tokens: row
+            .tool_use_prompt_tokens
+            .map(|value| i64_to_u64(value, "request event list tool_use_prompt_tokens"))
+            .transpose()?,
         cache_write_input_tokens: row
             .cache_write_input_tokens
             .map(|value| i64_to_u64(value, "request event list cache_write_input_tokens"))
@@ -201,6 +208,19 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
         cost_cache_write_micros: row.cost_cache_write_micros,
         cost_cache_write_30m_micros: row.cost_cache_write_30m_micros,
         cost_cache_write_12h_micros: row.cost_cache_write_12h_micros,
+        cost_source: row.cost_source,
+        server_side_tool_usage: row
+            .server_side_tool_usage_json
+            .map(|json| {
+                serde_json::from_str::<BTreeMap<String, u64>>(&json).map_err(|error| {
+                    StorageError::Corrupted {
+                        message: format!(
+                            "request event list invalid server_side_tool_usage_json: {error}"
+                        ),
+                    }
+                })
+            })
+            .transpose()?,
     })
 }
 

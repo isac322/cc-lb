@@ -1,3 +1,6 @@
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -35,7 +38,7 @@ pub enum Upstream {
 }
 
 /// Provider implemented by an upstream.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     /// Anthropic API provider.
@@ -46,6 +49,18 @@ pub enum Provider {
     Gemini,
     /// xAI API provider.
     Xai,
+}
+
+impl Provider {
+    /// Stable lowercase wire identifier for this provider.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Gemini => "gemini",
+            Self::Xai => "xai",
+        }
+    }
 }
 
 /// Reconciled identity bound to one selected upstream's plugin dialect.
@@ -71,7 +86,7 @@ pub struct UpstreamIdentity {
 }
 
 /// Credential kind used by an upstream.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialKind {
     /// Anthropic API key credential.
@@ -150,6 +165,80 @@ impl UpstreamKind {
             Self::XaiOauth => "xai_oauth",
         }
     }
+
+    /// Returns the default [`CredentialMode`] for newly created records of this kind.
+    pub const fn default_credential_mode(self) -> CredentialMode {
+        match self {
+            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth | Self::XaiOauth => {
+                CredentialMode::Oauth
+            }
+            Self::AnthropicApiKey
+            | Self::OpenaiApiKey
+            | Self::GeminiApiKey
+            | Self::VertexApiKey
+            | Self::VertexCredential
+            | Self::XaiApiKey => CredentialMode::StoredSecret,
+        }
+    }
+
+    /// Returns `true` when this upstream kind supports Workload Identity Federation (`wif`) mode.
+    pub const fn supports_wif(self) -> bool {
+        matches!(
+            self,
+            Self::AnthropicApiKey
+                | Self::OpenaiApiKey
+                | Self::GeminiApiKey
+                | Self::VertexCredential
+        )
+    }
+}
+
+/// How an upstream obtains its outbound authentication credential.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialMode {
+    /// Static API key or static Google service-account/ADC JSON sealed in storage.
+    #[default]
+    StoredSecret,
+    /// Interactive OAuth refresh/access token bundle managed in storage.
+    Oauth,
+    /// Two-stage Workload Identity Federation exchanging a runtime subject assertion.
+    Wif,
+}
+
+impl CredentialMode {
+    /// Stable lowercase wire identifier used in storage, APIs, and metrics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StoredSecret => "stored_secret",
+            Self::Oauth => "oauth",
+            Self::Wif => "wif",
+        }
+    }
+}
+
+impl fmt::Display for CredentialMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing a [`CredentialMode`] string fails.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("invalid credential_mode `{0}`")]
+pub struct ParseCredentialModeError(String);
+
+impl FromStr for CredentialMode {
+    type Err = ParseCredentialModeError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "stored_secret" => Ok(Self::StoredSecret),
+            "oauth" => Ok(Self::Oauth),
+            "wif" => Ok(Self::Wif),
+            other => Err(ParseCredentialModeError(other.to_owned())),
+        }
+    }
 }
 
 /// Available upstream candidate for routing decisions.
@@ -190,6 +279,14 @@ pub struct UpstreamCandidate {
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_ID: Uuid = Uuid::from_u128(2);
 /// Stable registry name for the built-in subscription-preference router filter.
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_NAME: &str = "subscription-preference";
+/// Providers whose subscription quota semantics are supported by the built-in
+/// subscription-preference filter (single source of truth for runtime and admin).
+pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 4] = [
+    Provider::Anthropic,
+    Provider::Openai,
+    Provider::Gemini,
+    Provider::Xai,
+];
 
 /// Anthropic request/response header naming the workspace an org-scoped API key acts in.
 pub const ANTHROPIC_WORKSPACE_ID_HEADER: &str = "anthropic-workspace-id";

@@ -24,7 +24,17 @@ pub async fn record_admin_audit(
     let Some(storage) = &state.storage else {
         return Ok(());
     };
+    let ts = cc_lb_clock::unix_secs(state.clock.now());
+    storage
+        .append_audit(&admin_audit_entry(ts, Uuid::now_v7(), event))
+        .await
+}
 
+pub(crate) fn admin_audit_entry(
+    ts: u64,
+    request_id: Uuid,
+    event: AdminAuditEvent<'_>,
+) -> AuditEntry {
     let actor = event
         .identity
         .map(AdminIdentity::audit_fields)
@@ -36,29 +46,39 @@ pub async fn record_admin_audit(
         kind,
         email,
     } = actor;
+    let payload = match (
+        event.payload,
+        event.identity.and_then(|id| id.view_as_role.as_deref()),
+    ) {
+        (Some(Value::Object(mut map)), Some(role_id)) => {
+            map.insert("view_as_role".to_owned(), Value::String(role_id.to_owned()));
+            Some(Value::Object(map))
+        }
+        (None, Some(role_id)) => Some(json!({ "view_as_role": role_id })),
+        (Some(other), Some(role_id)) => Some(json!({ "detail": other, "view_as_role": role_id })),
+        (payload, None) => payload,
+    };
 
-    storage
-        .append_audit(&AuditEntry {
-            ts: cc_lb_clock::unix_secs(state.clock.now()),
-            request_id: Uuid::now_v7().to_string(),
-            principal_id: event.target_principal_id.unwrap_or("").to_owned(),
-            route: event.route.to_owned(),
-            upstream: event.target_upstream.unwrap_or("admin").to_owned(),
-            status: event.status,
-            input_tokens: Some(0),
-            output_tokens: Some(0),
-            duration_ms: 0,
-            api_key_id: event.api_key_id.map(str::to_owned),
-            admin_action: Some(event.action.to_owned()),
-            actor: Some(actor),
-            actor_authority: Some(authority),
-            actor_subject: Some(subject),
-            actor_kind: Some(kind),
-            actor_email: email,
-            payload: event.payload,
-            ..Default::default()
-        })
-        .await
+    AuditEntry {
+        ts,
+        request_id: request_id.to_string(),
+        principal_id: event.target_principal_id.unwrap_or("").to_owned(),
+        route: event.route.to_owned(),
+        upstream: event.target_upstream.unwrap_or("admin").to_owned(),
+        status: event.status,
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        duration_ms: 0,
+        api_key_id: event.api_key_id.map(str::to_owned),
+        admin_action: Some(event.action.to_owned()),
+        actor: Some(actor),
+        actor_authority: Some(authority),
+        actor_subject: Some(subject),
+        actor_kind: Some(kind),
+        actor_email: email,
+        payload,
+        ..Default::default()
+    }
 }
 
 pub async fn record_auth_rejected(

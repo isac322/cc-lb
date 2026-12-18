@@ -585,7 +585,7 @@ def config_text(
             f"token_env = {toml_string(TOKEN_ENV)}",
             "",
             "[circuit_breaker]",
-            "failures_to_open = 5",
+            "failures_to_open = 3",
             "window_secs = 10",
             "half_open_after_secs = 30",
         ]
@@ -802,9 +802,26 @@ def require_fresh_api(client: ApiClient) -> None:
 
 
 def create_upstream(client: ApiClient, body: dict[str, Any]) -> dict[str, Any]:
-    _, _, value = client.request("POST", "/admin/v1/upstreams", body=body, expected=(201,))
+    spec = dict(body)
+    base_url = spec.pop("base_url", None)
+    api_key = spec.pop("api_key_value", None)
+    _, _, value = client.request("POST", "/admin/v1/upstreams", body=spec, expected=(201,))
     if not isinstance(value, dict) or not isinstance(value.get("id"), str):
         raise FixtureError("upstream create response is missing id")
+    route = "api-key" if api_key is not None else "destination"
+    write = {}
+    if base_url is not None:
+        write["base_url"] = base_url
+    if api_key is not None:
+        write["api_key_value"] = api_key
+    if write:
+        _, _, value = client.request(
+            "PUT",
+            f"/admin/v1/upstreams/{value['id']}/{route}",
+            body=write,
+            headers={"If-Match": etag(int(value["spec_revision"]))},
+            expected=(200,),
+        )
     return value
 
 

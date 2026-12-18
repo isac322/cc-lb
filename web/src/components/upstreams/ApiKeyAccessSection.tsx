@@ -11,6 +11,7 @@ import {
   apiKeyAccessOf,
   type Upstream,
 } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   useRecheckApiKey,
   useUpdateUpstream,
@@ -86,6 +87,7 @@ export function ApiKeyAccessSection({
   endpointEditing,
   onEndpointEditingChange,
   onReplace,
+  onSwitchToWif,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
 }: {
@@ -101,14 +103,23 @@ export function ApiKeyAccessSection({
   onEndpointEditingChange?: (editing: boolean) => void;
   /** Opens the pane's Replace key dialog (one dialog for the whole pane). */
   onReplace: () => void;
+  /** Switches a stored-secret upstream to two-stage WIF in place. */
+  onSwitchToWif?: () => void;
   /** Anthropic usage reports worked before and now fail. */
   usageReportsStopped?: boolean;
   /** Whose figures Anthropic reports: this key's, or the whole workspace's. */
   usageAttribution?: 'api_key' | 'workspace';
 }) {
+  const can = useOrdinaryPermission();
+  const canReplace = can('upstream_credentials:update');
+  const canRecheck = can('upstreams:probe_stored');
+  const canEdit = can('upstreams:update');
+  const canChangeWorkspace = canEdit && canRecheck;
   const access = apiKeyAccessOf(upstream);
   const anthropic = upstream.kind === 'anthropic_api_key';
   const vertex = upstream.kind === 'vertex_api_key';
+  const canEditVertexTarget =
+    vertex && upstream.vertex?.express === false && canEdit;
   const providerLabel =
     upstream.kind === 'openai_api_key'
       ? 'OpenAI'
@@ -119,7 +130,7 @@ export function ApiKeyAccessSection({
           : 'Gemini';
   const recheck = useRecheckApiKey();
   const [ownEditing, setOwnEditing] = useState(false);
-  const editing = workspaceEditing ?? ownEditing;
+  const editing = canChangeWorkspace && (workspaceEditing ?? ownEditing);
   const setEditing = (next: boolean) => {
     setOwnEditing(next);
     onWorkspaceEditingChange?.(next);
@@ -152,7 +163,7 @@ export function ApiKeyAccessSection({
     );
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
-      {noticeOwnsRecheck ? null : (
+      {noticeOwnsRecheck || !canRecheck ? null : (
         <Button
           size="sm"
           variant="ghost"
@@ -162,11 +173,21 @@ export function ApiKeyAccessSection({
           {recheck.isPending ? 'Checking…' : 'Re-check'}
         </Button>
       )}
-      {anthropic && notice === 'rejected' ? null : (
-        <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
-          Replace key
+      {(!canReplace && !canEditVertexTarget) ||
+      (anthropic && notice === 'rejected') ? null : (
+        <Button
+          size="sm"
+          iconLeft={canReplace ? <KeyRound /> : undefined}
+          onClick={onReplace}
+        >
+          {canReplace ? 'Replace key' : 'Edit target'}
         </Button>
       )}
+      {onSwitchToWif && canReplace ? (
+        <Button size="sm" variant="ghost" onClick={onSwitchToWif}>
+          Switch to WIF
+        </Button>
+      ) : null}
     </div>
   );
 
@@ -193,16 +214,17 @@ export function ApiKeyAccessSection({
     ) : (
       shortId
     );
-  const changeWorkspace = orgScoped ? (
-    <button
-      type="button"
-      className={QUIET_LINK_CLASS}
-      aria-label="Change workspace"
-      onClick={() => setEditing(true)}
-    >
-      Change
-    </button>
-  ) : undefined;
+  const changeWorkspace =
+    orgScoped && canChangeWorkspace ? (
+      <button
+        type="button"
+        className={QUIET_LINK_CLASS}
+        aria-label="Change workspace"
+        onClick={() => setEditing(true)}
+      >
+        Change
+      </button>
+    ) : undefined;
 
   const inlineLink = (label: string, onClick: () => void) => (
     <button type="button" className={ANCHOR_CLASS} onClick={onClick}>
@@ -236,12 +258,16 @@ export function ApiKeyAccessSection({
           <StatusBadge key="b" tone="neutral" label="Estimated" />,
           <span key="l" className="text-text-muted">
             {foreignBase ? (
-              <>
-                {inlineLink("Use Anthropic's endpoint", () =>
-                  setEndpointEditing(true),
-                )}{' '}
-                → get reported usage.
-              </>
+              canReplace ? (
+                <>
+                  {inlineLink("Use Anthropic's endpoint", () =>
+                    setEndpointEditing(true),
+                  )}{' '}
+                  → get reported usage.
+                </>
+              ) : (
+                'Reported usage requires the Anthropic endpoint.'
+              )
             ) : access.usage_report === 'error' ? (
               <>
                 Anthropic didn't answer
@@ -289,9 +315,11 @@ export function ApiKeyAccessSection({
             tone="warning"
             title="No workspace chosen"
             action={
-              <Button size="sm" onClick={() => setEditing(true)}>
-                Choose workspace
-              </Button>
+              canChangeWorkspace ? (
+                <Button size="sm" onClick={() => setEditing(true)}>
+                  Choose workspace
+                </Button>
+              ) : undefined
             }
           >
             Choose one → finish setting up this key.

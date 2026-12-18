@@ -15,9 +15,9 @@ use cc_lb_storage_conformance::{
         anthropic_compatibility_kv_store, atomicity, cache_keepalive_session_reads, managed_keys,
         organization_metadata_store, plan_tier_store, plugin_registry_store,
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
-        request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
+        rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
-        thread_sticky_subagent_store, upstream_api_key_store, upstream_rate_limit_store,
+        upstream_api_key_stop_store, upstream_api_key_store, upstream_rate_limit_store,
         upstream_subscription_metadata_store, upstream_subscription_quota_store,
         usage_rollup_principal_costs, warmup_attempts_store,
     },
@@ -314,6 +314,14 @@ fn request_event_latency_stage_round_trip_sqlite() {
     run_sqlite_scenario(
         "request_event_latency_stage_round_trip",
         storage_roundtrips_latency_stages::request_event_latency_stage_round_trip,
+    );
+}
+
+#[test]
+fn request_event_harness_identity_round_trip_sqlite() {
+    run_sqlite_scenario(
+        "request_event_harness_identity_round_trip",
+        request_event_list::request_event_harness_identity_round_trip,
     );
 }
 
@@ -776,6 +784,51 @@ fn price_catalog_corrupted_payload_hash_is_rejected_sqlite() {
     );
 }
 
+macro_rules! upstream_api_key_stop_store_sqlite_test {
+    ($test_name:ident, $scenario:ident) => {
+        #[test]
+        fn $test_name() {
+            run_sqlite_scenario(
+                stringify!($scenario),
+                upstream_api_key_stop_store::$scenario,
+            );
+        }
+    };
+}
+
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_record_fenced_idempotent_invalid_dominates_sqlite,
+    record_is_fenced_idempotent_and_invalid_dominates
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_secret_rotation_clears_cosmetic_edit_retains_sqlite,
+    secret_rotation_clears_and_cosmetic_edit_retains
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_vertex_auth_rejection_follows_the_target_sqlite,
+    vertex_auth_rejection_follows_the_target
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_disabled_keeps_stop_skips_probes_sqlite,
+    disabled_upstream_keeps_stop_but_skips_probes
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_probe_claim_exclusive_outcomes_fenced_sqlite,
+    probe_claim_is_exclusive_and_outcomes_are_fenced
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_probe_outcomes_reschedule_recover_invalidate_sqlite,
+    probe_outcomes_reschedule_recover_and_invalidate
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_expedite_and_clear_invalid_guarded_sqlite,
+    expedite_and_clear_invalid_are_guarded
+);
+upstream_api_key_stop_store_sqlite_test!(
+    api_key_stop_survives_restart_sqlite,
+    stops_survive_restart
+);
+
 macro_rules! upstream_api_key_store_sqlite_test {
     ($test_name:ident, $scenario:ident) => {
         #[test]
@@ -867,11 +920,33 @@ upstream_api_key_store_sqlite_test!(
 );
 
 #[test]
-fn thread_sticky_subagent_store_sqlite() {
-    run_sqlite_scenario(
-        "thread_sticky_subagent_store",
-        thread_sticky_subagent_store::run_all,
+fn rbac_store_sqlite() {
+    run_sqlite_scenario_with_backend(
+        "rbac_store",
+        SqliteConformanceBackend {
+            use_template: false,
+        },
+        rbac_store::run_all,
     );
+}
+
+#[tokio::test]
+async fn rbac_store_upgrades_from_prior_schema_sqlite() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("rbac-upgrade.sqlite").display()
+    );
+    let storage = open_sqlite(&url, system_clock()).await?;
+    {
+        let mut conn = storage.pool().acquire().await?;
+        sqlx::migrate!("../cc-lb-storage-sqlite/migrations")
+            .run_direct(Some(146), &mut *conn, false)
+            .await?;
+    }
+    let result = rbac_store::upgrade_preserves_existing_rows(&storage).await;
+    storage.pool().close().await;
+    result
 }
 
 fn run_sqlite_scenario<F, Fut>(name: &str, scenario: F)

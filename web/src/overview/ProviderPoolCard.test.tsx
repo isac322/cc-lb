@@ -2,196 +2,114 @@ import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { poolGroupPlaceholders } from '../components/upstreams/quotaWindowVisibility';
 import { PoolQuotaLegend } from '../designs/default/OverviewPage';
-import type { AggregateResponse, PoolHistoryWindowResponse } from '../lib/api';
-import { poolWindowPace, poolWindowResets } from '../routes/-overviewPoolQuota';
-import { presentProviderWindows } from './ProviderPoolCard';
+import type { PoolHistoryWindowResponse } from '../lib/api';
+import {
+  poolQuotaWindowsPresent,
+  poolWindowPace,
+  poolWindowResets,
+} from '../routes/-overviewPoolQuota';
 
 const NOW = 1_700_000_000;
+const GEMINI = ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'];
 
 afterEach(cleanup);
 
-function aggregateWindow(
+function reading(
   window: string,
-  state: string,
-  utilizationPercent: number | null,
-): AggregateResponse['windows'][number] {
+  eligible: number,
+  used: number | null,
+): PoolHistoryWindowResponse {
   return {
     window,
-    cc_window_start_unix_secs: NOW - 3600,
-    cc_window_reset_unix_secs: NOW + 3600,
-    pool_pace_fraction: state === 'absent' ? null : 0.5,
-    next_reset_unix_secs: state === 'absent' ? null : NOW + 3600,
-    used_tokens: 100,
-    utilization: utilizationPercent == null ? null : utilizationPercent / 100,
-    utilization_percent: utilizationPercent,
-    capacity_to_now_tokens_estimate: 500,
-    projected_capacity_tokens_estimate: 1000,
-    remaining_to_now_tokens_estimate: 400,
-    confidence: 'high',
-    contributing_upstreams: state === 'absent' ? 0 : 1,
-    stale_upstreams: 0,
-    missing_capacity_upstreams: state === 'absent' ? 1 : 0,
-    provider_lots: [
-      {
-        upstream_id: 'upstream-1',
-        upstream_name: 'Upstream One',
-        window,
-        source: 'oauth',
-        state,
-        provider_start_unix_secs: NOW - 3600,
-        provider_reset_unix_secs: NOW + 3600,
-        observed_at_unix_millis: NOW * 1000,
-        utilization:
-          utilizationPercent == null ? null : utilizationPercent / 100,
-        capacity_estimate_tokens: 1000,
-        used_before_cc_window_tokens: 0,
-        capacity_to_now_tokens_estimate: 500,
-        projected_capacity_tokens_estimate: 1000,
-        confidence: 'high',
-        capacity_ratio: 1,
-      },
-    ],
-    caveats: [],
-  };
-}
-
-function aggregate(
-  windows: readonly AggregateResponse['windows'][number][],
-): AggregateResponse {
-  return {
-    now_unix_secs: NOW,
-    window_anchor_unix_secs: NOW,
-    max_staleness_secs: 300,
-    upstream_count: 1,
-    windows: [...windows],
-    caveats: [],
-  };
-}
-
-function history(windows: readonly string[]): PoolHistoryWindowResponse[] {
-  return windows.map((window) => ({
-    window,
-    latest: {
+    latest: null,
+    current: {
       snapshot_at_unix_secs: NOW,
-      utilization: 0.4,
-      utilization_percent: 40,
-      contributing_upstreams: 1,
-      eligible_upstreams: 1,
-      stale_upstreams: 0,
-      max_observed_at_unix_millis: NOW * 1000,
+      utilization: used == null ? null : used / 100,
+      utilization_percent: used,
+      contributing_upstreams: used == null ? 0 : eligible,
+      eligible_upstreams: eligible,
+      stale_upstreams: used == null ? eligible : 0,
+      max_observed_at_unix_millis: used == null ? null : NOW * 1000,
+      max_staleness_secs: 300,
+      pool_pace_fraction: used == null ? null : 0.54,
+      next_reset_unix_secs: used == null ? null : NOW + 7200,
     },
-    series: [{ snapshot_at_unix_secs: NOW, utilization_percent: 40 }],
-  }));
+    series: [],
+  };
 }
 
-describe('presentProviderWindows', () => {
-  it('hides an absent 5h pool window even when old history remains', () => {
-    const result = presentProviderWindows(
-      ['5h', '7d', '7d_fable'],
-      aggregate([
-        aggregateWindow('5h', 'absent', null),
-        aggregateWindow('7d', 'ready', 40),
-      ]),
-      history(['5h', '7d']),
-      false,
-    );
-
-    expect(result).toEqual(['7d']);
-  });
-
-  it('shows the 5h pool window again when a later sample returns', () => {
-    const result = presentProviderWindows(
-      ['5h', '7d', '7d_fable'],
-      aggregate([
-        aggregateWindow('5h', 'ready', 42),
-        aggregateWindow('7d', 'ready', 40),
-      ]),
-      history(['5h', '7d']),
-      false,
-    );
-
-    expect(result).toEqual(['5h', '7d']);
-  });
-  it('keeps a fresh first provider reading visible before history has snapshots', () => {
-    const windows = history(['gemini_5h', 'third_party_7d']).map((entry) => ({
-      ...entry,
-      series: [],
-    }));
+describe('pool window visibility', () => {
+  it('hides an absent window despite old history and restores it after recovery', () => {
+    const windows = ['5h', '7d', '7d_fable'];
+    const recorded = [
+      { snapshot_at_unix_secs: NOW - 60, utilization_percent: 40 },
+    ];
+    const weekly = reading('7d', 1, 40);
     expect(
-      presentProviderWindows(
-        ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
-        undefined,
+      poolQuotaWindowsPresent(
+        [{ ...reading('5h', 0, null), series: recorded }, weekly],
         windows,
         false,
       ),
-    ).toEqual(['gemini_5h', 'third_party_7d']);
+    ).toEqual(['7d']);
+    expect(
+      poolQuotaWindowsPresent(
+        [{ ...reading('5h', 1, 42), series: recorded }, weekly],
+        windows,
+        false,
+      ),
+    ).toEqual(['5h', '7d']);
   });
 
-  it('keeps an all-stale eligible pool visible with no historical numeric reading', () => {
-    const windows = history(['5h']).map((entry) => ({
-      ...entry,
-      latest: {
-        ...entry.latest,
-        snapshot_at_unix_secs: NOW,
-        utilization: null,
-        utilization_percent: null,
-        eligible_upstreams: 1,
-        contributing_upstreams: 0,
-        stale_upstreams: 1,
-        max_observed_at_unix_millis: null,
-      },
-      series: [],
-    }));
-    expect(
-      presentProviderWindows(['5h', '7d'], undefined, windows, false),
-    ).toEqual(['5h']);
+  it('shows the first live reading and an all-stale eligible window before history exists', () => {
+    const windows = [
+      reading('gemini_5h', 1, 40),
+      reading('third_party_7d', 1, null),
+    ];
+    expect(poolQuotaWindowsPresent(windows, GEMINI, false)).toEqual([
+      'gemini_5h',
+      'third_party_7d',
+    ]);
   });
-  it('uses live eligibility instead of superseded aggregate lots for provider windows', () => {
-    const entry = history(['5h'])[0];
-    if (!entry?.latest) throw new Error('Expected a fixture reading');
-    const live = {
-      ...entry,
-      latest: { ...entry.latest, max_staleness_secs: 300 },
-    };
+
+  it('keeps xAI stale historical evidence but hides an explicitly ineligible window', () => {
+    const series = [
+      { snapshot_at_unix_secs: NOW - 60, utilization_percent: 50 },
+    ];
+    const windows = [
+      { ...reading('xai_weekly', 1, null), series },
+      { ...reading('xai_monthly', 0, null), series },
+    ];
     expect(
-      presentProviderWindows(
-        ['5h'],
-        aggregate([aggregateWindow('5h', 'absent', null)]),
-        [live],
+      poolQuotaWindowsPresent(windows, ['xai_weekly', 'xai_monthly'], false),
+    ).toEqual(['xai_weekly']);
+  });
+
+  it('shows only reported xAI windows, rather than every eligible window', () => {
+    expect(
+      poolQuotaWindowsPresent(
+        [reading('xai_weekly', 1, 73), reading('xai_monthly', 1, null)],
+        ['xai_weekly', 'xai_monthly'],
         false,
       ),
-    ).toEqual(['5h']);
-    expect(
-      presentProviderWindows(
-        ['5h'],
-        aggregate([aggregateWindow('5h', 'ready', 40)]),
-        [{ ...live, latest: { ...live.latest, eligible_upstreams: 0 } }],
-        false,
-      ),
-    ).toEqual([]);
+    ).toEqual(['xai_weekly']);
   });
 });
 
 describe('provider pool quota legend', () => {
   it.each(['5h', 'gemini_5h'])(
-    'uses weighted account pace and the next account reset for %s',
+    'uses weighted account pace and the next reset for %s',
     (window) => {
-      const entry = {
-        ...aggregateWindow(window, 'fresh', 87.6),
-        pool_pace_fraction: 0.54,
-        next_reset_unix_secs: NOW + 2 * 3600,
-      };
-      const response = aggregate([entry]);
+      const history = [reading(window, 1, 87.6)];
       render(
         <PoolQuotaLegend
           latest={{ [window]: 87.6 }}
           nowUnixSecs={NOW}
-          paces={poolWindowPace(response)}
-          resets={poolWindowResets(response)}
+          paces={poolWindowPace(history)}
+          resets={poolWindowResets(history)}
           windows={[window]}
         />,
       );
-
       const row = screen.getByTestId('pool-quota-legend-slot');
       const tick = row.querySelector('[data-slot="pace-marker"]');
       expect(tick?.getAttribute('data-pace-pct')).toBe('54');
@@ -209,23 +127,19 @@ describe('provider pool quota legend', () => {
     },
   );
 
-  it('draws no pace tick when the server has no pace despite an upcoming reset', () => {
-    const response = aggregate([
-      {
-        ...aggregateWindow('5h', 'fresh', 87.6),
-        pool_pace_fraction: null,
-      },
-    ]);
+  it('draws no pace tick without a reported pace despite an upcoming reset', () => {
+    const entry = reading('5h', 1, 87.6);
+    if (!entry.current) throw new Error('Fixture must carry the live reading');
+    entry.current.pool_pace_fraction = null;
     render(
       <PoolQuotaLegend
         latest={{ '5h': 87.6 }}
         nowUnixSecs={NOW}
-        paces={poolWindowPace(response)}
-        resets={poolWindowResets(response)}
+        paces={poolWindowPace([entry])}
+        resets={poolWindowResets([entry])}
         windows={['5h']}
       />,
     );
-
     const row = screen.getByTestId('pool-quota-legend-slot');
     expect(row.querySelector('[data-slot="pace-marker"]')).toBeNull();
     expect(
@@ -237,23 +151,19 @@ describe('provider pool quota legend', () => {
   });
 
   it('keeps a zero pace tick without inventing an account reset', () => {
-    const response = aggregate([
-      {
-        ...aggregateWindow('5h', 'fresh', 40),
-        pool_pace_fraction: 0,
-        next_reset_unix_secs: null,
-      },
-    ]);
+    const entry = reading('5h', 1, 40);
+    if (!entry.current) throw new Error('Fixture must carry the live reading');
+    entry.current.pool_pace_fraction = 0;
+    entry.current.next_reset_unix_secs = null;
     render(
       <PoolQuotaLegend
         latest={{ '5h': 40 }}
         nowUnixSecs={NOW}
-        paces={poolWindowPace(response)}
-        resets={poolWindowResets(response)}
+        paces={poolWindowPace([entry])}
+        resets={poolWindowResets([entry])}
         windows={['5h']}
       />,
     );
-
     const row = screen.getByTestId('pool-quota-legend-slot');
     expect(
       row
@@ -265,7 +175,7 @@ describe('provider pool quota legend', () => {
     ).toBe('—');
   });
 
-  it('shows the pool credit balance as an integer legend row, flagging a partial balance', () => {
+  it('shows integer credits and reports partial coverage', () => {
     const point = {
       at_unix_millis: NOW * 1000,
       balance: '1284.75',
@@ -281,7 +191,6 @@ describe('provider pool quota legend', () => {
         windows={['7d']}
       />,
     );
-
     const row = screen.getByTestId('pool-quota-legend-credits');
     expect(
       row.querySelector('[data-slot="pool-quota-legend-credits-value"]')
@@ -294,66 +203,18 @@ describe('provider pool quota legend', () => {
   });
 });
 
-describe('Gemini group placeholder in the provider pool card', () => {
-  const GEMINI = ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'];
-
-  function legendFor(
-    response: AggregateResponse,
-    windows: PoolHistoryWindowResponse[],
-  ) {
-    const visible = presentProviderWindows(GEMINI, response, windows, false);
-    const placeholders = poolGroupPlaceholders(
-      GEMINI,
-      visible,
-      response,
-      windows,
-      false,
-    );
-    return { visible, placeholders };
-  }
-
-  /** A live `/pool-history` reading, as the server returns it for OpenAI and Gemini. */
-  function liveHistory(
-    window: string,
-    eligible: number,
-    used: number | null,
-  ): PoolHistoryWindowResponse {
-    return {
-      window,
-      latest: {
-        snapshot_at_unix_secs: NOW,
-        utilization: used == null ? null : used / 100,
-        utilization_percent: used,
-        contributing_upstreams: used == null ? 0 : eligible,
-        eligible_upstreams: eligible,
-        stale_upstreams: 0,
-        max_observed_at_unix_millis: used == null ? null : NOW * 1000,
-        oldest_observed_at_unix_millis: used == null ? null : NOW * 1000,
-        max_staleness_secs: 300,
-        missing_observation_upstreams: 0,
-      },
-      series:
-        used == null
-          ? []
-          : [{ snapshot_at_unix_secs: NOW, utilization_percent: used }],
-    };
-  }
-
-  it('QA-1: keeps an all-absent 5h beside a reported 7d as not reported', () => {
-    // Real server output: `/aggregate` omits every all-absent window, while the
-    // live `/pool-history` keeps it with no eligible upstream.
-    const { visible, placeholders } = legendFor(
-      aggregate([aggregateWindow('gemini_7d', 'fresh', 100)]),
-      [
-        liveHistory('gemini_5h', 0, null),
-        liveHistory('gemini_7d', 1, 100),
-        liveHistory('third_party_5h', 0, null),
-        liveHistory('third_party_7d', 0, null),
-      ],
-    );
+describe('Gemini pool group placeholders', () => {
+  it('keeps an absent 5h window beside a reported 100% weekly window without fabricating 5h usage', () => {
+    const windows = [
+      reading('gemini_5h', 0, null),
+      reading('gemini_7d', 1, 100),
+      reading('third_party_5h', 0, null),
+      reading('third_party_7d', 0, null),
+    ];
+    const visible = poolQuotaWindowsPresent(windows, GEMINI, false);
+    const placeholders = poolGroupPlaceholders(GEMINI, visible, windows, false);
     expect(visible).toEqual(['gemini_7d']);
     expect(placeholders).toEqual({ gemini_5h: 'not-reported' });
-
     render(
       <PoolQuotaLegend
         latest={{ gemini_7d: 100 }}
@@ -381,43 +242,28 @@ describe('Gemini group placeholder in the provider pool card', () => {
     ).toBe('100%');
   });
 
-  it('QA-3: a sibling without absent lots has no reading', () => {
-    const { placeholders } = legendFor(
-      aggregate([aggregateWindow('third_party_5h', 'fresh', 30)]),
-      history(['third_party_5h']),
-    );
-    expect(placeholders).toEqual({ third_party_7d: 'no-reading' });
+  it('distinguishes no reading from confirmed absence', () => {
+    const windows = [reading('third_party_5h', 1, 30)];
+    expect(
+      poolGroupPlaceholders(GEMINI, ['third_party_5h'], windows, false),
+    ).toEqual({ third_party_7d: 'no-reading' });
   });
 
-  it('QA-2/4: no placeholder when both or neither group window is reported, or while loading', () => {
+  it('does not create a placeholder when both or neither group window is visible, while loading, or for other providers', () => {
+    const windows = [
+      reading('gemini_5h', 1, 20),
+      reading('gemini_7d', 1, 40),
+      reading('third_party_5h', 0, null),
+      reading('third_party_7d', 0, null),
+    ];
     expect(
-      legendFor(
-        aggregate([
-          aggregateWindow('gemini_5h', 'fresh', 20),
-          aggregateWindow('gemini_7d', 'fresh', 40),
-          aggregateWindow('third_party_5h', 'absent', null),
-          aggregateWindow('third_party_7d', 'absent', null),
-        ]),
-        history(['gemini_5h', 'gemini_7d']),
-      ).placeholders,
+      poolGroupPlaceholders(GEMINI, ['gemini_5h', 'gemini_7d'], windows, false),
     ).toEqual({});
     expect(
-      poolGroupPlaceholders(GEMINI, ['gemini_7d'], undefined, undefined, true),
+      poolGroupPlaceholders(GEMINI, ['gemini_7d'], undefined, true),
     ).toEqual({});
     expect(
-      poolGroupPlaceholders(['5h', '7d'], ['7d'], undefined, undefined, false),
+      poolGroupPlaceholders(['5h', '7d'], ['7d'], undefined, false),
     ).toEqual({});
-  });
-
-  it('falls back to all-absent aggregate lots without a live reading', () => {
-    expect(
-      legendFor(
-        aggregate([
-          aggregateWindow('gemini_5h', 'absent', null),
-          aggregateWindow('gemini_7d', 'fresh', 100),
-        ]),
-        history(['gemini_7d']),
-      ).placeholders,
-    ).toEqual({ gemini_5h: 'not-reported' });
   });
 });

@@ -90,6 +90,35 @@ describe('useLiveEventStream', () => {
     expect(result.current.status).toBe('connecting');
   });
 
+  it('allows filtered partials to return but blocks late updates after final removal', () => {
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useLiveEventStream({}), { wrapper });
+    const send = eventSourceOptionsAt(0).onMessage;
+    if (!send) throw new Error('Expected an EventSource message handler');
+    const partial = {
+      data: JSON.stringify({ phase: 'partial', payload: { event_id: 'task' } }),
+    };
+    for (const finalized of [false, undefined]) {
+      act(() => {
+        send(partial);
+      });
+      expect(result.current.eventsMap.has('task')).toBe(true);
+      act(() => {
+        send({
+          event: 'remove',
+          data: JSON.stringify({ event_id: 'task', finalized }),
+        });
+      });
+      expect(result.current.eventsMap.has('task')).toBe(false);
+      act(() => {
+        send(partial);
+      });
+      expect(result.current.eventsMap.has('task')).toBe(finalized === false);
+    }
+  });
+
   it('increments malformedFrameCount on corrupted SSE frame', () => {
     const wrapper = ({ children }: { children: React.ReactNode }) => (
       <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>

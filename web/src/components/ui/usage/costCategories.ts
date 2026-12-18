@@ -7,13 +7,14 @@ import { USAGE_CATEGORIES, type UsageCategoryKey } from './sliceColors';
 // view cannot disagree with a token bar or a breakdown shown in another.
 
 /**
- * Cost an authoritative total reports that no category accounts for — windows
- * rolled up before per-category cost was persisted. Neutral on purpose: it is
- * missing bookkeeping, not a sixth kind of token.
+ * Cost an authoritative total reports that no per-token category accounts for:
+ * unsplit / total-only costs (unlisted models, server tools, images, or legacy
+ * rows rolled up before per-category cost was persisted). Neutral on purpose:
+ * it is unsplit bookkeeping, not a sixth kind of token.
  */
 export const UNATTRIBUTED_CATEGORY = {
   key: 'unattributed',
-  label: 'Unattributed',
+  label: 'Unsplit / total-only',
   color: 'var(--color-neutral)',
 } as const;
 

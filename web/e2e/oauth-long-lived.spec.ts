@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { UpstreamOAuthStatusResponse } from '../src/lib/api';
 
 type UpstreamFixture = {
@@ -97,10 +98,36 @@ async function installAppFixtures(
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {
-      return json(200, { upstreams });
+      const {
+        has_credentials,
+        status,
+        expires_at_unix_secs,
+        refresh_token_present,
+        refresh_token_expires_at_unix_secs,
+        mode,
+        can_refresh,
+      } = oauthStatus;
+      return json(200, {
+        upstreams: upstreams.map((row) => ({
+          ...row,
+          oauth_reconnect: {
+            has_credentials,
+            status,
+            expires_at_unix_secs,
+            refresh_token_present,
+            refresh_token_expires_at_unix_secs,
+            mode,
+            can_refresh,
+          },
+        })),
+      });
+    }
+    if (pathname === '/admin/v1/principals' && method === 'GET') {
+      return json(200, { principals: [] });
     }
     if (pathname === '/admin/v1/plugins/registry' && method === 'GET') {
       return json(200, { entries: [] });
@@ -135,6 +162,17 @@ async function installAppFixtures(
         upstreams: upstreams.map((upstream) => ({ id: upstream.id, name: upstream.name, status: upstream.enabled ? 'active' : 'disabled', last_apply_at_unix_secs: null, last_apply_error: null })),
       });
     }
+    if (pathname === '/admin/v1/dashboard/summary') {
+      const now = Math.floor(Date.now() / 1000);
+      return json(200, {
+        range: url.searchParams.get('range') ?? '7d',
+        step: 'hour',
+        window_start_unix_secs: now - 3600,
+        window_end_unix_secs: now,
+        observed: true,
+        sparkline: { buckets: [] },
+      });
+    }
     if (pathname === '/admin/v1/dashboard/usage') {
       return json(200, {
         range: url.searchParams.get('range') ?? '24h',
@@ -148,6 +186,22 @@ async function installAppFixtures(
     }
     if (pathname === '/admin/v1/events/recent') {
       return json(200, { events: [], observed: true, count: 0, limit: 5 });
+    }
+    if (pathname === '/admin/v1/events/stream') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: ': connected\n\n',
+      });
+    }
+    if (pathname === '/admin/v1/upstreams/limit-resets') {
+      return json(200, { upstreams: [] });
+    }
+    if (pathname === '/admin/v1/subscription-quotas/pool-history') {
+      return json(200, {
+        now_unix_secs: Math.floor(Date.now() / 1000),
+        windows: [],
+      });
     }
     if (pathname === '/admin/v1/subscription-quotas/latest') {
       return json(200, {
@@ -225,14 +279,49 @@ test.describe('OAuth long-lived credential display', () => {
   test('Scenario: long-lived credential inside the 14-day window nudges reconnect off the access-token clock', async ({
     page,
   }) => {
+    await page.clock.install();
+    const statusRequests: string[] = [];
+    const successfulStatusRequests: string[] = [];
+    let successfulInventoryReads = 0;
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname;
+      if (path.endsWith('/oauth/status')) statusRequests.push(path);
+    });
+    page.on('response', (response) => {
+      if (response.status() !== 200) return;
+      const path = new URL(response.url()).pathname;
+      if (path.endsWith('/oauth/status')) successfulStatusRequests.push(path);
+      if (path === '/admin/v1/upstreams') successfulInventoryReads++;
+    });
     const now = Math.floor(Date.now() / 1000);
     await installAppFixtures(page, {
       oauthStatus: longLivedStatus(now + 10 * DAY_SECS),
     });
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/upstreams?selectedId=oauth-healthy');
 
+    await page.goto('/');
+    await expect(
+      page.getByText('1 OAuth connection needs attention'),
+    ).toBeVisible();
+    await expect(
+      page.getByRole('link', { name: /1 OAuth account needs attention/ }),
+    ).toBeVisible();
+    expect(statusRequests).toEqual([]);
+
+    await page.goto('/upstreams?selectedId=oauth-healthy');
     await expect(page.getByTestId('oauth-status-loaded-grid')).toBeVisible();
+    const detailStatus = '/admin/v1/upstreams/oauth-healthy/oauth/status';
+    expect([...new Set(statusRequests)]).toEqual([detailStatus]);
+    // The development mount may cancel and restart a fetch under StrictMode.
+    expect(successfulStatusRequests).toEqual([detailStatus]);
+    const initialStatusAttempts = statusRequests.length;
+    const initialInventoryReads = successfulInventoryReads;
+    await page.clock.fastForward(31_000);
+    await expect
+      .poll(() => successfulInventoryReads)
+      .toBeGreaterThan(initialInventoryReads);
+    expect(statusRequests).toHaveLength(initialStatusAttempts);
+    expect(successfulStatusRequests).toEqual([detailStatus]);
 
     const notice = page
       .getByRole('status')

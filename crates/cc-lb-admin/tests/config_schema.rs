@@ -3,6 +3,8 @@ use crate::config_admin_common;
 use std::fs;
 
 use axum::http::StatusCode;
+use cc_lb_config::{AntigravityOAuthConfig, STORAGE_URL_REDACTION_SENTINEL};
+use cc_lb_storage_api::{ConfigDraftState, ConfigStore};
 use config_admin_common::{
     app, authed_json, temp_storage, test_state_with_config_path, unauthenticated_status,
     write_config_file,
@@ -115,6 +117,78 @@ async fn editor_redacts_storage_url_as_whole_value() {
     let serialized = String::from_utf8_lossy(&bytes);
     assert!(!serialized.contains(secret));
     assert!(!serialized.contains(listener_secret));
+}
+
+#[tokio::test]
+async fn editor_redacts_antigravity_secrets_in_every_copy() {
+    let (dir, storage) = temp_storage().await;
+    let file_secret = "file-secret-for-test";
+    let running_secret = "running-secret-for-test";
+    let legacy_secret = "legacy-draft-secret-for-test";
+    let mut config = config_admin_common::minimal_config();
+    config.oauth.antigravity = Some(AntigravityOAuthConfig {
+        client_secret: file_secret.to_owned(),
+        ..Default::default()
+    });
+    let path = write_config_file(dir.path(), &config);
+    config.oauth.antigravity.as_mut().unwrap().client_secret = running_secret.to_owned();
+    storage
+        .put_config_draft(
+            ConfigDraftState {
+                draft: Some(serde_json::json!({
+                    "oauth": { "antigravity": { "client_secret": legacy_secret } },
+                })),
+                ..Default::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    let app = app(test_state_with_config_path(config, Some(storage), path));
+
+    let (status, _, json, bytes) = authed_json(app, "GET", "/admin/v1/config/editor", None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    for copy in ["file_config", "effective_config", "draft"] {
+        assert_eq!(
+            json[copy]["oauth"]["antigravity"]["client_secret"], STORAGE_URL_REDACTION_SENTINEL,
+            "{copy}"
+        );
+    }
+    assert!(json["default_config"]["oauth"].get("antigravity").is_none());
+    let body = String::from_utf8_lossy(&bytes);
+    for secret in [file_secret, running_secret, legacy_secret] {
+        assert!(!body.contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn editor_keeps_empty_antigravity_secrets_empty() {
+    let (dir, storage) = temp_storage().await;
+    let mut config = config_admin_common::minimal_config();
+    config.oauth.antigravity = Some(AntigravityOAuthConfig::default());
+    let path = write_config_file(dir.path(), &config);
+    let app = app(test_state_with_config_path(config, Some(storage), path));
+    let (status, _, _, _) = authed_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/config/draft",
+        Some(serde_json::json!({
+            "draft": { "oauth": { "antigravity": { "client_secret": "" } } },
+            "expected_revision": 0,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, _, json, _) = authed_json(app, "GET", "/admin/v1/config/editor", None).await;
+
+    for copy in ["file_config", "effective_config", "draft"] {
+        assert_eq!(
+            json[copy]["oauth"]["antigravity"]["client_secret"], "",
+            "{copy}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1025,6 +1025,105 @@ async fn spawn_usage_sequence_server(
 }
 
 #[tokio::test]
+async fn oauth_usage_tick_reuses_latest_version_for_401_retry() {
+    use cc_lb_control::anthropic_compat::{CLAUDE_CODE_LATEST_VERSION_KEY, claude_code_user_agent};
+    use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
+    use cc_lb_scheduler::worker::CronJob;
+    use cc_lb_storage_api::AnthropicCompatibilityKvStore;
+
+    let mut fixture = DispatchFixture::new().await;
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let storage = fixture.storage.clone();
+    let claim_guard = Arc::new(CompleteRefreshClaimGuard {
+        storage: storage.clone(),
+        aead: fixture.aead.clone(),
+        replacement_access_token: "local-retry-usage-token".to_owned(),
+        calls: refresh_calls.clone(),
+    });
+    install_lazy_refresher(&mut fixture, claim_guard);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let upstream = create_usage_poll_upstream(
+        &fixture,
+        UpstreamKind::AnthropicOauth,
+        Default::default(),
+        base_url,
+        "local-first-usage-token",
+    )
+    .await;
+    const FIRST: &str = "2.1.999";
+    const SECOND: &str = "2.1.1000";
+    storage
+        .put_compatibility_kv_value(CLAUDE_CODE_LATEST_VERSION_KEY, FIRST, 1_700_000_000, None)
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = axum::Router::new().route(
+        "/api/oauth/usage",
+        axum::routing::get(move |request: axum::extract::Request| {
+            let storage = storage.clone();
+            let tx = tx.clone();
+            async move {
+                let headers = request.headers();
+                tx.send(headers.clone()).unwrap();
+                if headers[http::header::AUTHORIZATION] == "Bearer local-first-usage-token" {
+                    storage
+                        .put_compatibility_kv_value(
+                            CLAUDE_CODE_LATEST_VERSION_KEY,
+                            SECOND,
+                            1_700_000_001,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::FORBIDDEN
+                }
+            }
+        }),
+    );
+    let actual = async {
+        fixture
+            .dispatch
+            .dispatch_singleton(CronJob::OAuthUsagePoll(OAuthUsagePollCronJob::new(
+                1_700_000_000,
+            )))
+            .await
+            .unwrap();
+        for token in ["local-first-usage-token", "local-retry-usage-token"] {
+            let headers = rx.try_recv().expect("initial request and retry");
+            assert_eq!(
+                headers[http::header::AUTHORIZATION],
+                format!("Bearer {token}")
+            );
+            assert_eq!(
+                headers[http::header::USER_AGENT],
+                claude_code_user_agent(FIRST)
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.latest_version_reads.load(Ordering::Relaxed), 1);
+        let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.oauth_token_generation,
+            upstream.oauth_token_generation + 1
+        );
+        assert!(stored.last_apply_error.is_none());
+    };
+    tokio::select! {
+        result = axum::serve(listener, app) => panic!("usage fixture stopped: {result:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), actual) => {
+            result.expect("usage fixture timed out");
+        },
+    }
+}
+
+#[tokio::test]
 async fn poll_usage_post_refresh_unauthorized_persists_status_401_and_skips_next_poll() {
     use cc_lb_oauth_protocol::GeminiOAuthProfile;
     use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollObservation;

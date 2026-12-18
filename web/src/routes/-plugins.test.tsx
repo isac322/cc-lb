@@ -63,6 +63,19 @@ vi.mock('@tanstack/react-router', async () => {
   );
   return {
     ...actual,
+    Link: ({
+      to,
+      children,
+      className,
+    }: {
+      to?: string;
+      children?: React.ReactNode;
+      className?: string;
+    }) => (
+      <a href={typeof to === 'string' ? to : '#'} className={className}>
+        {children}
+      </a>
+    ),
     useNavigate: () => (args: NavigateArgs) => {
       navigateMock(args);
       const search = args.search;

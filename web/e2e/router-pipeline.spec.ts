@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 type PluginChainEntry = {
   id: string;
@@ -220,6 +221,7 @@ async function installRouterPipelineFixtures(
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (method === 'GET' && pathname === '/admin/v1/principals') {
@@ -390,6 +392,15 @@ async function installRouterPipelineFixtures(
       }
     }
 
+    if (method === 'GET' && pathname === '/admin/v1/federation/issuers') {
+      return json(200, { issuers: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/rules') {
+      return json(200, { rules: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/identities') {
+      return json(200, { identities: [] });
+    }
     if (
       method === 'GET' &&
       /^\/admin\/v1\/principals\/[^/]+\/keys$/.test(pathname)
@@ -450,8 +461,9 @@ test.describe('Router Pipeline', () => {
       page.getByRole('heading', { name: 'Principals', exact: true }),
     ).toBeVisible();
 
-    // Step 1: principal load
+    // Step 1: principal load + open Policy drawer
     await page.locator('aside button', { hasText: 'admin' }).first().click();
+    await page.getByTestId('open-policy-drawer').click();
     await expect(
       page.getByRole('heading', { name: 'Router', exact: true }),
     ).toBeVisible();
@@ -519,7 +531,9 @@ test.describe('Router Pipeline', () => {
       .getByRole('button', { name: 'subscription-preference', exact: true });
     await infoButton.click();
 
-    const drawer = page.getByRole('dialog');
+    const drawer = page.getByRole('dialog', {
+      name: 'subscription-preference',
+    });
     await expect(drawer).toBeVisible();
     await expect(drawer.getByTestId('plugin-purpose')).toBeVisible();
     await expect(drawer.getByTestId('plugin-keeps')).toBeVisible();
@@ -545,6 +559,7 @@ test.describe('Router Pipeline', () => {
       .locator('aside button', { hasText: 'engineering-shared' })
       .first()
       .click();
+    await page.getByTestId('open-policy-drawer').click();
     await expect(
       page.getByRole('heading', { name: 'Router', exact: true }),
     ).toBeVisible();
@@ -555,7 +570,13 @@ test.describe('Router Pipeline', () => {
     const advancedTab = page.getByRole('tab', { name: 'Advanced' });
     await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
 
+    await expect(basicTab).toBeInViewport();
+    await basicTab.hover();
+    await expect(page.getByRole('tooltip')).toContainText(
+      'Basic requires a router chain containing only subscription-preference.',
+    );
     await basicTab.click({ force: true });
+    await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
     await expect(
       page
         .getByText(
@@ -574,6 +595,7 @@ test.describe('Router Pipeline', () => {
     ).toBeVisible();
 
     await page.locator('aside button', { hasText: 'admin' }).first().click();
+    await page.getByTestId('open-policy-drawer').click();
     await expect(
       page.getByRole('heading', { name: 'Router', exact: true }),
     ).toBeVisible();
@@ -620,6 +642,7 @@ test.describe('Router Pipeline', () => {
     ).toBeVisible();
 
     await page.locator('aside button', { hasText: 'admin' }).first().click();
+    await page.getByTestId('open-policy-drawer').click();
     await expect(
       page.getByRole('heading', { name: 'Router', exact: true }),
     ).toBeVisible();
@@ -662,6 +685,7 @@ test.describe('Router Pipeline', () => {
       strategy: 'first-pick',
       revision: 2,
     });
+    await page.getByTestId('open-policy-drawer').click();
     await expect(
       page.getByRole('heading', { name: 'Router', exact: true }),
     ).toBeVisible();

@@ -6,8 +6,11 @@
 //! the public `/v1` surface.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+
+use crate::error_envelope::classify_provider_error;
 
 /// Builds the final public Response JSON from a backend SSE stream for a client
 /// that sent `stream:false`.
@@ -19,7 +22,11 @@ pub struct SseAggregator {
 
 enum AggregateTerminal {
     Response(Value),
-    Error { status: u16, body: Vec<u8> },
+    Error {
+        status: u16,
+        body: Vec<u8>,
+        retry_after: Option<Duration>,
+    },
 }
 
 impl SseAggregator {
@@ -55,16 +62,23 @@ impl SseAggregator {
         }
 
         match event_type {
-            "error" => {
+            "error" | "response.failed" => {
+                let classified = classify_provider_error(event, 500, None);
+                let message = classified
+                    .message
+                    .or_else(|| classified.native_code.clone())
+                    .unwrap_or_else(|| "The upstream request failed.".to_owned());
+                let body = serde_json::to_vec(&public_error_value(
+                    message,
+                    &classified.public_type,
+                    classified.param,
+                    classified.native_code,
+                ))
+                .unwrap_or_default();
                 self.terminal = Some(AggregateTerminal::Error {
-                    status: event_error_status(event),
-                    body: event_error_body(event),
-                });
-            }
-            "response.failed" => {
-                self.terminal = Some(AggregateTerminal::Error {
-                    status: event_error_status(event),
-                    body: event_error_body(event),
+                    status: classified.status,
+                    body,
+                    retry_after: classified.retry_after,
                 });
             }
             "response.completed" | "response.incomplete" => {
@@ -102,7 +116,15 @@ impl SseAggregator {
         };
 
         match terminal {
-            AggregateTerminal::Error { status, body } => AggregateOutcome::Error { status, body },
+            AggregateTerminal::Error {
+                status,
+                body,
+                retry_after,
+            } => AggregateOutcome::Error {
+                status,
+                body,
+                retry_after,
+            },
             AggregateTerminal::Response(mut response) => {
                 if let Some(response_object) = response.as_object_mut() {
                     let output_is_empty = response_object
@@ -134,7 +156,11 @@ pub enum AggregateOutcome {
     /// output-index order.
     Response(Value),
     /// An `error` event or `response.failed`, with a public error envelope.
-    Error { status: u16, body: Vec<u8> },
+    Error {
+        status: u16,
+        body: Vec<u8>,
+        retry_after: Option<Duration>,
+    },
     /// The stream ended without a terminal event.
     Truncated,
 }
@@ -162,27 +188,33 @@ pub fn drop_sse_event(event_type: &str) -> bool {
     event_type == "response.metadata"
 }
 
-/// Classification used by the truncation retry gate.
+/// Classification used by the truncation and pre-output failover gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EarlyEvent {
     Pending,
     Output,
     ContextOverflow,
+    Overloaded { retry_after: Option<Duration> },
     OtherTerminal,
 }
 
-/// Classifies an early SSE event for the truncation retry.
+/// Classifies an early SSE event for truncation retry and pre-output failover.
 pub fn classify_early_event(event: &Value) -> EarlyEvent {
     let Some(event_type) = event_type(event) else {
         return EarlyEvent::Pending;
     };
 
     if matches!(event_type, "error" | "response.failed") {
-        return if event_error_code(event).as_deref() == Some("context_length_exceeded") {
-            EarlyEvent::ContextOverflow
-        } else {
-            EarlyEvent::OtherTerminal
-        };
+        let classified = classify_provider_error(event, 500, None);
+        if classified.native_code.as_deref() == Some("context_length_exceeded") {
+            return EarlyEvent::ContextOverflow;
+        }
+        if classified.is_overload {
+            return EarlyEvent::Overloaded {
+                retry_after: classified.retry_after,
+            };
+        }
+        return EarlyEvent::OtherTerminal;
     }
 
     if matches!(event_type, "response.completed" | "response.incomplete") {
@@ -227,73 +259,12 @@ fn event_type(event: &Value) -> Option<&str> {
     event.get("type").and_then(Value::as_str)
 }
 
-fn event_error_code(event: &Value) -> Option<String> {
-    error_field(event, "code")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-}
-
-fn event_error_status(event: &Value) -> u16 {
-    let code = event_error_code(event)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let error_type = error_field(event, "type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    if code == "context_length_exceeded" || error_type == "invalid_request_error" {
-        return 400;
-    }
-    if error_type == "rate_limit_error"
-        || code.contains("rate_limit")
-        || code.contains("usage_limit")
-        || code.contains("quota")
-    {
-        return 429;
-    }
-    500
-}
-
-fn event_error_body(event: &Value) -> Vec<u8> {
-    let code = event_error_code(event);
-    let message = error_field(event, "message")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| code.clone())
-        .unwrap_or_else(|| "The upstream request failed.".to_owned());
-    let param = error_field(event, "param")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let status = event_error_status(event);
-    let error_type = if status == 400 {
-        "invalid_request_error"
-    } else if status == 429 {
-        "rate_limit_error"
-    } else {
-        "server_error"
-    };
-    serde_json::to_vec(&public_error_value(message, error_type, param, code)).unwrap_or_default()
-}
-
-fn error_field<'a>(event: &'a Value, field: &str) -> Option<&'a Value> {
-    event
-        .get("error")
-        .and_then(|error| error.get(field))
-        .or_else(|| {
-            event
-                .get("response")
-                .and_then(|response| response.get("error"))
-                .and_then(|error| error.get(field))
-        })
-        .or_else(|| event.get(field))
-}
-
 fn public_error_type(status: u16) -> &'static str {
     match status {
         401 => "authentication_error",
         403 => "permission_error",
         429 => "rate_limit_error",
+        503 | 529 => "service_unavailable_error",
         500..=599 => "server_error",
         _ => "invalid_request_error",
     }
@@ -410,7 +381,7 @@ mod tests {
             "message": "Too many tokens",
             "param": "input"
         })));
-        let AggregateOutcome::Error { status, body } = aggregate.finish() else {
+        let AggregateOutcome::Error { status, body, .. } = aggregate.finish() else {
             panic!("expected error");
         };
         assert_eq!(status, 400);
@@ -427,7 +398,7 @@ mod tests {
             "type": "response.failed",
             "response": {"error": {"code": "usage_limit_reached", "message": "Usage limit reached"}}
         })));
-        let AggregateOutcome::Error { status, body } = aggregate.finish() else {
+        let AggregateOutcome::Error { status, body, .. } = aggregate.finish() else {
             panic!("expected error");
         };
         assert_eq!(status, 429);
@@ -435,6 +406,33 @@ mod tests {
             serde_json::from_slice::<Value>(&body).unwrap()["error"]["type"],
             "rate_limit_error"
         );
+    }
+
+    #[test]
+    fn overload_error_is_public_503_with_service_unavailable_type_and_retry_after() {
+        let mut aggregate = SseAggregator::new(None);
+        aggregate.push(&event(json!({
+            "type": "error",
+            "error": {
+                "message": "Our servers are currently overloaded. Please try again later.",
+                "type": "service_unavailable_error",
+                "code": "server_is_overloaded",
+                "headers": {"retry-after": "360"}
+            }
+        })));
+        let AggregateOutcome::Error {
+            status,
+            body,
+            retry_after,
+        } = aggregate.finish()
+        else {
+            panic!("expected error");
+        };
+        assert_eq!(status, 503);
+        assert_eq!(retry_after, Some(Duration::from_secs(360)));
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["type"], "service_unavailable_error");
+        assert_eq!(parsed["error"]["code"], "server_is_overloaded");
     }
 
     #[test]

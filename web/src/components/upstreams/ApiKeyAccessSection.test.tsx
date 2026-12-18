@@ -42,6 +42,7 @@ vi.mock('../../lib/queries', async () => {
     ...actual,
     useRecheckApiKey: vi.fn(),
     useUpdateUpstream: vi.fn(),
+    useUpdateUpstreamDestination: vi.fn(),
     useUpstreamWorkspaces: vi.fn(),
   };
 });
@@ -116,6 +117,9 @@ beforeEach(() => {
     idleMutation({ mutate: recheckMutate }),
   );
   vi.mocked(queries.useUpdateUpstream).mockReturnValue(idleMutation());
+  vi.mocked(queries.useUpdateUpstreamDestination).mockReturnValue(
+    idleMutation(),
+  );
   vi.mocked(queries.useUpstreamWorkspaces).mockReturnValue(pendingQuery());
 });
 
@@ -402,7 +406,7 @@ const CHECK_FAILED: ApiKeyAccess = {
   inference: 'unverified',
   workspace_list: 'not_applicable',
   usage_report: 'not_applicable',
-  last_error: "Couldn't reach your endpoint — the key wasn't checked.",
+  last_error: 'probe_unreachable',
 };
 
 function mockUpdate(mutate: UpdateMutation['mutate']) {

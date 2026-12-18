@@ -1,4 +1,4 @@
-use cc_lb_plugin_wire::{WireSchema, v2, v3};
+use cc_lb_plugin_wire::{WireSchema, v2, v3, v4};
 use rkyv::rancor::Error;
 
 const V3_FILTER_DESCRIPTOR: &str = "FilterRequest{body:Box<[u8]>,cache_pricing:CachePricingSummary,candidates:Box<[UpstreamCandidate]>,canonical_model_id:Box<str>,headers:Box<[Header]>,method:Box<str>,native_pricing:NativeCachePricing,path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,service_tier:Option<Box<str>>,thread_id:Option<Box<str>}";
@@ -201,5 +201,182 @@ fn v3_filter_borrowed_request_uses_owned_archived_layout() {
     assert_eq!(
         owned.native_pricing.rates[2].lifetime,
         Some(v3::NativeCachePricingLifetime::ThirtyMinutes)
+    );
+}
+
+#[test]
+fn v4_wire_version_is_parseable_and_host_supported_for_filter_only() {
+    assert_eq!(
+        cc_lb_plugin_wire::WireVersion::from_u8(4),
+        Some(cc_lb_plugin_wire::WireVersion::V4)
+    );
+    assert_eq!(cc_lb_plugin_wire::WireVersion::V4.as_str(), "v4");
+    assert!(cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::Filter,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::Shape,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::TransformResponse,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::TransformSseEvent,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::TransformRealtimeFrame,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::ShapeEnvelopeGemini,
+        cc_lb_plugin_wire::WireVersion::V4
+    ));
+}
+
+#[test]
+fn v4_filter_fingerprints_inline_xai_and_differ_from_v3() {
+    let provider_enum_desc = "NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai]";
+    assert!(<v4::NativeCachePricing as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v4::NativeCachePricingRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v4::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+
+    assert_ne!(
+        <v4::NativeCachePricing as WireSchema>::FINGERPRINT,
+        <v3::NativeCachePricing as WireSchema>::FINGERPRINT
+    );
+    assert_ne!(
+        <v4::NativeCachePricingRef<'_> as WireSchema>::FINGERPRINT,
+        <v3::NativeCachePricingRef<'_> as WireSchema>::FINGERPRINT
+    );
+    assert_ne!(
+        <v4::FilterRequest as WireSchema>::FINGERPRINT,
+        <v3::FilterRequest as WireSchema>::FINGERPRINT
+    );
+    assert_ne!(
+        <v4::FilterRequestRef<'_> as WireSchema>::FINGERPRINT,
+        <v3::FilterRequestRef<'_> as WireSchema>::FINGERPRINT
+    );
+}
+
+#[test]
+fn v4_filter_round_trips_xai_native_pricing_context() {
+    let request = v4::FilterRequest {
+        request_id: Box::from("v4-filter-request"),
+        thread_id: None,
+        service_tier: Some(Box::from("default")),
+        canonical_model_id: Box::from("grok-4"),
+        cache_pricing: v2_cache_pricing(),
+        native_pricing: v4::NativeCachePricing {
+            version: 1,
+            provider: v4::NativeCachePricingProvider::Xai,
+            rates: Box::new([
+                v4::NativeCachePricingRate {
+                    component: v4::NativeCachePricingComponent::OrdinaryInput,
+                    lifetime: None,
+                    status: v4::NativeCachePricingStatus::Known,
+                    micros_per_million: Some(2_000_000),
+                },
+                v4::NativeCachePricingRate {
+                    component: v4::NativeCachePricingComponent::CachedInputRead,
+                    lifetime: None,
+                    status: v4::NativeCachePricingStatus::Known,
+                    micros_per_million: Some(500_000),
+                },
+            ]),
+        },
+        method: Box::from("POST"),
+        path: Box::from("/v1/responses"),
+        query: None,
+        headers: Box::new([]),
+        body: Box::from(&b"{}"[..]),
+        principal: v4::Principal {
+            id: Box::from("tenant-xai"),
+            kind: Box::from("api_key"),
+            claims: Box::new([]),
+        },
+        candidates: Box::new([]),
+    };
+
+    let bytes = rkyv::to_bytes::<Error>(&request).expect("encode v4");
+    let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4");
+    let owned: v4::FilterRequest =
+        rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4");
+    assert_eq!(
+        owned.native_pricing.provider,
+        v4::NativeCachePricingProvider::Xai
+    );
+    assert_eq!(owned.native_pricing.rates.len(), 2);
+    assert_eq!(
+        owned.native_pricing.rates[0].micros_per_million,
+        Some(2_000_000)
+    );
+    assert_eq!(
+        owned.native_pricing.rates[1].micros_per_million,
+        Some(500_000)
+    );
+}
+
+#[test]
+fn v4_filter_borrowed_request_uses_owned_archived_layout() {
+    let rate_refs = [
+        v4::NativeCachePricingRateRef {
+            component: v4::NativeCachePricingComponent::OrdinaryInput,
+            lifetime: None,
+            status: v4::NativeCachePricingStatus::Known,
+            micros_per_million: Some(2_000_000),
+        },
+        v4::NativeCachePricingRateRef {
+            component: v4::NativeCachePricingComponent::CachedInputRead,
+            lifetime: None,
+            status: v4::NativeCachePricingStatus::Known,
+            micros_per_million: Some(500_000),
+        },
+    ];
+    let request = v4::FilterRequestRef {
+        request_id: "v4-filter-request",
+        thread_id: None,
+        service_tier: Some(v4::OptionalStrRef { value: "default" }),
+        canonical_model_id: "grok-4",
+        cache_pricing: v4::CachePricingSummaryRef {
+            status: "known",
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: v4::NativeCachePricingRef {
+            version: 1,
+            provider: v4::NativeCachePricingProvider::Xai,
+            rates: &rate_refs,
+        },
+        method: "POST",
+        path: "/v1/responses",
+        query: None,
+        headers: &[],
+        body: b"{}",
+        principal: v4::PrincipalRef {
+            id: "tenant-xai",
+            kind: "api_key",
+            claims: &[],
+        },
+        candidates: &[],
+    };
+    let bytes = rkyv::to_bytes::<Error>(&request).expect("encode v4 ref");
+    let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4 ref");
+    let owned: v4::FilterRequest =
+        rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4 ref");
+    assert_eq!(
+        owned.native_pricing.provider,
+        v4::NativeCachePricingProvider::Xai
+    );
+    assert_eq!(owned.native_pricing.rates.len(), 2);
+    assert_eq!(
+        owned.native_pricing.rates[1].micros_per_million,
+        Some(500_000)
     );
 }

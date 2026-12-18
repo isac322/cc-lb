@@ -10,8 +10,8 @@ use cc_lb_storage_api::upstream::{
     UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamWarmupDialectPlugin,
 };
 use cc_lb_storage_api::warmup_attempts::{
-    WarmupAttemptCursor, WarmupAttemptListFilters, WarmupAttemptRecord, WarmupAttemptStatus,
-    WarmupLane,
+    WarmupAttemptCursor, WarmupAttemptListFilters, WarmupAttemptOutcome, WarmupAttemptRecord,
+    WarmupAttemptStatus, WarmupAttemptTrigger, WarmupDispatchKind, WarmupLane,
 };
 use cc_lb_storage_api::{
     Storage, StorageError, SubscriptionQuotaSample, SubscriptionQuotaSampleKind,
@@ -39,7 +39,7 @@ pub(crate) struct WarmupAttemptsQuery {
 #[derive(Debug, Serialize)]
 pub(crate) struct WarmupSummaryResponse {
     upstream_id: Uuid,
-    dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
+    dialect_plugin: Option<WarmupDialectPluginResponse>,
     lanes: Vec<WarmupLaneSummary>,
 }
 
@@ -50,8 +50,8 @@ struct WarmupLaneSummary {
     ineligible_reason: Option<WarmupLaneIneligibleReason>,
     target_windows: Vec<SubscriptionQuotaWindow>,
     next_scheduled_at_unix_secs: Option<i64>,
-    last_attempt: Option<WarmupAttemptRecord>,
-    recent_attempts: Vec<WarmupAttemptRecord>,
+    last_attempt: Option<WarmupAttemptResponse>,
+    recent_attempts: Vec<WarmupAttemptResponse>,
 }
 
 /// Why a lane cannot be warmed right now.
@@ -67,8 +67,91 @@ pub(crate) enum WarmupLaneIneligibleReason {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct WarmupAttemptsResponse {
-    attempts: Vec<WarmupAttemptRecord>,
+    attempts: Vec<WarmupAttemptResponse>,
     next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(super) struct WarmupDialectPluginResponse {
+    wasm_registry_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wire_version: Option<u8>,
+    config_set: bool,
+}
+
+impl From<&UpstreamWarmupDialectPlugin> for WarmupDialectPluginResponse {
+    fn from(plugin: &UpstreamWarmupDialectPlugin) -> Self {
+        Self {
+            wasm_registry_id: plugin.wasm_registry_id,
+            wire_version: plugin.wire_version,
+            config_set: !plugin.config.is_null(),
+        }
+    }
+}
+
+impl WarmupDialectPluginResponse {
+    fn from_snapshot(snapshot: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            wasm_registry_id: snapshot.get("wasm_registry_id")?.as_str()?.parse().ok()?,
+            wire_version: snapshot
+                .get("wire_version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|version| u8::try_from(version).ok()),
+            config_set: snapshot
+                .get("config")
+                .is_some_and(|config| !config.is_null()),
+        })
+    }
+}
+
+/// Allowlist the attempt fields exposed by `upstreams:read`.
+#[derive(Debug, Clone, Serialize)]
+struct WarmupAttemptResponse {
+    id: Uuid,
+    upstream_id: Uuid,
+    attempted_at_unix_secs: i64,
+    completed_at_unix_secs: Option<i64>,
+    scheduled_for_unix_secs: i64,
+    trigger: WarmupAttemptTrigger,
+    lane: WarmupLane,
+    #[serde(flatten)]
+    outcome: WarmupAttemptOutcome,
+    dispatch_kind: Option<WarmupDispatchKind>,
+    http_status: Option<i32>,
+    cycle_key: Option<i64>,
+    expected_cycle_key: Option<i64>,
+    idle_secs_since_prev_window: Option<i64>,
+    replica_id: Option<Uuid>,
+    lease_holder: Option<String>,
+    upstream_spec_revision: i64,
+    dialect_plugin: Option<WarmupDialectPluginResponse>,
+}
+
+impl From<WarmupAttemptRecord> for WarmupAttemptResponse {
+    fn from(attempt: WarmupAttemptRecord) -> Self {
+        Self {
+            id: attempt.id,
+            upstream_id: attempt.upstream_id,
+            attempted_at_unix_secs: attempt.attempted_at_unix_secs,
+            completed_at_unix_secs: attempt.completed_at_unix_secs,
+            scheduled_for_unix_secs: attempt.scheduled_for_unix_secs,
+            trigger: attempt.trigger,
+            lane: attempt.lane,
+            outcome: attempt.outcome,
+            dispatch_kind: attempt.dispatch_kind,
+            http_status: attempt.http_status,
+            cycle_key: attempt.cycle_key,
+            expected_cycle_key: attempt.expected_cycle_key,
+            idle_secs_since_prev_window: attempt.idle_secs_since_prev_window,
+            replica_id: attempt.replica_id,
+            lease_holder: attempt.lease_holder,
+            upstream_spec_revision: attempt.upstream_spec_revision,
+            dialect_plugin: attempt
+                .dialect_plugin_snapshot
+                .as_ref()
+                .and_then(WarmupDialectPluginResponse::from_snapshot),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -162,7 +245,10 @@ pub(crate) async fn get_upstream_warmup(
                     lane: Some(lane),
                 },
             )
-            .await?;
+            .await?
+            .into_iter()
+            .map(WarmupAttemptResponse::from)
+            .collect::<Vec<_>>();
         summaries.push(WarmupLaneSummary {
             lane,
             eligible: ineligible_reason.is_none(),
@@ -178,7 +264,10 @@ pub(crate) async fn get_upstream_warmup(
 
     Ok(Json(WarmupSummaryResponse {
         upstream_id,
-        dialect_plugin: upstream.warmup_dialect_plugin,
+        dialect_plugin: upstream
+            .warmup_dialect_plugin
+            .as_ref()
+            .map(WarmupDialectPluginResponse::from),
         lanes: summaries,
     }))
 }
@@ -230,7 +319,10 @@ pub(crate) async fn list_upstream_warmup_attempts(
     };
 
     Ok(Json(WarmupAttemptsResponse {
-        attempts,
+        attempts: attempts
+            .into_iter()
+            .map(WarmupAttemptResponse::from)
+            .collect(),
         next_cursor,
     }))
 }

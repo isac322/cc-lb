@@ -360,3 +360,119 @@ fn qualified_sse_only_plugin_has_no_request_or_buffered_response_hook() {
     assert!(dispatch.for_provider(ProviderFamily::Anthropic).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Openai).is_none());
 }
+
+#[test]
+fn qualified_filter_v4_xai_admits_probes_and_dispatches() {
+    use cc_lb_plugin_wire::schema::WireVersion;
+    use cc_lb_plugin_wire::v2::{CachePricingSummary, Principal};
+    use cc_lb_plugin_wire::v4::{
+        FilterRequest as FilterRequestV4, NativeCachePricing as NativeCachePricingV4,
+        NativeCachePricingComponent, NativeCachePricingProvider as NativeCachePricingProviderV4,
+        NativeCachePricingRate, NativeCachePricingStatus,
+    };
+
+    let response = FilterResponse {
+        results: Box::new([]),
+    };
+    let output = rkyv::to_bytes::<RkyvError>(&response).expect("encode filter response");
+    let data: String = output.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let packed = cc_lb_plugin_wire::schema::pack_ret(16, output.len() as u32);
+    let mut bytes = wat::parse_str(format!(
+        r#"(module
+            (memory (export "memory") 1)
+            (data (i32.const 16) "{data}")
+            (func (export "cc_lb_alloc") (param i32 i32) (result i32) i32.const 8192)
+            (func (export "cc_lb_free") (param i32 i32 i32))
+            (func (export "cc_lb_filter_xai") (param i32 i32) (result i64) i64.const {})
+        )"#,
+        packed as i64
+    ))
+    .expect("valid v4 filter wat");
+
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "name": "xai-filter-v4",
+        "version": "0.1.0",
+        "description": "xAI filter V4",
+        "usage": "Test only",
+        "hooks": {
+            "filter_xai": {
+                "wire_version": 4,
+                "description": "xAI V4 filter",
+                "usage": "Test only",
+                "mode": "active"
+            }
+        }
+    }))
+    .expect("serialize v4 metadata");
+    section(
+        &mut bytes,
+        "cc_lb.schema.filter.v4",
+        &<FilterRequestV4 as WireSchema>::FINGERPRINT,
+    );
+    section(&mut bytes, "cc_lb.plugin.v2", &metadata);
+
+    let runtime = WasmtimeRuntime::with_defaults().expect("runtime");
+    let (_, inspection) = cc_lb_runtime_wasmtime::admit_wasm(
+        runtime.engine(),
+        runtime.linker(),
+        HookKind::Filter,
+        &bytes,
+        runtime.config(),
+    )
+    .expect("filter V4 admission and probe");
+    assert_eq!(
+        inspection.hook_versions.get(&HookKind::Filter),
+        Some(&WireVersion::V4)
+    );
+
+    let slot = runtime
+        .register_filter(
+            RuntimeSlotKey::global("filter-v4-xai", RuntimeSlotRole::Filter),
+            "filter-v4-xai",
+            &bytes,
+        )
+        .expect("register V4 filter");
+    let dispatch = WasmPluginWireDispatch::from_slot(slot, runtime.config_arc());
+    let xai = dispatch
+        .for_provider(ProviderFamily::Xai)
+        .expect("xAI filter selected");
+    assert_eq!(xai.filter_wire_version(), Some(WireVersion::V4));
+
+    let req = FilterRequestV4 {
+        request_id: Box::from("req-v4-xai"),
+        thread_id: None,
+        service_tier: None,
+        canonical_model_id: Box::from("grok-4"),
+        cache_pricing: CachePricingSummary {
+            status: Box::from("known"),
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: NativeCachePricingV4 {
+            version: 1,
+            provider: NativeCachePricingProviderV4::Xai,
+            rates: Box::new([NativeCachePricingRate {
+                component: NativeCachePricingComponent::OrdinaryInput,
+                lifetime: None,
+                status: NativeCachePricingStatus::Known,
+                micros_per_million: Some(2_000_000),
+            }]),
+        },
+        method: Box::from("POST"),
+        path: Box::from("/v1/responses"),
+        query: None,
+        headers: Box::new([]),
+        body: Box::from(&b"{}"[..]),
+        principal: Principal {
+            id: Box::from("tenant"),
+            kind: Box::from("api_key"),
+            claims: Box::new([]),
+        },
+        candidates: Box::new([]),
+    };
+    let in_bytes = rkyv::to_bytes::<RkyvError>(&req).expect("encode V4 request");
+    xai.call_filter_scoped(in_bytes.as_slice(), |_| ())
+        .expect("dispatch V4 filter");
+}

@@ -1063,3 +1063,219 @@ client_id = "{cid}"
         "stale cached proxy token must be invalidated once OIDC session is cleared"
     );
 }
+
+/// Builds the kubelet `AtomicWriter` layout used by projected ServiceAccount token,
+/// ConfigMap, and Secret volumes: `<dir>/<name> -> ..data/<name>`, `..data -> <ts>/`.
+#[cfg(unix)]
+fn k8s_atomic_writer_publish(dir: &Path, ts: &str, files: &[(&str, &str, u32)]) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let ts_dir = dir.join(ts);
+    std::fs::create_dir(&ts_dir).expect("mkdir ts");
+    for (name, contents, mode) in files {
+        let target = ts_dir.join(name);
+        std::fs::write(&target, contents).expect("write mounted file");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(*mode)).expect("chmod");
+        let link = dir.join(name);
+        if std::fs::symlink_metadata(&link).is_err() {
+            symlink(Path::new("..data").join(name), &link).expect("symlink file");
+        }
+    }
+    let tmp = dir.join("..data_tmp");
+    symlink(ts, &tmp).expect("symlink ..data_tmp");
+    std::fs::rename(&tmp, dir.join("..data")).expect("swap ..data");
+}
+
+#[cfg(unix)]
+#[test]
+fn kubernetes_atomic_writer_mounts_work_for_config_and_assertion_file() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let token_mount = dir.path().join("sa-token");
+    let config_mount = dir.path().join("cc-lb-auth");
+    std::fs::create_dir(&token_mount).unwrap();
+    std::fs::create_dir(&config_mount).unwrap();
+
+    let seen_assertions = Arc::new(Mutex::new(Vec::<String>::new()));
+    let proxy_token = fake_jwt_with_exp(4_102_444_800, "p-k8s");
+    let proxy = MockHttpServer::start({
+        let seen_assertions = Arc::clone(&seen_assertions);
+        let proxy_token = proxy_token.clone();
+        Box::new(move |method, path, body| {
+            assert_eq!((method, path), ("POST", "/v1/oauth/token"));
+            let v: serde_json::Value = serde_json::from_str(body).expect("json body");
+            seen_assertions
+                .lock()
+                .unwrap()
+                .push(v["assertion"].as_str().unwrap().to_owned());
+            let json = serde_json::json!({
+                "access_token": proxy_token,
+                "token_type": "Bearer",
+                "expires_in": 900
+            });
+            (200, vec![], json.to_string().into_bytes())
+        })
+    });
+
+    let token_path = token_mount.join("token");
+    let cfg_path = config_mount.join("config.toml");
+    let cfg_toml = format!(
+        "default_profile = \"k8s\"\n\n[profiles.k8s]\nproxy_url = \"{url}\"\nallow_insecure_http = true\nassertion_file = \"{token}\"\n",
+        url = proxy.base_url(),
+        token = token_path.display()
+    );
+    k8s_atomic_writer_publish(
+        &token_mount,
+        "..2026_12_08_00_00_00.000000001",
+        &[("token", "sa-token-v1\n", 0o600)],
+    );
+    // ConfigMap-style read-only file. Root ownership is covered by unit tests because
+    // this test cannot chown to root.
+    k8s_atomic_writer_publish(
+        &config_mount,
+        "..2026_12_08_00_00_00.000000002",
+        &[("config.toml", cfg_toml.as_str(), 0o444)],
+    );
+    for link in [&token_path, &cfg_path] {
+        assert!(
+            std::fs::symlink_metadata(link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    let run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ]);
+        Command::new(bin_path())
+            .args(&full)
+            .output()
+            .expect("run cc-lb-auth")
+    };
+
+    let token_out = run(&["token"]);
+    assert!(token_out.status.success(), "{token_out:?}");
+    assert_eq!(String::from_utf8(token_out.stdout).unwrap(), proxy_token);
+
+    let status_out = run(&["status"]);
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_text = String::from_utf8(status_out.stdout).unwrap();
+    assert!(
+        !status_text.contains(&proxy_token),
+        "status leaked the token"
+    );
+    assert!(
+        !status_text.contains("sa-token-v1"),
+        "status leaked the assertion"
+    );
+
+    // Kubelet rotates both mounts by swapping `..data`; the cached token is still keyed to
+    // the same config identity, and a forced refresh reads the rotated assertion.
+    k8s_atomic_writer_publish(
+        &token_mount,
+        "..2026_12_08_01_00_00.000000001",
+        &[("token", "sa-token-v2\n", 0o600)],
+    );
+    k8s_atomic_writer_publish(
+        &config_mount,
+        "..2026_12_08_01_00_00.000000002",
+        &[("config.toml", cfg_toml.as_str(), 0o444)],
+    );
+    let cached_out = run(&["token"]);
+    assert!(cached_out.status.success(), "{cached_out:?}");
+    assert_eq!(
+        seen_assertions.lock().unwrap().len(),
+        1,
+        "cache hit expected"
+    );
+    let refreshed = run(&["token", "--force-refresh"]);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert_eq!(
+        *seen_assertions.lock().unwrap(),
+        vec!["sa-token-v1".to_owned(), "sa-token-v2".to_owned()]
+    );
+
+    // A group-writable config is still refused through the symlink chain.
+    k8s_atomic_writer_publish(
+        &config_mount,
+        "..2026_12_08_02_00_00.000000002",
+        &[("config.toml", cfg_toml.as_str(), 0o664)],
+    );
+    let writable = run(&["token"]);
+    assert!(!writable.status.success());
+    assert!(
+        String::from_utf8_lossy(&writable.stderr).contains("group/world-writable"),
+        "{writable:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn write_paths_still_refuse_symlinks() {
+    use cc_lb_auth_cli::keyring_store::{KeyringBackend, OidcSecretStore, StoredOidcSecrets};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir(&cache_dir).unwrap();
+    std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let decoy = dir.path().join("decoy");
+    write_private_file(&decoy, "decoy");
+
+    // Token cache reads and writes refuse a symlinked cache file and leave the decoy alone.
+    let key = "k8s-key";
+    let cache_target = cc_lb_auth_cli::cache::cache_file_path(&cache_dir, key);
+    symlink(&decoy, &cache_target).unwrap();
+    let err = cc_lb_auth_cli::cache::read_cached_token_unlocked(&cache_dir, key)
+        .expect_err("cache read through symlink must fail");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    let record = cc_lb_auth_cli::cache::CachedTokenRecord {
+        access_token: secrecy::SecretString::from("t".to_owned()),
+        expires_at_unix_secs: 4_102_444_800,
+        issued_at_unix_secs: 0,
+        token_endpoint: "https://proxy.example.com/v1/oauth/token".to_owned(),
+        oidc_session_generation: None,
+    };
+    let err = cc_lb_auth_cli::cache::write_cached_token_unlocked(&cache_dir, key, &record)
+        .expect_err("cache write through symlink must fail");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    std::fs::remove_file(&cache_target).unwrap();
+
+    // A symlinked cache directory is refused.
+    let linked_dir = dir.path().join("linked-cache");
+    symlink(&cache_dir, &linked_dir).unwrap();
+    let err = cc_lb_auth_cli::cache::ensure_secure_dir(&linked_dir)
+        .expect_err("symlinked cache dir must fail");
+    assert!(err.to_string().contains("symlink"), "{err}");
+
+    // `file-0600` keyring: reads and deletes refuse a symlinked secret file; writes
+    // atomically replace the link itself (rename never follows it), so the decoy is
+    // never written.
+    let store = OidcSecretStore::new("scope-k8s", KeyringBackend::File0600, &cache_dir);
+    let secret_path = cache_dir.join("oidc-scope-k8s.secret.json");
+    symlink(&decoy, &secret_path).unwrap();
+    let err = store
+        .load_oidc_secrets()
+        .expect_err("symlinked secret read");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    let err = store
+        .clear_oidc_secrets()
+        .expect_err("symlinked secret delete");
+    assert!(err.to_string().contains("symlink"), "{err}");
+    store
+        .save_oidc_secrets(&StoredOidcSecrets {
+            refresh_token: Some("r".to_owned()),
+            id_token: None,
+            session_generation: None,
+        })
+        .expect("secret write replaces the link");
+    let meta = std::fs::symlink_metadata(&secret_path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "decoy");
+}

@@ -126,8 +126,8 @@ test.describe('API usage card', () => {
         ['legacy-zero', {}, 'unknown', '—', 'Price unknown'],
         ['legacy-unpriced', { request_count: 2, unpriced_request_count: 1 }, 'unknown', '—', 'Price unknown'],
         ['legacy-auxiliary', { request_count: 2, unmetered_request_count: 1 }, 'unknown', '—', 'Price unknown'],
-        ['legacy-priced-zero', { request_count: 2, priced_request_count: 1 }, 'partial', '$0.00+', 'Partly priced'],
-        ['positive-legacy', { virtual_cost_micros: 2_500_000 }, 'partial', '$2.50+', 'Partly priced'],
+        ['legacy-priced-zero', { request_count: 2, priced_request_count: 1 }, 'partial', '$0.00', 'Partly priced'],
+        ['positive-legacy', { virtual_cost_micros: 2_500_000 }, 'partial', '$2.50', 'Partly priced'],
         ['known-zero', { priced_request_count: 1 }, 'known_zero', '$0.00', null],
         ['auxiliary', { unmetered_request_count: 1 }, 'unmetered', '$0.00', 'No billable usage'],
       ] satisfies readonly [string, Partial<UsageBucket>, PricingCompleteness, string, string | null][]) {
@@ -172,8 +172,9 @@ test.describe('API usage card', () => {
           if (caption) await expect(credit).toContainText(caption);
           const legend = card(page).getByTestId('api-usage-legend-slot');
           await expect(legend).toContainText(
-            state === 'unknown' ? '—' : `$${(point.virtual_cost_micros / 1_000_000).toFixed(4)}${state === 'partial' ? '+' : ''}`,
+            state === 'unknown' ? '—' : `$${(point.virtual_cost_micros / 1_000_000).toFixed(4)}`,
           );
+          if (state === 'partial') await expect(legend).not.toContainText('+');
           if (state === 'unknown') {
             await expect(credit).not.toContainText('$0.00');
             await expect(credit).not.toContainText('No billable usage');
@@ -243,7 +244,7 @@ test.describe('API usage card', () => {
     await expect(reading('ts')).toHaveText('ts—');
     await expect(reading('ordinary')).toHaveText('ordinary$1.2500');
     await expect(reading('known-zero')).toHaveText('known-zero$0.0000');
-    await expect(reading('partial')).toHaveText('partial$2.5000+ (1 unpriced)');
+    await expect(reading('partial')).toHaveText('partial$2.5000 (1 unpriced)');
     await expect(legend).not.toContainText('NaN');
     const chart = card(page).locator('.recharts-wrapper');
     const bounds = await chart.boundingBox();
@@ -253,7 +254,7 @@ test.describe('API usage card', () => {
     await expect(tooltip).toBeVisible();
     await expect(tooltip).toContainText('ordinary');
     await expect(tooltip).toContainText('$1.2500');
-    await expect(tooltip).toContainText('$2.5000+ (1 unpriced)');
+    await expect(tooltip).toContainText('$2.5000 (1 unpriced)');
     await expect(tooltip.getByText('ts', { exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   });
@@ -309,7 +310,11 @@ test.describe('API usage card', () => {
     await expect(card(page).getByText('Last report', { exact: true })).toBeVisible();
     await expect(page.getByTestId('api-key-usage-mode')).toContainText('Stopped');
     await card(page).getByRole('button', { name: 'API usage provenance' }).click();
-    await expect(page.getByText(/reports stopped/)).toBeVisible();
+    await expect(
+      page.getByText('Last tokens reported by Anthropic · reports stopped', {
+        exact: true,
+      }),
+    ).toBeVisible();
   });
 
   // UI-U-14: two 5xx ticks → stale, no fix, never a role fix.
@@ -455,6 +460,22 @@ test.describe('API usage card', () => {
       'https://ai.google.dev/gemini-api/docs/api-errors',
       /Gemini API errors/i,
     ],
+    [
+      'xai_spending_limit',
+      'Spend limit reached',
+      'Raise the team spending limit in the xAI Console to resume requests.',
+      'xai',
+      null,
+      null,
+    ],
+    [
+      'xai_zero_rpm',
+      'Account not funded (0 RPM)',
+      'Add credits or verify team billing in the xAI Console (0 RPM limit).',
+      'xai',
+      null,
+      null,
+    ],
   ] as const) {
     test(`billing stop ${kind}`, async ({
       page,
@@ -468,7 +489,9 @@ test.describe('API usage card', () => {
           ? { ...upstream, kind: 'openai_api_key' as const }
           : provider === 'gemini'
             ? { ...upstream, kind: 'gemini_api_key' as const }
-            : upstream;
+            : provider === 'xai'
+              ? { ...upstream, kind: 'xai_api_key' as const }
+              : upstream;
       await serve(
         routeEnvelope,
         providerUpstream,
@@ -486,8 +509,10 @@ test.describe('API usage card', () => {
       const balance = strip.locator('[data-cell="Balance"]');
       await expect(balance).toContainText(label);
       await expect(strip).toContainText(fix);
-      const link = strip.getByRole('link', { name: linkName }).first();
-      await expect(link).toHaveAttribute('href', href);
+      if (href !== null && linkName !== null) {
+        const link = strip.getByRole('link', { name: linkName }).first();
+        await expect(link).toHaveAttribute('href', href);
+      }
       await expect(strip.locator('.status-dot.danger')).toHaveCount(1);
     });
   }

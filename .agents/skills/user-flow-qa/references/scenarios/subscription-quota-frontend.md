@@ -98,12 +98,9 @@ Legend: **Initial** = state before action · **Steps** = exact actions · **Expe
 - Expected: (a) "No quota reading yet" in the quota section and "No data in range" in Quota History; (b) "Not offered" with no fabricated meter; (c) raw meters remain visible without canonical period labels or a pace legend; (d) loading text or skeletons, with no flash of fabricated data.
 
 ### TC-5 — Overview pool quota (regression guard — must stay correct)
-- Surface: Overview page → Pool quota card (stacked bar 5h/7d, popover, trend chart, legend).
-- Initial: default range = `24h`.
-- Steps: cycle `1h/6h/24h/7d`; hover/click a stacked-bar segment.
-- Expected: trend chart already clips domain (has `allowDataOverflow`); each range shows a
-  distinct x-span; popover lists upstreams with utilization / capacity ratio / weighted impact;
-  "No timeline data yet for this range" when empty. **This surface must be unchanged by the fix.**
+- On both Overviews, cycle through `1h/6h/24h/7d`. Check that the chart domain follows the range. Inspect the network log for a pool history request and zero separate aggregate requests.
+- Seed 20% at 10:00 and 23% at 10:07. Hover at 10:06, 10:07 and 10:09. Expect 20%, 23% and 23%. Check the same boundary after 1,000 earlier changes and across a timezone change.
+- Introduce an explicit absence and a collection outage longer than the heartbeat allowance. Verify the gap, then resume observations and confirm that the new step starts at the recovery time. Check stale hints, reset time, pace, credits and empty states on both screen sizes.
 
 ### TC-6 — Upstreams sidebar mini quota meters
 - Surface: upstreams list; OAuth rows.

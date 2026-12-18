@@ -1,8 +1,9 @@
 use super::*;
 use crate::realtime_websocket::{
     RealtimeWebSocketKind, RealtimeWebSocketObservation, RealtimeWebSocketSession,
-    RealtimeWebSocketTarget,
+    RealtimeWebSocketTarget, gemini_model_from_setup, parse_gemini_setup,
 };
+use crate::responses_websocket::WebSocketErrorOrigin;
 
 impl Lifecycle {
     pub fn begin_realtime_websocket(
@@ -46,6 +47,23 @@ impl Lifecycle {
             model,
             codex_backend,
         } = target;
+        let (gemini_model, (thinking_budget_tokens, thinking_level)) = if let Some(gemini_setup) =
+            matches!(kind, RealtimeWebSocketKind::Gemini)
+                .then(|| parse_gemini_setup(auth, &setup))
+                .flatten()
+        {
+            (
+                gemini_model_from_setup(&gemini_setup).map(str::to_owned),
+                if observation.observer.is_some() {
+                    gemini_live_thinking_metadata(&gemini_setup)
+                } else {
+                    (None, None)
+                },
+            )
+        } else {
+            (None, (None, None))
+        };
+        let model = gemini_model.as_deref().or(model);
         let call_id = path
             .strip_prefix("/v1/live/")
             .map(str::trim)
@@ -75,7 +93,12 @@ impl Lifecycle {
         // request-body formats handled by the shared metadata fallbacks.
         // Header identity is still parsed after authentication and sanitization,
         // with canonical precedence and 512-byte bounds.
-        let identity = request_identity_metadata(&sanitized_headers, None, None);
+        let identity = request_identity_metadata(
+            &sanitized_headers,
+            None,
+            matches!(kind, RealtimeWebSocketKind::Gemini)
+                .then_some(ProviderCapability::GeminiGenerateContent),
+        );
         let thread_id = identity.thread_id.clone();
         let observed_session_id = identity.observed_session_id.clone();
         let client_app = identity.client_app.clone();
@@ -96,9 +119,9 @@ impl Lifecycle {
                     model: model.map(str::to_owned),
                     stream: true,
                     body_bytes: setup.len() as u64,
-                    thinking_budget_tokens: None,
+                    thinking_budget_tokens,
                     reasoning_effort: None,
-                    thinking_level: None,
+                    thinking_level,
                     cache_breakpoints: Vec::new(),
                     cache_prefix_hash: None,
                     thread_id: thread_id.clone(),
@@ -112,6 +135,7 @@ impl Lifecycle {
                     parent_session_id: None,
                     client_app,
                     session_id_source,
+                    harness_identity: identity.harness_identity.map(|id| *id),
                     message_id: None,
                     message_index: None,
                     message_count: None,
@@ -140,9 +164,10 @@ impl Lifecycle {
             {
                 return Err(WebSocketError::new(
                     403,
-                    "model_not_allowed",
+                    error_codes::MODEL_NOT_ALLOWED,
                     "model is not allowed for this principal",
-                ));
+                )
+                .with_origin(WebSocketErrorOrigin::LocalPolicyOrValidation));
             }
             let allow_modelless = matches!(kind, RealtimeWebSocketKind::Openai)
                 && (call_id.is_some()
@@ -336,7 +361,7 @@ impl Lifecycle {
             };
             let mut attempted_id = None;
             let mut last_signing_error = None;
-            let (routed, signed, url, prepare_signer_ms, sign_ms) = loop {
+            let (routed, signed, url, prepare_signer_ms, sign_ms, signer, shaped) = loop {
                 let id = match attempted_id {
                     None => first_id,
                     Some(failed_id) => filtered
@@ -425,7 +450,7 @@ impl Lifecycle {
                 };
                 let prepare_signer_ms = signer_started.elapsed().as_secs_f64() * 1_000.0;
                 let sign_started = Instant::now();
-                let signed = match sign_request(signer.as_ref(), shaped).await {
+                let signed = match sign_request(signer.as_ref(), shaped.clone()).await {
                     Ok(signed) => signed,
                     Err(_) => {
                         let error = WebSocketError::new(
@@ -460,14 +485,10 @@ impl Lifecycle {
                             "Vertex upstream is missing target configuration",
                         )
                     })?;
-                    url = cc_lb_signer_vertex::vertex_live_target(cfg, record.base_url.as_ref())
+                    url = cc_lb_vertex_rewrite::vertex_live_target(cfg, record.base_url.as_ref())
                         .map_err(|_| {
-                            WebSocketError::new(
-                                502,
-                                "invalid_upstream_url",
-                                "invalid Vertex Live URL",
-                            )
-                        })?;
+                        WebSocketError::new(502, "invalid_upstream_url", "invalid Vertex Live URL")
+                    })?;
                 } else {
                     if record.kind == StorageUpstreamKind::OpenaiOauth {
                         url = self.config.openai_realtime_origin.clone();
@@ -489,7 +510,15 @@ impl Lifecycle {
                         WebSocketError::new(502, "invalid_upstream_url", "invalid WebSocket URL")
                     })?;
                 }
-                break (routed, signed, url, prepare_signer_ms, sign_ms);
+                break (
+                    routed,
+                    signed,
+                    url,
+                    prepare_signer_ms,
+                    sign_ms,
+                    signer,
+                    shaped,
+                );
             };
             if let Some(observer) = observer.as_ref() {
                 let info = route_info_for_routed(&routed, model);
@@ -512,6 +541,7 @@ impl Lifecycle {
                     record,
                     auth.success(),
                     pricing_context,
+                    None,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
                         let capability = classify_provider_capability(
@@ -530,12 +560,13 @@ impl Lifecycle {
                 .await
             {
                 Ok(limit) => limit,
-                Err(LimitRejectionErr { response, info }) => {
+                Err(LimitRejectionErr { info, .. }) => {
                     if let Some(observer) = observer.as_ref() {
                         observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
                             event_id: observer.event_id().to_owned(),
                             decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
-                                reason: info.reason_label.clone(),
+                                reason: info.error_code.to_owned(),
+                                status: info.status,
                                 subject: info.subject,
                                 request_summary: info.request_summary,
                                 route_summary: info.route_summary,
@@ -544,10 +575,11 @@ impl Lifecycle {
                         });
                     }
                     return Err(WebSocketError::new(
-                        response.status().as_u16(),
-                        error_codes::LIMIT_REJECTED,
-                        info.reason_label,
-                    ));
+                        info.status,
+                        info.error_code,
+                        info.client_message,
+                    )
+                    .with_origin(info.ws_origin));
                 }
             };
             let reservation_id = limit
@@ -578,9 +610,9 @@ impl Lifecycle {
             // the live call, and subscription calls are created with the
             // quicksilver protocol. Public clients never send it; Codex does,
             // so a client-supplied value is kept.
-            if record.kind == StorageUpstreamKind::OpenaiOauth
-                && (call_id.is_some() || path == "/v1/live")
-            {
+            let add_alpha_header = record.kind == StorageUpstreamKind::OpenaiOauth
+                && (call_id.is_some() || path == "/v1/live");
+            if add_alpha_header {
                 let (name, value) = crate::openai_compat::realtime::REALTIME_ALPHA_HEADER;
                 signed_headers
                     .entry(name)
@@ -588,6 +620,7 @@ impl Lifecycle {
             }
             Ok(RealtimeWebSocketSession {
                 upstream_kind: record.kind,
+                credential_revision: record.revision,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
                     upstream_name: record.name.clone(),
@@ -653,6 +686,12 @@ impl Lifecycle {
                 connection_timings: Default::default(),
                 connected_at: None,
                 first_frame_observed: false,
+                resign: Some(crate::realtime_websocket::RealtimeResignContext {
+                    signer,
+                    shaped,
+                    add_alpha_header,
+                    retried: false,
+                }),
             })
         }
         .await;
@@ -685,8 +724,21 @@ fn realtime_call_not_found() -> WebSocketError {
 
 pub fn live_eligible(record: &UpstreamRecord) -> bool {
     matches!(
-        record.kind,
-        StorageUpstreamKind::GeminiApiKey | StorageUpstreamKind::VertexCredential
+        (record.kind, record.credential_mode),
+        (
+            StorageUpstreamKind::GeminiApiKey,
+            cc_lb_domain::CredentialMode::StoredSecret
+        ) | (StorageUpstreamKind::VertexCredential, _)
+    )
+}
+
+fn gemini_live_thinking_metadata(setup: &Value) -> (Option<u64>, Option<String>) {
+    let thinking = cache::gemini_thinking_config(setup)
+        .or_else(|| setup.get("thinkingConfig"))
+        .or_else(|| setup.get("thinking_config"));
+    (
+        cache::gemini_thinking_budget(thinking),
+        cache::gemini_thinking_level(thinking),
     )
 }
 
@@ -703,6 +755,34 @@ mod tests {
     fn realtime_admission_uses_image_rates_only_for_openai() {
         assert!(realtime_use_image_rates(RealtimeWebSocketKind::Openai));
         assert!(!realtime_use_image_rates(RealtimeWebSocketKind::Gemini));
+    }
+
+    #[test]
+    fn gemini_live_setup_extracts_thinking_from_both_wire_styles() {
+        for setup in [
+            serde_json::json!({"generationConfig": {"thinkingConfig": {
+                "thinkingLevel": "HIGH",
+                "thinkingBudget": 1024
+            }}}),
+            serde_json::json!({"generation_config": {"thinking_config": {
+                "thinking_level": "HIGH",
+                "thinking_budget": 1024
+            }}}),
+            serde_json::json!({"thinking_config": {
+                "thinking_level": "HIGH",
+                "thinking_budget": 1024
+            }}),
+        ] {
+            assert_eq!(
+                gemini_live_thinking_metadata(&setup),
+                (Some(1024), Some("high".to_owned()))
+            );
+        }
+        let setup = serde_json::json!({"thinkingConfig": {
+            "thinkingLevel": ["HIGH"],
+            "thinkingBudget": -1
+        }});
+        assert_eq!(gemini_live_thinking_metadata(&setup), (None, None));
     }
 
     #[test]
@@ -1017,5 +1097,25 @@ mod tests {
                     && !session.url.as_str().contains("upper-encoded-key")
             );
         }
+    }
+
+    #[test]
+    fn live_eligible_excludes_gemini_api_key_in_wif_mode() {
+        let mut gemini_key = UpstreamRecord {
+            kind: StorageUpstreamKind::GeminiApiKey,
+            ..UpstreamRecord::default()
+        };
+        assert!(live_eligible(&gemini_key));
+        gemini_key.credential_mode = cc_lb_domain::CredentialMode::Wif;
+        assert!(!live_eligible(&gemini_key));
+
+        let mut vertex_wif = UpstreamRecord {
+            kind: StorageUpstreamKind::VertexCredential,
+            credential_mode: cc_lb_domain::CredentialMode::Wif,
+            ..UpstreamRecord::default()
+        };
+        assert!(live_eligible(&vertex_wif));
+        vertex_wif.credential_mode = cc_lb_domain::CredentialMode::StoredSecret;
+        assert!(live_eligible(&vertex_wif));
     }
 }

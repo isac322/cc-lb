@@ -743,3 +743,157 @@ async fn rdy_03_undecryptable_api_key_is_not_ready_alone() {
         }
     }
 }
+
+#[tokio::test]
+async fn proxy_keys_disabled_blocks_existing_and_new_keys_without_revoking_on_reenable() {
+    let harness = ProxyHarness::new().await;
+    harness
+        .api_key_upstream("key", Some(WORKSPACE), None, harness.fake_url.clone())
+        .await;
+    let principal = PrincipalStore::create(
+        harness.storage.as_ref(),
+        PrincipalCreate {
+            name: "toggle-principal".to_owned(),
+            kind: PrincipalKind::Machine,
+            allowed_models: Vec::new(),
+            allowed_upstreams: Vec::new(),
+            default_limits: Vec::new(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        1,
+    )
+    .await
+    .expect("principal created");
+    let principal_id = principal.id.to_string();
+
+    let build_server = |disabled: bool| {
+        let managed_store: Arc<dyn ManagedKeyStore> = harness.storage.clone();
+        let storage: Arc<dyn StorageTrait> = harness.storage.clone();
+        let mut config = Config {
+            storage: cc_lb_config::StorageConfig::Sqlite {
+                path: harness.storage_path(),
+            },
+            ..Default::default()
+        };
+        config.runtime.data_dir = Some(harness.dir.path().to_path_buf());
+        config.aead.key_env = "__CC_LB_TEST_KEY__".to_owned();
+        config.proxy_keys.disabled = disabled;
+        build_app_with_storage(
+            config,
+            None,
+            managed_store,
+            storage,
+            harness.aead.clone(),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+    };
+
+    // 1. Default (disabled = false): issue a key and verify proxy request succeeds.
+    let app_enabled = build_server(false).await.expect("enabled app builds");
+    let key_store = Arc::new(KeyStore::new(
+        harness.storage.clone() as Arc<dyn ManagedKeyStore>
+    ));
+    let (_record, plaintext) = key_store
+        .create(
+            &principal_id,
+            CreateParams {
+                label: "toggle-key".to_owned(),
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Vec::new(),
+            },
+        )
+        .await
+        .expect("issue key");
+    let (key_id, _) =
+        cc_lb_control::api_keys::secret::parse(plaintext.expose()).expect("parse issued key");
+    let plaintext_key = plaintext.expose().to_owned();
+
+    let ok_response = app_enabled
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", &plaintext_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(MESSAGE_BODY))
+                .expect("proxy request builds"),
+        )
+        .await
+        .expect("proxy responds");
+    assert_eq!(ok_response.status(), StatusCode::OK);
+    assert_eq!(messages(&harness.recorder).len(), 1);
+    drop(app_enabled);
+
+    // 2. Disabled (disabled = true): existing key is blocked (403) without hitting upstream, and stays unrevoked.
+    let app_disabled = build_server(true).await.expect("disabled app builds");
+    let blocked_response = app_disabled
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", &plaintext_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(MESSAGE_BODY))
+                .expect("blocked request builds"),
+        )
+        .await
+        .expect("blocked proxy responds");
+    assert_eq!(blocked_response.status(), StatusCode::FORBIDDEN);
+    let blocked_bytes = blocked_response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect blocked body")
+        .to_bytes();
+    let blocked_json: Value = serde_json::from_slice(&blocked_bytes).expect("blocked body is json");
+    assert_eq!(blocked_json["error"]["type"], "authentication_error");
+    assert!(
+        blocked_json["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("proxy keys are disabled")),
+        "{blocked_json}"
+    );
+    assert_eq!(
+        messages(&harness.recorder).len(),
+        1,
+        "disabled proxy key request must never reach upstream"
+    );
+    let stored_record = harness
+        .storage
+        .get(&principal_id, &key_id)
+        .await
+        .expect("get key")
+        .expect("key remains in storage");
+    assert_eq!(stored_record.status, cc_lb_storage_api::KeyStatus::Active);
+    assert!(stored_record.revoked_at_unix_secs.is_none());
+    drop(app_disabled);
+
+    // 3. Re-enabled (disabled = false): the exact same existing key works again immediately.
+    let app_reenabled = build_server(false).await.expect("reenabled app builds");
+    let recovered_response = app_reenabled
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("x-api-key", &plaintext_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(Body::from(MESSAGE_BODY))
+                .expect("recovered request builds"),
+        )
+        .await
+        .expect("recovered proxy responds");
+    assert_eq!(recovered_response.status(), StatusCode::OK);
+    assert_eq!(messages(&harness.recorder).len(), 2);
+    drop(app_reenabled);
+}

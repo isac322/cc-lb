@@ -106,6 +106,16 @@ pub trait PoolQuotaHistoryStore: Send + Sync {
         bucket_secs: Option<i64>,
     ) -> StorageResult<Vec<PoolQuotaChartPointRecord>>;
 
+    /// Read the sparse chart points without bucketing or retiming the left anchor.
+    /// If a window has no row at `since_unix_secs`, include its latest earlier row.
+    async fn list_pool_quota_exact_points_in_range(
+        &self,
+        provider: Provider,
+        windows: &[SubscriptionQuotaWindow],
+        since_unix_secs: i64,
+        until_unix_secs: i64,
+    ) -> StorageResult<Vec<PoolQuotaChartPointRecord>>;
+
     /// Removes at most `batch_size` old snapshots, preserving the latest
     /// snapshot at or before the cutoff for each provider and quota window.
     async fn prune_pool_quota_history_before(

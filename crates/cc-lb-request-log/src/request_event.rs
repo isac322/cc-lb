@@ -1,8 +1,62 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::{RequestCacheBreakpoint, RequestEventKind, RequestProtocol, cache::is_zero};
+
+/// Harness metadata observed for the admin request log, independent of routing policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessIdentity {
+    /// `identified`, `ambiguous`, or `unknown`.
+    #[serde(default = "unknown_harness_detection")]
+    pub detection: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Logical session identifier used for grouping within a principal and harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Internal thread identifier reported by the harness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind_source: Option<String>,
+}
+
+fn unknown_harness_detection() -> String {
+    "unknown".to_owned()
+}
+
+impl Default for HarnessIdentity {
+    fn default() -> Self {
+        Self {
+            detection: unknown_harness_detection(),
+            harness: None,
+            version: None,
+            source: None,
+            session_id: None,
+            thread_id: None,
+            parent_thread_id: None,
+            api_session_id: None,
+            session_role: None,
+            kind: None,
+            kind_source: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RequestEvent {
@@ -60,6 +114,8 @@ pub struct RequestEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_identity: Option<HarnessIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_agent_id: Option<String>,
@@ -106,6 +162,12 @@ pub struct RequestEvent {
     pub cost_cache_write_30m_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_cache_write_12h_micros: Option<i64>,
+    /// Pricing source that produced `cost_*_micros` (`"catalog"` or `"provider_total"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,5 +547,42 @@ mod tests {
         assert_eq!(json["native_cache"]["cached_tokens"], 256);
         assert!(json.to_string().contains("sha256:abc"));
         assert!(!json.to_string().contains("raw prompt"));
+    }
+
+    #[test]
+    fn cost_source_and_server_side_tool_usage_roundtrip_and_skip_none() {
+        let default_json =
+            serde_json::to_value(RequestEvent::default()).expect("serialize default");
+        assert!(default_json.get("cost_source").is_none());
+        assert!(default_json.get("server_side_tool_usage").is_none());
+
+        let legacy: RequestEvent = serde_json::from_value(serde_json::json!({
+            "ts": 1_730_000_000_u64,
+            "request_id": "req-legacy-cost-source",
+            "status": 200,
+            "duration_ms": 100,
+        }))
+        .expect("deserialize legacy payload");
+        assert_eq!(legacy.cost_source, None);
+        assert_eq!(legacy.server_side_tool_usage, None);
+
+        let event = RequestEvent {
+            cost_usd_micros: Some(5_000),
+            cost_source: Some("provider_total".to_owned()),
+            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                2,
+            )])),
+            ..RequestEvent::default()
+        };
+        let json = serde_json::to_value(&event).expect("serialize cost source & tool usage");
+        assert_eq!(json["cost_source"], "provider_total");
+        assert_eq!(
+            json["server_side_tool_usage"]["SERVER_SIDE_TOOL_WEB_SEARCH"],
+            2
+        );
+        let restored: RequestEvent =
+            serde_json::from_value(json).expect("deserialize cost source & tool usage");
+        assert_eq!(restored, event);
     }
 }

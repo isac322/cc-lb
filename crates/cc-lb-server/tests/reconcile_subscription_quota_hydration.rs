@@ -367,6 +367,9 @@ async fn latest_admin_api_preserves_persisted_credits_source_and_freshness() {
         token_env: crate::common::TEST_NONEMPTY_ENV.to_owned(),
     }];
     let providers = cc_lb_admin::auth::build_providers(&config.admin.auth).expect("admin auth");
+    cc_lb_admin::rbac::reconcile_startup(peer.storage.as_ref(), &config.admin.auth, now)
+        .await
+        .expect("initialize test admin policy");
     let app = cc_lb_admin::router(cc_lb_admin::AdminState {
         config_path: None,
         build: cc_lb_server::build_meta::BuildMeta::current().admin_build_info(),

@@ -18,6 +18,7 @@ use http::{HeaderValue, Request};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::time::{Instant, timeout_at};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
@@ -26,7 +27,10 @@ use crate::anthropic_metadata::MetadataHttpClient;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONSUME_TIMEOUT: Duration = Duration::from_secs(25);
+const REJECTION_DETAIL_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
+const MAX_REASON_BODY_BYTES: usize = 4 * 1024;
+const MAX_REASON_BYTES: usize = 240;
 const EPOCH_FENCE_PREFIX: &str = "pending:";
 
 /// Recovery is deliberately longer than a consume and subsequent usage refresh.
@@ -84,8 +88,8 @@ pub struct OpenAiLimitResetInventory {
     pub available_count: i64,
     /// Preserve provider applicability when present; missing means unknown.
     pub applicable_available_count: Option<i64>,
-    /// Local manual-redemption eligibility from the same fresh native usage
-    /// observation. Historical records and the provider inventory omit it.
+    /// Native reset windows observed with inventory, for display only.
+    /// Historical records and the provider inventory can omit this field.
     #[serde(default)]
     pub manual_redemption: Option<OpenAiManualRedemption>,
 }
@@ -105,8 +109,6 @@ pub struct OpenAiLimitResetCredit {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OpenAiManualRedemption {
-    pub eligible: bool,
-    pub reason: Option<String>,
     pub windows: Vec<OpenAiResetWindow>,
 }
 
@@ -118,100 +120,54 @@ pub struct OpenAiResetWindow {
     pub duration_seconds: Option<u64>,
 }
 
-/// Manual banked full resets require a covered allowance below 80% remaining.
-/// Only native main windows are considered; additional/model/feature quotas and
-/// ordinary-usage permission do not authorize redemption.
-///
-/// https://help.openai.com/en/articles/20001498-how-resets-work-in-codex
-pub fn classify_openai_manual_redemption(
+/// Observe the provider's native main windows without deciding redemption
+/// eligibility. Additional model and feature quotas are not part of this view.
+pub fn openai_reset_window_observation(
     usage: &serde_json::Value,
     now_unix_secs: u64,
 ) -> OpenAiManualRedemption {
-    let denied = |reason: &str| OpenAiManualRedemption {
-        eligible: false,
-        reason: Some(reason.to_owned()),
-        windows: Vec::new(),
-    };
-    if !usage.is_object() {
-        return denied("usage_unavailable");
-    }
-    let Some(rate_limit) = usage.get("rate_limit").filter(|value| !value.is_null()) else {
-        return denied("usage_unavailable");
-    };
-    if !rate_limit.is_object() {
-        return denied("incomplete_usage");
-    }
-    let mut windows: Vec<OpenAiResetWindow> = Vec::with_capacity(2);
-    let mut incomplete = false;
-    // The provider's main pair establishes coverage, not its plan label. An
-    // omitted companion slot does not establish another expected allowance.
-    for key in ["primary_window", "secondary_window"] {
-        let Some(raw) = rate_limit.get(key).filter(|value| !value.is_null()) else {
-            continue;
-        };
-        let duration = raw
-            .get("limit_window_seconds")
-            .and_then(serde_json::Value::as_u64);
-        let name = match duration {
-            Some(18_000) => "5h",
-            Some(604_800) => "7d",
-            Some(2_419_200 | 2_505_600 | 2_592_000 | 2_678_400) => "monthly",
-            _ => {
-                incomplete = true;
+    let mut windows = Vec::<OpenAiResetWindow>::new();
+    if let Some(rate_limit) = usage.get("rate_limit") {
+        for key in ["primary_window", "secondary_window"] {
+            let Some(raw) = rate_limit.get(key) else {
+                continue;
+            };
+            let duration = raw
+                .get("limit_window_seconds")
+                .and_then(serde_json::Value::as_u64);
+            let name = match duration {
+                Some(18_000) => "5h",
+                Some(604_800) => "7d",
+                Some(2_419_200 | 2_505_600 | 2_592_000 | 2_678_400) => "monthly",
+                _ => continue,
+            };
+            let resets_at_unix_secs = raw.get("reset_at").and_then(serde_json::Value::as_u64);
+            if let Some(duplicate) = windows.iter_mut().find(|window| window.window == name) {
+                duplicate.used_percent = None;
+                if duplicate.resets_at_unix_secs != resets_at_unix_secs {
+                    duplicate.resets_at_unix_secs = None;
+                }
                 continue;
             }
-        };
-        if let Some(duplicate) = windows.iter_mut().find(|window| window.window == name) {
-            duplicate.used_percent = None;
-            incomplete = true;
-            continue;
+            let used_percent = resets_at_unix_secs
+                .filter(|reset| *reset > now_unix_secs)
+                .and_then(|_| raw.get("used_percent"))
+                .and_then(serde_json::Value::as_number)
+                .filter(|number| {
+                    number
+                        .as_f64()
+                        .is_some_and(|used| (0.0..=100.0).contains(&used))
+                })
+                .cloned();
+            windows.push(OpenAiResetWindow {
+                window: name.to_owned(),
+                used_percent,
+                resets_at_unix_secs,
+                duration_seconds: duration,
+            });
         }
-        let mut window = OpenAiResetWindow {
-            window: name.to_owned(),
-            used_percent: None,
-            resets_at_unix_secs: None,
-            duration_seconds: duration,
-        };
-        window.used_percent = raw
-            .get("used_percent")
-            .and_then(serde_json::Value::as_number)
-            .filter(|number| {
-                number
-                    .as_f64()
-                    .is_some_and(|used| (0.0..=100.0).contains(&used))
-            })
-            .cloned();
-        window.resets_at_unix_secs = raw.get("reset_at").and_then(serde_json::Value::as_u64);
-        if window
-            .resets_at_unix_secs
-            .is_none_or(|reset| reset <= now_unix_secs)
-        {
-            window.used_percent = None;
-        }
-        incomplete |= window.used_percent.is_none();
-        windows.push(window);
     }
-    if windows.is_empty() {
-        return denied("coverage_unreported");
-    }
-    let eligible = windows.iter().any(|window| {
-        window
-            .used_percent
-            .as_ref()
-            .and_then(serde_json::Number::as_f64)
-            .is_some_and(|used| used > 20.0)
-    });
-    OpenAiManualRedemption {
-        eligible,
-        reason: if eligible {
-            None
-        } else if incomplete {
-            Some("incomplete_usage".to_owned())
-        } else {
-            Some("below_redemption_threshold".to_owned())
-        },
-        windows,
-    }
+    OpenAiManualRedemption { windows }
 }
 
 /// Borrowed request identity. Deliberately not `Debug`: contains a bearer token.
@@ -243,6 +199,14 @@ pub enum OpenAiLimitResetConsumeOutcome {
 pub struct OpenAiLimitResetConsumeResult {
     pub code: OpenAiLimitResetConsumeOutcome,
     pub windows_reset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConsumeResponse {
+    code: OpenAiLimitResetConsumeOutcome,
+    windows_reset: Option<i64>,
 }
 
 #[derive(Debug, Error)]
@@ -258,6 +222,8 @@ pub enum OpenAiLimitResetError {
     Cancelled,
     #[error("provider returned status {0}")]
     ProviderStatus(u16),
+    #[error("provider rejected limit reset (HTTP {status})")]
+    Rejected { status: u16, reason: Option<String> },
     /// Includes unknown consume codes: never report those as definite rejection.
     #[error("provider response malformed: {0}")]
     Parse(String),
@@ -270,7 +236,7 @@ impl OpenAiLimitResetError {
     /// consumed the credit. Never retry consumption based on this distinction.
     pub fn consume_outcome_is_uncertain(&self) -> bool {
         match self {
-            Self::Connect(_) | Self::Request(_) => false,
+            Self::Connect(_) | Self::Request(_) | Self::Rejected { .. } => false,
             Self::ProviderStatus(status) => !(400..500).contains(status),
             Self::Transport(_) | Self::Timeout | Self::Cancelled | Self::Parse(_) => true,
         }
@@ -304,41 +270,7 @@ pub async fn list_openai_limit_reset_credits(
     cancel: &CancellationToken,
 ) -> Result<OpenAiLimitResetInventory, OpenAiLimitResetError> {
     let url = openai_limit_reset_credits_url(base_url);
-    let body = send_request(
-        client,
-        Request::get(url.as_str()),
-        auth,
-        Bytes::new(),
-        FETCH_TIMEOUT,
-        cancel,
-    )
-    .await?;
-    serde_json::from_slice(&body).map_err(|error| OpenAiLimitResetError::Parse(error.to_string()))
-}
-
-/// Fetches current native main usage for the selected account immediately before
-/// a manual claim. The ordinary GET endpoints never call this.
-pub async fn fetch_openai_reset_usage(
-    client: &MetadataHttpClient,
-    base_url: &Url,
-    auth: OpenAiLimitResetAuth<'_>,
-    cancel: &CancellationToken,
-) -> Result<serde_json::Value, OpenAiLimitResetError> {
-    let mut url = openai_limit_reset_credits_url(base_url);
-    let path = url
-        .path()
-        .strip_suffix("/rate-limit-reset-credits")
-        .expect("credits URL has a fixed endpoint suffix");
-    url.set_path(&format!("{path}/usage"));
-    let body = send_request(
-        client,
-        Request::get(url.as_str()),
-        auth,
-        Bytes::new(),
-        FETCH_TIMEOUT,
-        cancel,
-    )
-    .await?;
+    let body = send_request(client, &url, auth, None, cancel).await?;
     serde_json::from_slice(&body).map_err(|error| OpenAiLimitResetError::Parse(error.to_string()))
 }
 
@@ -358,26 +290,31 @@ pub async fn consume_openai_limit_reset_credit(
     }
     let mut url = openai_limit_reset_credits_url(base_url);
     url.set_path(&format!("{}/consume", url.path()));
-    let body = serde_json::to_vec(&request)
-        .map_err(|error| OpenAiLimitResetError::Request(error.to_string()))?;
-    let body = send_request(
-        client,
-        Request::post(url.as_str()).header(CONTENT_TYPE, "application/json"),
-        auth,
-        Bytes::from(body),
-        CONSUME_TIMEOUT,
-        cancel,
-    )
-    .await?;
-    serde_json::from_slice(&body).map_err(|error| OpenAiLimitResetError::Parse(error.to_string()))
+    let body = send_request(client, &url, auth, Some(request), cancel).await?;
+    let ConsumeResponse {
+        code,
+        windows_reset,
+    } = serde_json::from_slice(&body)
+        .map_err(|_| OpenAiLimitResetError::Parse("invalid consume result".to_owned()))?;
+    let reason = match code {
+        OpenAiLimitResetConsumeOutcome::NothingToReset
+        | OpenAiLimitResetConsumeOutcome::NoCredit => provider_reason(&body, auth, request),
+        OpenAiLimitResetConsumeOutcome::Reset | OpenAiLimitResetConsumeOutcome::AlreadyRedeemed => {
+            None
+        }
+    };
+    Ok(OpenAiLimitResetConsumeResult {
+        code,
+        windows_reset,
+        reason,
+    })
 }
 
 async fn send_request(
     client: &MetadataHttpClient,
-    builder: http::request::Builder,
+    url: &Url,
     auth: OpenAiLimitResetAuth<'_>,
-    body: Bytes,
-    timeout: Duration,
+    consume: Option<OpenAiLimitResetConsumeRequest<'_>>,
     cancel: &CancellationToken,
 ) -> Result<Bytes, OpenAiLimitResetError> {
     if auth.account_id.is_empty() {
@@ -385,50 +322,196 @@ async fn send_request(
             "bound account_id is required".to_owned(),
         ));
     }
-    let bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access_token))
+    let (builder, body, timeout) = if let Some(consume) = consume {
+        let body = serde_json::to_vec(&consume)
+            .map_err(|error| OpenAiLimitResetError::Request(error.to_string()))?;
+        (
+            Request::post(url.as_str()).header(CONTENT_TYPE, "application/json"),
+            Bytes::from(body),
+            CONSUME_TIMEOUT,
+        )
+    } else {
+        (Request::get(url.as_str()), Bytes::new(), FETCH_TIMEOUT)
+    };
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access_token))
         .map_err(|error| OpenAiLimitResetError::Request(error.to_string()))?;
+    bearer.set_sensitive(true);
+    let mut account = HeaderValue::from_str(auth.account_id)
+        .map_err(|error| OpenAiLimitResetError::Request(error.to_string()))?;
+    account.set_sensitive(true);
     let request = builder
         .header(AUTHORIZATION, bearer)
         .header(USER_AGENT, auth.user_agent)
         .header("originator", "codex_cli_rs")
-        .header("ChatGPT-Account-Id", auth.account_id)
+        .header("ChatGPT-Account-Id", account)
         .header(ACCEPT, "application/json")
         .body(Full::new(body))
         .map_err(|error| OpenAiLimitResetError::Request(error.to_string()))?;
 
     // One deadline bounds headers and body together; no retry, including for POST.
+    let deadline = Instant::now() + timeout;
+    let response = before_deadline(deadline, cancel, client.request(request))
+        .await?
+        .map_err(|error| {
+            if error.is_connect() {
+                OpenAiLimitResetError::Connect(error.to_string())
+            } else {
+                OpenAiLimitResetError::Transport(error.to_string())
+            }
+        })?;
+    let status = response.status();
+    if let Some(consume) = consume
+        && status.is_client_error()
+    {
+        // Once the headers say 4xx, an unreadable body cannot make the outcome uncertain.
+        // The optional detail must not hold the claim open for the entire consume timeout.
+        let detail_deadline = deadline.min(Instant::now() + REJECTION_DETAIL_TIMEOUT);
+        let reason = before_deadline(
+            detail_deadline,
+            cancel,
+            Limited::new(response.into_body(), MAX_REASON_BODY_BYTES).collect(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|body| provider_reason(&body.to_bytes(), auth, consume));
+        return Err(OpenAiLimitResetError::Rejected {
+            status: status.as_u16(),
+            reason,
+        });
+    }
+    if !status.is_success() {
+        return Err(OpenAiLimitResetError::ProviderStatus(status.as_u16()));
+    }
+    before_deadline(
+        deadline,
+        cancel,
+        Limited::new(response.into_body(), MAX_RESPONSE_BODY_BYTES).collect(),
+    )
+    .await?
+    .map(|body| body.to_bytes())
+    .map_err(|error| {
+        if error.downcast_ref::<LengthLimitError>().is_some() {
+            OpenAiLimitResetError::Parse("provider response exceeded size limit".to_owned())
+        } else {
+            OpenAiLimitResetError::Transport(error.to_string())
+        }
+    })
+}
+
+async fn before_deadline<T>(
+    deadline: Instant,
+    cancel: &CancellationToken,
+    future: impl Future<Output = T>,
+) -> Result<T, OpenAiLimitResetError> {
     tokio::select! {
         _ = cancel.cancelled() => Err(OpenAiLimitResetError::Cancelled),
-        result = tokio::time::timeout(timeout, exchange(client, request)) => {
-            result.map_err(|_| OpenAiLimitResetError::Timeout)?
+        result = timeout_at(deadline, future) => {
+            result.map_err(|_| OpenAiLimitResetError::Timeout)
         }
     }
 }
 
-async fn exchange(
-    client: &MetadataHttpClient,
-    request: Request<Full<Bytes>>,
-) -> Result<Bytes, OpenAiLimitResetError> {
-    let response = client.request(request).await.map_err(|error| {
-        if error.is_connect() {
-            OpenAiLimitResetError::Connect(error.to_string())
-        } else {
-            OpenAiLimitResetError::Transport(error.to_string())
-        }
-    })?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(OpenAiLimitResetError::ProviderStatus(status.as_u16()));
+fn provider_reason(
+    body: &[u8],
+    auth: OpenAiLimitResetAuth<'_>,
+    request: OpenAiLimitResetConsumeRequest<'_>,
+) -> Option<String> {
+    if body.len() > MAX_REASON_BODY_BYTES {
+        return None;
     }
-    Limited::new(response.into_body(), MAX_RESPONSE_BODY_BYTES)
-        .collect()
-        .await
-        .map(|collected| collected.to_bytes())
-        .map_err(|error| {
-            if error.downcast_ref::<LengthLimitError>().is_some() {
-                OpenAiLimitResetError::Parse("provider response exceeded size limit".to_owned())
-            } else {
-                OpenAiLimitResetError::Transport(error.to_string())
-            }
-        })
+    let envelope: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = envelope.get("error");
+    let detail = envelope.get("detail");
+    [
+        error.and_then(|error| error.get("message")),
+        error.and_then(|error| error.get("detail")),
+        detail.and_then(|detail| detail.get("message")),
+        detail,
+        envelope.get("message"),
+        envelope.get("reason"),
+        error,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .find_map(|text| safe_reason(text, auth, request))
+    .map(str::to_owned)
+}
+
+fn safe_reason<'a>(
+    text: &'a str,
+    auth: OpenAiLimitResetAuth<'_>,
+    request: OpenAiLimitResetConsumeRequest<'_>,
+) -> Option<&'a str> {
+    // Accept short plain prose only, not markup, links, structured data, or controls.
+    if text.len() > MAX_REASON_BYTES
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b" .,;:!?()'-+%".contains(&byte))
+        || text.as_bytes().windows(3).any(
+            |part| matches!(part, [b'%', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit()),
+        )
+    {
+        return None;
+    }
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+        return None;
+    }
+    // Reject echoes of request data, including recognizable fragments of the bearer token.
+    for value in [
+        auth.access_token,
+        auth.account_id,
+        auth.user_agent,
+        request.credit_id,
+        request.redeem_request_id,
+    ] {
+        if !value.is_empty()
+            && (text
+                .as_bytes()
+                .windows(value.len())
+                .any(|part| part.eq_ignore_ascii_case(value.as_bytes()))
+                || matches!(
+                    cc_lb_upstream::scrub_secret(value, text),
+                    std::borrow::Cow::Owned(_)
+                ))
+        {
+            return None;
+        }
+    }
+    let lowercase = text.to_ascii_lowercase();
+    if [
+        "authorization",
+        "bearer ",
+        "account id",
+        "account-id",
+        "account:",
+        "request id",
+        "credit id",
+        "access token",
+        "refresh token",
+        "session token",
+        "api key",
+        "secret:",
+        "token:",
+    ]
+    .into_iter()
+    .any(|marker| lowercase.contains(marker))
+        || lowercase
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
+            .any(|word| {
+                word.len() >= 24
+                    || ["sk-", "acct-", "account-", "user-", "org-", "eyj"]
+                        .into_iter()
+                        .any(|prefix| word.starts_with(prefix))
+                    || word
+                        .as_bytes()
+                        .windows(8)
+                        .any(|part| part.iter().all(u8::is_ascii_digit))
+            })
+    {
+        return None;
+    }
+    Some(text)
 }

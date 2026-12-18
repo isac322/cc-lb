@@ -6,7 +6,6 @@ import {
   normalizeBaseUrl,
   normalizeProfileName,
   normalizeUnixConfigPath,
-  psSingleQuote,
   shellSingleQuote,
   tomlKey,
   tomlQuote,
@@ -83,7 +82,7 @@ export function buildProviderEndpointRows(
       baseUrl: `${origin}/xai/v1`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
       notes:
-        'Responses HTTP + WebSocket (/xai/v1/responses), Chat Completions.',
+        'Responses HTTP + WebSocket (/xai/v1/responses), Chat Completions, Images, Audio/TTS, Videos.',
     },
   ];
 }
@@ -103,9 +102,6 @@ function unixShellConfigExpr(configPath: string): string {
 function buildFederationPrepSteps(input: ConnectGeneratorInput): {
   contextLines: string[];
   setupSteps: string[];
-  tokenCmd: string;
-  statusCmd: string;
-  configToml: string;
 } {
   const origin = normalizeBaseUrl(
     input.proxyOrigin,
@@ -114,9 +110,11 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
   const issuerLabel = input.federation.issuer
     ? `${input.federation.issuer.name} (${input.federation.issuer.issuer_url})`
     : 'configured federation issuer';
+  const automaticRuleSelection =
+    'the server picks the single most specific matching rule and denies access if it cannot pick one';
   const ruleLabel = input.federation.rule
     ? `${input.federation.rule.name} (${input.federation.rule.id})`
-    : 'auto-matched server rule';
+    : `Automatic (${automaticRuleSelection})`;
 
   if (input.federation.authMode === 'proxy_header') {
     const headerName =
@@ -126,14 +124,11 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       contextLines: [
         `- Proxy Origin: \`${origin}\``,
         `- Authentication: Direct IAP proxy header (\`${headerName}\`, Zero-CLI — no \`cc-lb-auth\` or static key required)`,
-        `- Issuer: ${issuerLabel} · Rule matching: Automatic (matched by server on request)`,
+        `- Issuer: ${issuerLabel} · Rule matching: Automatic (${automaticRuleSelection})`,
       ],
       setupSteps: [
         `1. Confirm requests to \`${origin}\` traverse your IAP / WARP tunnel so upstream injects \`${headerName}\`.`,
       ],
-      tokenCmd: '',
-      statusCmd: '',
-      configToml: '',
     };
   }
 
@@ -161,7 +156,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       ? `3. Run \`cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}\` once (pass \`--device-code\` on headless hosts), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
       : input.federation.authMode === 'cloudflare_access'
         ? `3. Verify Cloudflare Access session (\`cloudflared access login\` if needed), then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
-        : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` is a regular non-symlink file, then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
+        : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` exists as a regular file (symlinked Kubernetes projected token and Secret mounts are fine), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
 
   return {
     contextLines: [
@@ -175,9 +170,6 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       `2. Write or merge \`[profiles.${profileKey}]\` into \`${configPath}\` safely (refuse symlinks, stage at \`0600\`, preserve existing unrelated profiles):\n\`\`\`toml\n${configToml}\n\`\`\``,
       loginStep,
     ],
-    tokenCmd,
-    statusCmd,
-    configToml,
   };
 }
 
@@ -187,7 +179,6 @@ function buildStaticKeyPrepSteps(
 ): {
   contextLines: string[];
   setupSteps: string[];
-  keyReadExpr: string;
 } {
   const adminUrl = normalizeBaseUrl(
     adminOrigin || origin,
@@ -201,18 +192,97 @@ function buildStaticKeyPrepSteps(
     setupSteps: [
       `1. Check whether \`"$HOME/.config/cc-lb/proxy-key"\` exists as a non-symlink, non-empty regular file (\`chmod 600\`). If missing or empty, **STOP here** without asking for the secret in chat; instruct me to:\n   - Issue a proxy key at \`${adminUrl}/principals\` (create a principal first if none exists)\n   - Run this exact command in a terminal so the key is saved with \`0600\` and never echoed:\n     \`umask 077 && mkdir -p "$HOME/.config/cc-lb" && read -rsp 'Paste cc-lb proxy key: ' K && echo && printf '%s' "$K" > "$HOME/.config/cc-lb/proxy-key" && unset K\``,
     ],
-    keyReadExpr: '$(cat "$HOME/.config/cc-lb/proxy-key")',
   };
 }
 
-function buildClientPathsAndMergeBlock(
-  input: ConnectGeneratorInput,
-  tokenCommand: string | null,
-): {
+/**
+ * How a client obtains its cc-lb credential.
+ *
+ * - `proxy_header`: the IAP / WARP proxy injects the identity header, so the
+ *   client only needs the placeholder key `warp`.
+ * - `command`: `helperCmd` prints the credential on stdout. Clients with a
+ *   native credential helper run it themselves; `launchCmd` is the variant
+ *   for clients that can only read an environment variable at startup.
+ */
+interface ClientCredential {
+  mode: 'proxy_header' | 'command';
+  federated: boolean;
+  helperCmd: string;
+  launchCmd: string;
+  tokenTtlSecs: number | null;
+}
+
+const STATIC_KEY_HELPER = 'cat "$HOME/.config/cc-lb/proxy-key"';
+
+function buildClientCredential(input: ConnectGeneratorInput): ClientCredential {
+  if (input.authKind === 'federation') {
+    if (input.federation.authMode === 'proxy_header') {
+      return {
+        mode: 'proxy_header',
+        federated: true,
+        helperCmd: '',
+        launchCmd: '',
+        tokenTtlSecs: null,
+      };
+    }
+    const profile = shellSingleQuote(
+      normalizeProfileName(input.federation.profileName),
+    );
+    const cfgExpr = unixShellConfigExpr(
+      normalizeUnixConfigPath(input.federation.configPath),
+    );
+    return {
+      mode: 'command',
+      federated: true,
+      helperCmd: `cc-lb-auth token --config ${cfgExpr} --profile ${profile}`,
+      launchCmd: `cc-lb-auth token --force-refresh --config ${cfgExpr} --profile ${profile}`,
+      tokenTtlSecs: input.federation.rule?.token_ttl_secs ?? null,
+    };
+  }
+  return {
+    mode: 'command',
+    federated: false,
+    helperCmd: STATIC_KEY_HELPER,
+    launchCmd: STATIC_KEY_HELPER,
+    tokenTtlSecs: null,
+  };
+}
+
+/** One file or shell block the user merges to configure a client. */
+interface ClientArtifact {
+  id: string;
+  title: string;
+  subtitle: string;
+  lang: 'json' | 'toml' | 'yaml' | 'sh' | 'ts' | 'python';
+  code: string;
+}
+
+interface ClientSetup {
   providerPaths: string[];
-  mergeInstructions: string[];
+  /** Prompt-only guidance placed before the artifacts. */
+  instructions: string[];
+  artifacts: ClientArtifact[];
   verifyCommand: string;
-} {
+}
+
+/**
+ * Serializes a URL the way `Request.url` does (lowercase host, default port
+ * dropped) so prefix checks against request URLs match.
+ */
+function serializedUrl(url: string): string {
+  return URL.canParse(url) ? new URL(url).href : url;
+}
+
+function tokenLifetimeHint(cred: ClientCredential): string {
+  return cred.tokenTtlSecs
+    ? `the rule's token TTL (${cred.tokenTtlSecs}s)`
+    : "the rule's token TTL";
+}
+
+function buildClientSetup(
+  input: ConnectGeneratorInput,
+  cred: ClientCredential,
+): ClientSetup {
   const origin = normalizeBaseUrl(
     input.proxyOrigin,
     'https://proxy.example.com',
@@ -224,23 +294,40 @@ function buildClientPathsAndMergeBlock(
   const geminiUrl = `${origin}/gemini`;
   const xaiUrl = `${origin}/xai/v1`;
 
-  const isProxyHeader =
-    input.authKind === 'federation' &&
-    input.federation.authMode === 'proxy_header';
-  const helperCmd = tokenCommand ?? 'cat "$HOME/.config/cc-lb/proxy-key"';
-  const credExpr = isProxyHeader
-    ? 'warp'
-    : tokenCommand
-      ? `$(${tokenCommand})`
-      : '$(cat "$HOME/.config/cc-lb/proxy-key")';
+  const isProxyHeader = cred.mode === 'proxy_header';
   const verifyAuthHeaderFlag = isProxyHeader
     ? '-H "x-api-key: warp"'
     : '-H "Authorization: Bearer $TOKEN"';
   const verifyGeminiHeaderFlag = isProxyHeader
     ? '-H "x-goog-api-key: warp"'
     : '-H "x-goog-api-key: $TOKEN"';
-  const verifyPrefix = isProxyHeader ? '' : `TOKEN="${credExpr}" && `;
-  const ompApiKeyValue = isProxyHeader ? 'warp' : `!${helperCmd}`;
+  const credAssignment = isProxyHeader ? null : `TOKEN="$(${cred.helperCmd})"`;
+
+  function buildSingleVerifyCommand(curlArgs: string): string {
+    const prefix = credAssignment ? `${credAssignment} && ` : '';
+    return `( ${prefix}r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' ${curlArgs}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )`;
+  }
+
+  function buildMultiVerifyCommand(curlArgLines: readonly string[]): string {
+    const lines = [
+      '(',
+      '  cclb_check() { r=$(curl -sS -o /dev/null -w \'%{http_code} %{content_type}\' "$@") || return 1; case "$r" in "200 application/json"*) return 0 ;; *) echo "Unexpected response: $r" >&2; return 1 ;; esac; }',
+      ...(credAssignment ? [`  ${credAssignment}`] : []),
+      ...curlArgLines.map((args, idx) =>
+        idx === curlArgLines.length - 1
+          ? `  cclb_check ${args} && echo "OK"`
+          : `  cclb_check ${args} && \\`,
+      ),
+      ')',
+    ];
+    return lines.join('\n');
+  }
+
+  const anthropicModelsCheck = `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`;
+  const openaiModelsCheck = `${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)}`;
+  const codexModelsCheck = `${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)}`;
+  const geminiModelsCheck = `${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)}`;
+  const xaiModelsCheck = `${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)}`;
 
   switch (input.client) {
     case 'claude':
@@ -248,19 +335,40 @@ function buildClientPathsAndMergeBlock(
         providerPaths: [
           `- Anthropic base URL: \`${anthropicUrl}\` (never bare \`${origin}\`; unprefixed \`/v1/models\` returns 404)`,
         ],
-        mergeInstructions: isProxyHeader
+        instructions: isProxyHeader
           ? [
-              `Merge into \`~/.claude/settings.json\` WITHOUT overwriting unrelated settings:`,
-              `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
-              `- Set \`"env"."ANTHROPIC_API_KEY"\` to \`"warp"\` (placeholder key; omit \`apiKeyHelper\` — the IAP / WARP proxy supplies the identity header).`,
+              'Set the placeholder key `warp` and omit `apiKeyHelper`; the IAP / WARP proxy supplies the identity header.',
             ]
           : [
-              `Merge into \`~/.claude/settings.json\` WITHOUT overwriting unrelated settings:`,
-              `- Set \`"apiKeyHelper"\` to \`${JSON.stringify(helperCmd)}\` (uses \`"$HOME"\` so it resolves cleanly across subshells)`,
-              `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
-              `- Do NOT export a conflicting \`ANTHROPIC_API_KEY\` in shell rc files; clear it if present so \`apiKeyHelper\` takes precedence cleanly.`,
+              `Claude Code runs \`apiKeyHelper\` natively and sends its output as \`x-api-key\` / \`Authorization: Bearer\`; it re-runs the helper after 5 minutes, once a cached JWT has expired, and on HTTP 401.`,
+              'Remove `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the settings `env` block and from shell rc files: either one takes precedence over `apiKeyHelper` and disables it.',
             ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && echo "OK"`,
+        artifacts: [
+          {
+            id: 'claude-json',
+            title: '~/.claude/settings.json',
+            subtitle: isProxyHeader
+              ? 'Merge without overwriting unrelated settings. Placeholder key; the proxy injects identity.'
+              : 'Merge without overwriting unrelated settings, and remove ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from env and shell rc files (either disables apiKeyHelper). Claude Code re-runs the helper on expiry or 401.',
+            lang: 'json',
+            code: JSON.stringify(
+              isProxyHeader
+                ? {
+                    env: {
+                      ANTHROPIC_BASE_URL: anthropicUrl,
+                      ANTHROPIC_API_KEY: 'warp',
+                    },
+                  }
+                : {
+                    apiKeyHelper: cred.helperCmd,
+                    env: { ANTHROPIC_BASE_URL: anthropicUrl },
+                  },
+              null,
+              2,
+            ),
+          },
+        ],
+        verifyCommand: buildSingleVerifyCommand(anthropicModelsCheck),
       };
 
     case 'codex':
@@ -269,175 +377,422 @@ function buildClientPathsAndMergeBlock(
           `- Codex native Responses base URL: \`${codexBackendUrl}\` (recommended for Codex CLI; catalog \`${codexBackendUrl}/models\`, realtime WS \`${codexBackendUrl}/realtime\`)`,
           `- Public OpenAI Responses alternative (API-key compatible): \`${openaiV1Url}\``,
         ],
-        mergeInstructions: [
-          `Merge into \`~/.codex/config.toml\` WITHOUT deleting existing \`[hooks.*]\`, \`[tui]\`, or \`[projects.*]\` entries (do NOT name the provider \`openai\` or \`ollama\`—those are reserved by Codex):`,
-          `\`\`\`toml`,
-          `model_provider = "cclb"`,
-          `experimental_realtime_ws_base_url = ${tomlQuote(`${codexBackendUrl}/realtime`)}`,
-          ``,
-          `[features]`,
-          `standalone_web_search = true`,
-          ``,
-          `[model_providers.cclb]`,
-          `name = "OpenAI"`,
-          `base_url = ${tomlQuote(codexBackendUrl)}`,
-          `model_catalog_url = ${tomlQuote(`${codexBackendUrl}/models`)}`,
-          `env_key = "CC_LB_PROXY_KEY"`,
-          `wire_api = "responses"`,
-          `supports_websockets = true`,
-          `supports_standalone_web_search = true`,
-          ``,
-          `[model_providers.cclb.capabilities]`,
-          `external_web_access = true`,
-          `remote_compaction = "v2"`,
-          ``,
-          `[model_providers.cclb.http_headers]`,
-          `x-openai-actor-authorization = "cclb"`,
-          `\`\`\``,
-          `- Ensure the shell/wrapper launching \`codex\` exports \`export CC_LB_PROXY_KEY="${credExpr}"\` (keep it out of \`config.toml\`; \`OPENAI_BASE_URL\` is ignored by Codex).`,
+        instructions: [
+          'Merge into the user-level `~/.codex/config.toml` (Codex ignores `model_providers` in project config) WITHOUT deleting existing `[hooks.*]`, `[tui]`, or `[projects.*]` entries. Do NOT name the provider `openai` or `ollama`; those are reserved by Codex.',
+          isProxyHeader
+            ? 'Export `CC_LB_PROXY_KEY=warp` in the shell that launches `codex`; the IAP / WARP proxy supplies the identity header.'
+            : 'Codex runs `[model_providers.cclb.auth]` natively and sends its output as `Authorization: Bearer`. It re-runs the command every `refresh_interval_ms` and once on HTTP 401, including before reconnecting the Responses WebSocket. `args` are not shell-expanded, so the command goes through `/bin/sh -c`. Do not also set `env_key` or `experimental_bearer_token` (Codex rejects the combination), and remove any `CC_LB_PROXY_KEY` export.',
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null && echo "OK"`,
+        artifacts: [
+          {
+            id: 'codex-toml',
+            title: '~/.codex/config.toml',
+            subtitle: isProxyHeader
+              ? `Codex provider block (${codexBackendUrl}) with the placeholder key.`
+              : 'Replace any existing [model_providers.cclb] block: remove env_key, experimental_bearer_token, and the CC_LB_PROXY_KEY export, because Codex refuses to start when they are combined with auth. Codex re-runs the auth command on a timer and on 401.',
+            lang: 'toml',
+            code: [
+              'model_provider = "cclb"',
+              `experimental_realtime_ws_base_url = ${tomlQuote(`${codexBackendUrl}/realtime`)}`,
+              '',
+              '[features]',
+              'standalone_web_search = true',
+              '',
+              '[model_providers.cclb]',
+              'name = "OpenAI"',
+              `base_url = ${tomlQuote(codexBackendUrl)}`,
+              `model_catalog_url = ${tomlQuote(`${codexBackendUrl}/models`)}`,
+              ...(isProxyHeader ? ['env_key = "CC_LB_PROXY_KEY"'] : []),
+              'wire_api = "responses"',
+              'supports_websockets = true',
+              'supports_standalone_web_search = true',
+              ...(isProxyHeader
+                ? []
+                : [
+                    '',
+                    '[model_providers.cclb.auth]',
+                    'command = "/bin/sh"',
+                    `args = ["-c", ${tomlQuote(cred.helperCmd)}]`,
+                    'timeout_ms = 15000',
+                    'refresh_interval_ms = 60000',
+                  ]),
+              '',
+              '[model_providers.cclb.capabilities]',
+              'external_web_access = true',
+              'remote_compaction = "v2"',
+              '',
+              '[model_providers.cclb.http_headers]',
+              'x-openai-actor-authorization = "cclb"',
+              ...(isProxyHeader
+                ? [
+                    '',
+                    '# Shell environment when launching codex:',
+                    '# export CC_LB_PROXY_KEY="warp"',
+                  ]
+                : []),
+            ].join('\n'),
+          },
+        ],
+        verifyCommand: buildSingleVerifyCommand(codexModelsCheck),
       };
 
-    case 'gemini':
+    case 'gemini': {
+      const keyExpr = isProxyHeader ? 'warp' : `$(${cred.launchCmd})`;
       return {
         providerPaths: [
           `- Gemini HTTP base URL: \`${geminiUrl}\` (serves \`/gemini/v1beta/models/...\`, \`/gemini/v1/models\`, WS \`/gemini/ws/...\`)`,
         ],
-        mergeInstructions: [
-          `Configure Gemini CLI environment exports (do NOT embed static keys in dotfiles; load dynamically at shell startup):`,
-          `- \`export GOOGLE_GEMINI_BASE_URL=${shellSingleQuote(geminiUrl)}\` (note: variable name is \`GOOGLE_GEMINI_BASE_URL\`, not \`GEMINI_API_BASE_URL\`)`,
-          `- \`export GEMINI_API_KEY="${credExpr}"\` (cc-lb accepts both static keys and federated Ed25519 JWTs via \`x-goog-api-key\` / \`Authorization: Bearer\`).`,
+        instructions: [
+          'Gemini CLI has no credential-helper setting: it reads `GEMINI_API_KEY` once at startup and never re-reads it. Do not export the key globally; add a `gemini` shell function to the user’s shell rc file so each launch reads a current credential, and set `security.auth.selectedType` to `gemini-api-key` (headless runs otherwise fail with "Invalid auth method selected").',
+          ...(cred.federated && !isProxyHeader
+            ? [
+                `The function mints a fresh token per launch (\`--force-refresh\`). A session that outlives ${tokenLifetimeHint(cred)} starts failing with HTTP 401; restart Gemini CLI to continue.`,
+              ]
+            : []),
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null && echo "OK"`,
+        artifacts: [
+          {
+            id: 'gemini-settings',
+            title: '~/.gemini/settings.json',
+            subtitle: 'Merge without overwriting unrelated settings.',
+            lang: 'json',
+            code: JSON.stringify(
+              { security: { auth: { selectedType: 'gemini-api-key' } } },
+              null,
+              2,
+            ),
+          },
+          {
+            id: 'gemini-env',
+            title: 'Shell rc (~/.zshrc or ~/.bashrc)',
+            subtitle:
+              cred.federated && !isProxyHeader
+                ? 'Gemini CLI has no credential helper; this reads a fresh token at each launch. Restart sessions that outlive the token TTL.'
+                : `Gemini endpoint ${geminiUrl}; the key is read at each launch.`,
+            lang: 'sh',
+            code: [
+              'gemini() {',
+              `  GOOGLE_GEMINI_BASE_URL=${shellSingleQuote(geminiUrl)} \\`,
+              `  GEMINI_API_KEY="${keyExpr}" \\`,
+              '  command gemini "$@"',
+              '}',
+            ].join('\n'),
+          },
+        ],
+        verifyCommand: buildSingleVerifyCommand(geminiModelsCheck),
       };
+    }
 
-    case 'omp':
+    case 'omp': {
+      const ompApiKey = tomlQuote(
+        isProxyHeader ? 'warp' : `!${cred.helperCmd}`,
+      );
       return {
         providerPaths: [
           `- Anthropic override path: \`${anthropicUrl}\` (with \`compat.replayUnsignedThinking: false\` + \`serverSideFallback: true\`)`,
           `- OpenAI Codex override path: \`${codexOmpUrl}\` (\`auth: apiKey\`, \`api: openai-codex-responses\`)`,
           `- OpenAI public v1 path: \`${openaiV1Url}\` (\`api: openai-responses\`)`,
-          `- Gemini path: \`${geminiUrl}\``,
-          `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`)`,
+          `- Gemini path: \`${geminiUrl}/v1beta\``,
+          `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`; built-in \`xai-oauth\` override also needs \`auth: apiKey\`)`,
         ],
-        mergeInstructions: [
+        instructions: [
+          'Merge provider overrides into `~/.omp/agent/models.yml` WITHOUT deleting unrelated entries.',
           isProxyHeader
-            ? `Merge provider overrides into \`~/.omp/agent/models.yml\` WITHOUT deleting unrelated entries, using placeholder key \`"warp"\` (IAP proxy injects the identity header):`
-            : `Merge provider overrides into \`~/.omp/agent/models.yml\` WITHOUT deleting unrelated entries, using command-backed credentials (\`!...\`) with \`"$HOME"\` so oh-my-pi never persists raw secrets:`,
-          `\`\`\`yaml`,
-          `providers:`,
-          `  anthropic:`,
-          `    baseUrl: ${tomlQuote(anthropicUrl)}`,
-          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
-          `    compat:`,
-          `      replayUnsignedThinking: false`,
-          `    serverSideFallback: true`,
-          `  openai-codex:`,
-          `    baseUrl: ${tomlQuote(codexOmpUrl)}`,
-          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
-          `    auth: apiKey`,
-          `    api: openai-codex-responses`,
-          `  openai:`,
-          `    baseUrl: ${tomlQuote(openaiV1Url)}`,
-          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
-          `    api: openai-responses`,
-          `  google:`,
-          `    baseUrl: ${tomlQuote(geminiUrl)}`,
-          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
-          `  xai:`,
-          `    baseUrl: ${tomlQuote(xaiUrl)}`,
-          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
-          `    api: openai-responses`,
-          `\`\`\``,
+            ? 'Use the placeholder key `"warp"`; the IAP / WARP proxy injects the identity header.'
+            : 'oh-my-pi runs a quoted `!command` key natively through `/bin/sh -c`, caches the output, and re-runs it on HTTP 401, so raw secrets never land in the file.',
         ],
-        verifyCommand: [
-          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
-          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
-        ].join(' && \\\n  '),
+        artifacts: [
+          {
+            id: 'omp-models',
+            title: '~/.omp/agent/models.yml',
+            subtitle: isProxyHeader
+              ? 'Provider overrides with the placeholder key.'
+              : 'Provider overrides with a command-backed key that oh-my-pi re-runs on 401.',
+            lang: 'yaml',
+            code: [
+              'providers:',
+              '  anthropic:',
+              `    baseUrl: ${tomlQuote(anthropicUrl)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    compat:',
+              '      replayUnsignedThinking: false',
+              '    serverSideFallback: true',
+              '  openai-codex:',
+              `    baseUrl: ${tomlQuote(codexOmpUrl)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    auth: apiKey',
+              '    api: openai-codex-responses',
+              '  openai:',
+              `    baseUrl: ${tomlQuote(openaiV1Url)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    api: openai-responses',
+              '  google:',
+              `    baseUrl: ${tomlQuote(`${geminiUrl}/v1beta`)}`,
+              `    apiKey: ${ompApiKey}`,
+              '  xai:',
+              `    baseUrl: ${tomlQuote(xaiUrl)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    api: openai-responses',
+              '  xai-oauth:',
+              `    baseUrl: ${tomlQuote(xaiUrl)}`,
+              `    apiKey: ${ompApiKey}`,
+              '    auth: apiKey',
+              '    api: openai-responses',
+            ].join('\n'),
+          },
+        ],
+        verifyCommand: buildMultiVerifyCommand([
+          anthropicModelsCheck,
+          openaiModelsCheck,
+          codexModelsCheck,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1/models`)}`,
+          xaiModelsCheck,
+        ]),
       };
+    }
 
-    case 'opencode':
+    case 'opencode': {
+      const usePlugin = cred.federated && !isProxyHeader;
+      const apiKey = isProxyHeader
+        ? 'warp'
+        : usePlugin
+          ? null
+          : '{file:~/.config/cc-lb/proxy-key}';
+      const provider = (baseURL: string) => ({
+        settings: apiKey ? { baseURL, apiKey } : { baseURL },
+      });
+      const config = JSON.stringify(
+        {
+          $schema: 'https://opencode.ai/config.json',
+          providers: {
+            anthropic: provider(`${anthropicUrl}/v1`),
+            openai: provider(openaiV1Url),
+            google: provider(`${geminiUrl}/v1beta`),
+            xai: provider(xaiUrl),
+          },
+        },
+        null,
+        2,
+      );
       return {
         providerPaths: [
-          `- Anthropic baseURL: \`${anthropicUrl}\``,
+          `- Anthropic baseURL: \`${anthropicUrl}/v1\``,
           `- OpenAI baseURL: \`${openaiV1Url}\``,
-          `- Gemini baseURL: \`${geminiUrl}\``,
+          `- Gemini baseURL: \`${geminiUrl}/v1beta\``,
           `- xAI (Grok) baseURL: \`${xaiUrl}\``,
         ],
-        mergeInstructions: [
-          `Merge provider definitions into \`~/.config/opencode/opencode.json\` using \`{env:CC_LB_PROXY_KEY}\` (never embed plaintext secrets):`,
-          `\`\`\`json`,
-          JSON.stringify(
-            {
-              $schema: 'https://opencode.ai/config.json',
-              provider: {
-                anthropic: {
-                  options: {
-                    baseURL: anthropicUrl,
-                    apiKey: '{env:CC_LB_PROXY_KEY}',
-                  },
-                },
-                openai: {
-                  options: {
-                    baseURL: openaiV1Url,
-                    apiKey: '{env:CC_LB_PROXY_KEY}',
-                  },
-                },
-                google: {
-                  options: {
-                    baseURL: geminiUrl,
-                    apiKey: '{env:CC_LB_PROXY_KEY}',
-                  },
-                },
-                xai: {
-                  options: {
-                    baseURL: xaiUrl,
-                    apiKey: '{env:CC_LB_PROXY_KEY}',
-                  },
-                },
-              },
-            },
-            null,
-            2,
-          ),
-          `\`\`\``,
-          `Ensure the launch environment exports \`export CC_LB_PROXY_KEY="${credExpr}"\`.`,
+        instructions: [
+          'Requires OpenCode 2.x. Merge into `~/.config/opencode/opencode.json` WITHOUT deleting unrelated entries.',
+          usePlugin
+            ? 'OpenCode has no credential-helper setting: `{env:...}` and `{file:...}` are read only when the config loads, and its background service keeps that value. Install the global plugin below instead; its `http.request` hook runs the helper for every model request (`cc-lb-auth` caches and refreshes the token). Leave `apiKey` unset for these providers and do not add them through `/connect`.'
+            : isProxyHeader
+              ? 'Use the placeholder key `warp`; the IAP / WARP proxy injects the identity header.'
+              : 'The `{file:...}` reference reads the stored key when the config loads, so the key never lands in the file.',
+          ...(usePlugin
+            ? []
+            : [
+                'If `~/.config/opencode/plugins/cc-lb-auth/` exists from an earlier federation setup, delete it; it would replace this key with a federated token.',
+              ]),
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
+        artifacts: [
+          {
+            id: 'opencode-json',
+            title: '~/.config/opencode/opencode.json',
+            subtitle: usePlugin
+              ? 'Provider base URLs only; the plugin supplies credentials.'
+              : 'Provider base URLs and key reference (OpenCode 2.x). Delete ~/.config/opencode/plugins/cc-lb-auth/ if an earlier federation setup created it.',
+            lang: 'json',
+            code: config,
+          },
+          ...(usePlugin
+            ? [
+                {
+                  id: 'opencode-plugin',
+                  title: '~/.config/opencode/plugins/cc-lb-auth/index.ts',
+                  subtitle:
+                    'Loaded automatically from the global plugins directory. Runs the helper for every model request to this cc-lb origin and never attaches the token to other destinations.',
+                  lang: 'ts' as const,
+                  code: [
+                    'import { execFile } from "node:child_process"',
+                    'import { promisify } from "node:util"',
+                    '',
+                    'const run = promisify(execFile)',
+                    `const HELPER = ${JSON.stringify(cred.helperCmd)}`,
+                    '// Only requests to these cc-lb routes get the token, whatever the provider ID.',
+                    'const ROUTES: [prefix: string, header: string][] = [',
+                    `  [${JSON.stringify(serializedUrl(`${anthropicUrl}/`))}, "x-api-key"],`,
+                    `  [${JSON.stringify(serializedUrl(`${origin}/openai/`))}, "authorization"],`,
+                    `  [${JSON.stringify(serializedUrl(`${geminiUrl}/`))}, "x-goog-api-key"],`,
+                    `  [${JSON.stringify(serializedUrl(`${origin}/xai/`))}, "authorization"],`,
+                    ']',
+                    'type HttpRequestEvent = { request: { url: string; headers: Headers } }',
+                    'type PluginContext = {',
+                    '  session: { hook(name: "http.request", fn: (event: HttpRequestEvent) => Promise<void>): Promise<unknown> }',
+                    '}',
+                    '',
+                    'export default {',
+                    '  id: "cc-lb-auth",',
+                    '  async setup(ctx: PluginContext) {',
+                    '    await ctx.session.hook("http.request", async (event) => {',
+                    '      const header = ROUTES.find(([prefix]) => event.request.url.startsWith(prefix))?.[1]',
+                    '      if (!header) return',
+                    '      const token = (await run("/bin/sh", ["-c", HELPER], { timeout: 15_000 })).stdout.trim()',
+                    '      event.request.headers.set(header, header === "authorization" ? `Bearer ${token}` : token)',
+                    '    })',
+                    '  },',
+                    '}',
+                  ].join('\n'),
+                },
+              ]
+            : []),
+        ],
+        verifyCommand: buildMultiVerifyCommand([
+          anthropicModelsCheck,
+          openaiModelsCheck,
+          geminiModelsCheck,
+          xaiModelsCheck,
+        ]),
       };
+    }
 
-    case 'sdk':
+    case 'sdk': {
+      const providerPaths = [
+        `- Anthropic SDK: base URL \`${anthropicUrl}\` (\`Authorization: Bearer\` or \`x-api-key\`)`,
+        `- OpenAI SDK: base URL \`${openaiV1Url}\` (\`Authorization: Bearer\`)`,
+        `- Google Gen AI SDK: base URL \`${geminiUrl}\` with API version \`v1beta\` (\`x-goog-api-key\` or \`Authorization: Bearer\`)`,
+        `- xAI through the OpenAI SDK: base URL \`${xaiUrl}\` (\`Authorization: Bearer\`)`,
+      ];
+      const verifyCommand = buildMultiVerifyCommand([
+        anthropicModelsCheck,
+        openaiModelsCheck,
+        geminiModelsCheck,
+        xaiModelsCheck,
+      ]);
+      if (isProxyHeader) {
+        return {
+          providerPaths,
+          instructions: [
+            "Update the project's `.env` / SDK client configuration with explicit provider paths (unprefixed `/v1/models` and xAI calls without `/xai/v1` return 404). Use placeholder key `warp` (`ANTHROPIC_API_KEY=warp`, `OPENAI_API_KEY=warp`, `GEMINI_API_KEY=warp`, `XAI_API_KEY=warp`); the IAP / WARP reverse proxy supplies the identity header.",
+          ],
+          artifacts: [
+            {
+              id: 'sdk-env',
+              title: 'Project .env',
+              subtitle:
+                'Placeholder keys; the proxy injects identity. The OpenAI SDK has no xAI base URL variable, so pass the xAI base URL in code.',
+              lang: 'sh',
+              code: [
+                `ANTHROPIC_BASE_URL=${anthropicUrl}`,
+                'ANTHROPIC_API_KEY=warp',
+                `OPENAI_BASE_URL=${openaiV1Url}`,
+                'OPENAI_API_KEY=warp',
+                `GOOGLE_GEMINI_BASE_URL=${geminiUrl}`,
+                'GOOGLE_GENAI_API_VERSION=v1beta',
+                'GEMINI_API_KEY=warp',
+                `# xAI: OpenAI(base_url="${xaiUrl}", api_key="warp")`,
+                'XAI_API_KEY=warp',
+              ].join('\n'),
+            },
+          ],
+          verifyCommand,
+        };
+      }
+      const helper = JSON.stringify(cred.helperCmd);
+      const q = JSON.stringify;
       return {
-        providerPaths: [
-          `- Anthropic SDK: \`ANTHROPIC_BASE_URL=${anthropicUrl}\` (\`Authorization: Bearer\` or \`x-api-key\`)`,
-          `- OpenAI SDK: \`OPENAI_BASE_URL=${openaiV1Url}\` (\`Authorization: Bearer\`)`,
-          `- Google Gemini SDK: \`GOOGLE_GEMINI_BASE_URL=${geminiUrl}\` (\`x-goog-api-key\` or \`Authorization: Bearer\`)`,
-          `- xAI (OpenAI-compatible) SDK: \`base_url=${xaiUrl}\` (\`Authorization: Bearer\`)`,
+        providerPaths,
+        instructions: [
+          'None of the SDKs runs a shell command by itself, but each accepts a credential callback or transport hook that runs before every request. Wire the helper into it instead of reading the credential once at startup, so a refreshed credential is picked up without restarting the process. Use whichever language the project uses.',
         ],
-        mergeInstructions: isProxyHeader
-          ? [
-              `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
-              `- Use placeholder key \`warp\` (\`ANTHROPIC_API_KEY=warp\`, \`OPENAI_API_KEY=warp\`, \`GEMINI_API_KEY=warp\`); the IAP / WARP reverse proxy supplies the identity header.`,
-            ]
-          : [
-              `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
-              `- Load credentials dynamically via \`${helperCmd}\` rather than hardcoding secrets.`,
-            ],
-        verifyCommand: [
-          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
-          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
-        ].join(' && \\\n  '),
+        artifacts: [
+          {
+            id: 'sdk-python',
+            title: 'Python (openai, anthropic, google-genai)',
+            subtitle:
+              'api_key callable, Anthropic credentials provider, and a google-genai request hook.',
+            lang: 'python',
+            code: [
+              'import subprocess',
+              '',
+              'import httpx2',
+              'from anthropic import AccessToken, Anthropic',
+              'from google import genai',
+              'from google.genai import types',
+              'from openai import OpenAI',
+              '',
+              `HELPER = ${helper}`,
+              '',
+              '',
+              'def cc_lb_token() -> str:',
+              '    return subprocess.run(HELPER, shell=True, check=True, capture_output=True, text=True).stdout.strip()',
+              '',
+              '',
+              `openai = OpenAI(base_url=${q(openaiV1Url)}, api_key=cc_lb_token)`,
+              `xai = OpenAI(base_url=${q(xaiUrl)}, api_key=cc_lb_token)`,
+              'anthropic = Anthropic(',
+              `    base_url=${q(anthropicUrl)},`,
+              '    credentials=lambda *, force_refresh=False: AccessToken(token=cc_lb_token(), expires_at=0),',
+              ')',
+              'gemini = genai.Client(',
+              '    api_key="cc-lb",',
+              '    http_options=types.HttpOptions(',
+              `        base_url=${q(geminiUrl)},`,
+              '        api_version="v1beta",',
+              '        httpx_client=httpx2.Client(',
+              '            event_hooks={"request": [lambda r: r.headers.__setitem__("x-goog-api-key", cc_lb_token())]}',
+              '        ),',
+              '    ),',
+              ')',
+            ].join('\n'),
+          },
+          {
+            id: 'sdk-typescript',
+            title: 'TypeScript (openai, @anthropic-ai/sdk, @google/genai)',
+            subtitle: 'apiKey callbacks and a @google/genai fetch hook.',
+            lang: 'ts',
+            code: [
+              'import { execFile } from "node:child_process"',
+              'import { promisify } from "node:util"',
+              'import Anthropic from "@anthropic-ai/sdk"',
+              'import { GoogleGenAI } from "@google/genai"',
+              'import OpenAI from "openai"',
+              '',
+              'const run = promisify(execFile)',
+              `const HELPER = ${helper}`,
+              'const ccLbToken = async () => (await run("/bin/sh", ["-c", HELPER])).stdout.trim()',
+              '',
+              `export const openai = new OpenAI({ baseURL: ${q(openaiV1Url)}, apiKey: ccLbToken })`,
+              `export const xai = new OpenAI({ baseURL: ${q(xaiUrl)}, apiKey: ccLbToken })`,
+              `export const anthropic = new Anthropic({ baseURL: ${q(anthropicUrl)}, apiKey: ccLbToken })`,
+              'export const gemini = new GoogleGenAI({',
+              '  apiKey: "cc-lb",',
+              '  httpOptions: {',
+              `    baseUrl: ${q(geminiUrl)},`,
+              '    apiVersion: "v1beta",',
+              '    fetch: async (url, init) => {',
+              '      const headers = new Headers(init?.headers)',
+              '      headers.set("x-goog-api-key", await ccLbToken())',
+              '      return fetch(url, { ...init, headers })',
+              '    },',
+              '  },',
+              '})',
+            ].join('\n'),
+          },
+        ],
+        verifyCommand,
       };
+    }
   }
 }
+
+const CLIENT_TITLES: Record<ConnectClientId, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex CLI',
+  gemini: 'Gemini CLI',
+  omp: 'oh-my-pi',
+  opencode: 'OpenCode',
+  sdk: 'Anthropic / OpenAI / Gemini / xAI SDKs',
+};
 
 export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
   const origin = normalizeBaseUrl(
@@ -448,24 +803,14 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
     input.authKind === 'federation'
       ? buildFederationPrepSteps(input)
       : buildStaticKeyPrepSteps(origin, input.adminOrigin);
-  const tokenCmd = 'tokenCmd' in prep ? prep.tokenCmd : null;
-  const { providerPaths, mergeInstructions, verifyCommand } =
-    buildClientPathsAndMergeBlock(input, tokenCmd);
+  const { providerPaths, instructions, artifacts, verifyCommand } =
+    buildClientSetup(input, buildClientCredential(input));
 
   const clientStepNum = prep.setupSteps.length + 1;
   const verifyStepNum = clientStepNum + 1;
 
-  const clientTitleMap: Record<ConnectClientId, string> = {
-    claude: 'Claude Code',
-    codex: 'Codex CLI',
-    gemini: 'Gemini CLI',
-    omp: 'oh-my-pi',
-    opencode: 'OpenCode',
-    sdk: 'Anthropic / OpenAI / Gemini / xAI SDKs',
-  };
-
   return [
-    `Configure ${clientTitleMap[input.client]} on this workstation to connect to cc-lb.`,
+    `Configure ${CLIENT_TITLES[input.client]} on this workstation to connect to cc-lb.`,
     '',
     'Target cc-lb context:',
     ...prep.contextLines,
@@ -473,7 +818,14 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
     '',
     'Steps:',
     ...prep.setupSteps,
-    `${clientStepNum}. ${mergeInstructions.join('\n   ')}`,
+    `${clientStepNum}. Configure ${CLIENT_TITLES[input.client]}:`,
+    ...instructions.map((line) => `   - ${line}`),
+    ...artifacts.flatMap((artifact) => [
+      `   - \`${artifact.title}\`:`,
+      `\`\`\`${artifact.lang}`,
+      artifact.code,
+      '```',
+    ]),
     `${verifyStepNum}. Verify connectivity with 0 generation tokens (must exit 0 without printing credentials):`,
     '```sh',
     verifyCommand,
@@ -491,20 +843,11 @@ export function buildConnectManualSnippets(
     'https://proxy.example.com',
   );
   const snippets: ConnectSnippet[] = [];
+  const cred = buildClientCredential(input);
 
-  const isProxyHeader =
-    input.authKind === 'federation' &&
-    input.federation.authMode === 'proxy_header';
-
-  let helperCmd = 'cat "$HOME/.config/cc-lb/proxy-key"';
-  let credExpr = isProxyHeader
-    ? 'warp'
-    : '$(cat "$HOME/.config/cc-lb/proxy-key")';
-
-  if (input.authKind === 'federation' && !isProxyHeader) {
+  if (input.authKind === 'federation' && cred.mode === 'command') {
     const profileName = normalizeProfileName(input.federation.profileName);
     const configPath = normalizeUnixConfigPath(input.federation.configPath);
-    const cfgExpr = unixShellConfigExpr(configPath);
     const fedInput: UserOnboardingInput = {
       proxyUrl: origin,
       authMode: input.federation.authMode,
@@ -516,15 +859,11 @@ export function buildConnectManualSnippets(
       oidcClientId: input.federation.oidcClientId,
       assertionFilePath: input.federation.assertionFilePath,
     };
-    const install = buildInstallCommands();
-    helperCmd = `cc-lb-auth token --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
-    credExpr = `$(${helperCmd})`;
-
     snippets.push({
       id: 'install-auth',
       title: '1. Install cc-lb-auth CLI (macOS / Linux)',
       subtitle: 'Installs verified cc-lb-auth into ~/.local/bin.',
-      code: install.unix,
+      code: buildInstallCommands().unix,
     });
     snippets.push({
       id: 'auth-toml',
@@ -544,94 +883,24 @@ export function buildConnectManualSnippets(
     });
   }
 
-  const { mergeInstructions, verifyCommand } = buildClientPathsAndMergeBlock(
-    input,
-    input.authKind === 'federation' && !isProxyHeader ? helperCmd : null,
-  );
-  const stepNum = snippets.length + 1;
-  const codexBackendUrl = `${origin}/openai/backend-api/codex`;
-
-  if (input.client === 'claude') {
+  const { artifacts, verifyCommand } = buildClientSetup(input, cred);
+  for (const artifact of artifacts) {
     snippets.push({
-      id: 'claude-json',
-      title: `${stepNum}. ~/.claude/settings.json`,
-      subtitle: `Anthropic endpoint ${origin}/anthropic (verified with Claude Code).`,
-      code: JSON.stringify(
-        isProxyHeader
-          ? {
-              env: {
-                ANTHROPIC_BASE_URL: `${origin}/anthropic`,
-                ANTHROPIC_API_KEY: 'warp',
-              },
-            }
-          : {
-              apiKeyHelper: helperCmd,
-              env: { ANTHROPIC_BASE_URL: `${origin}/anthropic` },
-            },
-        null,
-        2,
-      ),
-    });
-  } else if (input.client === 'codex') {
-    snippets.push({
-      id: 'codex-toml',
-      title: `${stepNum}. ~/.codex/config.toml`,
-      subtitle: `Nix-aligned Codex provider block (${codexBackendUrl}).`,
-      code: [
-        'model_provider = "cclb"',
-        `experimental_realtime_ws_base_url = ${tomlQuote(`${codexBackendUrl}/realtime`)}`,
-        '',
-        '[features]',
-        'standalone_web_search = true',
-        '',
-        '[model_providers.cclb]',
-        'name = "OpenAI"',
-        `base_url = ${tomlQuote(codexBackendUrl)}`,
-        `model_catalog_url = ${tomlQuote(`${codexBackendUrl}/models`)}`,
-        'env_key = "CC_LB_PROXY_KEY"',
-        'wire_api = "responses"',
-        'supports_websockets = true',
-        'supports_standalone_web_search = true',
-        '',
-        '[model_providers.cclb.capabilities]',
-        'external_web_access = true',
-        'remote_compaction = "v2"',
-        '',
-        '[model_providers.cclb.http_headers]',
-        'x-openai-actor-authorization = "cclb"',
-        '',
-        '# Shell environment when launching codex:',
-        `export CC_LB_PROXY_KEY="${credExpr}"`,
-      ].join('\n'),
-    });
-  } else if (input.client === 'gemini') {
-    snippets.push({
-      id: 'gemini-env',
-      title: `${stepNum}. Gemini CLI environment`,
-      subtitle: `Gemini endpoint ${origin}/gemini.`,
-      code: [
-        `export GOOGLE_GEMINI_BASE_URL=${shellSingleQuote(`${origin}/gemini`)}`,
-        `export GEMINI_API_KEY="${credExpr}"`,
-      ].join('\n'),
-    });
-  } else {
-    snippets.push({
-      id: 'client-config',
-      title: `${stepNum}. Client configuration (${input.client})`,
-      subtitle: 'All provider paths verified against cc-lb ingress routes.',
-      code: mergeInstructions.join('\n'),
+      id: artifact.id,
+      title: `${snippets.length + 1}. ${artifact.title}`,
+      subtitle: artifact.subtitle,
+      code: artifact.code,
     });
   }
 
   snippets.push({
     id: 'verify-zero-token',
-    title: `${stepNum + 1}. 0-token endpoint check`,
+    title: `${snippets.length + 1}. 0-token endpoint check`,
     subtitle:
       'Confirms auth + exact provider path routing without spending tokens.',
     code: verifyCommand,
   });
 
-  void psSingleQuote;
   return snippets;
 }
 

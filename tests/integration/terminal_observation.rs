@@ -1899,6 +1899,7 @@ fn seed_price_catalog() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(15),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             native: None,
             by_tier: Default::default(),
         },
@@ -1913,6 +1914,7 @@ fn seed_price_catalog() {
         cache_creation_per_million_usd_by_tier: std::collections::HashMap::new(),
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
+        xai_model_metadata: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
     });
 }

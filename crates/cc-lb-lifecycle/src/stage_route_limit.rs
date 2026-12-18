@@ -54,6 +54,8 @@ pub struct RouteInfo {
     pub quota_urgency_combined: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_warning_multiplier: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vertex_regional_endpoint: bool,
 }
 
 /// Reason routing failed.
@@ -86,12 +88,18 @@ pub enum LimitDecisionKind {
     },
     Rejected {
         reason: String,
+        #[serde(default = "default_rejected_status")]
+        status: u16,
         subject: LimitSubject,
         request_summary: LimitRequestSummary,
         route_summary: RouteSummary,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit_violation: Option<String>,
     },
+}
+
+fn default_rejected_status() -> u16 {
+    429
 }
 
 /// Identity carried by `LimitDecisionKind::Rejected` for the limit-rejection
@@ -114,4 +122,26 @@ pub struct LimitRequestSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouteSummary {
     pub upstream_name: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LimitDecisionKind;
+
+    #[test]
+    fn legacy_rejection_without_status_defaults_to_429() {
+        let rejection: LimitDecisionKind = serde_json::from_value(serde_json::json!({
+            "outcome": "rejected",
+            "reason": "quota_exceeded",
+            "subject": {"principal_id": "principal", "key_id": "key"},
+            "request_summary": {"path": "/v1/messages", "method": "POST", "model": "model"},
+            "route_summary": {"upstream_name": "upstream"},
+            "limit_violation": "Concurrent"
+        }))
+        .unwrap();
+        assert!(matches!(
+            rejection,
+            LimitDecisionKind::Rejected { status: 429, .. }
+        ));
+    }
 }

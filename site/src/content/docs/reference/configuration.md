@@ -22,6 +22,17 @@ id = "local"
 token_env = "CC_LB_ADMIN_TOKEN"
 ```
 
+## Proxy keys
+
+Static proxy keys (`sk-cclb-...`) are enabled by default (`disabled = false`). To require federated authentication and block both existing static proxy-key traffic and new proxy-key issuance without revoking existing keys:
+
+```toml
+[proxy_keys]
+disabled = true
+```
+
+Or via environment variable: `CC_LB_PROXY_KEYS__DISABLED=true`. When set back to `false`, previously issued unrevoked keys resume working immediately.
+
 
 ## Subscription OAuth providers
 
@@ -123,11 +134,13 @@ After upgrading, a strict URL mode takes effect wherever the pool setting is omi
 
 ## Upstream affinity
 
-Learned upstream affinity bindings are retained for 7 days from their last successful binding by default. Ordinary replay reads do not refresh the timestamp, so bindings older than `ttl_days` become unavailable on lookup (and are periodically purged): most affinity-pinned operations then fail closed with `409` (`upstream_affinity_unavailable`), while reasoning-only requests may still enter `unknown_openai_reasoning = "hybrid"` recovery and unrecorded `GET/DELETE /v1/responses/{id}` lookups may fall back to the single-account rule when unambiguous.
+Learned upstream affinity bindings are retained for 7 days from their last successful binding by default. Ordinary replay reads do not refresh the timestamp, so bindings older than `ttl_days` become unavailable on lookup (and are periodically purged): most affinity-pinned operations then fail closed with `409` (`upstream_affinity_unavailable`), while reasoning-only requests may still enter `unknown_openai_reasoning = "hybrid"` recovery and unrecorded `GET/DELETE /v1/responses/{id}` lookups may fall back to the single-account rule when unambiguous. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`.
 
 When an OpenAI Responses request contains unowned `reasoning.encrypted_content` items (with `previous_response_id` and `conversation` absent or empty and no `compaction`/`compaction_summary` items), `unknown_openai_reasoning` selects `"hybrid"` (default) or `"fail_closed"`. Under `"hybrid"`, multiple eligible OpenAI upstreams strip unknown `reasoning` items upfront, while a single eligible upstream (or a resolved owner carrying unmatched pending `reasoning` items) tries verbatim first and retries once on the same upstream with only unowned `reasoning` items stripped when `400 invalid_encrypted_content` occurs before any response frame is emitted. `"fail_closed"` rejects unknown `reasoning.encrypted_content` with `409 upstream_affinity_unavailable`.
 
 When an OpenAI Responses request references `reasoning.encrypted_content` whose recorded owner upstream is disabled, quota-exhausted (`subscription_hard_blocked`), or fails before generating a response (`429`, `401` after refresh, signer failure, or open circuit breaker)—with `previous_response_id`, `conversation`, `prompt`, `compaction`/`compaction_summary`, and account-owned file/container/vector-store/item references absent—`unavailable_openai_reasoning_owner` selects `"strip_and_failover"` (default) or `"fail_closed"`. Under `"strip_and_failover"`, cc-lb strips `reasoning.encrypted_content` items and routes HTTP and WebSocket turns onto another healthy non-exhausted eligible OpenAI upstream when one exists (never downgrading API-key-only public requests onto OAuth, relaying the owner's real response such as `429` if all replacements are exhausted, and failing closed with `409` only when the owner itself is unroutable and no replacement exists). On Codex backend WebSocket chained `previous_response_id` turns (`store != true`), exhaustion or a pre-`response.created` `429`/availability failure when a healthy OAuth replacement exists evicts the owner's in-session response affinity and returns `400 previous_response_not_found` so Codex replays full history onto the replacement account; public `/v1/responses` does not synthesize `previous_response_not_found` on `429`. When a later OpenAI Responses turn carries `reasoning.encrypted_content` items from both an earlier failed-over owner and the current surviving owner (with `previous_response_id`, `conversation`, `compaction`, and account-owned references absent), cc-lb selects the surviving eligible owner, strips stale items from earlier owners, and keeps the surviving owner's reasoning verbatim. `"fail_closed"` stays pinned to the owner (relaying `429`, or returning `409 upstream_affinity_unavailable` when unroutable). Affinity storage or persistence outages remain `503`.
+
+The stripping and `compaction` rejection described above apply when the owner or the replacement is not an `openai_oauth` upstream. Between ChatGPT-subscription (`openai_oauth`) upstreams, encrypted conversation state is portable. In a December 2026 test, two ChatGPT Pro accounts accepted each other's `reasoning`, `compaction`, and `compaction_summary` items, and one account answered from a transcript the other had compacted. When the owner and the replacement are both `openai_oauth`, cc-lb therefore forwards these items unchanged instead of stripping them, `compaction` and `compaction_summary` no longer block the failover, mixed OAuth history goes to the latest healthy owner with every item kept, and `hybrid` sends unknown reasoning unchanged when every candidate is `openai_oauth`. If the replacement rejects the state with `400 invalid_encrypted_content`, cc-lb retries once with removable reasoning items stripped and otherwise relays the provider error. API-key destinations, explicit `store: true`, `previous_response_id`, `conversation`, account-owned references, and `fail_closed` keep the rules above. Accounts in different ChatGPT organizations were not tested.
 
 ```toml
 [upstream_affinity]
@@ -231,3 +244,4 @@ allow_loopback_jwks_http = false
 - `token_issuer` (default `"cc-lb"`): issuer claim (`iss`) stamped on minted short-lived Ed25519 proxy bearer tokens.
 - `allow_loopback_jwks_http` (default `false`): permit HTTP loopback `issuer_url` / `jwks_uri` endpoints for isolated local tests.
 - `[[federation.issuers]]` and `[[federation.rules]]`: optional declarative bootstrap entries (`name`, `issuer_url`, `audiences`, `jwks_uri`/`inline_jwks`, `mapping_mode`, `match_claims`, `jit_template`, default `token_ttl_secs = 900`). See [Federated auth (OIDC/WIF)](/docs/operations/federation/).
+- `[federation.rules.match_claims].audiences_any`: optional list of issuer-approved audiences. A token must carry at least one of these values in its string or array `aud` claim. Omit the field or use `[]` for no additional restriction. Without an exchange hint, the server selects the single most specific matching rule or denies access. Rule names do not affect selection.

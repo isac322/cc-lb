@@ -199,6 +199,7 @@ function usageData(targetUtilization: number): UpstreamUsageData {
     statusPending: false,
     usagePending: false,
     quotaError: false,
+    quotaDenied: false,
   };
 }
 
@@ -261,12 +262,14 @@ describe('Overview coupon action lifetime', () => {
           within(screen.getAllByTestId('upstream-usage-row')[0]!).getByRole(
             'button',
             {
-              name: `Coupons for ${TARGET}: 1`,
+              name: new RegExp(`^Coupons for ${TARGET}: 1`),
             },
           ),
         ).toBeTruthy();
         await user.click(
-          screen.getByRole('button', { name: `Coupons for ${TARGET}: 1` }),
+          screen.getByRole('button', {
+            name: new RegExp(`^Coupons for ${TARGET}: 1`),
+          }),
         );
         const dialog = await screen.findByRole('dialog');
         const confirm = within(dialog).getByRole('button', {
@@ -296,7 +299,7 @@ describe('Overview coupon action lifetime', () => {
         for (const row of screen.getAllByTestId('upstream-usage-row')) {
           expect(
             within(row).queryByRole('button', {
-              name: `Coupons for ${TARGET}: 1`,
+              name: new RegExp(`^Coupons for ${TARGET}: 1`),
             }),
           ).toBeNull();
         }
@@ -386,7 +389,7 @@ describe('Overview coupon action lifetime', () => {
       </QueryClientProvider>,
     );
     const targetTrigger = screen.getByRole('button', {
-      name: `Coupons for ${TARGET}: 1`,
+      name: new RegExp(`^Coupons for ${TARGET}: 1`),
     });
     const otherTrigger = screen.getByRole('button', {
       name: 'Coupons for other-0: unknown',

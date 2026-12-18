@@ -3,8 +3,8 @@
 
 use cc_lb_storage_api::{
     ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability, ApiKeyType, ApiKeyWorkspace, Provider,
-    ProviderProjectSource, ProviderReportState, UpstreamApiKeyDetailsRecord, UpstreamKind,
-    UpstreamRecord,
+    ProviderProjectSource, ProviderReportState, RemediationCode, UpstreamApiKeyDetailsRecord,
+    UpstreamKind, UpstreamRecord,
 };
 use serde::Serialize;
 
@@ -23,7 +23,7 @@ pub(crate) struct ApiKeyAccessResponse {
     /// The poller-maintained state, or `not_applicable` before the first poll.
     pub(crate) usage_report: ApiKeyOrgCapability,
     pub(crate) key_type: Option<ApiKeyType>,
-    pub(crate) last_error: Option<String>,
+    pub(crate) last_error: Option<RemediationCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider: Option<Provider>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,15 +43,17 @@ pub(crate) fn api_key_access_response(
     record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> Option<ApiKeyAccessResponse> {
-    if !matches!(
-        record.kind,
-        UpstreamKind::AnthropicApiKey
-            | UpstreamKind::OpenaiApiKey
-            | UpstreamKind::GeminiApiKey
-            | UpstreamKind::XaiApiKey
-            | UpstreamKind::VertexApiKey
-            | UpstreamKind::VertexCredential
-    ) {
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif
+        || !matches!(
+            record.kind,
+            UpstreamKind::AnthropicApiKey
+                | UpstreamKind::OpenaiApiKey
+                | UpstreamKind::GeminiApiKey
+                | UpstreamKind::XaiApiKey
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
+        )
+    {
         return None;
     }
     let details = details?;
@@ -72,7 +74,10 @@ pub(crate) fn api_key_access_response(
             .usage_report_state
             .unwrap_or(ApiKeyOrgCapability::NotApplicable),
         key_type: details.capabilities.key_type,
-        last_error: details.last_error.clone(),
+        last_error: details
+            .last_error
+            .as_ref()
+            .and_then(|_| details.remediation.first().copied()),
         provider: details.provider,
         project_id: details.project_id.clone(),
         project_source: details.project_source,
@@ -83,9 +88,7 @@ pub(crate) fn api_key_access_response(
 
 #[cfg(test)]
 mod tests {
-    use cc_lb_storage_api::{
-        ApiKeyCapabilities, ApiKeyResolution, ApiKeyWorkspaceMode, RemediationCode,
-    };
+    use cc_lb_storage_api::{ApiKeyCapabilities, ApiKeyResolution, ApiKeyWorkspaceMode};
     use serde_json::json;
     use uuid::Uuid;
 
@@ -156,7 +159,7 @@ mod tests {
                 "workspace_list": "ok",
                 "usage_report": "denied",
                 "key_type": "service_account",
-                "last_error": "usage report denied",
+                "last_error": "key_id_unresolved",
             })))
         );
     }

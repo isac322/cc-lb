@@ -23,6 +23,7 @@ use cc_lb_upstream::{
     SigningCapability, UpstreamError,
 };
 use http::{Request, Response, StatusCode};
+use url::Url;
 use uuid::Uuid;
 
 struct TestSignerFactory;
@@ -216,6 +217,54 @@ fn xai_and_openai_candidates_are_isolated() {
         )),
         vec![openai],
     );
+
+    let xai_oauth_api = Uuid::from_u128(13);
+    let mut oauth_api_record = upstream(xai_oauth_api, UpstreamKind::XaiOauth, true, None);
+    oauth_api_record.base_url = Some(Url::parse("https://api.x.ai/").unwrap());
+    let xai_key_cli_proxy = Uuid::from_u128(14);
+    let mut key_cli_proxy_record = upstream(xai_key_cli_proxy, UpstreamKind::XaiApiKey, true, None);
+    key_cli_proxy_record.base_url = Some(Url::parse("https://cli-chat-proxy.grok.com/").unwrap());
+    let image_view = test_view(
+        vec![principal("all", Vec::new())],
+        vec![
+            upstream(xai_key, UpstreamKind::XaiApiKey, true, None),
+            upstream(xai_oauth, UpstreamKind::XaiOauth, true, None),
+            oauth_api_record,
+            key_cli_proxy_record,
+        ],
+    );
+    for kind in [RequestKind::XaiImages, RequestKind::XaiVideos] {
+        assert_eq!(
+            candidate_ids(&build_candidates(
+                &image_view,
+                "all",
+                kind,
+                &[],
+                &HashMap::new(),
+                &cc_lb_clock::SystemClock,
+            )),
+            vec![xai_key, xai_oauth, xai_oauth_api, xai_key_cli_proxy],
+            "{kind:?} supports default cli-chat-proxy.grok.com and api.x.ai xai upstreams",
+        );
+    }
+    for kind in [
+        RequestKind::XaiImageModels,
+        RequestKind::XaiResponsesCompact,
+        RequestKind::XaiTts,
+    ] {
+        assert_eq!(
+            candidate_ids(&build_candidates(
+                &image_view,
+                "all",
+                kind,
+                &[],
+                &HashMap::new(),
+                &cc_lb_clock::SystemClock,
+            )),
+            vec![xai_key, xai_oauth, xai_oauth_api],
+            "{kind:?} allows default xai_oauth via api.x.ai auto-routing and rejects api-key pinned to cli-chat-proxy.grok.com",
+        );
+    }
 }
 
 #[test]
@@ -453,6 +502,9 @@ fn upstream(
         warmup_dialect_plugin: None,
         last_warmup_at_unix_secs: None,
         workspace_id: None,
+        credential_mode: Default::default(),
+        wif_config: None,
+        wif_config_hash: None,
     }
 }
 

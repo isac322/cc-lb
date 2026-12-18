@@ -7,6 +7,7 @@ import {
   render as rtlRender,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -151,9 +152,9 @@ describe('RequestEventDrawer', () => {
     expect(pendingTimeline.querySelectorAll('.skeleton')).toHaveLength(0);
     expect(screen.getByText('Internal pre')).toBeDefined();
     expect(pendingTimeline.textContent).toContain('Upstream');
-    expect(
-      screen.getByText('Thinking level').parentElement?.textContent,
-    ).toContain('low');
+    expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
+      'low',
+    );
 
     await waitFor(() => expect(resolveDetail).toBeDefined());
     const resolvePendingDetail = resolveDetail;
@@ -186,9 +187,7 @@ describe('RequestEventDrawer', () => {
     const bodyRow = screen.getByText('Body bytes').parentElement;
     expect(bodyRow?.querySelectorAll('.skeleton')).toHaveLength(0);
     expect(bodyRow?.textContent).toContain('2.0 KB');
-    expect(
-      screen.getByText('Thinking level').parentElement?.textContent,
-    ).toContain('high');
+    expect(screen.queryByText('Thinking level')).toBeNull();
     expect(screen.getByText('Reasoning').parentElement?.textContent).toContain(
       'high · 8.2k',
     );
@@ -377,6 +376,79 @@ describe('RequestEventDrawer', () => {
     );
   });
 
+  it.each([
+    {
+      status: 403,
+      errorCode: 'model_not_allowed',
+      summary:
+        'The requested model is not in this principal’s allowed models list.',
+      nextStep:
+        'Add the model to the principal’s allowed models, or switch the client to an allowed model.',
+    },
+    {
+      status: 403,
+      errorCode: 'limit_rejected',
+      summary:
+        'A principal policy or access check rejected the request (such as an unallowed model or disabled principal).',
+      nextStep: 'Check the principal’s allowed models and enabled status.',
+    },
+    {
+      status: 401,
+      errorCode: 'limit_rejected',
+      summary: 'The proxy key used for this request was expired or revoked.',
+      nextStep: 'Rotate or reissue the client’s proxy key.',
+    },
+    {
+      status: 400,
+      errorCode: 'limit_rejected',
+      summary: 'The request violated a configured output-token cap.',
+      nextStep:
+        'Send a non-negative output token bound within the principal’s configured cap. If you need more output, raise the cap.',
+    },
+    {
+      status: 503,
+      errorCode: 'limit_rejected',
+      summary: 'A limit backend or cost-estimation check was unavailable.',
+      nextStep:
+        'Retry shortly; if it persists, check limit storage or pricing catalog health.',
+    },
+    {
+      status: 429,
+      errorCode: 'limit_rejected',
+      summary: 'A rate limit on this principal or key rejected the request.',
+      nextStep:
+        'Wait for the window to reset, or raise the principal’s limits.',
+    },
+  ])(
+    'explains $errorCode with HTTP $status',
+    ({ status, errorCode, summary, nextStep }) => {
+      const event = {
+        event_id: 'evt_admission_rejection',
+        request_id: 'req_admission_rejection',
+        ts: 1718553120,
+        status,
+        duration_ms: 3,
+        error_code: errorCode,
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName={null}
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.getByText(summary)).toBeDefined();
+      expect(screen.getByText(nextStep)).toBeDefined();
+      if (status !== 429) {
+        expect(screen.queryByText(/rate limit on this principal/i)).toBeNull();
+        expect(screen.queryByText(/wait for the window to reset/i)).toBeNull();
+      }
+    },
+  );
+
   it('keeps an unknown error code visible behind a generic sentence', () => {
     vi.stubGlobal(
       'fetch',
@@ -462,6 +534,64 @@ describe('RequestEventDrawer', () => {
     );
 
     expect(screen.queryByText('Upstream failure')).toBeNull();
+  });
+
+  it('keeps observed harness identity separate from the raw IDs and policy kind', () => {
+    const event = {
+      event_id: 'evt_harness_identity',
+      request_id: 'req_harness_identity',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      principal_id: 'p1',
+      thread_id: 'api-raw',
+      observed_session_id: 'logical-session',
+      request_kind: 'review',
+      harness_identity: {
+        detection: 'identified',
+        harness: 'opencode',
+        version: '1.2.3',
+        source: 'user_agent',
+        session_id: 'logical-session',
+        session_role: 'child',
+        thread_id: 'child-thread',
+        parent_thread_id: 'parent-thread',
+        api_session_id: 'api-session',
+        kind: 'subagent',
+        kind_source: 'request_signature',
+      },
+      _phase: 'partial',
+    } satisfies RequestEventWithPhase;
+
+    render(
+      <RequestEventDrawer
+        event={event}
+        principalName={null}
+        onClose={() => {}}
+      />,
+    );
+
+    const valueFor = (label: string) =>
+      screen.getByText(label, { exact: true }).nextElementSibling;
+    expect(valueFor('Harness')?.textContent).toContain('OpenCode');
+    expect(valueFor('Harness')?.textContent).toContain('1.2.3');
+    expect(valueFor('Detection')?.textContent).toBe('Identified');
+    expect(valueFor('Harness source')?.textContent).toBe('user_agent');
+    expect(
+      valueFor('Logical session')?.querySelector('[title="logical-session"]'),
+    ).not.toBeNull();
+    expect(valueFor('Session role')?.textContent).toBe('Child');
+    expect(valueFor('Harness thread')?.textContent).toBe('child-thread');
+    expect(valueFor('Parent harness thread')?.textContent).toBe(
+      'parent-thread',
+    );
+    expect(valueFor('API session')?.textContent).toBe('api-session');
+    expect(valueFor('Raw thread')?.textContent).toBe('api-raw');
+    expect(valueFor('Observed request kind')?.textContent).toBe('sub');
+    expect(valueFor('Request kind source')?.textContent).toBe(
+      'request_signature',
+    );
+    expect(valueFor('Policy request kind')?.textContent).toBe('review');
+    expect(screen.queryByText('Observed session')).toBeNull();
   });
 
   it('renders Claude session identity and explicit request kind', () => {
@@ -1006,7 +1136,7 @@ describe('RequestEventDrawer', () => {
 
       expect(screen.getByText('high · 8.2k')).toBeDefined();
     });
-    it('renders Gemini thinking level separately from budget and observed service tier', () => {
+    it('shows Gemini thinking level as the only reasoning tier and normalizes flex', () => {
       const event = {
         event_id: 'evt_gemini_metadata',
         request_id: 'req_gemini_metadata',
@@ -1015,10 +1145,10 @@ describe('RequestEventDrawer', () => {
         status: 200,
         duration_ms: 100,
         model: 'gemini-2.5-pro',
-        thinking_level: 'high',
+        thinking_level: 'MINIMAL',
         thinking_budget_tokens: 18000,
         thinking_tokens: 8200,
-        service_tier: 'priority',
+        service_tier: 'FLEX',
         _phase: 'final',
       } satisfies RequestEventWithPhase;
 
@@ -1030,15 +1160,13 @@ describe('RequestEventDrawer', () => {
         />,
       );
 
-      expect(
-        screen.getByText('Thinking level').parentElement?.textContent,
-      ).toContain('high');
+      expect(screen.queryByText('Thinking level')).toBeNull();
       expect(
         screen.getByText('Reasoning').parentElement?.textContent,
-      ).toContain('high · 8.2k');
+      ).toContain('minimal · 8.2k');
       expect(
         screen.getByText('Service tier').parentElement?.textContent,
-      ).toContain('priority');
+      ).toContain('flex');
     });
     it.each([
       ['claude-sonnet-4-5', 'max', undefined],
@@ -1360,6 +1488,142 @@ describe('RequestEventDrawer', () => {
       expect(screen.getByText('Error')).toBeDefined();
       expect(screen.queryByText('101')).toBeNull();
       expect(screen.queryByText('HTTP status')).toBeNull();
+    });
+  });
+
+  describe('Provider and usage', () => {
+    it('falls back to providerScope for /providers/xai without model or upstream_id and displays upstream_error_code', () => {
+      const event = {
+        event_id: 'evt_xai_scope',
+        request_id: 'req_xai_scope',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 429,
+        duration_ms: 120,
+        upstream_name: 'grok-upstream',
+        upstream_error_type: 'upstream_error',
+        upstream_error_code: 'resource-exhausted',
+        upstream_error_message: 'Rate limit exceeded',
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          providerScope="xai"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(
+        screen.getByRole('img', { name: 'xAI (Grok) provider' }),
+      ).toBeDefined();
+      expect(screen.getByText('Upstream failure')).toBeDefined();
+      expect(screen.getByText('upstream_error')).toBeDefined();
+      expect(screen.getByText('resource-exhausted')).toBeDefined();
+      expect(screen.getByText('Rate limit exceeded')).toBeDefined();
+    });
+
+    it.each([
+      { event_kind: 'gemini_predict' },
+      { event_kind: 'imagen_predict' },
+      { event_kind: 'veo_predict_long_running' },
+      { provider: 'google', event_kind: 'images' },
+      { provider: 'gemini', event_kind: 'embeddings' },
+    ] as const)(
+      'recognizes Gemini without upstream inventory: %j',
+      async (fields) => {
+        render(
+          <RequestEventDrawer
+            event={
+              {
+                request_id: 'req_google',
+                ts: 1718553120,
+                status: 200,
+                duration_ms: 120,
+                shape_ms: 25,
+                upstream_name: 'google-upstream',
+                _phase: 'final',
+                ...fields,
+              } as RequestEventWithPhase
+            }
+            principalName={null}
+            onClose={() => {}}
+          />,
+        );
+
+        expect(
+          screen.getByRole('img', { name: 'Gemini provider' }),
+        ).toBeDefined();
+        fireEvent.click(screen.getByRole('button', { name: /^Shape 25 ms$/ }));
+        expect(
+          await screen.findByText(/shape the outbound body for Gemini/i),
+        ).toBeDefined();
+      },
+    );
+
+    it('shows tool-use prompt tokens and includes them in the total', () => {
+      render(
+        <RequestEventDrawer
+          event={{
+            request_id: 'req_tool_prompt',
+            ts: 1718553120,
+            status: 200,
+            duration_ms: 120,
+            tool_use_prompt_tokens: 42,
+            _phase: 'final',
+          }}
+          principalName={null}
+          onClose={() => {}}
+        />,
+      );
+
+      expect(
+        screen.getByRole('row', { name: /Tool-use prompt 42/ }),
+      ).toBeDefined();
+      expect(screen.getByRole('row', { name: /Total 42/ })).toBeDefined();
+    });
+
+    it('renders Cost without Tokens for zero-token xAI image/TTS calls and shows provider_total + server_side_tool_usage', () => {
+      const event = {
+        event_id: 'evt_xai_image',
+        request_id: 'req_xai_image',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 420,
+        event_kind: 'images',
+        model: 'grok-imagine-image',
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 70_000,
+        cost_source: 'provider_total',
+        server_side_tool_usage: {
+          SERVER_SIDE_TOOL_WEB_SEARCH: 2,
+          SERVER_SIDE_TOOL_X_SEARCH: 1,
+        },
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.queryByRole('heading', { name: 'Tokens' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Cost' })).toBeDefined();
+      expect(screen.getByText('$0.0700')).toBeDefined();
+      expect(screen.getByText('Provider-reported total')).toBeDefined();
+      expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
+      const tools = screen.getByTestId('server-side-tool-usage');
+      expect(within(tools).getByText('Web search')).toBeDefined();
+      expect(within(tools).getByText('2')).toBeDefined();
+      expect(within(tools).getByText('X search')).toBeDefined();
+      expect(within(tools).getByText('1')).toBeDefined();
     });
   });
 });

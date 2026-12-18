@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { RequestEvent } from '../src/lib/api';
 
 test('All kinds includes history, streamed, and resumed renewals without changing Messages', async ({
@@ -46,6 +47,7 @@ test('All kinds includes history, streamed, and resumed renewals without changin
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (url.pathname.startsWith('/admin/v1/events/')) {

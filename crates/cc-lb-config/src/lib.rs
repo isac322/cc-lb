@@ -26,10 +26,11 @@ pub use types::{
     FederationRuleBootstrapConfig, GeminiOAuthConfig, LONG_LIVED_ACCESS_TOKEN_EXPIRES_IN_SECS,
     LONG_LIVED_MIN_GRANT_SECS, ListenerConfig, ObservabilityConfig, OpenAiOAuthConfig,
     PluginWireBounds, PostgresPoolConfig, PriceCatalogConfig, PromptCacheShadowConfig,
-    RecurringJobConfig, RuntimeConfig, SchedulerConfig, SchedulerPoolConfig, ShapeOriginPolicy,
-    StorageConfig, SubscriptionQuotaConfig, TimeoutsConfig, TlsConfig,
+    ProxyKeysConfig, RecurringJobConfig, RuntimeConfig, SchedulerConfig, SchedulerPoolConfig,
+    ShapeOriginPolicy, StorageConfig, SubscriptionQuotaConfig, TimeoutsConfig, TlsConfig,
     UnavailableOpenaiReasoningOwnerPolicy, UnknownOpenaiReasoningPolicy, UpstreamAffinityConfig,
-    WarmupConfig, WasmtimeAllocationStrategy, WasmtimeConfig,
+    UpstreamWifConfig, UpstreamWifIdentityConfig, UpstreamWifIdentityKind, WarmupConfig,
+    WasmtimeAllocationStrategy, WasmtimeConfig, WifTargetProvider,
 };
 pub use validation::{ValidationError, validate_postgres_url};
 

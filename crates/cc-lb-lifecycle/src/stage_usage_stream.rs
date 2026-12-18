@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -37,6 +39,30 @@ pub struct UsagePricingSlice {
     /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost_usd_ticks: Option<u64>,
+    /// Number of server-side tool invocations reported by xAI (`usage.num_server_side_tools_used`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_server_side_tools_used: Option<u64>,
+    /// Number of sources consulted by xAI server-side search (`usage.num_sources_used`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_sources_used: Option<u64>,
+    /// Per-tool server-side invocation counts (`server_side_tool_usage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// True when usage came from an operation priced via provider ticks rather
+    /// than catalog text token rates (such as xAI `/v1/images/generations`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_provider_cost_when_zero_token: bool,
+}
+
+impl UsagePricingSlice {
+    /// True when xAI reported any server-side tool execution for this slice.
+    pub fn has_server_side_tool_usage(&self) -> bool {
+        self.num_server_side_tools_used.is_some_and(|n| n > 0)
+            || self
+                .server_side_tool_usage
+                .as_ref()
+                .is_some_and(|counts| counts.values().any(|&count| count > 0))
+    }
 }
 
 /// Compact snapshot of the Anthropic usage counters observed so far.
@@ -89,6 +115,30 @@ pub struct UsageSnapshot {
     /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost_usd_ticks: Option<u64>,
+    /// Number of server-side tool invocations reported by xAI (`usage.num_server_side_tools_used`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_server_side_tools_used: Option<u64>,
+    /// Number of sources consulted by xAI server-side search (`usage.num_sources_used`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_sources_used: Option<u64>,
+    /// Per-tool server-side invocation counts (`server_side_tool_usage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// True when usage came from an operation priced via provider ticks rather
+    /// than catalog text token rates (such as xAI `/v1/images/generations`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_provider_cost_when_zero_token: bool,
+}
+
+impl UsageSnapshot {
+    /// True when xAI reported any server-side tool execution for this request.
+    pub fn has_server_side_tool_usage(&self) -> bool {
+        self.num_server_side_tools_used.is_some_and(|n| n > 0)
+            || self
+                .server_side_tool_usage
+                .as_ref()
+                .is_some_and(|counts| counts.values().any(|&count| count > 0))
+    }
 }
 
 /// Where a usage snapshot was observed or finalized.

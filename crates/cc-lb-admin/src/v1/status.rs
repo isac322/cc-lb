@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    Extension, Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    Extension, Json, extract::State, http::StatusCode, response::IntoResponse, routing::get,
 };
 use cc_lb_control::ApplyStatus;
 use cc_lb_domain::ReplicaIdentity;
@@ -17,14 +17,15 @@ use serde_json::{Value, json};
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize},
+    auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const STORE_PAGE_LIMIT: usize = 1000;
 const EXPORT_SCHEMA_VERSION: u64 = 1;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/status", get(status))
         .route("/admin/v1/export", get(export))
 }
@@ -37,6 +38,9 @@ struct StatusResponse {
     build: BuildInfo,
     replica_id: Option<String>,
     generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_proxy_url: Option<String>,
+    proxy_keys_disabled: bool,
     upstreams: Vec<StatusUpstream>,
 }
 
@@ -69,9 +73,12 @@ struct ExportResponse {
 struct ExportUpstream {
     name: String,
     kind: UpstreamKind,
+    credential_mode: cc_lb_domain::CredentialMode,
     enabled: bool,
     oauth_credentials_present: bool,
     expires_at_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_config: Option<cc_lb_domain::WifConfig>,
     revision: u64,
 }
 
@@ -129,10 +136,6 @@ async fn export(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
-    }
-
     match build_export(&state, cc_lb_clock::unix_secs(state.clock.now())).await {
         Ok(response) => {
             let action = "config_export";
@@ -183,6 +186,29 @@ async fn build_status(state: &AdminState) -> Result<StatusResponse, StatusError>
                 } else if let Err(message) = cc_lb_control::validate_upstream(&record, &state.aead)
                 {
                     ("error", Some(message))
+                } else if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+                    let wif_err = record
+                        .wif_config
+                        .as_ref()
+                        .ok_or_else(|| "WIF upstream missing wif_config".to_owned())
+                        .and_then(|wif| {
+                            cc_lb_wif_runtime::resolve_wif_config(
+                                record.kind,
+                                wif,
+                                &state.config.upstream_wif,
+                            )
+                            .map_err(|error| error.to_string())?;
+                            cc_lb_wif_runtime::validate_wif_base_url(
+                                record.kind,
+                                record.base_url.as_ref(),
+                                &state.config.upstream_wif.allowed_upstream_hosts,
+                            )
+                            .map_err(|error| error.to_string())
+                        });
+                    match wif_err {
+                        Ok(()) => ("active", None),
+                        Err(message) => ("error", Some(message)),
+                    }
                 } else {
                     ("active", None)
                 };
@@ -228,6 +254,8 @@ async fn build_status(state: &AdminState) -> Result<StatusResponse, StatusError>
         build: build_info(state),
         replica_id: replica_identity.map(replica_id),
         generation: view.generation,
+        public_proxy_url: state.config.listener.normalized_public_proxy_url(),
+        proxy_keys_disabled: state.config.proxy_keys.disabled,
         upstreams,
     })
 }
@@ -410,10 +438,12 @@ fn export_upstream(record: UpstreamRecord) -> ExportUpstream {
     ExportUpstream {
         name: record.name,
         kind: record.kind,
+        credential_mode: record.credential_mode,
         enabled: record.enabled,
         oauth_credentials_present: record.oauth_credentials.is_some(),
         // UpstreamRecord does not expose OAuth expiry as plaintext metadata; do not decrypt it here.
         expires_at_unix_secs: None,
+        wif_config: record.wif_config,
         revision: record.revision,
     }
 }

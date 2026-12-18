@@ -1,3 +1,4 @@
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { Theme } from '../src/lib/theme';
 import type { QuotaCredits, QuotaSnapshot } from '../src/lib/api';
 
@@ -71,6 +72,7 @@ export async function installFixtures(
     if (path === '/admin/v1/auth/session') return json({
       authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static',
       email: null, display_name: 'Synthetic QA', expires_at_unix_secs: null, auth_mode: 'static_token',
+      ...ENROLLED_SESSION_POLICY,
     });
     if (path === '/admin/health') return json({ status: 'ok', version: 'fixture', git_sha: 'fixture', uptime_secs: 1 });
     if (path === '/admin/v1/upstreams') return json({ upstreams: [upstream] });
@@ -123,10 +125,6 @@ export async function installFixtures(
           windows: windows.filter((window) => !requested || requested.includes(window.window)) }],
       });
     }
-    if (path === '/admin/v1/subscription-quotas/aggregate') return json({
-      now_unix_secs: NOW, window_anchor_unix_secs: NOW - 86400, max_staleness_secs: 300,
-      upstream_count: 1, windows: [], caveats: [],
-    });
     if (path === '/admin/v1/subscription-quotas/pool-history') {
       const latest = (window: string) => ({
         window,

@@ -1,19 +1,17 @@
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
-import { ArrowUpRight, ChevronDown, Download } from 'lucide-react';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { ChevronDown, Download, Plus } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import {
+  Badge,
   Button,
   Card,
   CardBody,
   cx,
   Field,
-  INPUT_SM_CLASS,
-  PageContainer,
-  PageHeader,
-  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../components/ui/primitives';
@@ -26,10 +24,18 @@ import {
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
-import { type ConfigHistoryResponse, downloadJson } from '../lib/api';
+import {
+  type ConfigHistoryResponse,
+  downloadJson,
+  isPermissionDenied,
+} from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
-import { useProxyOrigin } from '../lib/proxyOrigin';
-import { useConfigHistory } from '../lib/queries';
+import {
+  useConfigHistory,
+  useUpstreamCatalog,
+  useUpstreams,
+} from '../lib/queries';
 
 const ALL_BCP47_LOCALES = [
   'af-ZA',
@@ -218,75 +224,8 @@ export const Route = createFileRoute('/settings')({
   component: SettingsPage,
 });
 
-function ProxyEndpointSection() {
-  const { proxyOriginOverride, setProxyOriginOverride } = useProxyOrigin();
-  const [draft, setDraft] = useState(proxyOriginOverride);
-  useEffect(() => {
-    setDraft(proxyOriginOverride);
-  }, [proxyOriginOverride]);
-  const unchanged = draft.trim() === proxyOriginOverride;
-
-  return (
-    <Section
-      title="Proxy endpoint"
-      action={
-        <Link to="/connect" className={SECTION_LINK_CLASS}>
-          <span>Open Connect</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      }
-    >
-      <Card className="max-w-3xl">
-        <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-2">
-          <div className="min-w-0 w-full sm:flex-1">
-            <Field
-              label="Proxy origin URL"
-              labelHelp="Defaults to this browser origin and is stored locally in your browser. Server bind sockets are configured under listener.proxy_addr below."
-            >
-              <input
-                type="url"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder={
-                  typeof window !== 'undefined'
-                    ? window.location.origin
-                    : 'https://proxy.example.com'
-                }
-                className={cx(INPUT_SM_CLASS, 'font-mono text-data')}
-              />
-            </Field>
-          </div>
-          <div className="flex w-full sm:w-auto items-center gap-2 max-sm:[&>button]:flex-1">
-            <Button
-              variant="secondary"
-              disabled={unchanged}
-              onClick={() => {
-                setProxyOriginOverride(draft.trim());
-                toast.success('Saved proxy origin for Connect');
-              }}
-            >
-              Save
-            </Button>
-            {proxyOriginOverride ? (
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setDraft('');
-                  setProxyOriginOverride('');
-                  toast.success('Reset to browser origin');
-                }}
-              >
-                Reset
-              </Button>
-            ) : null}
-          </div>
-        </CardBody>
-      </Card>
-    </Section>
-  );
-}
-
 function SettingsPage() {
+  const can = useOrdinaryPermission();
   const configHistory = useConfigHistory();
   const [downloadingDatabaseSnapshot, setDownloadingDatabaseSnapshot] =
     useState(false);
@@ -334,13 +273,7 @@ function SettingsPage() {
   };
 
   return (
-    <PageContainer>
-      {/* The top bar already names the page: the h1 stays for assistive
-      tech only, with no visible header block above the first section. */}
-      <PageHeader title="Settings" />
-
-      <ProxyEndpointSection />
-
+    <DocumentFrame title="Settings">
       <ConfigEditorSection
         history={editorHistory}
         category={search.category}
@@ -349,7 +282,11 @@ function SettingsPage() {
         onNavigate={handleEditorNavigate}
       />
 
-      <ConfigHistorySection history={configHistory} collapsible />
+      <WorkloadIdentitiesSection />
+
+      {isPermissionDenied(configHistory.error) ? null : (
+        <ConfigHistorySection history={configHistory} collapsible />
+      )}
 
       <Section
         title={
@@ -397,26 +334,28 @@ function SettingsPage() {
         </div>
       </Section>
 
-      <Section title="Data & backups">
-        <Card className="max-w-3xl">
-          <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-body-sm text-text-muted">
-              JSON snapshot of upstreams, principals, plugins, and chains.
-            </p>
-            <Button
-              className="shrink-0 max-sm:w-full"
-              iconLeft={<Download />}
-              loading={downloadingDatabaseSnapshot}
-              onClick={handleDownloadDatabaseSnapshot}
-            >
-              {downloadingDatabaseSnapshot
-                ? 'Downloading...'
-                : 'Download database snapshot'}
-            </Button>
-          </CardBody>
-        </Card>
-      </Section>
-    </PageContainer>
+      {can('resources:export') ? (
+        <Section title="Data & backups">
+          <Card className="max-w-3xl">
+            <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-body-sm text-text-muted">
+                JSON snapshot of upstreams, principals, plugins, and chains.
+              </p>
+              <Button
+                className="shrink-0 max-sm:w-full"
+                iconLeft={<Download />}
+                loading={downloadingDatabaseSnapshot}
+                onClick={handleDownloadDatabaseSnapshot}
+              >
+                {downloadingDatabaseSnapshot
+                  ? 'Downloading...'
+                  : 'Download database snapshot'}
+              </Button>
+            </CardBody>
+          </Card>
+        </Section>
+      ) : null}
+    </DocumentFrame>
   );
 }
 
@@ -590,4 +529,158 @@ async function downloadDatabaseResourcesSnapshot() {
   } catch (e) {
     toast.error(`Database snapshot download failed: ${String(e)}`);
   }
+}
+
+function WorkloadIdentitiesSection() {
+  const navigate = useNavigate();
+  const can = useOrdinaryPermission();
+  const canCreate = can('upstreams:create');
+  const catalogQ = useUpstreamCatalog(true);
+  const upstreamsQ = useUpstreams();
+  const runtime = catalogQ?.data?.wif_runtime;
+  const identities = runtime?.identities ?? [];
+  const boundCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const u of upstreamsQ?.data?.upstreams ?? []) {
+      const id = u.wif_config?.identity_id;
+      if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    return counts;
+  }, [upstreamsQ?.data]);
+
+  const openAddUpstreamForIdentity = (
+    identityId: string,
+    compatibleProviders: readonly (
+      | 'anthropic'
+      | 'openai'
+      | 'vertex'
+      | 'gemini'
+    )[],
+  ) => {
+    const mapped = Array.from(
+      new Set(compatibleProviders.map((p) => (p === 'vertex' ? 'gemini' : p))),
+    );
+    const singleProvider = mapped.length === 1 ? mapped[0] : undefined;
+    void navigate({
+      to: '/upstreams',
+      search: {
+        action: 'new',
+        wifIdentity: identityId,
+        ...(singleProvider ? { wifProvider: singleProvider } : {}),
+      },
+    });
+  };
+
+  return (
+    <Section
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          Workload identities
+          <HelpIcon
+            label="Deployment workload identities"
+            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
+          />
+        </span>
+      }
+    >
+      {catalogQ?.isLoading ? (
+        <Skeleton className="h-24 w-full max-w-3xl" />
+      ) : !runtime?.enabled ? (
+        <p className="text-body text-text-muted">
+          Upstream WIF is disabled in this deployment (
+          <span className="font-mono">[upstream_wif].enabled = false</span>).
+        </p>
+      ) : identities.length === 0 ? (
+        <p className="text-body text-text-muted">
+          No workload identities declared in{' '}
+          <span className="font-mono">[[upstream_wif.identities]]</span>.
+        </p>
+      ) : (
+        <Card className="overflow-hidden">
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHead sticky={false}>
+                <tr>
+                  <TableHeadCell>ID</TableHeadCell>
+                  <TableHeadCell>Source</TableHeadCell>
+                  <TableHeadCell>Target</TableHeadCell>
+                  <TableHeadCell>Restrictions</TableHeadCell>
+                  <TableHeadCell className="text-right">
+                    Upstreams
+                  </TableHeadCell>
+                  <TableHeadCell className="text-right">
+                    <span className="sr-only">Action</span>
+                  </TableHeadCell>
+                </tr>
+              </TableHead>
+              <tbody>
+                {identities.map((item) => {
+                  const restrictedProviders =
+                    item.allowed_providers && item.allowed_providers.length > 0
+                      ? item.allowed_providers
+                      : item.compatible_providers.length > 0 &&
+                          item.compatible_providers.length < 4
+                        ? item.compatible_providers
+                        : [];
+                  const targetPool =
+                    item.compatible_providers.length > 0
+                      ? item.compatible_providers
+                      : restrictedProviders;
+                  const hasRestriction =
+                    restrictedProviders.length > 0 ||
+                    Boolean(item.restriction_reason);
+
+                  return (
+                    <TableRow key={item.id} dense>
+                      <TableCell className="font-mono text-data font-medium whitespace-nowrap">
+                        {item.id}
+                      </TableCell>
+                      <TableCell className="whitespace-nowrap">
+                        {item.label}
+                      </TableCell>
+                      <TableCell className="font-mono text-data text-text-muted">
+                        {item.target_summary}
+                      </TableCell>
+                      <TableCell>
+                        {hasRestriction ? (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {item.restriction_reason ? (
+                              <Badge>{item.restriction_reason}</Badge>
+                            ) : null}
+                            {restrictedProviders.length > 0 ? (
+                              <span className="font-mono text-caption text-text-muted">
+                                {restrictedProviders.join(', ')} only
+                              </span>
+                            ) : null}
+                          </div>
+                        ) : (
+                          <span className="text-text-faint">—</span>
+                        )}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {boundCounts.get(item.id) ?? item.upstream_count ?? 0}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          size="sm"
+                          iconLeft={<Plus className="size-3.5" />}
+                          disabled={!canCreate}
+                          data-testid={`wif-add-upstream-${item.id}`}
+                          onClick={() =>
+                            openAddUpstreamForIdentity(item.id, targetPool)
+                          }
+                        >
+                          Add upstream
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </tbody>
+            </Table>
+          </div>
+        </Card>
+      )}
+    </Section>
+  );
 }

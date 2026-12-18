@@ -373,6 +373,20 @@ describe('immutable paths and normalization', () => {
     expect(removed.admin.providers).toEqual([{ id: 'updated' }]);
   });
 
+  it.each([
+    ['legacy-secret-for-test', OPAQUE_STORAGE_URL_SENTINEL],
+    [{ raw: 'malformed-secret-for-test' }, OPAQUE_STORAGE_URL_SENTINEL],
+    ['', ''],
+  ])(
+    'keeps Antigravity secrets out of draft submissions',
+    (secret, expected) => {
+      const draft = { oauth: { antigravity: { client_secret: secret } } };
+      expect(normalizeConfigDraft(schema, draft)).toEqual({
+        oauth: { antigravity: { client_secret: expected } },
+      });
+    },
+  );
+
   it('removes null unset markers while preserving unknown file keys', () => {
     expect(
       normalizeConfigDraft(schema, {
@@ -492,7 +506,7 @@ describe('resolved editor model', () => {
     );
 
     expect(CONFIG_EDITOR_CATEGORIES).toHaveLength(7);
-    expect(new Set(roots).size).toBe(23);
+    expect(new Set(roots).size).toBe(25);
     expect(roots).toEqual(
       expect.arrayContaining([
         'listener',
@@ -510,6 +524,8 @@ describe('resolved editor model', () => {
         'admin',
         'event_bus',
         'federation',
+        'upstream_wif',
+        'proxy_keys',
         'oauth',
         'openai_oauth_compat',
         'subscription_quota',
@@ -842,6 +858,32 @@ describe('config field guidance', () => {
       expect.arrayContaining(['observability.request_diagnostics_log']),
     );
   });
+  it('expands listener.public_proxy_url from the committed schema and provides guidance', () => {
+    const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
+    expect(paths).toEqual(
+      expect.arrayContaining(['listener.public_proxy_url']),
+    );
+    const guidance = resolveConfigFieldGuidance(
+      'listener.public_proxy_url',
+      undefined,
+      'string',
+    );
+    expect(guidance.description).toContain('Proxy origin');
+    expect(guidance.recommendation).toContain(
+      'CC_LB_LISTENER__PUBLIC_PROXY_URL',
+    );
+  });
+  it('expands proxy_keys.disabled from the committed schema and provides guidance', () => {
+    const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
+    expect(paths).toEqual(expect.arrayContaining(['proxy_keys.disabled']));
+    const guidance = resolveConfigFieldGuidance(
+      'proxy_keys.disabled',
+      undefined,
+      'boolean',
+    );
+    expect(guidance.description).toContain('static proxy-key authentication');
+    expect(guidance.recommendation).toContain('false');
+  });
   it('provides guidance for every OpenAI OAuth compatibility leaf', () => {
     const keys = [
       'store_true',
@@ -1083,6 +1125,28 @@ describe('downloadConfigDraft', () => {
     expect(click).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:config');
   });
+
+  it.each(['replacement-secret-for-test', ''])(
+    'includes an explicit Antigravity replacement in the TOML request',
+    async (replacement) => {
+      const fetchMock = vi.fn(
+        (_input: RequestInfo | URL, _init?: RequestInit) =>
+          Promise.resolve(new Response('[oauth.antigravity]')),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+        () => undefined,
+      );
+
+      await downloadConfigDraft(12, undefined, undefined, replacement);
+
+      const body = fetchMock.mock.calls[0]?.[1]?.body as string;
+      expect(JSON.parse(body)).toEqual({
+        expected_revision: 12,
+        antigravity_client_secret_replacement: replacement,
+      });
+    },
+  );
 });
 
 describe('checkConfigScalar', () => {

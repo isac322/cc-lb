@@ -1,25 +1,11 @@
-// OAuth reconnect nudge classification + polling.
-// Single source of truth for deciding when an OAuth upstream needs the user to
-// re-run the connect flow. Anthropic's long-lived grant uses the access-token
-// deadline; refreshing credentials use a refresh-token deadline only when the
-// provider reports one. OpenAI and Google do not inherit Anthropic's yearly
-// grant lifecycle. Consumed by the per-upstream detail notice and the global
-// summary; both share the same query keys as useUpstreamOAuthStatus so the
-// existing completion invalidation clears every surface at once.
-
+import { useEffect, useMemo, useState } from 'react';
 import {
-  type UseQueryResult,
-  useQueries,
-  useQueryClient,
-} from '@tanstack/react-query';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
-import {
-  getJson,
+  isPermissionDenied,
+  type OAuthReconnectProjection,
   type Upstream,
-  type UpstreamOAuthStatusResponse,
 } from './api';
-import { qk } from './queries';
-import { useVisibility } from './visibilityManager';
+import { useOrdinaryPermission } from './authSession';
+import { isOAuthUpstreamKind } from './providers';
 
 export type OAuthReconnectReason =
   | 'credentials_unreadable'
@@ -54,7 +40,8 @@ export function isTerminalOAuthReconnectReason(
   );
 }
 
-const OAUTH_STATUS_POLL_MS = 30_000;
+// setTimeout converts its delay to a signed 32-bit integer.
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 // Refreshing credentials live on the refresh token's multi-week clock, so
 // "soon" is days, not minutes — warn while the refresh token is inside this
@@ -72,16 +59,26 @@ export const LONG_LIVED_EXPIRING_SOON_SECS = 14 * 24 * 60 * 60;
 // deadline. Other HTTP, network and local failures remain transient.
 
 export function classifyOAuthReconnect(
-  status: UpstreamOAuthStatusResponse | undefined,
+  status: (OAuthReconnectProjection & { kind: string }) | undefined,
   lastApplyError: string | null | undefined,
   nowSecs: number,
+): OAuthReconnectNudge | null {
+  return classifyReconnect(status?.kind, status, lastApplyError, nowSecs);
+}
+
+function classifyReconnect(
+  kind: string | undefined,
+  status: OAuthReconnectProjection | undefined,
+  lastApplyError: string | null | undefined,
+  nowSecs: number,
+  trackBoundary?: (time: number) => void,
 ): OAuthReconnectNudge | null {
   // No data yet (or query failed): never masquerade as either healthy or
   // broken — the caller distinguishes loading/error separately.
   if (!status) return null;
   // Non-OAuth upstreams are never queried, but stay honest if one arrives.
   if (status.status === 'wrong_kind') return null;
-  const concise = status.kind !== 'anthropic_oauth';
+  const concise = kind !== 'anthropic_oauth';
 
   // Corrupted is checked before has_credentials so an undecryptable row can
   // never fall into the "not connected" branch below regardless of how the
@@ -116,7 +113,7 @@ export function classifyOAuthReconnect(
   // unusable, and no renewal ever runs. An authoritative authentication
   // failure still means the credential was rejected and must be reconnected.
   // Check it before access-token expiry so the actionable cause wins.
-  if (status.kind === 'anthropic_oauth' && status.mode === 'long_lived_365d') {
+  if (!concise && status.mode === 'long_lived_365d') {
     if (lastApplyError === 'status_400' || lastApplyError === 'status_401') {
       return {
         reason: 'long_lived_rejected',
@@ -145,7 +142,9 @@ export function classifyOAuthReconnect(
         expiresAt: accessExpiresAt,
       };
     }
-    if (accessExpiresAt - nowSecs <= LONG_LIVED_EXPIRING_SOON_SECS) {
+    trackBoundary?.(accessExpiresAt);
+    const warnAt = accessExpiresAt - LONG_LIVED_EXPIRING_SOON_SECS;
+    if (warnAt <= nowSecs) {
       return {
         reason: 'long_lived_expiring',
         tone: 'warn',
@@ -156,6 +155,7 @@ export function classifyOAuthReconnect(
         expiresAt: accessExpiresAt,
       };
     }
+    trackBoundary?.(warnAt);
     return null;
   }
 
@@ -176,6 +176,8 @@ export function classifyOAuthReconnect(
     };
   }
 
+  // Expiry still takes precedence if an already rejected credential lapses.
+  if (refreshExpiresAt != null) trackBoundary?.(refreshExpiresAt);
   if (lastApplyError === 'status_400' || lastApplyError === 'status_401') {
     return {
       reason: 'renewal_rejected',
@@ -205,6 +207,9 @@ export function classifyOAuthReconnect(
     };
   }
 
+  if (refreshExpiresAt != null)
+    trackBoundary?.(refreshExpiresAt - REFRESH_EXPIRING_SOON_SECS);
+
   // Access-only provider imports intentionally cannot refresh. Their access
   // deadline still matters, but a missing refresh token is only a warning for
   // credentials that are expected to renew.
@@ -222,6 +227,7 @@ export function classifyOAuthReconnect(
         expiresAt: concise ? null : accessExpiresAt,
       };
     }
+    if (accessExpiresAt != null) trackBoundary?.(accessExpiresAt);
     if (concise && !status.can_refresh) return null;
     return {
       reason: 'refresh_token_missing',
@@ -246,88 +252,62 @@ export interface OAuthReconnectNudgesResult {
   isError: boolean;
 }
 
-const NO_UPSTREAMS: readonly Upstream[] = [];
-
 /**
- * Polls /oauth/status for every OAuth-kind upstream, enabled and disabled.
- * Shares query keys with useUpstreamOAuthStatus, so completion invalidation
- * refreshes every reconnect surface.
+ * Derives reconnect nudges from the already-polled inventory. The local timer
+ * wakes at the next possible classification change without issuing a request.
  */
 export function useOAuthReconnectNudges(
-  upstreams: readonly Upstream[] = NO_UPSTREAMS,
+  upstreams?: readonly Upstream[],
+  error?: Error | null,
 ): OAuthReconnectNudgesResult {
-  const queryClient = useQueryClient();
-  const visibility = useVisibility();
-  const isHidden = visibility.gracePeriodElapsed || !visibility.visible;
-
-  const oauthUpstreams = useMemo(
-    () => upstreams.filter((u) => u.kind.endsWith('_oauth')),
-    [upstreams],
-  );
-
-  const queries = useMemo(
-    () =>
-      oauthUpstreams.map((u) => ({
-        queryKey: qk.upstreamOauthStatus(u.id),
-        queryFn: ({ signal }: { signal: AbortSignal }) =>
-          getJson<UpstreamOAuthStatusResponse>(
-            `/admin/v1/upstreams/${u.id}/oauth/status`,
-            { signal },
-          ),
-        refetchInterval: isHidden ? (false as const) : OAUTH_STATUS_POLL_MS,
-      })),
-    [oauthUpstreams, isHidden],
-  );
-
-  // Match usePolledData: force a refresh when the tab becomes visible again so
-  // nudges never sit on stale data after a hidden pause.
-  const wasHiddenRef = useRef(isHidden);
-  useEffect(() => {
-    if (wasHiddenRef.current && !isHidden) {
-      for (const u of oauthUpstreams) {
-        queryClient.invalidateQueries({
-          queryKey: qk.upstreamOauthStatus(u.id),
-        });
+  const can = useOrdinaryPermission();
+  const canRead = can('upstreams:read') && can('upstreams:read_account');
+  const denied = isPermissionDenied(error);
+  const [lastWake, setLastWake] = useState(() => Date.now());
+  const { nudges, nextAt } = useMemo(() => {
+    const nudges = new Map<string, OAuthReconnectNudge>();
+    let nextAt = Infinity;
+    const nowSecs = Math.floor(Math.max(lastWake, Date.now()) / 1000);
+    const trackBoundary = (time: number) => {
+      if (time > nowSecs && time < nextAt) nextAt = time;
+    };
+    if (canRead && !denied && upstreams) {
+      for (const { id, kind, oauth_reconnect, status } of upstreams) {
+        if (!oauth_reconnect || !isOAuthUpstreamKind(kind)) continue;
+        const nudge = classifyReconnect(
+          kind,
+          oauth_reconnect,
+          status.last_apply_error,
+          nowSecs,
+          trackBoundary,
+        );
+        if (nudge) nudges.set(id, nudge);
       }
     }
-    wasHiddenRef.current = isHidden;
-  }, [isHidden, oauthUpstreams, queryClient]);
-
-  const combine = useCallback(
-    (results: UseQueryResult<UpstreamOAuthStatusResponse>[]) => {
-      const nowSecs = Math.floor(Date.now() / 1000);
-      const nudges: Record<string, OAuthReconnectNudge> = {};
-      let isPending = false;
-      let isError = false;
-      results.forEach((result, index) => {
-        const upstream = oauthUpstreams[index];
-        if (!upstream) return;
-        if (result.isPending) isPending = true;
-        if (result.isError) isError = true;
-        const nudge = classifyOAuthReconnect(
-          result.data,
-          upstream.status.last_apply_error,
-          nowSecs,
-        );
-        if (nudge) nudges[upstream.id] = nudge;
-      });
-      return { nudges, isPending, isError };
-    },
-    [oauthUpstreams],
-  );
-
-  const combined = useQueries({ queries, combine });
-
-  // useQueries structurally shares the combined plain object; wrap it in the
-  // contracted Map only when the underlying nudges actually change.
-  const nudges = useMemo(
-    () => new Map<string, OAuthReconnectNudge>(Object.entries(combined.nudges)),
-    [combined.nudges],
-  );
+    return { nudges, nextAt };
+  }, [upstreams, canRead, denied, lastWake]);
+  useEffect(() => {
+    if (!Number.isFinite(nextAt)) return;
+    const deadlineMs = nextAt * 1000;
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      timer = setTimeout(
+        () => {
+          const now = Date.now();
+          if (now < deadlineMs) schedule();
+          else setLastWake(now);
+        },
+        Math.min(remaining, MAX_TIMEOUT_MS),
+      );
+    }
+    schedule();
+    return () => clearTimeout(timer);
+  }, [nextAt]);
 
   return {
     nudges,
-    isPending: combined.isPending,
-    isError: combined.isError,
+    isPending: upstreams === undefined && !error,
+    isError: !!error && !denied,
   };
 }

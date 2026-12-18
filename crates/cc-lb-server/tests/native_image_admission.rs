@@ -255,18 +255,18 @@ impl Harness {
             .timeout(DEADLINE)
             .build()
             .expect("image test HTTP client");
-        let response = client.post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-            .bearer_auth(server.admin_token)
-            .json(&json!({
-                "name": "native-image-admission", "kind": format!("{}_api_key", provider.name()),
-                "base_url": base_url, "api_key_value": "loopback-image-contract", "skip_preflight": true
-            })).send().await.expect("create image upstream");
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::CREATED,
-            "{}",
-            response.text().await.expect("upstream response")
-        );
+        common::create_upstream_with_credential(
+            &client,
+            server.admin_addr,
+            server.admin_token,
+            json!({
+                "name": "native-image-admission",
+                "kind": format!("{}_api_key", provider.name()),
+                "base_url": base_url,
+            }),
+            common::FixtureCredential::ApiKey("loopback-image-contract"),
+        )
+        .await;
         let pool = SqlitePoolOptions::new()
             .max_connections(2)
             .acquire_timeout(Duration::from_secs(5))

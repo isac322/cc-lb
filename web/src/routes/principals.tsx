@@ -1,4 +1,3 @@
-import { NumberField as BaseNumberField } from '@base-ui/react/number-field';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Radio as BaseRadio } from '@base-ui/react/radio';
 import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
@@ -8,18 +7,24 @@ import {
   createFileRoute,
   Link,
   stripSearchParams,
+  useLocation,
   useNavigate,
 } from '@tanstack/react-router';
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
+  Ban,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   KeyRound,
   Plus,
+  Search,
+  SlidersHorizontal,
   Trash2,
   Unlink,
   X,
@@ -31,7 +36,17 @@ import * as z from 'zod';
 import { PrincipalsListEmpty } from '../components/onboarding/ListEmptyStates';
 import { DefaultPluginChainsSummary } from '../components/plugins/DefaultPluginChainsEditor';
 import { CacheKeepaliveCard } from '../components/principals/cache-keepalive/CacheKeepaliveCard';
-import { OpenaiOauthCompatCard } from '../components/principals/openai-oauth-compat/OpenaiOauthCompatCard';
+import {
+  formatLimitCap,
+  formatWindowSecs,
+  LIMIT_KIND_LABEL,
+  LimitsEditor,
+  PENDING_INPUT_CLASS,
+} from '../components/principals/LimitsEditor';
+import {
+  countOpenaiOauthCompatOverrides,
+  OpenaiOauthCompatDrawer,
+} from '../components/principals/openai-oauth-compat/OpenaiOauthCompatCard';
 import {
   DetailHeader,
   DetailHeaderSkeleton,
@@ -46,6 +61,8 @@ import {
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { SplitFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -58,7 +75,9 @@ import {
   Hint,
   IconButton,
   INPUT_CLASS,
+  INPUT_SM_CLASS,
   Modal,
+  Notice,
   SECTION_LINK_CLASS,
   Skeleton,
   SkeletonRow,
@@ -67,11 +86,6 @@ import {
   ToggleSwitch,
 } from '../components/ui/primitives';
 import { RelativeTime } from '../components/ui/RelativeTime';
-import {
-  FeedLiveStatus,
-  RequestEventsFeed,
-} from '../components/ui/RequestEventsFeed';
-import { RequestEventsTable } from '../components/ui/RequestEventsTable';
 import { Select } from '../components/ui/Select';
 import {
   EmptyValue,
@@ -82,20 +96,16 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { useDesign } from '../designs/registry';
-import { patchJson } from '../lib/api';
+import { isPermissionDenied, patchJson } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
+import { summarizeRuleClaims } from '../lib/federationRuleSummary';
 import { formatCount } from '../lib/format';
-import { isGenerationRequestKind } from '../lib/logRows';
 import { useProviderScope } from '../lib/previewControls';
-import {
-  capabilitiesOf,
-  PROVIDER_FAMILIES,
-  providerOf,
-  requestEventKindsForProvider,
-} from '../lib/providers';
+import { capabilitiesOf, providerOf } from '../lib/providers';
 import {
   type ChainSlot,
   type FederationExternalIdentity,
-  type LimitKind,
+  type FederationIssuer,
   type PluginEntry,
   type Principal,
   type PrincipalDefaultLimit,
@@ -104,18 +114,20 @@ import {
   useDeleteChainEntry,
   useDeletePrincipal,
   useFederationIdentities,
+  useFederationIssuers,
+  useFederationRules,
   useInsertChainEntry,
   useIssueKey,
   usePluginChain,
   usePluginRegistry,
   usePrincipalKeys,
-  usePrincipalNameMap,
   usePrincipals,
   usePrincipalWritePending,
   useReorderChain,
   useRevokeKey,
   useRouterTerminalStrategy,
   useSetAllowedModels,
+  useStatus,
   useTogglePrincipal,
   useUnlinkFederationIdentity,
   useUpdatePrincipalDefaultLimits,
@@ -130,7 +142,6 @@ import {
 import { useSharedTimeRange } from '../lib/timePresets';
 import { undoToast } from '../lib/undoToast';
 import { useCopyButton } from '../lib/useCopyButton';
-import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
 
 const PRINCIPAL_FILTERS = [
   'all',
@@ -140,14 +151,18 @@ const PRINCIPAL_FILTERS = [
   'machine',
   'admin',
 ] as const;
-const PRINCIPAL_GENERATION_EVENT_KINDS = [
-  ...new Set(
-    PROVIDER_FAMILIES.flatMap((provider) =>
-      requestEventKindsForProvider(provider),
-    ).filter(isGenerationRequestKind),
-  ),
+const PRINCIPAL_STATUS_FILTERS = ['all', 'enabled', 'disabled'] as const;
+const PRINCIPAL_KIND_FILTERS = ['all', 'human', 'machine', 'admin'] as const;
+const PRINCIPAL_POLICY_FILTERS = [
+  'all',
+  'restricted',
+  'keepalive',
+  'compat',
 ] as const;
 type PrincipalFilter = (typeof PRINCIPAL_FILTERS)[number];
+type PrincipalStatusFilter = (typeof PRINCIPAL_STATUS_FILTERS)[number];
+type PrincipalKindFilter = (typeof PRINCIPAL_KIND_FILTERS)[number];
+type PrincipalPolicyFilter = (typeof PRINCIPAL_POLICY_FILTERS)[number];
 // Principal carries no update timestamp, so there is no "Recently updated".
 const PRINCIPAL_SORTS = ['name', 'active'] as const;
 type PrincipalSort = (typeof PRINCIPAL_SORTS)[number];
@@ -157,6 +172,9 @@ const principalSearchSchema = z.object({
   action: z.literal('new').optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(PRINCIPAL_FILTERS).default('all').catch('all'),
+  status: z.enum(PRINCIPAL_STATUS_FILTERS).default('all').catch('all'),
+  kind: z.enum(PRINCIPAL_KIND_FILTERS).default('all').catch('all'),
+  policy: z.enum(PRINCIPAL_POLICY_FILTERS).default('all').catch('all'),
   sort: z.enum(PRINCIPAL_SORTS).default('name').catch('name'),
 });
 
@@ -194,23 +212,17 @@ function principalId(p: Principal): string {
 const PRINCIPAL_VIEW_DEFAULTS = {
   q: '',
   filter: 'all',
+  status: 'all',
+  kind: 'all',
+  policy: 'all',
   sort: 'name',
-} as const satisfies EntityListView<PrincipalFilter, PrincipalSort>;
+} as const;
 
-// The table keeps the one flat surface in an otherwise unboxed section.
-const PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS =
-  'glass rounded-md min-h-48 h-96 max-h-[60vh] overflow-auto';
 const PRINCIPAL_KIND_LABEL: Record<Principal['kind'], string> = {
   machine: 'Machine',
   human: 'Human',
   admin: 'Admin',
 };
-const EMPTY_PRINCIPAL_DETAIL_NAME_MAP = new Map<string, string>();
-
-// INPUT_CLASS carries no disabled affordance of its own; blocking mutations
-// need every locked control to read as unavailable, not merely inert.
-const PENDING_INPUT_CLASS =
-  'disabled:cursor-not-allowed disabled:border-subtle disabled:text-text-faint';
 
 function pluginSupportsSlot(plugin: PluginEntry, slot: ChainSlot): boolean {
   const slots = plugin.supported_slots;
@@ -248,82 +260,17 @@ function PrincipalDetailLoadingShell() {
       <DetailSectionGrid>
         <DetailSection
           span="full"
-          data-testid="cache-keepalive-card"
-          title={<Skeleton as="span" className="block h-5 w-32" />}
-          action={
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-7 w-24" />
-              <Skeleton className="h-7 w-24" />
-              <Skeleton className="h-5 w-9" />
-            </div>
-          }
+          title={<Skeleton as="span" className="block h-5 w-20" />}
+          action={<Skeleton className="h-7 w-40" />}
         >
-          <div className="grid grid-cols-2 gap-y-5 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-y-5 border-y border-row py-4 @2xl:grid-cols-4">
             {Array.from({ length: 4 }).map((_, index) => (
-              <div key={index} className="flex flex-col gap-1 pr-5">
-                <Skeleton className="h-3 w-24" />
-                <div className="flex h-9 items-center">
-                  <Skeleton className="h-7 w-20" />
-                </div>
+              <div key={index} className="flex flex-col gap-2 pr-5">
+                <Skeleton className="h-3 w-20" />
+                <Skeleton className="h-8 w-24" />
+                <Skeleton className="h-3 w-28" />
               </div>
             ))}
-          </div>
-        </DetailSection>
-        <DetailSection
-          span="full"
-          collapsible
-          defaultOpen={false}
-          data-testid="openai-oauth-compat-card"
-          title={<Skeleton as="span" className="block h-5 w-52" />}
-        >
-          <div className="space-y-3">
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div
-                key={index}
-                className="grid gap-2 md:grid-cols-[minmax(0,1fr)_22rem] md:items-center"
-              >
-                <div className="space-y-1">
-                  <Skeleton className="h-4 w-44" />
-                </div>
-                <Skeleton className="h-9 w-full" />
-              </div>
-            ))}
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-32" />}
-        >
-          <div className={PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS}>
-            <RequestEventsTable
-              events={[]}
-              principalNameMap={EMPTY_PRINCIPAL_DETAIL_NAME_MAP}
-              loading
-              columns={{ principal: false }}
-            />
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-24" />}
-          action={<Skeleton className="h-7 w-24" />}
-        >
-          <div className="space-y-3">
-            <Skeleton className="h-10" />
-            <Skeleton className="h-10" />
-            <Skeleton className="h-28" />
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-24" />}
-        >
-          <div className="space-y-2">
-            <Skeleton className="h-14" />
-            <Skeleton className="h-14" />
           </div>
         </DetailSection>
 
@@ -342,19 +289,16 @@ function PrincipalDetailLoadingShell() {
           span="full"
           title={<Skeleton as="span" className="block h-5 w-20" />}
         >
-          <div className="space-y-5">
-            {Array.from({ length: 2 }).map((_, index) => (
-              <div
-                key={index}
-                className="flex items-center justify-between gap-4"
-              >
-                <div className="flex items-center gap-4 min-w-0 flex-1">
-                  <Skeleton className="h-4 w-28" />
-                  <Skeleton className="h-4 w-2/5" />
-                </div>
-                <Skeleton className="h-7 w-14" />
-              </div>
-            ))}
+          <Skeleton className="h-11 w-full" />
+        </DetailSection>
+
+        <DetailSection
+          span="full"
+          title={<Skeleton as="span" className="block h-5 w-32" />}
+        >
+          <div className="space-y-3">
+            <Skeleton className="h-10" />
+            <Skeleton className="h-10" />
           </div>
         </DetailSection>
       </DetailSectionGrid>
@@ -362,12 +306,321 @@ function PrincipalDetailLoadingShell() {
   );
 }
 
+function PrincipalSidebarToolbar({
+  q,
+  status,
+  kind,
+  policy,
+  sort,
+  disabledCount,
+  onChange,
+  onClearFacets,
+}: {
+  q: string;
+  status: PrincipalStatusFilter;
+  kind: PrincipalKindFilter;
+  policy: PrincipalPolicyFilter;
+  sort: PrincipalSort;
+  disabledCount: number;
+  onChange: (patch: {
+    q?: string;
+    filter?: PrincipalFilter;
+    status?: PrincipalStatusFilter;
+    kind?: PrincipalKindFilter;
+    policy?: PrincipalPolicyFilter;
+    sort?: PrincipalSort;
+  }) => void;
+  onClearFacets: () => void;
+}) {
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sortOpen, setSortOpen] = useState(false);
+
+  const activeLabels = [
+    status === 'disabled'
+      ? 'Disabled'
+      : status === 'enabled'
+        ? 'Enabled'
+        : null,
+    kind !== 'all' ? PRINCIPAL_KIND_LABEL[kind] : null,
+    policy === 'restricted'
+      ? 'Restricted'
+      : policy === 'keepalive'
+        ? 'Keepalive'
+        : policy === 'compat'
+          ? 'Compat'
+          : null,
+  ].filter((x): x is string => x !== null);
+
+  const sortLabel = sort === 'active' ? 'Most active' : 'Name';
+
+  return (
+    <div
+      className="flex flex-col gap-2"
+      data-testid="principal-sidebar-toolbar"
+    >
+      <label className="relative block">
+        <span className="sr-only">Search principals</span>
+        <Search
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+        />
+        <input
+          type="search"
+          value={q}
+          placeholder="Search principals"
+          onChange={(e) => onChange({ q: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && q !== '') {
+              e.preventDefault();
+              onChange({ q: '' });
+            }
+          }}
+          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
+          data-testid="entity-list-search"
+        />
+      </label>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BasePopover.Root open={filterOpen} onOpenChange={setFilterOpen}>
+            <BasePopover.Trigger
+              type="button"
+              data-testid="principal-filter-trigger"
+              className={cx(
+                buttonClassName(
+                  activeLabels.length > 0 ? 'secondary' : 'ghost',
+                  'sm',
+                ),
+                'h-7 px-2 max-md:h-10',
+              )}
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Filter</span>
+            </BasePopover.Trigger>
+            <BasePopover.Portal>
+              <BasePopover.Positioner
+                align="start"
+                sideOffset={6}
+                className="z-50"
+              >
+                <BasePopover.Popup
+                  data-testid="principal-filter-popover"
+                  className="glass-strong w-64 rounded-md p-2.5 shadow-overlay outline-none"
+                >
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Status
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'All statuses' },
+                          { id: 'enabled', label: 'Enabled only' },
+                          {
+                            id: 'disabled',
+                            label:
+                              disabledCount > 0
+                                ? `Disabled only (${disabledCount})`
+                                : 'Disabled only',
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', status: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            status === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {status === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Kind
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any kind' },
+                          { id: 'human', label: 'Human' },
+                          { id: 'machine', label: 'Machine' },
+                          { id: 'admin', label: 'Admin' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', kind: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            kind === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {kind === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Policy
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any policy' },
+                          { id: 'restricted', label: 'Restricted access' },
+                          { id: 'keepalive', label: 'Keepalive active' },
+                          { id: 'compat', label: 'OpenAI compat overrides' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', policy: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            policy === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {policy === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </BasePopover.Popup>
+              </BasePopover.Positioner>
+            </BasePopover.Portal>
+          </BasePopover.Root>
+
+          {activeLabels.length > 0 ? (
+            <span
+              data-testid="principal-active-filter-pill"
+              className="inline-flex h-6 max-w-[9.5rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
+              title={activeLabels.join(' · ')}
+            >
+              <span className="truncate">{activeLabels.join(' · ')}</span>
+              <button
+                type="button"
+                aria-label="Clear active filters"
+                onClick={onClearFacets}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
+        </div>
+
+        <BasePopover.Root open={sortOpen} onOpenChange={setSortOpen}>
+          <BasePopover.Trigger
+            type="button"
+            data-testid="principal-sort-trigger"
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'h-7 shrink-0 px-2 max-md:h-10',
+            )}
+          >
+            <ArrowUpDown className="size-3.5" aria-hidden="true" />
+            <span className="text-text-muted">
+              Sort: <span className="font-medium text-text">{sortLabel}</span>
+            </span>
+          </BasePopover.Trigger>
+          <BasePopover.Portal>
+            <BasePopover.Positioner align="end" sideOffset={6} className="z-50">
+              <BasePopover.Popup
+                data-testid="principal-sort-popover"
+                className="glass-strong w-44 rounded-md p-1.5 shadow-overlay outline-none"
+              >
+                {(
+                  [
+                    { id: 'name', label: 'Name (A–Z)' },
+                    { id: 'active', label: 'Most active' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChange({ sort: opt.id });
+                      setSortOpen(false);
+                    }}
+                    className={cx(
+                      'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                      sort === opt.id
+                        ? 'bg-selected font-medium text-text'
+                        : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {sort === opt.id ? (
+                      <Check className="size-3.5" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </BasePopover.Popup>
+            </BasePopover.Positioner>
+          </BasePopover.Portal>
+        </BasePopover.Root>
+      </div>
+    </div>
+  );
+}
+
 function PrincipalsPage() {
+  const can = useOrdinaryPermission();
+  const mayCreate = can('principals:create');
   const search = Route.useSearch();
   const { selectedId, action } = search;
+  const legacyFilter = search.filter ?? 'all';
+  const searchStatus = search.status ?? 'all';
+  const searchKind = search.kind ?? 'all';
+  const effectiveStatus: PrincipalStatusFilter =
+    searchStatus !== 'all'
+      ? searchStatus
+      : legacyFilter === 'disabled'
+        ? 'disabled'
+        : legacyFilter === 'enabled'
+          ? 'enabled'
+          : 'all';
+  const effectiveKind: PrincipalKindFilter =
+    searchKind !== 'all'
+      ? searchKind
+      : legacyFilter === 'human' ||
+          legacyFilter === 'machine' ||
+          legacyFilter === 'admin'
+        ? legacyFilter
+        : 'all';
+  const effectivePolicy: PrincipalPolicyFilter = search.policy ?? 'all';
+
   const view: EntityListView<PrincipalFilter, PrincipalSort> = {
     q: search.q ?? '',
-    filter: search.filter ?? 'all',
+    filter: legacyFilter,
     sort: search.sort ?? 'name',
   };
   const navigate = useNavigate({ from: Route.fullPath });
@@ -398,19 +651,47 @@ function PrincipalsPage() {
   }, [usage.data]);
   const usagePending = usage.data === undefined && usage.isPending;
 
+  const facetMatches = useMemo(
+    () => (p: Principal) => {
+      if (effectiveStatus === 'disabled' && p.enabled) return false;
+      if (effectiveStatus === 'enabled' && !p.enabled) return false;
+      if (effectiveKind !== 'all' && p.kind !== effectiveKind) return false;
+      if (
+        effectivePolicy === 'restricted' &&
+        p.allowed_models.length === 0 &&
+        p.allowed_upstreams.length === 0 &&
+        p.default_limits.length === 0
+      ) {
+        return false;
+      }
+      if (effectivePolicy === 'keepalive' && !p.cache_keepalive?.enabled) {
+        return false;
+      }
+      if (
+        effectivePolicy === 'compat' &&
+        countOpenaiOauthCompatOverrides(p.openai_oauth_compat) === 0
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [effectiveStatus, effectiveKind, effectivePolicy],
+  );
+
   const viewConfig = useMemo<
     EntityListViewConfig<Principal, PrincipalFilter, PrincipalSort>
   >(
     () => ({
       searchText: (p) => [p.name, p.id, PRINCIPAL_KIND_LABEL[p.kind]],
       defaultFilter: 'all',
+      alwaysShowToolbar: true,
       filters: {
-        all: () => true,
-        enabled: (p) => p.enabled,
-        disabled: (p) => !p.enabled,
-        human: (p) => p.kind === 'human',
-        machine: (p) => p.kind === 'machine',
-        admin: (p) => p.kind === 'admin',
+        all: facetMatches,
+        enabled: facetMatches,
+        disabled: facetMatches,
+        human: facetMatches,
+        machine: facetMatches,
+        admin: facetMatches,
       },
       sorts: {
         name: compareNames,
@@ -419,33 +700,54 @@ function PrincipalsPage() {
           compareNames(a, b),
       },
     }),
-    [requestsInRange],
+    [facetMatches, requestsInRange],
   );
-  const listView = useEntityListView(all, view, viewConfig);
+  const rawListView = useEntityListView(all, view, viewConfig);
+  const hasFacetFilter =
+    effectiveStatus !== 'all' ||
+    effectiveKind !== 'all' ||
+    effectivePolicy !== 'all' ||
+    legacyFilter !== 'all';
+  const listView = useMemo(
+    () => ({
+      ...rawListView,
+      narrowed: rawListView.narrowed || hasFacetFilter,
+    }),
+    [rawListView, hasFacetFilter],
+  );
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
+  const currentSearch = {
+    q: view.q,
+    filter: view.filter,
+    status: effectiveStatus,
+    kind: effectiveKind,
+    policy: effectivePolicy,
+    sort: view.sort,
+  };
   // `resetScroll: false`: the router's scroll restoration would otherwise
   // snap the list pane back to its top on every selection, so arrowing to
   // a row below the fold would leave it out of view.
   const select = (id: string | undefined) =>
-    navigate({ search: { selectedId: id, ...view }, resetScroll: false });
-  const changeView = (
-    patch: Partial<EntityListView<PrincipalFilter, PrincipalSort>>,
-  ) =>
+    navigate({
+      search: { selectedId: id, ...currentSearch },
+      resetScroll: false,
+    });
+  const changeView = (patch: Partial<typeof currentSearch>) =>
     navigate({
       replace: true,
       resetScroll: false,
-      search: { selectedId, ...view, ...patch },
+      search: { selectedId, ...currentSearch, ...patch },
     });
 
   useEffect(() => {
     if (action !== 'new') return;
-    setCreateOpen(true);
+    if (mayCreate) setCreateOpen(true);
     navigate({
       search: (prev) => ({ ...prev, action: undefined }),
       replace: true,
     });
-  }, [action, navigate]);
+  }, [action, mayCreate, navigate]);
 
   // From md the detail pane is never blank: pick the first row of the
   // current sort and filter.
@@ -462,12 +764,13 @@ function PrincipalsPage() {
   }, [principals.isLoading, selected, firstVisibleId, navigate]);
 
   const disabledCount = all.filter((p) => !p.enabled).length;
+  const denied = isPermissionDenied(principals.error);
 
   return (
-    <div className="h-shell min-h-0 flex w-full max-w-[90rem] mx-auto">
+    <SplitFrame>
       <EntityList
         className={cx(
-          'w-full shrink-0 border-r border-subtle md:w-[360px] xl:w-[400px]',
+          'w-full shrink-0 border-r border-subtle md:w-[320px] xl:w-[320px]',
           selected ? 'hidden md:flex' : 'flex',
         )}
         title="Principals"
@@ -486,15 +789,17 @@ function PrincipalsPage() {
         }
         countSkeletonTestId="principal-count-skeleton"
         action={
-          <Button
-            id="btn-new-principal"
-            size="sm"
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={() => setCreateOpen(true)}
-          >
-            New
-          </Button>
+          mayCreate && !denied ? (
+            <Button
+              id="btn-new-principal"
+              size="sm"
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={() => setCreateOpen(true)}
+            >
+              New
+            </Button>
+          ) : undefined
         }
         loading={principals.isLoading}
         totalCount={all.length}
@@ -504,25 +809,60 @@ function PrincipalsPage() {
           filterOptions: PRINCIPAL_FILTER_OPTIONS,
           sortOptions: PRINCIPAL_SORT_OPTIONS,
           onViewChange: changeView,
-          onClear: () => changeView({ q: '', filter: 'all' }),
+          onClear: () =>
+            changeView({
+              q: '',
+              filter: 'all',
+              status: 'all',
+              kind: 'all',
+              policy: 'all',
+            }),
         }}
+        toolbarSlot={
+          <PrincipalSidebarToolbar
+            q={view.q}
+            status={effectiveStatus}
+            kind={effectiveKind}
+            policy={effectivePolicy}
+            sort={view.sort}
+            disabledCount={disabledCount}
+            onChange={changeView}
+            onClearFacets={() =>
+              changeView({
+                filter: 'all',
+                status: 'all',
+                kind: 'all',
+                policy: 'all',
+              })
+            }
+          />
+        }
         getId={principalId}
         renderRow={(p) => {
           const requests = requestsInRange.get(p.id) ?? 0;
+          const isRestricted =
+            p.allowed_models.length > 0 ||
+            p.allowed_upstreams.length > 0 ||
+            p.default_limits.length > 0;
+          const hasCompat =
+            countOpenaiOauthCompatOverrides(p.openai_oauth_compat) > 0;
           const facts = [
             PRINCIPAL_KIND_LABEL[p.kind],
-            p.allowed_models.length > 0
-              ? `${p.allowed_models.length} ${p.allowed_models.length === 1 ? 'model' : 'models'}`
-              : null,
-            p.default_limits.length > 0
-              ? `${p.default_limits.length} ${p.default_limits.length === 1 ? 'limit' : 'limits'}`
-              : null,
+            p.cache_keepalive?.enabled ? 'Keepalive' : null,
+            isRestricted ? 'Restricted' : null,
+            hasCompat ? 'Compat' : null,
           ]
             .filter(Boolean)
             .join(' · ');
           return {
             name: p.name,
             muted: !p.enabled,
+            leading: !p.enabled ? (
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-danger"
+              />
+            ) : undefined,
             title: `${p.name}\n${p.enabled ? '' : 'Disabled · '}${facts}`,
             trailing: usagePending ? (
               <Skeleton as="span" className="inline-block h-3 w-6" />
@@ -537,7 +877,7 @@ function PrincipalsPage() {
             caption: (
               <span className="truncate">
                 {p.enabled ? null : (
-                  <span className="text-text-muted">Disabled · </span>
+                  <span className="text-danger-text">Disabled · </span>
                 )}
                 {facts}
               </span>
@@ -546,7 +886,12 @@ function PrincipalsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
-        empty={<PrincipalsListEmpty onCreate={() => setCreateOpen(true)} />}
+        empty={
+          <PrincipalsListEmpty
+            onCreate={mayCreate ? () => setCreateOpen(true) : undefined}
+          />
+        }
+        unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="principal-list-skeleton"
       />
 
@@ -555,11 +900,11 @@ function PrincipalsPage() {
       <div
         className={cx(
           'min-h-0 min-w-0 flex-1 flex-col bg-bg',
-          selected ? 'flex' : 'hidden md:flex',
+          denied ? 'hidden' : selected ? 'flex' : 'hidden md:flex',
         )}
         data-testid="principal-detail-pane"
       >
-        {selected ? (
+        {denied ? null : selected ? (
           <PrincipalDetail
             key={selected.id}
             principal={selected}
@@ -587,11 +932,11 @@ function PrincipalsPage() {
       </div>
 
       <CreatePrincipalModal
-        open={createOpen}
+        open={createOpen && mayCreate && !denied}
         onOpenChange={setCreateOpen}
         onCreated={select}
       />
-    </div>
+    </SplitFrame>
   );
 }
 
@@ -602,6 +947,9 @@ function PrincipalDetail({
   principal: Principal;
   onBack: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('principals:update');
+  const canDelete = can('principals:delete');
   const { PrincipalsActivity } = useDesign();
   const { providers: scopedProviders } = useProviderScope();
   const inventory = useUpstreams();
@@ -639,6 +987,16 @@ function PrincipalDetail({
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const routerChain = usePluginChain(principal.id, 'router');
   const shapeChain = usePluginChain(principal.id, 'shape');
+  const federationRules = useFederationRules();
+  const targetingFederationRules = useMemo(
+    () =>
+      (federationRules.data?.rules ?? []).filter(
+        (rule) =>
+          rule.mapping_mode === 'explicit_principal' &&
+          rule.target_principal_id === principal.id,
+      ),
+    [federationRules.data?.rules, principal.id],
+  );
   const deleteChainCount =
     (routerChain.data?.entries.length ?? 0) +
     (shapeChain.data?.entries.length ?? 0);
@@ -671,7 +1029,10 @@ function PrincipalDetail({
           enabled={principal.enabled}
           onEnabledChange={() => setConfirmToggleOpen(true)}
           enabledDisabled={
-            toggle.isPending || del.isPending || principalWritePending
+            !canEdit ||
+            toggle.isPending ||
+            del.isPending ||
+            principalWritePending
           }
           pendingLabel={
             toggle.isPending
@@ -681,13 +1042,15 @@ function PrincipalDetail({
               : null
           }
           onDelete={() => setConfirmDeleteOpen(true)}
-          deleteDisabled={toggle.isPending || principalWritePending}
+          deleteDisabled={
+            !canDelete || toggle.isPending || principalWritePending
+          }
           deleting={del.isPending}
         />
       }
     >
       <ConfirmDialog
-        open={confirmToggleOpen}
+        open={canEdit && confirmToggleOpen}
         onOpenChange={setConfirmToggleOpen}
         title={nextEnabled ? 'Enable principal?' : 'Disable principal?'}
         description={
@@ -730,7 +1093,7 @@ function PrincipalDetail({
         }
       />
       <ConfirmDialog
-        open={confirmDeleteOpen}
+        open={canDelete && confirmDeleteOpen}
         onOpenChange={setConfirmDeleteOpen}
         title="Delete principal?"
         description={
@@ -740,6 +1103,26 @@ function PrincipalDetail({
             <span className="block mt-2 text-text-muted">
               {deleteChainCountLabel}
             </span>
+            {federationRules.isLoading && federationRules.data === undefined ? (
+              <span className="block mt-2 text-text-muted">
+                <span
+                  className="skeleton inline-block h-3 w-52"
+                  data-testid="federation-rule-count-skeleton"
+                  aria-hidden="true"
+                />
+              </span>
+            ) : federationRules.isError ? (
+              <span className="block mt-2 text-warn-text">
+                Could not verify whether explicit federation rules target this
+                principal.
+              </span>
+            ) : targetingFederationRules.length > 0 ? (
+              <span className="block mt-2 text-text-muted">
+                {targetingFederationRules.length} explicit federation{' '}
+                {targetingFederationRules.length === 1 ? 'rule' : 'rules'}{' '}
+                targeting this principal will stop issuing tokens.
+              </span>
+            ) : null}
           </>
         }
         confirmLabel="Delete"
@@ -761,102 +1144,226 @@ function PrincipalDetail({
         }
       />
 
-      {/* Reading order. Every section spans the full row: measured at half
-          width, Router runs ~150px taller than Shape and API keys is a wide
-          table, so pairing any of them leaves a hole. */}
+      {/* Thin Identity Record order: Usage (U1) → Proxy keys → Access → Policy
+          & overrides (focused drawers) → Cache keepalive → Federation. */}
       <DetailSectionGrid>
-        {/* `contents` keeps the keepalive section itself the grid item. */}
+        {PrincipalsActivity ? (
+          <PrincipalsActivity
+            principalId={principal.id}
+            logsAction={
+              <Link
+                to="/logs"
+                search={{ principal_id: principal.id }}
+                className={SECTION_LINK_CLASS}
+              >
+                <span>Open in Logs</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            }
+          />
+        ) : null}
+        <ApiKeysCard principal={principal} />
+        <AccessCard key={principal.id} principal={principal} />
+        <PolicyAndOverridesCard
+          principal={principal}
+          showSubscriptionPreference={supportsSubscriptionPreference}
+          supportsOpenaiOauthCompat={supportsOpenaiOauthCompat}
+        />
         {supportsKeepalive ? (
           <fieldset className="contents" disabled={principalWritePending}>
             <CacheKeepaliveCard principal={principal} />
           </fieldset>
         ) : null}
-        {supportsOpenaiOauthCompat ? (
-          <fieldset className="contents" disabled={principalWritePending}>
-            <OpenaiOauthCompatCard principal={principal} />
-          </fieldset>
-        ) : null}
-        {PrincipalsActivity ? (
-          <PrincipalsActivity principalId={principal.id} />
-        ) : null}
-        <RecentRequestsCard principal={principal} />
-        <RouterSlotEditor
-          principal={principal}
-          showSubscriptionPreference={supportsSubscriptionPreference}
-        />
-        <ShapeSlotEditor principalId={principal.id} />
-        <ApiKeysCard principal={principal} />
-        <FederatedIdentitiesCard principal={principal} />
-        <AccessCard principal={principal} />
+        <PrincipalFederationCard principal={principal} />
       </DetailSectionGrid>
     </DetailPane>
   );
 }
 
-export function RecentRequestsCard({ principal }: { principal: Principal }) {
-  const principalNameMap = usePrincipalNameMap();
-  const { providers: scopedProviders } = useProviderScope();
-  const inventory = useUpstreams();
-  const inventoryRows = inventory.data?.upstreams;
-  const providerByUpstream = useMemo(
-    () =>
-      new Map(
-        (inventoryRows ?? []).map((upstream) => [
-          upstream.id,
-          providerOf(upstream.kind),
-        ]),
-      ),
-    [inventoryRows],
+function PolicyAndOverridesCard({
+  principal,
+  showSubscriptionPreference,
+  supportsOpenaiOauthCompat,
+}: {
+  principal: Principal;
+  showSubscriptionPreference: boolean;
+  supportsOpenaiOauthCompat: boolean;
+}) {
+  const can = useOrdinaryPermission();
+  const canEditPrincipal = can('principals:update');
+  const canEditPolicy = canEditPrincipal || can('plugin_chains:update');
+  const [policyDrawerOpen, setPolicyDrawerOpen] = useState(false);
+  const [compatDrawerOpen, setCompatDrawerOpen] = useState(false);
+  const routerChain = usePluginChain(principal.id, 'router');
+  const shapeChain = usePluginChain(principal.id, 'shape');
+  const registry = usePluginRegistry();
+  const terminalStrategy = useRouterTerminalStrategy(principal.id);
+  const locationHash = useLocation({ select: (loc) => loc.hash });
+
+  useEffect(() => {
+    const normalized = locationHash.replace(/^#/, '');
+    if (normalized === PRINCIPAL_ROUTER_ANCHOR) {
+      setPolicyDrawerOpen(true);
+    }
+  }, [locationHash]);
+
+  const routingLoading =
+    (routerChain.isLoading && routerChain.data === undefined) ||
+    (shapeChain.isLoading && shapeChain.data === undefined) ||
+    (terminalStrategy.isLoading && terminalStrategy.data === undefined);
+  const routingUnavailable =
+    routerChain.isError || shapeChain.isError || terminalStrategy.isError;
+  // Plugin chains need `plugin_chains:read`; say so instead of "unavailable".
+  const routingDenied = [routerChain, shapeChain, terminalStrategy].some(
+    (query) => isPermissionDenied(query.error),
   );
-  const providerScope =
-    scopedProviders?.length === 1 ? scopedProviders[0] : undefined;
-  const feed = useRequestEventsFeed({
-    filters: {
-      principal_id: principal.id,
-      event_kind_set: PRINCIPAL_GENERATION_EVENT_KINDS,
-    },
-    mode: 'infinite',
-    initialHistoryLimit: 500,
-    pageSize: 50,
-    maxRetained: 500,
-  });
+  const routerEntries = routerChain.data?.entries ?? [];
+  const shapeEntry = shapeChain.data?.entries[0];
+  const shapePluginName = shapeEntry
+    ? (registry.data?.entries.find(
+        (plugin) => plugin.id === shapeEntry.wasm_registry_id,
+      )?.name ?? shapeEntry.wasm_registry_id)
+    : null;
+  const strategyLabel = terminalStrategy.data?.strategy ?? 'first-pick';
+  const routingSummary = routingLoading
+    ? 'Loading routing policy…'
+    : routingDenied
+      ? 'Permission required to view the routing policy'
+      : routingUnavailable
+        ? 'Routing policy unavailable'
+        : [
+            strategyLabel,
+            routerEntries.length > 0
+              ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
+              : 'Default chain',
+            shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
+          ].join(' · ');
+
+  const compatOverrideCount = countOpenaiOauthCompatOverrides(
+    principal.openai_oauth_compat,
+  );
+  const compatEntries = Object.entries(
+    principal.openai_oauth_compat ?? {},
+  ).filter(([, value]) => value !== undefined);
+
   return (
-    <DetailSection
-      span="full"
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span>Recent requests</span>
-          <FeedLiveStatus feed={feed} />
-        </span>
-      }
-      action={
-        <Link
-          to="/logs"
-          search={{ principal_id: principal.id }}
-          className={cx(
-            buttonClassName('ghost', 'sm'),
-            'text-accent-text hover:text-accent-text',
-          )}
+    <>
+      <DetailSection
+        span="full"
+        title="Policy & overrides"
+        action={
+          <Link
+            to="/plugins"
+            search={{ tab: 'defaults', plugin: undefined, action: undefined }}
+            className={SECTION_LINK_CLASS}
+          >
+            <span>Default chains</span>
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </Link>
+        }
+      >
+        <div
+          id={PRINCIPAL_ROUTER_ANCHOR}
+          className="divide-y divide-border-row border-y border-border-row"
         >
-          <span>Open in Logs</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      }
-    >
-      <RequestEventsFeed
-        feed={feed}
-        principalNameMap={principalNameMap}
-        providerByUpstream={providerByUpstream}
-        providerScope={providerScope}
-        columns={{ principal: false }}
-        tableContainerClassName={PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS}
-        emptyTitle="No recent requests for this principal"
-      />
-    </DetailSection>
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]">
+            <div className="text-label text-text-faint">
+              Routing &amp; shape
+            </div>
+            <div className="col-span-2 row-start-2 min-w-0 text-body-sm text-text sm:col-span-1 sm:col-start-2 sm:row-start-1">
+              {routingSummary}
+            </div>
+            <div className="col-start-2 row-start-1 flex justify-end sm:col-start-3">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setPolicyDrawerOpen(true)}
+                disabled={!canEditPolicy}
+                data-testid="open-policy-drawer"
+              >
+                Edit policy
+              </Button>
+            </div>
+          </div>
+
+          {supportsOpenaiOauthCompat ? (
+            <div
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]"
+              data-testid="openai-oauth-compat-summary-row"
+            >
+              <div className="text-label text-text-faint">
+                OpenAI OAuth compat
+              </div>
+              <div className="col-span-2 row-start-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-span-1 sm:col-start-2 sm:row-start-1">
+                <Badge tone={compatOverrideCount > 0 ? 'accent' : 'neutral'}>
+                  {compatOverrideCount > 0
+                    ? `${compatOverrideCount} override${compatOverrideCount === 1 ? '' : 's'}`
+                    : 'Server defaults'}
+                </Badge>
+                {compatEntries.length > 0 ? (
+                  <span className="truncate font-mono text-data text-text-faint">
+                    {compatEntries
+                      .slice(0, 3)
+                      .map(([k, v]) => `${k}=${String(v)}`)
+                      .join(' · ')}
+                    {compatEntries.length > 3
+                      ? ` · +${compatEntries.length - 3}`
+                      : ''}
+                  </span>
+                ) : (
+                  <span className="text-caption text-text-faint">
+                    Inherited from server config
+                  </span>
+                )}
+              </div>
+              <div className="col-start-2 row-start-1 flex justify-end sm:col-start-3">
+                <Button
+                  size="sm"
+                  variant={compatOverrideCount > 0 ? 'secondary' : 'ghost'}
+                  onClick={() => setCompatDrawerOpen(true)}
+                  disabled={!canEditPrincipal}
+                  data-testid="open-openai-compat-drawer"
+                >
+                  {compatOverrideCount > 0 ? 'Edit overrides' : 'Override'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </DetailSection>
+
+      <Drawer
+        open={canEditPolicy && policyDrawerOpen}
+        onOpenChange={setPolicyDrawerOpen}
+        width="lg"
+        title="Routing & shaping policy"
+        description={principal.name}
+      >
+        <div
+          className="flex flex-col gap-6 p-4 md:p-5"
+          data-testid="principal-policy-drawer"
+        >
+          <RouterSlotEditor
+            principal={principal}
+            showSubscriptionPreference={showSubscriptionPreference}
+          />
+          <ShapeSlotEditor principalId={principal.id} />
+        </div>
+      </Drawer>
+
+      {supportsOpenaiOauthCompat ? (
+        <OpenaiOauthCompatDrawer
+          principal={principal}
+          open={canEditPrincipal && compatDrawerOpen}
+          onOpenChange={setCompatDrawerOpen}
+        />
+      ) : null}
+    </>
   );
 }
 
 function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const upstreamsQ = useUpstreams();
   const qc = useQueryClient();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
@@ -925,7 +1432,7 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -983,13 +1490,144 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
 }
 
 function AccessCard({ principal }: { principal: Principal }) {
+  // Adding a restriction row starts an edit; offer it only to editors.
+  const canEdit = useOrdinaryPermission()('principals:update');
+  const locationHash = useLocation({ select: (loc) => loc.hash });
+  const hasModels = principal.allowed_models.length > 0;
+  const hasUpstreams = principal.allowed_upstreams.length > 0;
+  const hasLimits = principal.default_limits.length > 0;
+  const [expandedRows, setExpandedRows] = useState<{
+    models: boolean;
+    upstreams: boolean;
+    limits: boolean;
+  }>(() => ({
+    models: hasModels,
+    upstreams: hasUpstreams,
+    limits:
+      hasLimits || locationHash.replace(/^#/, '') === PRINCIPAL_LIMITS_ANCHOR,
+  }));
+
+  // Pin any row that becomes non-default after mount so a subsequent refresh
+  // clearing that restriction never unmounts an in-progress draft.
+  useEffect(() => {
+    const hashLimits =
+      locationHash.replace(/^#/, '') === PRINCIPAL_LIMITS_ANCHOR;
+    if (!hasModels && !hasUpstreams && !hasLimits && !hashLimits) return;
+    setExpandedRows((prev) => {
+      const nextModels = prev.models || hasModels;
+      const nextUpstreams = prev.upstreams || hasUpstreams;
+      const nextLimits = prev.limits || hasLimits || hashLimits;
+      if (
+        nextModels === prev.models &&
+        nextUpstreams === prev.upstreams &&
+        nextLimits === prev.limits
+      ) {
+        return prev;
+      }
+      return {
+        models: nextModels,
+        upstreams: nextUpstreams,
+        limits: nextLimits,
+      };
+    });
+  }, [hasModels, hasUpstreams, hasLimits, locationHash]);
+
+  const showModels = principal.allowed_models.length > 0 || expandedRows.models;
+  const showUpstreams =
+    principal.allowed_upstreams.length > 0 || expandedRows.upstreams;
+  const showLimits = principal.default_limits.length > 0 || expandedRows.limits;
+  const allUnrestricted = !showModels && !showUpstreams && !showLimits;
+
   return (
     <DetailSection span="full" title="Access">
-      <div className="divide-y divide-border-row border-y border-border-row">
-        <AllowedModelsRow principal={principal} />
-        <AllowedUpstreamsRow principal={principal} />
-        <DefaultLimitsRow principal={principal} />
-      </div>
+      {allUnrestricted ? (
+        <div
+          data-testid="access-unrestricted-summary"
+          className="well flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+        >
+          <span className="text-body-sm text-text-muted">
+            Unrestricted · Any model · All enabled upstreams · No limits
+          </span>
+          {canEdit ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, models: true }))
+                }
+              >
+                Models
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, upstreams: true }))
+                }
+              >
+                Upstreams
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, limits: true }))
+                }
+              >
+                Limits
+              </Button>
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="divide-y divide-border-row border-y border-border-row">
+            {showModels ? <AllowedModelsRow principal={principal} /> : null}
+            {showUpstreams ? (
+              <AllowedUpstreamsRow principal={principal} />
+            ) : null}
+            {showLimits ? <DefaultLimitsRow principal={principal} /> : null}
+          </div>
+          {canEdit && (!showModels || !showUpstreams || !showLimits) ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!showModels ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, models: true }))
+                  }
+                >
+                  + Allowed models
+                </Button>
+              ) : null}
+              {!showUpstreams ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, upstreams: true }))
+                  }
+                >
+                  + Allowed upstreams
+                </Button>
+              ) : null}
+              {!showLimits ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, limits: true }))
+                  }
+                >
+                  + Default limits
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
     </DetailSection>
   );
 }
@@ -1031,6 +1669,7 @@ function AccessRow({
 }
 
 function AllowedModelsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const setAllowed = useSetAllowedModels();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const [models, setModels] = useState(principal.allowed_models.join(', '));
@@ -1097,7 +1736,7 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -1132,165 +1771,8 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
   );
 }
 
-const LIMIT_KIND_OPTIONS: { value: LimitKind; label: string }[] = [
-  { value: 'requests', label: 'Requests' },
-  { value: 'input_tokens', label: 'Input tokens' },
-  { value: 'output_tokens', label: 'Output tokens' },
-  { value: 'total_tokens', label: 'Total tokens' },
-  { value: 'cost_usd', label: 'Cost (USD)' },
-  { value: 'concurrent', label: 'Concurrent' },
-];
-
-const LIMIT_KIND_LABEL: Record<LimitKind, string> = LIMIT_KIND_OPTIONS.reduce(
-  (acc, opt) => {
-    acc[opt.value] = opt.label;
-    return acc;
-  },
-  {} as Record<LimitKind, string>,
-);
-
-function formatWindowSecs(secs: number): string {
-  if (!Number.isFinite(secs) || secs <= 0) return `${secs}s`;
-  if (secs % 86400 === 0) return `${secs / 86400}d`;
-  if (secs % 3600 === 0) return `${secs / 3600}h`;
-  if (secs % 60 === 0) return `${secs / 60}m`;
-  return `${secs}s`;
-}
-
-function formatLimitCap(limit: PrincipalDefaultLimit): string {
-  if (limit.kind === 'cost_usd') {
-    const usd = limit.cap_micros / 1_000_000;
-    return `$${usd.toLocaleString(undefined, {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 6,
-    })}`;
-  }
-  return limit.cap_micros.toLocaleString();
-}
-
-const MAX_LIMIT_WINDOW_SECS = 604_800;
-
-function LimitsEditor({
-  value,
-  onChange,
-  disabled = false,
-}: {
-  value: PrincipalDefaultLimit[];
-  onChange: (next: PrincipalDefaultLimit[]) => void;
-  disabled?: boolean;
-}) {
-  const updateRow = (idx: number, patch: Partial<PrincipalDefaultLimit>) => {
-    const next = value.map((row, i) =>
-      i === idx ? { ...row, ...patch } : row,
-    );
-    onChange(next);
-  };
-  const removeRow = (idx: number) => {
-    onChange(value.filter((_, i) => i !== idx));
-  };
-  const addRow = () => {
-    onChange([...value, { kind: 'requests', window_secs: 60, cap_micros: 0 }]);
-  };
-
-  return (
-    <div className="@container space-y-3">
-      {value.map((row, idx) => {
-        const isCost = row.kind === 'cost_usd';
-        const capValue = isCost ? row.cap_micros / 1_000_000 : row.cap_micros;
-        return (
-          <div
-            key={idx}
-            className="grid grid-cols-1 @sm:grid-cols-2 items-end gap-3 pb-3 border-b border-row @xl:grid-cols-[minmax(0,1fr)_9.5rem_minmax(0,1fr)_auto]"
-          >
-            <div className="min-w-0">
-              <Field label="Kind">
-                <Select
-                  className="w-full"
-                  disabled={disabled}
-                  value={row.kind}
-                  options={LIMIT_KIND_OPTIONS}
-                  onChange={(next) =>
-                    updateRow(idx, { kind: next as LimitKind })
-                  }
-                />
-              </Field>
-            </div>
-            <div className="min-w-0">
-              <Field label="Window (sec)" labelHelp="Max 7d (604,800s).">
-                <BaseNumberField.Root
-                  disabled={disabled}
-                  min={1}
-                  max={MAX_LIMIT_WINDOW_SECS}
-                  step={1}
-                  value={row.window_secs}
-                  onValueChange={(nextValue) =>
-                    updateRow(idx, {
-                      window_secs: Math.min(
-                        MAX_LIMIT_WINDOW_SECS,
-                        Math.max(1, Math.floor(nextValue ?? 0)),
-                      ),
-                    })
-                  }
-                >
-                  <BaseNumberField.Input
-                    aria-label="Window (sec)"
-                    className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-                  />
-                </BaseNumberField.Root>
-              </Field>
-            </div>
-            <div className="min-w-0">
-              <Field label={isCost ? 'Cap (USD)' : 'Cap'}>
-                <BaseNumberField.Root
-                  disabled={disabled}
-                  min={0}
-                  step={isCost ? 0.01 : 1}
-                  value={capValue}
-                  onValueChange={(nextValue) => {
-                    const raw = nextValue ?? 0;
-                    if (!Number.isFinite(raw) || raw < 0) {
-                      updateRow(idx, { cap_micros: 0 });
-                      return;
-                    }
-                    updateRow(idx, {
-                      cap_micros: isCost
-                        ? Math.round(raw * 1_000_000)
-                        : Math.floor(raw),
-                    });
-                  }}
-                >
-                  <BaseNumberField.Input
-                    className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
-                  />
-                </BaseNumberField.Root>
-              </Field>
-            </div>
-            <Button
-              variant="ghost"
-              size="lg"
-              className="justify-self-start hover:text-danger-text"
-              iconLeft={<Trash2 />}
-              disabled={disabled}
-              onClick={() => removeRow(idx)}
-            >
-              Remove
-            </Button>
-          </div>
-        );
-      })}
-      <Button
-        size="sm"
-        iconLeft={<Plus className="w-3 h-3" />}
-        disabled={disabled}
-        onClick={addRow}
-      >
-        Add limit
-      </Button>
-    </div>
-  );
-}
-
 function DefaultLimitsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const update = useUpdatePrincipalDefaultLimits();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const saving = update.isPending;
@@ -1357,7 +1839,7 @@ function DefaultLimitsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -1760,6 +2242,7 @@ export function RouterSlotEditor({
   principal: Principal;
   showSubscriptionPreference?: boolean;
 }) {
+  const can = useOrdinaryPermission();
   const { providers: scopedProviders } = useProviderScope();
   const principalId = principal.id;
   const slot = 'router' as const;
@@ -1774,8 +2257,10 @@ export function RouterSlotEditor({
   // Every chain write bumps sibling revisions, so one in-flight chain mutation
   // invalidates the expected_revision any other chain edit would submit.
   const isChainBusy = reorder.isPending || insert.isPending || del.isPending;
-  const routerWriteBlocked =
+  const routingBusy =
     isChainBusy || updateTerminalStrategy.isPending || principalWritePending;
+  const routerWriteBlocked = !can('plugin_chains:update') || routingBusy;
+  const terminalWriteBlocked = !can('principals:update') || routingBusy;
   const insertingPluginId = insert.isPending
     ? (insert.variables?.body.wasm_registry_id ?? null)
     : null;
@@ -1908,7 +2393,7 @@ export function RouterSlotEditor({
     );
   };
   const setStrategy = (strategy: string) => {
-    if (!terminalStrategy.data || routerWriteBlocked) return;
+    if (!terminalStrategy.data || terminalWriteBlocked) return;
     const previous = terminalStrategy.data.strategy;
     const [nextName, previousName] = [strategy, previous].map(
       (value) =>
@@ -2112,7 +2597,7 @@ export function RouterSlotEditor({
                     <span>Prefer subscription upstreams</span>
                     <HelpIcon
                       label="Prefer subscription upstreams info"
-                      text="Selects using subscription quota and supported cache-cost evidence, with API keys as fallback."
+                      text="Applies subscription-quota and cache-cost ranking for Anthropic, OpenAI, Gemini, and xAI upstreams, with API keys, Vertex credentials, and workload identities as fallback."
                     />
                   </div>
                   {scopedProviders !== undefined ? (
@@ -2156,7 +2641,7 @@ export function RouterSlotEditor({
               <TerminalStrategyRadioGroup
                 name="strategy"
                 value={strategy}
-                disabled={routerWriteBlocked}
+                disabled={terminalWriteBlocked}
                 isPending={updateTerminalStrategy.isPending}
                 pendingValue={pendingStrategy}
                 onSelect={setStrategy}
@@ -2398,6 +2883,7 @@ export function RouterSlotEditor({
 }
 
 function ShapeSlotEditor({ principalId }: { principalId: string }) {
+  const canEdit = useOrdinaryPermission()('plugin_chains:update');
   const slot = 'shape';
   const chain = usePluginChain(principalId, slot);
   const registry = usePluginRegistry();
@@ -2416,7 +2902,8 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const shapeWritePending =
     mutatingId !== null || insert.isPending || del.isPending;
-  const shapeWriteBlocked = shapeWritePending || principalWritePending;
+  const shapeWriteBlocked =
+    !canEdit || shapeWritePending || principalWritePending;
 
   const handleSelect = async (pluginId: string | null) => {
     if (shapeWriteBlocked) return;
@@ -2593,6 +3080,11 @@ function apiKeyTail(key: { key_id: string; last_4: string }): string {
 }
 
 export function ApiKeysCard({ principal }: { principal: Principal }) {
+  const can = useOrdinaryPermission();
+  const canIssue = can('principal_keys:issue');
+  const canRevoke = can('principal_keys:revoke');
+  const status = useStatus();
+  const proxyKeysDisabled = status.data?.proxy_keys_disabled === true;
   const keys = usePrincipalKeys(principal.id);
   const issue = useIssueKey();
   const revoke = useRevokeKey();
@@ -2611,6 +3103,8 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
     key_id: string;
     label: string;
   } | null>(null);
+  const [hoveredKeyId, setHoveredKeyId] = useState<string | null>(null);
+  const [focusedKeyId, setFocusedKeyId] = useState<string | null>(null);
   const [selectedKeyIds, setSelectedKeyIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -2658,7 +3152,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   };
 
   const submitIssue = () => {
-    if (issueInFlight.current || issuePending) return;
+    if (proxyKeysDisabled || issueInFlight.current || issuePending) return;
     issueInFlight.current = true;
     issue.mutate(
       { id: principal.id, label },
@@ -2730,7 +3224,8 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   const hasRevokedKeys = (keys.data?.keys ?? []).some((k) =>
     Boolean(k.revoked_at_unix_secs),
   );
-  const showStatusColumn = hasRevokedKeys;
+  const showStatusColumn =
+    hasRevokedKeys || (proxyKeysDisabled && activeKeys.length > 0);
   const skeletonCellClasses = showStatusColumn
     ? API_KEY_SKELETON_CELL_CLASSES
     : [
@@ -2741,15 +3236,43 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
     ? API_KEY_SKELETON_CLASSES
     : [...API_KEY_SKELETON_CLASSES.slice(0, 6), API_KEY_SKELETON_CLASSES[7]];
 
+  const issueKeyButton = (
+    <Button
+      size="sm"
+      disabled={proxyKeysDisabled}
+      iconLeft={<KeyRound className="w-3 h-3" />}
+      onClick={() => {
+        if (!proxyKeysDisabled) setIssueOpen(true);
+      }}
+    >
+      Issue key
+    </Button>
+  );
+
   return (
     <DetailSection
       span="full"
       title="Proxy keys"
+      titleAddon={
+        proxyKeysDisabled ? (
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <Badge tone="warn">
+              <Ban className="size-3" aria-hidden="true" />
+              Disabled by config
+            </Badge>
+            <HelpIcon
+              tone="warn"
+              label="Proxy keys disabled info"
+              text="Server configuration sets proxy_keys.disabled = true. Existing proxy keys are blocked without being revoked, and new keys cannot be issued."
+            />
+          </span>
+        ) : undefined
+      }
       action={
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to="/connect"
-            search={{ auth: 'static' }}
+            search={proxyKeysDisabled ? {} : { auth: 'static' }}
             className={cx(
               buttonClassName('ghost', 'sm'),
               'text-accent-text hover:text-accent-text',
@@ -2758,7 +3281,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
             <span>Setup in Connect</span>
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
-          {bulkCount > 0 ? (
+          {canRevoke && bulkCount > 0 ? (
             <Button
               size="sm"
               variant="danger"
@@ -2771,203 +3294,358 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               Revoke selected ({bulkCount})
             </Button>
           ) : null}
-          <Button
-            size="sm"
-            iconLeft={<KeyRound className="w-3 h-3" />}
-            onClick={() => setIssueOpen(true)}
-          >
-            Issue key
-          </Button>
+          {canIssue ? (
+            proxyKeysDisabled ? (
+              <Hint label="Proxy keys are disabled by server configuration (proxy_keys.disabled = true).">
+                <span className="inline-flex">{issueKeyButton}</span>
+              </Hint>
+            ) : (
+              issueKeyButton
+            )
+          ) : null}
         </div>
       }
     >
-      <div
-        className={cx(
-          'glass rounded-md overflow-x-auto',
-          keys.isLoading && 'min-h-32',
-        )}
-        data-testid="api-keys-table-slot"
-      >
-        <Table className="@max-2xl:block @2xl:whitespace-nowrap">
-          <TableHead className="@max-2xl:block">
-            <tr className="@max-2xl:flex">
-              <TableHeadCell className="w-10 @max-2xl:flex @max-2xl:h-10 @max-2xl:w-full @max-2xl:items-center @max-2xl:gap-3 @max-2xl:after:content-['Select_all']">
-                <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                  <input
-                    type="checkbox"
-                    aria-label="Select all active keys"
-                    className={API_KEY_CHECKBOX_CLASS}
-                    checked={allActiveSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someActiveSelected;
-                    }}
-                    disabled={activeKeys.length === 0 || revokePending}
-                    onChange={toggleAllActive}
-                  />
-                </label>
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Label
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Key ID
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Last 4
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Issued
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Last used
-              </TableHeadCell>
-              {showStatusColumn ? (
-                <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                  Status
+      {proxyKeysDisabled ? (
+        <Notice
+          tone="warning"
+          title="Proxy keys are disabled"
+          className="mb-3"
+          action={
+            <Link
+              to="/settings"
+              search={{
+                category: 'identity',
+                field: 'proxy_keys.disabled',
+                q: undefined,
+              }}
+              className={buttonClassName('secondary', 'sm')}
+            >
+              <span>Open setting</span>
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          }
+        >
+          Static proxy-key authentication and new key issuance are blocked by
+          server configuration (
+          <code className="font-mono text-data">
+            proxy_keys.disabled = true
+          </code>
+          ). Existing keys are preserved without being revoked.
+        </Notice>
+      ) : null}
+      {isPermissionDenied(keys.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : (
+        <div
+          className={cx(
+            'glass rounded-md overflow-x-auto',
+            keys.isLoading && 'min-h-32',
+          )}
+          data-testid="api-keys-table-slot"
+        >
+          <Table className="@max-2xl:block @2xl:whitespace-nowrap">
+            <TableHead className="@max-2xl:block">
+              <tr className="@max-2xl:flex">
+                <TableHeadCell className="w-10 @max-2xl:flex @max-2xl:h-10 @max-2xl:w-full @max-2xl:items-center @max-2xl:gap-3 @max-2xl:after:content-['Select_all']">
+                  <label className={API_KEY_CHECKBOX_HIT_CLASS}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all active keys"
+                      className={API_KEY_CHECKBOX_CLASS}
+                      checked={allActiveSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = someActiveSelected;
+                      }}
+                      disabled={
+                        !canRevoke || activeKeys.length === 0 || revokePending
+                      }
+                      onChange={toggleAllActive}
+                    />
+                  </label>
                 </TableHeadCell>
-              ) : null}
-              <TableHeadCell className={cx('w-10', API_KEY_PHONE_HIDE)}>
-                <span className="sr-only">Actions</span>
-              </TableHeadCell>
-            </tr>
-          </TableHead>
-          <tbody className="@max-2xl:block">
-            {keys.isLoading ? (
-              Array.from({ length: 3 }).map((_, i) => (
-                <SkeletonRow
-                  key={i}
-                  cols={showStatusColumn ? 8 : 7}
-                  cellClassNames={skeletonCellClasses}
-                  skeletonClassNames={skeletonClasses}
-                />
-              ))
-            ) : keys.data?.keys.length ? (
-              keys.data.keys.map((k) => {
-                const revoked = Boolean(k.revoked_at_unix_secs);
-                return (
-                  <TableRow
-                    key={k.key_id}
-                    className={cx(
-                      API_KEY_PHONE_ROW,
-                      revoked && 'text-text-faint',
-                    )}
-                  >
-                    <TableCell
-                      className={cx('w-10', API_KEY_PHONE_CELL.select)}
-                    >
-                      {!revoked ? (
-                        // Phone cards: the label pads the 16px box out to a
-                        // 40px target without moving it.
-                        <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                          <input
-                            type="checkbox"
-                            aria-label={`Select key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
-                            className={API_KEY_CHECKBOX_CLASS}
-                            checked={selectedKeyIds.has(k.key_id)}
-                            disabled={revokePending}
-                            onChange={() => toggleKeySelected(k.key_id)}
-                          />
-                        </label>
-                      ) : null}
-                    </TableCell>
-                    <TableCell className={API_KEY_PHONE_CELL.label}>
-                      {k.label ?? <EmptyValue label="No label" />}
-                    </TableCell>
-                    <TableCell mono className={API_KEY_PHONE_CELL.keyId}>
-                      {k.key_id}
-                    </TableCell>
-                    <TableCell
-                      mono
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Label
+                </TableHeadCell>
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Key ID
+                </TableHeadCell>
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Last 4
+                </TableHeadCell>
+                <TableHeadCell
+                  className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+                >
+                  Issued
+                </TableHeadCell>
+                <TableHeadCell
+                  className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+                >
+                  Last used
+                </TableHeadCell>
+                {showStatusColumn ? (
+                  <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                    Status
+                  </TableHeadCell>
+                ) : null}
+                <TableHeadCell className={cx('w-10', API_KEY_PHONE_HIDE)}>
+                  <span className="sr-only">Actions</span>
+                </TableHeadCell>
+              </tr>
+            </TableHead>
+            <tbody className="@max-2xl:block">
+              {keys.isLoading ? (
+                Array.from({ length: 3 }).map((_, i) => (
+                  <SkeletonRow
+                    key={i}
+                    cols={showStatusColumn ? 8 : 7}
+                    cellClassNames={skeletonCellClasses}
+                    skeletonClassNames={skeletonClasses}
+                  />
+                ))
+              ) : keys.data?.keys.length ? (
+                keys.data.keys.map((k) => {
+                  const revoked = Boolean(k.revoked_at_unix_secs);
+                  const blockedByConfig = !revoked && proxyKeysDisabled;
+                  const rowHovered = hoveredKeyId === k.key_id;
+                  const rowFocused = focusedKeyId === k.key_id;
+                  return (
+                    <TableRow
+                      key={k.key_id}
+                      onMouseEnter={
+                        blockedByConfig
+                          ? () => setHoveredKeyId(k.key_id)
+                          : undefined
+                      }
+                      onMouseLeave={
+                        blockedByConfig
+                          ? () =>
+                              setHoveredKeyId((prev) =>
+                                prev === k.key_id ? null : prev,
+                              )
+                          : undefined
+                      }
+                      onPointerEnter={
+                        blockedByConfig
+                          ? () => setHoveredKeyId(k.key_id)
+                          : undefined
+                      }
+                      onPointerLeave={
+                        blockedByConfig
+                          ? () =>
+                              setHoveredKeyId((prev) =>
+                                prev === k.key_id ? null : prev,
+                              )
+                          : undefined
+                      }
                       className={cx(
-                        'text-text-muted',
-                        API_KEY_PHONE_CELL.last4,
+                        API_KEY_PHONE_ROW,
+                        revoked && 'text-text-faint',
+                        blockedByConfig &&
+                          'bg-overlay-1 hover:bg-overlay-2 text-text-disabled',
                       )}
                     >
-                      {k.last_4 ? (
-                        `···${k.last_4}`
-                      ) : (
-                        <EmptyValue label="Unknown" />
-                      )}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        API_KEY_PHONE_CELL.fact,
-                        "@max-2xl:before:content-['Issued_']",
-                      )}
-                    >
-                      <RelativeTime
-                        compact
-                        ts={new Date(k.issued_at_unix_secs * 1000)}
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        API_KEY_PHONE_CELL.fact,
-                        "@max-2xl:before:content-['Used_']",
-                      )}
-                    >
-                      <RelativeTime
-                        compact
-                        ts={
-                          k.last_used_at_unix_secs
-                            ? new Date(k.last_used_at_unix_secs * 1000)
-                            : null
-                        }
-                      />
-                    </TableCell>
-                    {showStatusColumn ? (
                       <TableCell
-                        className={
-                          revoked ? API_KEY_PHONE_CELL.fact : API_KEY_PHONE_HIDE
-                        }
+                        className={cx('w-10', API_KEY_PHONE_CELL.select)}
                       >
-                        {revoked ? (
-                          <StatusBadge tone="neutral" label="Revoked" />
+                        {!revoked ? (
+                          // Phone cards: the label pads the 16px box out to a
+                          // 40px target without moving it.
+                          <label className={API_KEY_CHECKBOX_HIT_CLASS}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
+                              className={API_KEY_CHECKBOX_CLASS}
+                              checked={selectedKeyIds.has(k.key_id)}
+                              disabled={revokePending}
+                              onChange={() => toggleKeySelected(k.key_id)}
+                            />
+                          </label>
+                        ) : null}
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.label,
+                          blockedByConfig && 'text-text-disabled',
+                        )}
+                      >
+                        {k.label ?? <EmptyValue label="No label" />}
+                      </TableCell>
+                      <TableCell
+                        mono
+                        className={cx(
+                          API_KEY_PHONE_CELL.keyId,
+                          blockedByConfig && 'text-text-disabled',
+                        )}
+                      >
+                        {k.key_id}
+                      </TableCell>
+                      <TableCell
+                        mono
+                        className={cx(
+                          blockedByConfig
+                            ? 'text-text-disabled'
+                            : 'text-text-muted',
+                          API_KEY_PHONE_CELL.last4,
+                        )}
+                      >
+                        {k.last_4 ? (
+                          `···${k.last_4}`
                         ) : (
-                          <span className="sr-only">Active</span>
+                          <EmptyValue label="Unknown" />
                         )}
                       </TableCell>
-                    ) : null}
-                    <TableCell
-                      className={cx(
-                        'py-1 text-right',
-                        API_KEY_PHONE_CELL.action,
-                      )}
-                    >
-                      {!revoked ? (
-                        <IconButton
-                          className="hover:text-danger-text"
-                          label={`Revoke key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
-                          disabled={revokePending}
-                          onClick={() =>
-                            setPendingRevoke({
-                              key_id: k.key_id,
-                              label: k.label ?? k.key_id,
-                            })
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.fact,
+                          '@2xl:text-right tabular-nums text-text-faint',
+                          "@max-2xl:before:content-['Issued_']",
+                        )}
+                      >
+                        <RelativeTime
+                          compact
+                          ts={new Date(k.issued_at_unix_secs * 1000)}
+                        />
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.fact,
+                          '@2xl:text-right tabular-nums',
+                          blockedByConfig
+                            ? 'text-text-faint'
+                            : 'text-text-muted',
+                          "@max-2xl:before:content-['Used_']",
+                        )}
+                      >
+                        <RelativeTime
+                          compact
+                          ts={
+                            k.last_used_at_unix_secs
+                              ? new Date(k.last_used_at_unix_secs * 1000)
+                              : null
+                          }
+                        />
+                      </TableCell>
+                      {showStatusColumn ? (
+                        <TableCell
+                          className={
+                            revoked || blockedByConfig
+                              ? API_KEY_PHONE_CELL.fact
+                              : API_KEY_PHONE_HIDE
                           }
                         >
-                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        </IconButton>
+                          {revoked ? (
+                            <StatusBadge tone="neutral" label="Revoked" />
+                          ) : blockedByConfig ? (
+                            <BasePopover.Root
+                              open={rowHovered || rowFocused}
+                              onOpenChange={(open, eventDetails) => {
+                                if (!open) {
+                                  if (eventDetails.reason === 'trigger-press') {
+                                    setFocusedKeyId((prev) =>
+                                      prev === k.key_id ? null : prev,
+                                    );
+                                    return;
+                                  }
+                                  setHoveredKeyId((prev) =>
+                                    prev === k.key_id ? null : prev,
+                                  );
+                                  setFocusedKeyId((prev) =>
+                                    prev === k.key_id ? null : prev,
+                                  );
+                                }
+                              }}
+                            >
+                              <BasePopover.Trigger
+                                render={
+                                  <button
+                                    type="button"
+                                    onFocus={() => setFocusedKeyId(k.key_id)}
+                                    onBlur={() =>
+                                      setFocusedKeyId((prev) =>
+                                        prev === k.key_id ? null : prev,
+                                      )
+                                    }
+                                    onClick={() => setFocusedKeyId(k.key_id)}
+                                    aria-label={`Proxy key ${k.label ? `${k.label} (${k.key_id})` : k.key_id} blocked status`}
+                                    className="relative inline-flex min-h-5 items-center gap-1 rounded-sm border border-dashed border-warn/50 bg-warn/12 px-1.5 text-caption font-medium text-warn-text cursor-help after:absolute after:content-[''] max-md:after:-inset-2.5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                                  />
+                                }
+                              >
+                                <Ban className="size-3" aria-hidden="true" />
+                                <span>Blocked</span>
+                              </BasePopover.Trigger>
+                              <BasePopover.Portal>
+                                <BasePopover.Positioner
+                                  className="z-50 pointer-events-none"
+                                  side="top"
+                                  sideOffset={6}
+                                >
+                                  <BasePopover.Popup
+                                    initialFocus={false}
+                                    finalFocus={false}
+                                    className="pointer-events-none max-w-xs rounded-sm border border-subtle-strong bg-bg-sub px-2.5 py-2 text-caption text-text shadow-overlay"
+                                  >
+                                    Blocked by server config (
+                                    <code className="font-mono text-data">
+                                      proxy_keys.disabled = true
+                                    </code>
+                                    ). Authentication with this key is blocked,
+                                    but the key is not revoked and will work
+                                    again if re-enabled.
+                                  </BasePopover.Popup>
+                                </BasePopover.Positioner>
+                              </BasePopover.Portal>
+                            </BasePopover.Root>
+                          ) : (
+                            <span className="sr-only">Active</span>
+                          )}
+                        </TableCell>
                       ) : null}
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            ) : (
-              <tr className="@max-2xl:block">
-                <td
-                  colSpan={showStatusColumn ? 8 : 7}
-                  className="px-4 py-8 text-center @max-2xl:block"
-                >
-                  <p className="text-body text-text-muted">
-                    No proxy keys issued.
-                  </p>
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </Table>
-      </div>
+                      <TableCell
+                        className={cx(
+                          'py-1 text-right',
+                          API_KEY_PHONE_CELL.action,
+                        )}
+                      >
+                        {!revoked ? (
+                          <IconButton
+                            className="hover:text-danger-text"
+                            label={`Revoke key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
+                            disabled={!canRevoke || revokePending}
+                            onClick={() =>
+                              setPendingRevoke({
+                                key_id: k.key_id,
+                                label: k.label ?? k.key_id,
+                              })
+                            }
+                          >
+                            <Trash2
+                              className="w-3.5 h-3.5"
+                              aria-hidden="true"
+                            />
+                          </IconButton>
+                        ) : null}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              ) : (
+                <tr className="@max-2xl:block">
+                  <td
+                    colSpan={showStatusColumn ? 8 : 7}
+                    className="px-4 py-8 text-center @max-2xl:block"
+                  >
+                    <p className="text-body text-text-muted">
+                      No proxy keys issued.
+                    </p>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </Table>
+        </div>
+      )}
 
       {/*
         The issued plaintext cannot be recovered once this dialog closes, so it
@@ -2975,7 +3653,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
         operator acknowledges the key with Done.
       */}
       <Modal
-        open={issueOpen}
+        open={issueOpen && (canIssue || issued !== null)}
         onOpenChange={(o) => {
           setIssueOpen(o);
           if (!o) {
@@ -3091,7 +3769,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
       </Modal>
 
       <ConfirmDialog
-        open={pendingRevoke !== null}
+        open={canRevoke && pendingRevoke !== null}
         onOpenChange={(o) => {
           if (!o) setPendingRevoke(null);
         }}
@@ -3115,7 +3793,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
       />
 
       <ConfirmDialog
-        open={bulkConfirmOpen}
+        open={canRevoke && bulkConfirmOpen}
         onOpenChange={setBulkConfirmOpen}
         title={
           bulkTargets.length === 1
@@ -3300,12 +3978,41 @@ function CreatePrincipalModal({
   );
 }
 
-function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
+function PrincipalFederationCard({ principal }: { principal: Principal }) {
+  const canUnlink = useOrdinaryPermission()('federation_identities:delete');
+  const status = useStatus();
+  const proxyKeysDisabled = status.data?.proxy_keys_disabled === true;
+  const rulesQuery = useFederationRules();
+  const issuersQuery = useFederationIssuers();
   const identitiesQuery = useFederationIdentities(principal.id);
   const unlinkMutation = useUnlinkFederationIdentity();
   const [pendingUnlink, setPendingUnlink] =
     useState<FederationExternalIdentity | null>(null);
+
+  const issuerById = useMemo(() => {
+    const map = new Map<string, FederationIssuer>();
+    for (const issuer of issuersQuery.data?.issuers ?? []) {
+      map.set(issuer.id, issuer);
+    }
+    return map;
+  }, [issuersQuery.data?.issuers]);
+
+  const targetRules = useMemo(
+    () =>
+      (rulesQuery.data?.rules ?? []).filter(
+        (rule) =>
+          rule.mapping_mode === 'explicit_principal' &&
+          rule.target_principal_id === principal.id,
+      ),
+    [rulesQuery.data?.rules, principal.id],
+  );
   const identities = identitiesQuery.data?.identities ?? [];
+  const hasError =
+    rulesQuery.isError || identitiesQuery.isError || issuersQuery.isError;
+  const isInitialLoading =
+    !hasError &&
+    ((identitiesQuery.isLoading && identitiesQuery.data === undefined) ||
+      (rulesQuery.isLoading && rulesQuery.data === undefined));
 
   const confirmUnlink = () => {
     if (!pendingUnlink) return;
@@ -3321,82 +4028,241 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
     });
   };
 
+  const disabledRuleCount = targetRules.filter((rule) => {
+    const issuer = issuerById.get(rule.issuer_id);
+    return !rule.enabled || (issuer !== undefined && !issuer.enabled);
+  }).length;
+  const shouldAutoExpandRules = disabledRuleCount > 0 || proxyKeysDisabled;
+  const [rulesOpen, setRulesOpen] = useState(shouldAutoExpandRules);
+  const prevPrincipalIdRef = useRef(principal.id);
+  const prevAutoExpandRef = useRef(shouldAutoExpandRules);
+  useEffect(() => {
+    if (prevPrincipalIdRef.current !== principal.id) {
+      prevPrincipalIdRef.current = principal.id;
+      prevAutoExpandRef.current = shouldAutoExpandRules;
+      setRulesOpen(shouldAutoExpandRules);
+      return;
+    }
+    if (shouldAutoExpandRules && !prevAutoExpandRef.current) {
+      setRulesOpen(true);
+    }
+    prevAutoExpandRef.current = shouldAutoExpandRules;
+  }, [principal.id, shouldAutoExpandRules]);
+
   return (
     <DetailSection
       span="full"
-      title="Federated identities"
+      title="Federation"
       titleAddon={
-        <HelpIcon
-          label="Federated identities info"
-          text="External OIDC (authority, subject) bindings mapped to this principal via OIDC logins or WIF exchanges."
-        />
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <HelpIcon
+            label="Federation info"
+            text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
+          />
+          {!isInitialLoading && !hasError ? (
+            <Badge tone="neutral">
+              {targetRules.length} {targetRules.length === 1 ? 'rule' : 'rules'}{' '}
+              · {identities.length}{' '}
+              {identities.length === 1 ? 'identity' : 'identities'}
+            </Badge>
+          ) : null}
+          {disabledRuleCount > 0 ? (
+            <Badge tone="warn">
+              {disabledRuleCount} disabled{' '}
+              {disabledRuleCount === 1 ? 'rule' : 'rules'}
+            </Badge>
+          ) : null}
+        </span>
+      }
+      action={
+        <Link to="/federation" className={SECTION_LINK_CLASS}>
+          <span>Manage in Federation</span>
+          <ArrowUpRight className="size-3.5" aria-hidden="true" />
+        </Link>
       }
     >
-      {identitiesQuery.isLoading ? (
+      {[rulesQuery, identitiesQuery, issuersQuery].every((query) =>
+        isPermissionDenied(query.error),
+      ) ? (
+        <PermissionState headingLevel={3} />
+      ) : isInitialLoading ? (
         <div className="space-y-2">
           <Skeleton className="h-9" />
           <Skeleton className="h-9" />
         </div>
-      ) : identities.length === 0 ? (
-        <p className="text-body-sm text-text-muted">
-          No linked external identities.
-        </p>
-      ) : (
-        <div className="@container glass rounded-md overflow-x-auto">
-          <Table className="@max-2xl:block">
-            <TableHead className="@max-2xl:hidden">
-              <TableRow>
-                <TableHeadCell>Subject</TableHeadCell>
-                <TableHeadCell>Authority</TableHeadCell>
-                <TableHeadCell>Last seen</TableHeadCell>
-                <TableHeadCell className="text-right">Actions</TableHeadCell>
-              </TableRow>
-            </TableHead>
-            <tbody className="@max-2xl:block">
-              {identities.map((identity) => (
-                <TableRow
-                  key={identity.id}
-                  className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+      ) : !hasError &&
+        targetRules.length === 0 &&
+        identities.length === 0 ? null : (
+        <div className="space-y-4">
+          {hasError ? (
+            <Notice
+              tone="danger"
+              title="Failed to load federation state"
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    void Promise.all([
+                      rulesQuery.refetch(),
+                      identitiesQuery.refetch(),
+                      issuersQuery.refetch(),
+                    ])
+                  }
                 >
-                  <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
-                    <div className="font-mono text-data text-text break-all">
-                      {identity.subject}
-                    </div>
-                    {identity.email_snapshot ? (
-                      <div className="text-caption text-text-muted break-all">
-                        {identity.email_snapshot}
-                      </div>
-                    ) : null}
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
-                    {identity.authority}
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">
-                    <span className="hidden @max-2xl:inline">Last seen </span>
-                    <RelativeTime
-                      ts={identity.last_seen_unix_secs * 1000}
-                      compact
-                    />
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! text-right @max-2xl:order-2 @max-2xl:shrink-0">
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      iconLeft={<Unlink />}
-                      onClick={() => setPendingUnlink(identity)}
-                    >
-                      Unlink
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </tbody>
-          </Table>
+                  Retry
+                </Button>
+              }
+            >
+              Could not load federation rules or linked external identities.
+            </Notice>
+          ) : null}
+
+          {targetRules.length > 0 ? (
+            <details
+              open={rulesOpen}
+              onToggle={(e) => setRulesOpen(e.currentTarget.open)}
+              className="group space-y-2"
+              data-testid="principal-federation-rules"
+            >
+              <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-label text-text-muted hover:text-text">
+                <ChevronRight
+                  className="size-3.5 transition-transform group-open:rotate-90"
+                  aria-hidden="true"
+                />
+                <span>Targeting rules ({targetRules.length})</span>
+              </summary>
+              <div className="@container glass rounded-md overflow-x-auto">
+                <Table className="@max-2xl:block">
+                  <TableHead className="@max-2xl:hidden">
+                    <TableRow>
+                      <TableHeadCell>Rule</TableHeadCell>
+                      <TableHeadCell>Issuer</TableHeadCell>
+                      <TableHeadCell>Match claims</TableHeadCell>
+                      <TableHeadCell className="text-right">TTL</TableHeadCell>
+                    </TableRow>
+                  </TableHead>
+                  <tbody className="@max-2xl:block">
+                    {targetRules.map((rule) => {
+                      const issuer = issuerById.get(rule.issuer_id);
+                      const issuerLabel = issuer?.name ?? rule.issuer_id;
+                      return (
+                        <TableRow
+                          key={rule.id}
+                          className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-start @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+                        >
+                          <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-text break-all">
+                                {rule.name}
+                              </span>
+                              {!rule.enabled ? (
+                                <StatusBadge tone="neutral" label="Disabled" />
+                              ) : null}
+                            </div>
+                            <div className="mt-0.5 font-mono text-caption text-text-muted break-all">
+                              {rule.id}
+                            </div>
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! @max-2xl:order-3 @max-2xl:basis-full @max-2xl:min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-body-sm text-text break-all">
+                                {issuerLabel}
+                              </span>
+                              {issuer && !issuer.enabled ? (
+                                <Badge tone="warn">Issuer disabled</Badge>
+                              ) : null}
+                            </div>
+                            {issuer?.issuer_url ? (
+                              <div className="mt-0.5 font-mono text-caption text-text-muted break-all">
+                                {issuer.issuer_url}
+                              </div>
+                            ) : null}
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted break-all [overflow-wrap:anywhere] @max-2xl:order-4 @max-2xl:basis-full @max-2xl:min-w-0">
+                            {summarizeRuleClaims(rule)}
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! text-right tabular-nums text-body-sm text-text-muted @max-2xl:order-2 @max-2xl:shrink-0 @max-2xl:text-caption">
+                            <span className="hidden @max-2xl:inline">TTL </span>
+                            {rule.token_ttl_secs}s
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </tbody>
+                </Table>
+              </div>
+            </details>
+          ) : null}
+
+          {identities.length > 0 ? (
+            <div className="space-y-2">
+              <h4 className="text-caption font-medium text-text-muted">
+                Linked external identities
+              </h4>
+              <div className="@container glass rounded-md overflow-x-auto">
+                <Table className="@max-2xl:block">
+                  <TableHead className="@max-2xl:hidden">
+                    <TableRow>
+                      <TableHeadCell>Subject</TableHeadCell>
+                      <TableHeadCell>Authority</TableHeadCell>
+                      <TableHeadCell>Last seen</TableHeadCell>
+                      <TableHeadCell className="text-right">
+                        Actions
+                      </TableHeadCell>
+                    </TableRow>
+                  </TableHead>
+                  <tbody className="@max-2xl:block">
+                    {identities.map((identity) => (
+                      <TableRow
+                        key={identity.id}
+                        className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+                      >
+                        <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
+                          <div className="font-mono text-data text-text break-all">
+                            {identity.subject}
+                          </div>
+                          {identity.email_snapshot ? (
+                            <div className="text-caption text-text-muted break-all">
+                              {identity.email_snapshot}
+                            </div>
+                          ) : null}
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
+                          {identity.authority}
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">
+                          <span className="hidden @max-2xl:inline">
+                            Last seen{' '}
+                          </span>
+                          <RelativeTime
+                            ts={identity.last_seen_unix_secs * 1000}
+                            compact
+                          />
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! text-right @max-2xl:order-2 @max-2xl:shrink-0">
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            iconLeft={<Unlink />}
+                            disabled={!canUnlink}
+                            onClick={() => setPendingUnlink(identity)}
+                          >
+                            Unlink
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </tbody>
+                </Table>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 
       <ConfirmDialog
-        open={Boolean(pendingUnlink)}
+        open={canUnlink && Boolean(pendingUnlink)}
         onOpenChange={(open) => {
           if (!open && !unlinkMutation.isPending) setPendingUnlink(null);
         }}

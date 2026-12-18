@@ -1,5 +1,8 @@
 import { useState } from 'react';
+import { isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { type PluginEntry, usePluginReferences } from '../../lib/queries';
+import { PermissionState } from '../ui/PermissionState';
 import { Button, cx, Notice, Section, Skeleton } from '../ui/primitives';
 import { PluginDeleteDialog } from './PluginDeleteDialog';
 import { PluginDetailApply } from './PluginDetailApply';
@@ -31,6 +34,7 @@ export function PluginDetail({
   plugin: PluginEntry;
   onBack: () => void;
 }) {
+  const can = useOrdinaryPermission();
   const refs = usePluginReferences(plugin.id);
   const hasRefData = refs.data !== undefined;
   const refsPendingWithoutData =
@@ -55,7 +59,9 @@ export function PluginDetail({
 
           <Section title="Used by">
             <div data-testid="plugin-used-by-slot">
-              {refsPendingWithoutData ? (
+              {isPermissionDenied(refs.error) ? (
+                <PermissionState headingLevel={3} />
+              ) : refsPendingWithoutData ? (
                 <div className="divide-y divide-row" aria-hidden="true">
                   <div className={USED_BY_ROW}>
                     <Skeleton className="h-4 w-2/3" />
@@ -194,7 +200,9 @@ export function PluginDetail({
         </div>
 
         <div className="space-y-12 lg:sticky lg:top-16 lg:self-start">
-          <PluginDetailApply plugin={plugin} />
+          {can('plugin_chains:update') ? (
+            <PluginDetailApply plugin={plugin} />
+          ) : null}
           <PluginDetailIntegrity plugin={plugin} />
 
           <PluginDetailOperate

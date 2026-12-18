@@ -1,6 +1,7 @@
 import { Input as BaseInput } from '@base-ui/react/input';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { type Upstream, useUpdateUpstream } from '../../lib/queries';
 import { cx, Spinner } from '../ui/primitives';
 
@@ -10,6 +11,7 @@ type Props = {
 };
 
 export function InlineNameEditor({ upstream, className }: Props) {
+  const canEdit = useOrdinaryPermission()('upstreams:update');
   const [isEditing, setIsEditing] = useState(false);
   const [name, setName] = useState(upstream.name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -70,6 +72,8 @@ export function InlineNameEditor({ upstream, className }: Props) {
       setIsEditing(false);
     }
   };
+
+  if (!canEdit) return <span className={className}>{upstream.name}</span>;
 
   if (isEditing) {
     // The control must keep reading as the title, not as a boxed form field:

@@ -1,0 +1,39 @@
+[package]
+name = "cc-lb-signers"
+autotests = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[test]]
+name = "integration"
+path = "tests/all.rs"
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+cc-lb-clock = { path = "../cc-lb-clock" }
+cc-lb-domain.workspace = true
+cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
+cc-lb-upstream.workspace = true
+cc-lb-vertex-rewrite.workspace = true
+http.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+cc-lb-clock = { path = "../cc-lb-clock" }
+cc-lb-credential-runtime.workspace = true
+cc-lb-workspace-hack.workspace = true
+fake-anthropic = { path = "../../tests/fixtures/fake-anthropic" }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tower = { workspace = true, features = ["util"] }
+zeroize.workspace = true
+
+[lints.rust]
+unused_must_use = "forbid"

@@ -13,6 +13,7 @@ import {
   defaultEndpointFor,
   installationFromUpstreams,
   isDefaultProviderEndpoint,
+  isMissingCredentialError,
   isOAuthUpstreamKind,
   parseProviders,
   providerOf,
@@ -20,6 +21,7 @@ import {
   requestEventKindsForProvider,
   upstreamAuthMode,
   upstreamKindLabel,
+  upstreamMatchesAuthFilter,
   vertexBillingUrl,
   vertexHostFor,
 } from './providers';
@@ -106,8 +108,7 @@ describe('Vertex web contracts', () => {
           limitReset: false,
           warmup: false,
           cacheKeepalive: false,
-          apiKeyUsageReport: false,
-          credits: false,
+          anthropicBillingNotice: false,
         });
       }
     }
@@ -155,8 +156,8 @@ describe('request event provider taxonomy', () => {
     ['completions', ['anthropic', 'openai']],
     ['embeddings', ['openai', 'gemini']],
     ['moderations', ['openai']],
-    ['audio', ['openai']],
-    ['images', ['openai']],
+    ['audio', ['openai', 'xai']],
+    ['images', ['openai', 'gemini', 'xai']],
     ['codex_auxiliary', ['openai']],
     ['gemini_predict', ['gemini']],
     ['models', []],
@@ -204,6 +205,12 @@ describe('request event provider taxonomy', () => {
         'codex_auxiliary',
       ]),
     );
+    expect(requestEventKindsForProvider('xai')).toEqual([
+      'openai_responses',
+      'chat_completions',
+      'images',
+      'audio',
+    ]);
   });
 
   test('recognizes every OAuth credential kind', () => {
@@ -235,13 +242,12 @@ describe('provider capability and display truth', () => {
       expect(defaultEndpointFor(kind)).toBe(endpoint);
       expect(capabilitiesOf(kind)).toEqual({
         subscriptionQuota: kind === 'xai_oauth',
-        routingQuota: false,
+        routingQuota: kind === 'xai_oauth',
         quotaHistory: kind === 'xai_oauth',
         limitReset: false,
         warmup: false,
         cacheKeepalive: false,
-        apiKeyUsageReport: false,
-        credits: false,
+        anthropicBillingNotice: false,
       });
     },
   );
@@ -253,8 +259,11 @@ describe('provider capability and display truth', () => {
   });
   test('reports quota capabilities for imported provider subscriptions only', () => {
     expect(capabilitiesOf('anthropic_oauth').subscriptionQuota).toBe(true);
+    expect(capabilitiesOf('anthropic_oauth').anthropicBillingNotice).toBe(true);
     expect(capabilitiesOf('anthropic_api_key').subscriptionQuota).toBe(false);
-    expect(capabilitiesOf('anthropic_api_key').apiKeyUsageReport).toBe(true);
+    expect(capabilitiesOf('anthropic_api_key').anthropicBillingNotice).toBe(
+      false,
+    );
     expect(capabilitiesOf('openai_oauth').subscriptionQuota).toBe(true);
     expect(capabilitiesOf('gemini_oauth').subscriptionQuota).toBe(true);
     expect(capabilitiesOf('openai_api_key').subscriptionQuota).toBe(false);
@@ -290,5 +299,33 @@ describe('provider capability and display truth', () => {
     expect(
       isDefaultProviderEndpoint('gemini_api_key', 'https://api.anthropic.com'),
     ).toBe(false);
+  });
+
+  test('classifies WIF credential mode across auth filter, labels, and missing-credential errors', () => {
+    expect(upstreamMatchesAuthFilter('anthropic_api_key', 'wif', 'wif')).toBe(
+      true,
+    );
+    expect(
+      upstreamMatchesAuthFilter('anthropic_api_key', 'api_key', 'wif'),
+    ).toBe(false);
+    expect(
+      upstreamMatchesAuthFilter(
+        'anthropic_api_key',
+        'api_key',
+        'stored_secret',
+      ),
+    ).toBe(true);
+    expect(upstreamKindLabel('vertex_credential', 'wif')).toBe(
+      'Vertex Workload identity (WIF)',
+    );
+    expect(upstreamKindLabel('openai_api_key', 'wif')).toBe(
+      'OpenAI Workload identity (WIF)',
+    );
+    expect(isMissingCredentialError('WIF upstream missing wif_config')).toBe(
+      true,
+    );
+    expect(isMissingCredentialError('WIF token exchange returned 401')).toBe(
+      false,
+    );
   });
 });

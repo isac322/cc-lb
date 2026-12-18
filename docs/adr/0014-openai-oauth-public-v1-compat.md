@@ -19,3 +19,11 @@ cc-lb stores no request or response data. Only bounded request-scoped buffers ar
 ## Consequences
 
 Public SDK clients can use the supported operations against subscription pools, while unsupported or ownership-sensitive operations fail explicitly instead of being guessed. Configuration changes require restart, except principal overrides, which apply to subsequent requests and WebSocket frames. The compatibility surface remains intentionally narrower than the full public OpenAI API.
+
+## Amendment (2026-12-15): Streaming translation boundary
+
+See the 2026-12-15 amendment to [ADR 0007](0007-response-transform-hooks.md).
+
+- Streaming `/v1/chat/completions` translation and `/v1/responses` stream normalization run in the host `ProtocolCodec` stage on single-pass `ParsedSseFrame` inputs, not in the optional plugin `SseEventTransformHook` slot.
+- Empty `data:` payloads and upstream `[DONE]` sentinels are ignored by protocol rule. Non-empty malformed JSON fails closed with a classified transform error and never falls open to raw Responses SSE bytes.
+- Upstream keepalive or comment blocks are forwarded downstream as a canonical `:\n\n` comment until stream finalization.

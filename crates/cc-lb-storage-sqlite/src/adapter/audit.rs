@@ -1,5 +1,9 @@
 use async_trait::async_trait;
-use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore, StorageError, StorageResult};
+use cc_lb_storage_api::{
+    AUDIT_CATEGORY_SQL, AuditCategory, AuditCursor, AuditEntry, AuditPage, AuditPageEntry,
+    AuditPageQuery, AuditQueryScope, AuditStore, SQLITE_AUDIT_ACTION_NAME_SQL, StorageError,
+    StorageResult,
+};
 use serde_json::Value;
 use sqlx::{QueryBuilder, Row, Sqlite, sqlite::SqliteRow};
 
@@ -7,10 +11,15 @@ use crate::{SqliteStorage, map_sqlx_error};
 
 const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 
+const AUDIT_COLUMNS: &str = "ts, request_id, principal_id, route, upstream, model, status, \
+    input_tokens, output_tokens, duration_ms, agent_label, api_key_id, cost_usd_micros, \
+    limit_violation, admin_action, actor, actor_authority, actor_subject, actor_kind, \
+    actor_email, payload";
+
 #[async_trait]
 impl AuditStore for SqliteStorage {
     async fn append_audit(&self, entry: &AuditEntry) -> StorageResult<()> {
-        insert_audit_entry(self.pool(), entry).await
+        insert_audit_entry(self.pool(), entry, map_sqlx_error).await
     }
 
     async fn append_audit_entries(&self, entries: &[AuditEntry]) -> StorageResult<()> {
@@ -20,7 +29,7 @@ impl AuditStore for SqliteStorage {
 
         let mut tx = self.begin_immediate().await?;
         for entry in entries {
-            insert_audit_entry(&mut *tx, entry).await?;
+            insert_audit_entry(&mut *tx, entry, map_sqlx_error).await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
@@ -67,57 +76,54 @@ impl AuditStore for SqliteStorage {
         limit: usize,
         admin_only: bool,
     ) -> StorageResult<Vec<AuditEntry>> {
-        if limit == 0 || until < since {
-            return Ok(Vec::new());
-        }
+        self.recent_audit_rows(
+            AuditPageQuery {
+                scope,
+                since,
+                until,
+                limit,
+                admin_only,
+                category: None,
+                before: None,
+            },
+            false,
+        )
+        .await?
+        .into_iter()
+        .map(row_to_audit_entry)
+        .collect()
+    }
 
-        let since = u64_to_i64(since, "audit since")?;
-        let until = u64_to_i64_upper(until);
-        let limit = u64_to_i64(limit as u64, "audit limit")?;
-
-        let mut query = QueryBuilder::<Sqlite>::new(
-            "SELECT ts, request_id, principal_id, route, upstream, model, status, \
-             input_tokens, output_tokens, duration_ms, agent_label, api_key_id, \
-             cost_usd_micros, limit_violation, admin_action, actor, actor_authority, \
-             actor_subject, actor_kind, actor_email, payload \
-             FROM audit_log_v1 \
-             WHERE ts >= ",
-        );
-        query.push_bind(since).push(" AND ts <= ").push_bind(until);
-        match scope {
-            AuditQueryScope::All => {}
-            AuditQueryScope::Principal(principal_id) => {
-                query.push(" AND principal_id = ").push_bind(principal_id);
-            }
-            AuditQueryScope::Actor { authority, subject } => {
-                query
-                    .push(" AND actor_authority = ")
-                    .push_bind(authority)
-                    .push(" AND actor_subject = ")
-                    .push_bind(subject);
-            }
-            AuditQueryScope::AdminActionRoute { action, route } => {
-                query
-                    .push(" AND admin_action = ")
-                    .push_bind(action)
-                    .push(" AND route = ")
-                    .push_bind(route);
-            }
-        }
-        if admin_only {
-            query.push(" AND admin_action IS NOT NULL");
-        }
-        query
-            .push(" ORDER BY ts DESC, id DESC LIMIT ")
-            .push_bind(limit);
-
-        let rows = query
-            .build()
-            .fetch_all(self.pool())
-            .await
-            .map_err(map_sqlx_error)?;
-
-        rows.into_iter().map(row_to_audit_entry).collect()
+    async fn query_audit_page(&self, query: AuditPageQuery<'_>) -> StorageResult<AuditPage> {
+        let mut rows = self.recent_audit_rows(query, true).await?;
+        let next_id = if rows.len() > query.limit {
+            rows.pop();
+            rows.last()
+                .map(|row| row.try_get("id"))
+                .transpose()
+                .map_err(map_sqlx_error)?
+        } else {
+            None
+        };
+        let entries = rows
+            .into_iter()
+            .map(|row| {
+                let category =
+                    AuditCategory::from_sql_str(row.try_get("category").map_err(map_sqlx_error)?)?;
+                Ok(AuditPageEntry {
+                    entry: row_to_audit_entry(row)?,
+                    category,
+                })
+            })
+            .collect::<StorageResult<Vec<_>>>()?;
+        let next_cursor = next_id.zip(entries.last()).map(|(id, last)| AuditCursor {
+            ts: last.entry.ts,
+            id,
+        });
+        Ok(AuditPage {
+            entries,
+            next_cursor,
+        })
     }
 
     async fn prune_audit_before(
@@ -152,7 +158,95 @@ impl AuditStore for SqliteStorage {
     }
 }
 
-async fn insert_audit_entry<'e, E>(executor: E, entry: &AuditEntry) -> StorageResult<()>
+impl SqliteStorage {
+    async fn recent_audit_rows(
+        &self,
+        page: AuditPageQuery<'_>,
+        paginated: bool,
+    ) -> StorageResult<Vec<SqliteRow>> {
+        if page.limit == 0 || page.until < page.since {
+            return Ok(Vec::new());
+        }
+        let since = u64_to_i64(page.since, "audit since")?;
+        let until = u64_to_i64_upper(page.until);
+        let limit = u64_to_i64(
+            (page.limit as u64).saturating_add(u64::from(paginated)),
+            "audit limit",
+        )?;
+
+        let mut query = QueryBuilder::<Sqlite>::new("SELECT ");
+        query.push(AUDIT_COLUMNS);
+        if paginated {
+            query
+                .push(", id, category FROM (SELECT audit_rows.*, ")
+                .push(AUDIT_CATEGORY_SQL)
+                .push(" AS category FROM (SELECT ")
+                .push(AUDIT_COLUMNS)
+                .push(", id, ")
+                .push(SQLITE_AUDIT_ACTION_NAME_SQL);
+        }
+        query
+            .push(" FROM audit_log_v1 WHERE ts >= ")
+            .push_bind(since)
+            .push(" AND ts <= ")
+            .push_bind(until);
+        match page.scope {
+            AuditQueryScope::All => {}
+            AuditQueryScope::Principal(principal_id) => {
+                query.push(" AND principal_id = ").push_bind(principal_id);
+            }
+            AuditQueryScope::Actor { authority, subject } => {
+                query
+                    .push(" AND actor_authority = ")
+                    .push_bind(authority)
+                    .push(" AND actor_subject = ")
+                    .push_bind(subject);
+            }
+            AuditQueryScope::AdminActionRoute { action, route } => {
+                query
+                    .push(" AND admin_action = ")
+                    .push_bind(action)
+                    .push(" AND route = ")
+                    .push_bind(route);
+            }
+        }
+        if page.admin_only || page.category.is_some() {
+            query.push(" AND admin_action IS NOT NULL");
+        }
+        if let Some((ts, id)) = page
+            .before
+            .and_then(|before| i64::try_from(before.ts).ok().map(|ts| (ts, before.id)))
+        {
+            query
+                .push(" AND (ts, id) < (")
+                .push_bind(ts)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        if paginated {
+            query.push(") AS audit_rows) AS categorized_audit");
+            if let Some(category) = page.category {
+                query
+                    .push(" WHERE category = ")
+                    .push_bind(category.as_sql_str());
+            }
+        }
+        query
+            .push(" ORDER BY ts DESC, id DESC LIMIT ")
+            .push_bind(limit)
+            .build()
+            .fetch_all(self.pool())
+            .await
+            .map_err(map_sqlx_error)
+    }
+}
+
+pub(super) async fn insert_audit_entry<'e, E>(
+    executor: E,
+    entry: &AuditEntry,
+    map_error: impl FnOnce(sqlx::Error) -> StorageError,
+) -> StorageResult<()>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
@@ -199,7 +293,7 @@ where
     .bind(payload.as_deref())
     .execute(executor)
     .await
-    .map_err(map_sqlx_error)?;
+    .map_err(map_error)?;
 
     Ok(())
 }

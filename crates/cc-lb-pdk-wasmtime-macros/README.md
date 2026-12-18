@@ -33,7 +33,7 @@ Supported providers are `anthropic`, `openai`, `gemini`, and `xai`. Duplicate
 
 Supported hook kinds and wire versions:
 
-- `filter`: requires `wire = 3` (`v3::FilterRequest` -> `v2::FilterResponse`).
+- `filter`: accepts `wire = 3` (`v3::FilterRequest` -> `v2::FilterResponse`) or `wire = 4` (`v4::FilterRequest` -> `v2::FilterResponse`, adding `NativeCachePricingProvider::Xai`).
 - `shape`: accepts `wire = 2` (`v2::ShapeRequest` -> `v2::ShapeResponse`) or `wire = 3` (`v3::ShapeRequest` -> `v3::ShapeResponse` with `Passthrough`, optional outbound request body replacement where `None` reuses inbound request bytes, and `ResponseTransformDirective::Bypass`).
 - `transform_response`, `transform_sse_event`, `transform_realtime_frame`: require `wire = 2`.
 - `shape_envelope_gemini`: requires `provider = "gemini"` and `wire = 2`.

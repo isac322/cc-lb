@@ -480,7 +480,7 @@ impl SchedulerDispatch {
                     &record.session_key_hash,
                     record.upstream_id,
                     payload_generation,
-                    &snapshot.to_persisted(),
+                    &snapshot,
                 )
                 .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?,
             )

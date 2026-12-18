@@ -79,7 +79,7 @@ impl RequestEventKind {
     /// Classify endpoint families without model ids or other high-cardinality
     /// values. Provider prefixes are normalized to the engine's canonical path.
     pub fn from_path(path: &str) -> Self {
-        let path = ["/anthropic", "/openai", "/gemini"]
+        let path = ["/anthropic", "/openai", "/gemini", "/xai"]
             .iter()
             .find_map(|prefix| {
                 path.strip_prefix(prefix)
@@ -89,11 +89,9 @@ impl RequestEventKind {
         match path {
             "/v1/messages" => Self::Messages,
             "/v1/messages/count_tokens" | "/v1/responses/input_tokens" => Self::CountTokens,
-            "/v1/responses"
-            | "/xai/v1/responses"
-            | "/v1/responses/compact"
-            | "/v1/realtime"
-            | "/v1/live" => Self::OpenaiResponses,
+            "/v1/responses" | "/v1/responses/compact" | "/v1/realtime" | "/v1/live" => {
+                Self::OpenaiResponses
+            }
             p if p.starts_with("/v1/live/") => Self::OpenaiResponses,
             "/v1/realtime/calls" => Self::Other,
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" => {
@@ -103,9 +101,10 @@ impl RequestEventKind {
             "/v1/complete" | "/v1/completions" => Self::Completions,
             "/v1/embeddings" | "/v1beta/openai/embeddings" => Self::Embeddings,
             "/v1/moderations" => Self::Moderations,
-            "/v1/audio/speech" | "/v1/audio/transcriptions" | "/v1/audio/translations" => {
-                Self::Audio
-            }
+            "/v1/audio/speech"
+            | "/v1/audio/transcriptions"
+            | "/v1/audio/translations"
+            | "/v1/tts" => Self::Audio,
             "/v1/images/generations"
             | "/v1/images/edits"
             | "/v1/images/variations"
@@ -118,27 +117,41 @@ impl RequestEventKind {
             {
                 Self::Models
             }
-            p if p.starts_with("/v1beta/models/") => {
-                let Some((model, action)) = p
-                    .strip_prefix("/v1beta/models/")
-                    .and_then(|suffix| suffix.rsplit_once(':'))
-                else {
-                    return Self::Other;
-                };
-                if model.is_empty() || model.contains('/') {
-                    return Self::Other;
-                }
-                match action {
-                    "generateContent" | "streamGenerateContent" => Self::GeminiGenerateContent,
-                    "countTokens" => Self::GeminiCountTokens,
-                    "embedContent" | "batchEmbedContents" => Self::Embeddings,
-                    "predict" => Self::GeminiPredict,
-                    _ => Self::Other,
-                }
+            p if p.starts_with("/v1beta/models/") => p
+                .strip_prefix("/v1beta/models/")
+                .and_then(Self::gemini_model_action)
+                .unwrap_or(Self::Other),
+            // Gemini also serves model actions under the stable `v1` collection.
+            // Other `/v1/models/{id}` paths (OpenAI fine-tune ids contain `:`)
+            // stay model-catalog reads.
+            p if p.starts_with("/v1/models/") => p
+                .strip_prefix("/v1/models/")
+                .and_then(Self::gemini_model_action)
+                .unwrap_or(Self::Models),
+            p if p == "/v1/models"
+                || p == "/v1/image-generation-models"
+                || p.starts_with("/v1/image-generation-models/") =>
+            {
+                Self::Models
             }
-            p if p == "/v1/models" || p.starts_with("/v1/models/") => Self::Models,
             p if p == "/v1/files" || p.starts_with("/v1/files/") => Self::Files,
             _ => Self::Other,
+        }
+    }
+
+    /// Classifies `{model}:{action}` under a Gemini model collection; `None`
+    /// when the model segment is malformed or the action is not a Gemini one.
+    fn gemini_model_action(model_path: &str) -> Option<Self> {
+        let (model, action) = model_path.rsplit_once(':')?;
+        if model.is_empty() || model.contains('/') {
+            return None;
+        }
+        match action {
+            "generateContent" | "streamGenerateContent" => Some(Self::GeminiGenerateContent),
+            "countTokens" => Some(Self::GeminiCountTokens),
+            "embedContent" | "batchEmbedContents" => Some(Self::Embeddings),
+            "predict" => Some(Self::GeminiPredict),
+            _ => None,
         }
     }
 
@@ -250,6 +263,23 @@ mod tests {
                 "/v1beta/models/gemini-2.5-pro:countTokens",
                 RequestEventKind::GeminiCountTokens,
             ),
+            (
+                "/gemini/v1/models/gemini-2.5-pro:generateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:streamGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/gemini/v1/models/gemini-2.5-pro:countTokens",
+                RequestEventKind::GeminiCountTokens,
+            ),
+            (
+                "/openai/v1/models/ft:gpt-4o-mini:org::abc",
+                RequestEventKind::Models,
+            ),
+            ("/gemini/v1/models/gemini-2.5-pro", RequestEventKind::Models),
         ] {
             assert_eq!(RequestEventKind::from_path(path), expected, "path {path:?}");
         }
@@ -446,5 +476,57 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", kind.as_str()));
         }
         assert!("bogus".parse::<RequestEventKind>().is_err());
+    }
+
+    #[test]
+    fn xai_prefix_strips_to_matching_canonical_event_kinds() {
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/responses"),
+            RequestEventKind::OpenaiResponses
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/chat/completions"),
+            RequestEventKind::ChatCompletions
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/models"),
+            RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/images/generations"),
+            RequestEventKind::Images
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-models"),
+            RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-models/grok-imagine-image"),
+            RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-modelsx"),
+            RequestEventKind::Other
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/tts"),
+            RequestEventKind::Audio
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/v1/tts"),
+            RequestEventKind::Audio
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/images/edits"),
+            RequestEventKind::Images
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/videos/generations"),
+            RequestEventKind::Other
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/videos/vid_123"),
+            RequestEventKind::Other
+        );
     }
 }

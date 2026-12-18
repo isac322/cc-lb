@@ -1,5 +1,6 @@
 import type { QuotaSnapshot } from '../../lib/api';
 import type { OAuthReconnectNudge } from '../../lib/oauthReconnect';
+import { isMissingCredentialError } from '../../lib/providers';
 import { cx } from '../ui/primitives';
 import { QuotaObservedAt } from './QuotaObservedAt';
 
@@ -17,9 +18,12 @@ export function upstreamHealth(
   enabled: boolean,
   runtimeStatus: string | undefined,
   nudge: OAuthReconnectNudge | null | undefined,
+  applyError?: string | null,
 ): UpstreamHealth {
   if (nudge) return { tone: nudge.tone, label: nudge.label };
   if (!enabled) return { tone: 'neutral', label: 'Disabled' };
+  if (isMissingCredentialError(applyError))
+    return { tone: 'warn', label: 'No credential' };
   if (runtimeStatus === 'error') return { tone: 'danger', label: 'Error' };
   if (runtimeStatus === 'active') return { tone: 'ok', label: 'Active' };
   return { tone: 'neutral', label: 'Status unknown' };

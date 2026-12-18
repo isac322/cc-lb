@@ -73,9 +73,10 @@ kind = "static_token"
 id = "local"
 token_env = "CC_LB_ADMIN_TOKEN"
 
-# Circuit breaker settings scoped independently per configured upstream UUID.
+# Circuit breaker / upstream overload CUSUM settings scoped independently per configured upstream UUID.
 [circuit_breaker]
-failures_to_open = 5
+failures_to_open = 3
+# `window_secs` is deprecated (kept for backward config compatibility; continuous CUSUM isolation is used).
 window_secs = 10
 half_open_after_secs = 30
 

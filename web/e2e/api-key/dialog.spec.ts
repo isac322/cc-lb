@@ -30,7 +30,7 @@ const PREFLIGHT = '/admin/v1/upstreams/preflight';
 const BOUND_ID = 'wrkspc_01BoundWorkspaceZZ9q';
 
 test.describe('kind step and rail', () => {
-  test('UI-D-01 / UI-CP-05: provider step, two kind cards, one primary per step', async ({
+  test('UI-D-01 / UI-CP-05: Anthropic kind choices and one primary per step', async ({
     page,
   }) => {
     await openUpstreams(page);
@@ -43,12 +43,15 @@ test.describe('kind step and rail', () => {
     );
     await expect(primaryButtons(dialog)).toHaveText(['Continue']);
     await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog.getByRole('radio')).toHaveCount(2);
+    await expect(dialog.getByRole('radio')).toHaveCount(3);
     await expect(
-      dialog.getByRole('radio', { name: /Subscription/ }),
+      dialog.getByRole('radio', { name: /^Subscription\b/ }),
     ).toBeChecked();
+    await expect(
+      dialog.getByRole('radio', { name: /^Workload identity \(WIF\)/ }),
+    ).toBeVisible();
     await expect(primaryButtons(dialog)).toHaveText(['Continue']);
-    await dialog.getByRole('radio', { name: /API key/ }).click();
+    await dialog.getByRole('radio', { name: /^API key\b/ }).click();
     await dialog.getByRole('button', { name: 'Continue' }).click();
     await expect(currentRailStep(dialog)).toContainText('Key');
     await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(4);
@@ -633,11 +636,34 @@ test.describe('workspace step and Finish', () => {
   }) => {
     const dialog = await openApiKeyDialog(page);
     await useCustomEndpoint(dialog, fake.url);
-    await pasteInto(keyField(dialog), apiKey('d26'));
+    const key = apiKey('d26');
+    await pasteInto(keyField(dialog), key);
     const name = dialog.getByRole('textbox', { name: /Upstream name/ });
     await expect(name).toHaveValue('Anthropic API key');
     await name.fill('e2e-d26-key');
+    const create = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/admin/v1/upstreams' &&
+      response.request().method() === 'POST',
+    );
+    const install = page.waitForResponse((response) =>
+      new URL(response.url()).pathname.endsWith('/api-key') &&
+      response.request().method() === 'PUT',
+    );
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
+    const created = await create;
+    expect(created.status()).toBe(201);
+    expect(created.request().postDataJSON()).not.toHaveProperty('api_key_value');
+    expect(created.request().postDataJSON()).not.toHaveProperty('base_url');
+    const shell = await created.json();
+    expect(shell.base_url).toBeNull();
+    const installed = await install;
+    expect(installed.status()).toBe(200);
+    expect(new URL(installed.url()).pathname).toBe(`/admin/v1/upstreams/${shell.id}/api-key`);
+    expect(installed.request().headers()['if-match']).toBe(`W/"${shell.spec_revision}"`);
+    expect(installed.request().postDataJSON()).toMatchObject({
+      api_key_value: key,
+      base_url: fake.url,
+    });
     await expect(dialog).toBeHidden();
     await expect(page).toHaveURL(/selectedId=/);
     await expect
@@ -749,7 +775,19 @@ test.describe('workspace step and Finish', () => {
     await expect(currentRailStep(dialog)).toContainText('Key');
     await expect(dialog.getByRole('alert')).toHaveCount(1);
     expect(await toasts.count()).toBe(0);
-    expect(await liveUpstreams(adminApi)).toHaveLength(0);
+    const shells = await liveUpstreams(adminApi);
+    expect(shells).toHaveLength(1);
+    expect(shells[0]?.api_key_access).toBeUndefined();
+
+    await fake.clearKeyPolicies();
+    await pasteInto(keyField(dialog), key);
+    await expect(dialog.getByText('Key verified')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Add upstream' }).click();
+    await expect(dialog).toBeHidden();
+    const installed = await liveUpstreams(adminApi);
+    expect(installed).toHaveLength(1);
+    expect(installed[0]?.id).toBe(shells[0]?.id);
+    expect(installed[0]?.api_key_access?.verified).toBe(true);
   });
 });
 

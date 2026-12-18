@@ -22,7 +22,7 @@ Read the focused pages for the behavior and its limits:
 
 The proxy key identifies a principal. The principal's allowed models, limits, cache-keepalive settings, and plugin chain participate in request handling. Upstream credentials remain operator-managed runtime state and are not part of the client request.
 
-Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, and Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists additional provider-prefixed operations and their eligible credentials.
+Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, and Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens` (also under `/v1/models/{model}`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists additional provider-prefixed operations and their eligible credentials.
 
 xAI serves [HTTP routes and Responses WebSocket mode](/docs/reference/source/runtime-management/#xai-endpoint-reference) under `/xai/v1/`. Unscoped `/v1/responses` is OpenAI-only.
 

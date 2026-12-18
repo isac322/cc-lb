@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { type CouponAdvice, deriveCouponAdvice } from '../../lib/couponAdvice';
 import { couponInventoryForUpstream } from '../../lib/couponInventory';
 import { formatWait, type NudgeQuotaWindow } from '../../lib/couponNudge';
@@ -58,7 +59,6 @@ const ADVICE_TITLES: Record<CouponAdvice['kind'], string> = {
   expiry: 'Check coupon expiry',
   unknown: 'Not enough information',
   scope: 'Does not restore this limit',
-  useful_now: 'Restores a full limit',
 };
 
 interface GrantBlock {
@@ -115,23 +115,6 @@ function grantBlock(grant: LimitResetGrant, nowMs: number): GrantBlock | null {
       case 'plan_support_unreported':
         return {
           label: 'Plan support not reported',
-          surface: false,
-        };
-      case 'coverage_unreported':
-        return {
-          label: 'Covered allowances could not be confirmed.',
-          surface: false,
-        };
-      case 'manual_usage_not_needed':
-        return {
-          label:
-            'At least one covered allowance must have less than 80% remaining (more than 20% used).',
-          surface: false,
-        };
-      case 'manual_usage_unknown':
-        return {
-          label:
-            'Manual reset eligibility is not confirmed. Refresh usage before using a coupon.',
           surface: false,
         };
       case 'unsupported_reset_type':
@@ -223,8 +206,11 @@ export function LimitResetAction({
   initialOwnedCount?: number | null;
   returnFocus?: HTMLElement | null;
 }) {
+  const can = useOrdinaryPermission();
+  const canReadAccount = can('upstreams:read_account');
+  const canClaim = can('upstreams:claim_limit_reset');
   const isOpenAI = upstream.kind === 'openai_oauth';
-  const isOauth = capabilitiesOf(upstream.kind).limitReset;
+  const isOauth = capabilitiesOf(upstream.kind).limitReset && canReadAccount;
   const surfaceUrl = isOpenAI
     ? 'https://chatgpt.com/codex/settings/usage'
     : 'https://claude.ai/settings/usage';
@@ -282,8 +268,10 @@ export function LimitResetAction({
   });
   const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [selectedGrantId, setSelectedGrantId] = useState<string | null>(null);
-  // One request_id per confirmation, generated when the dialog opens.
-  const [requestId, setRequestId] = useState(() => newUuid());
+  const [claimFeedback, setClaimFeedback] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
   // Frozen confirmation view captured when a fresh claim is dispatched: the
   // modal keeps showing exactly what the user confirmed while the request is
   // in flight instead of swapping to the pending-op surface mid-request.
@@ -417,6 +405,7 @@ export function LimitResetAction({
       ? deriveCouponAdvice({
           grant: selected,
           effects: selectedEffects,
+          quotaWindows,
           nowMs,
           blocked: !selectedUsable || queryError || pendingOp != null,
         })
@@ -438,7 +427,7 @@ export function LimitResetAction({
     setSelectedGrantId(null);
     setSelectedGroupKey(null);
     setSurface(pendingOp != null || hasOwnedCoupons ? 'coupon' : 'history');
-    setRequestId(newUuid());
+    setClaimFeedback(null);
     setDismissArmed(false);
     setDialogOpen(true);
   };
@@ -460,6 +449,7 @@ export function LimitResetAction({
     // The shared flag covers remounts; the ref covers same-tick repeats.
     if (claimInFlight || dispatchLatch.current) return;
     dispatchLatch.current = true;
+    setClaimFeedback(null);
     setInFlightView(freeze);
     // Persist BEFORE dispatch: a reload while the request is in flight loses
     // the response, so the marker must already exist to keep the evidence.
@@ -498,8 +488,15 @@ export function LimitResetAction({
             case 'not_limited':
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
-              setDialogOpen(false);
-              toast(couponClaimMessage(res));
+              if (isOpenAI) {
+                setClaimFeedback({
+                  title: 'No reset was needed',
+                  message: couponClaimMessage(res, 'openai'),
+                });
+              } else {
+                setDialogOpen(false);
+                toast(couponClaimMessage(res));
+              }
               break;
             case 'unknown':
               toast.error(
@@ -509,10 +506,17 @@ export function LimitResetAction({
             default:
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
-              setDialogOpen(false);
-              toast.error(
-                `Reset not applied: ${res.reason ?? 'the server declined it'}`,
-              );
+              if (isOpenAI) {
+                setClaimFeedback({
+                  title: 'Reset not applied',
+                  message: couponClaimMessage(res, 'openai'),
+                });
+              } else {
+                setDialogOpen(false);
+                toast.error(
+                  `Reset not applied: ${res.reason ?? 'the server declined it'}`,
+                );
+              }
           }
         },
         onError: (error) => {
@@ -526,6 +530,30 @@ export function LimitResetAction({
           // consuming anything, so the marker is resolved.
           clearPendingLimitResetOp(upstream.id);
           setPendingOp(null);
+          if (
+            isOpenAI &&
+            error instanceof ApiError &&
+            error.status === 422 &&
+            error.body &&
+            typeof error.body === 'object' &&
+            'error' in error.body &&
+            error.body.error === 'provider_rejected'
+          ) {
+            const { reason, provider_status: providerStatus } = error.body as {
+              reason?: unknown;
+              provider_status?: unknown;
+            };
+            setClaimFeedback({
+              title: 'OpenAI rejected the reset',
+              message:
+                typeof reason === 'string' && reason.trim()
+                  ? reason
+                  : typeof providerStatus === 'number'
+                    ? `Provider status: HTTP ${providerStatus}.`
+                    : 'No coupon was used.',
+            });
+            return;
+          }
           setDialogOpen(false);
           if (error instanceof ApiError && error.status === 409) {
             toast.error(
@@ -605,11 +633,11 @@ export function LimitResetAction({
       : null;
   // Inventory loading must not disable access to recorded activity.
   const buttonLabel = pendingView ? 'Reset not confirmed' : 'Reset quota';
-  // Expiry rides beside the button whenever a usable grant ends inside the
-  // notice window — including while a limit recommendation owns the tone.
+  // Expiry rides beside the button whenever a usable grant is at risk of
+  // expiring unused (inside 24h or on/before the next natural reset).
   const expiryLabel =
     nudge?.expiresSoonAt != null
-      ? `Expires ${formatWait(nudge.expiresSoonAt - nowMs)}`
+      ? `${isOpenAI && ownedCount != null && ownedCount > 1 ? 'Coupon expires' : 'Expires'} ${formatWait(nudge.expiresSoonAt - nowMs)}`
       : undefined;
 
   return (
@@ -683,6 +711,7 @@ export function LimitResetAction({
           finalFocus={restoreFocus}
           onOpenChange={(open) => {
             if (!open && !claimInFlight) {
+              setClaimFeedback(null);
               setDialogOpen(false);
               setSurface('history');
             }
@@ -692,142 +721,87 @@ export function LimitResetAction({
           size="md"
           preventDismiss={claimInFlight}
           footer={
-            <div className="flex w-full flex-col gap-3 text-body-sm text-text-muted">
-              {!pendingView && displayGrant ? (
+            <>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="mr-auto"
+                disabled={claimInFlight}
+                onClick={() => {
+                  setClaimFeedback(null);
+                  setSurface('history');
+                }}
+              >
+                <History aria-hidden="true" />
+                History
+              </Button>
+              <Button
+                autoFocus
+                size="sm"
+                disabled={claimInFlight}
+                onClick={() => {
+                  setClaimFeedback(null);
+                  setDialogOpen(false);
+                }}
+              >
+                Cancel
+              </Button>
+              {pendingView ? (
                 <>
-                  <p className="text-caption text-text-faint">
-                    Uses 1 coupon. Cannot be undone.
-                  </p>
-                  {displayBlocking ? (
-                    <Notice tone="warning" title="Not usable now">
-                      {displayBlocking.text}
-                      {displayBlocking.surface ? (
-                        <a
-                          href={surfaceUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="ml-1 inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
-                        >
-                          Open {providerSurface}
-                          <ExternalLink className="size-3" aria-hidden="true" />
-                        </a>
-                      ) : null}
-                    </Notice>
-                  ) : cooldownActive && !inFlightView ? (
-                    <Notice tone="warning" title="Resets on cooldown">
-                      {ember?.cooldown_until ? (
-                        <>
-                          Available{' '}
-                          <ResetCountdown ts={new Date(ember.cooldown_until)} />
-                        </>
-                      ) : (
-                        'Try after the cooldown ends.'
-                      )}
-                    </Notice>
-                  ) : !selectedUsable && !inFlightView && eligible ? (
-                    <Notice tone="warning" title="Not usable now">
-                      The account identity or coupon availability is not
-                      confirmed.
-                    </Notice>
-                  ) : displayAdvice ? (
-                    <div role="group" aria-label="Coupon guidance">
-                      <Notice
-                        tone={
-                          displayAdvice.kind === 'useful_now'
-                            ? 'info'
-                            : 'warning'
-                        }
-                        title={ADVICE_TITLES[displayAdvice.kind]}
-                        role="status"
-                      >
-                        {displayAdvice.message}
-                      </Notice>
-                    </div>
-                  ) : null}
-                </>
-              ) : null}
-              <div className="flex w-full flex-wrap items-center justify-end gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="mr-auto"
-                  disabled={claimInFlight}
-                  onClick={() => setSurface('history')}
-                >
-                  <History aria-hidden="true" />
-                  History
-                </Button>
-                <Button
-                  autoFocus
-                  size="sm"
-                  disabled={claimInFlight}
-                  onClick={() => setDialogOpen(false)}
-                >
-                  Cancel
-                </Button>
-                {pendingView ? (
-                  <>
-                    <Button
-                      size="sm"
-                      variant={dismissArmed ? 'danger' : 'secondary'}
-                      disabled={claimInFlight}
-                      onClick={() =>
-                        dismissArmed
-                          ? dismissPendingOp()
-                          : setDismissArmed(true)
-                      }
-                    >
-                      {dismissArmed ? 'Dismiss anyway' : 'Dismiss record'}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      loading={resetsQ.isFetching}
-                      disabled={claimInFlight}
-                      onClick={() => resetsQ.refetch()}
-                    >
-                      Refresh status
-                    </Button>
-                  </>
-                ) : (
                   <Button
-                    variant="primary"
                     size="sm"
-                    loading={claimInFlight}
-                    disabled={!selectedUsable || !data || queryError}
-                    onClick={() => {
-                      if (!selected || !data || !selectedUsable || queryError)
-                        return;
-                      runClaim(
-                        { grant_id: selected.id, request_id: requestId },
-                        {
-                          grant: structuredClone(selected),
-                          presentation: presentCoupon(
-                            selected,
-                            quotaWindows,
-                            observationOptions,
-                          ),
-                          effects: presentCouponEffects(
-                            selected,
-                            quotaWindows,
-                            {
-                              ...observationOptions,
-                              provider,
-                              weeklyResetsAt: ember?.weekly_resets_at,
-                            },
-                          ),
-                          advice: selectedAdvice ? { ...selectedAdvice } : null,
-                          grants: structuredClone(selectableGrants),
-                          activeCount: ownedCount ?? 0,
-                        },
-                      );
-                    }}
+                    variant={dismissArmed ? 'danger' : 'secondary'}
+                    disabled={claimInFlight}
+                    onClick={() =>
+                      dismissArmed ? dismissPendingOp() : setDismissArmed(true)
+                    }
                   >
-                    Use coupon
+                    {dismissArmed ? 'Dismiss anyway' : 'Dismiss record'}
                   </Button>
-                )}
-              </div>
-            </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={resetsQ.isFetching}
+                    disabled={claimInFlight}
+                    onClick={() => resetsQ.refetch()}
+                  >
+                    Refresh status
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={claimInFlight}
+                  disabled={!canClaim || !selectedUsable || !data || queryError}
+                  onClick={() => {
+                    if (!selected || !data || !selectedUsable || queryError)
+                      return;
+                    runClaim(
+                      { grant_id: selected.id, request_id: newUuid() },
+                      {
+                        grant: structuredClone(selected),
+                        presentation: presentCoupon(
+                          selected,
+                          quotaWindows,
+                          observationOptions,
+                        ),
+                        effects: presentCouponEffects(selected, quotaWindows, {
+                          ...observationOptions,
+                          provider,
+                          weeklyResetsAt: ember?.weekly_resets_at,
+                        }),
+                        advice: selectedAdvice ? { ...selectedAdvice } : null,
+                        grants: structuredClone(selectableGrants),
+                        activeCount: ownedCount ?? 0,
+                      },
+                    );
+                  }}
+                >
+                  Use coupon
+                </Button>
+              )}
+            </>
           }
         >
           <div className="flex flex-col gap-4 text-body-sm text-text-muted">
@@ -866,6 +840,15 @@ export function LimitResetAction({
               </>
             ) : (
               <>
+                {claimFeedback ? (
+                  <Notice
+                    tone="warning"
+                    title={claimFeedback.title}
+                    role="status"
+                  >
+                    {claimFeedback.message}
+                  </Notice>
+                ) : null}
                 {queryError && !inFlightView ? (
                   <Notice
                     tone="danger"
@@ -910,8 +893,7 @@ export function LimitResetAction({
                     tone="warning"
                     title="Selected coupon is no longer available"
                   >
-                    Choose a coupon again to continue. No reset has been
-                    submitted.
+                    Choose a coupon again to continue.
                   </Notice>
                 ) : null}
                 <div className="space-y-2">
@@ -926,6 +908,7 @@ export function LimitResetAction({
                       onChange={(key) => {
                         const group = groups.find((item) => item.key === key);
                         if (!group) return;
+                        setClaimFeedback(null);
                         setSelectedGroupKey(key);
                         setSelectedGrantId(
                           chooseCouponGroupGrant(group, readyGrants)?.id ??
@@ -966,8 +949,20 @@ export function LimitResetAction({
                   {displayGrant ? (
                     <dl className="text-caption text-text-faint">
                       <div className="flex items-baseline gap-2">
-                        <dt>Expires</dt>
-                        <dd className="text-text-muted">
+                        <dt>
+                          {isOpenAI &&
+                          displayGroup &&
+                          displayGroup.grants.length > 1
+                            ? 'Selected coupon expires'
+                            : 'Expires'}
+                        </dt>
+                        <dd
+                          className={
+                            isOpenAI && displayAdvice?.kind === 'expiry'
+                              ? 'text-warn-text'
+                              : 'text-text-muted'
+                          }
+                        >
                           {displayExpiry ? (
                             <RelativeTime ts={displayExpiry} />
                           ) : (
@@ -1023,14 +1018,6 @@ export function LimitResetAction({
                                 : 'Not reported'}
                           </p>
                         ) : null}
-                        {displayGrant.openai_manual_redemption?.reason ? (
-                          <p>
-                            Manual eligibility reference:{' '}
-                            <code className="font-mono text-data">
-                              {displayGrant.openai_manual_redemption.reason}
-                            </code>
-                          </p>
-                        ) : null}
                         {displayPresentation ? (
                           <ul className="space-y-1">
                             {[
@@ -1065,6 +1052,60 @@ export function LimitResetAction({
                       </div>
                     </details>
                   </>
+                ) : null}
+                {!pendingView && displayGrant ? (
+                  <div className="flex flex-col gap-3 border-t border-subtle pt-3">
+                    <p className="text-caption text-text-faint">
+                      Uses 1 coupon. Cannot be undone.
+                    </p>
+                    {displayBlocking ? (
+                      <Notice tone="warning" title="Not usable now">
+                        {displayBlocking.text}
+                        {displayBlocking.surface ? (
+                          <a
+                            href={surfaceUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="ml-1 inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
+                          >
+                            Open {providerSurface}
+                            <ExternalLink
+                              className="size-3"
+                              aria-hidden="true"
+                            />
+                          </a>
+                        ) : null}
+                      </Notice>
+                    ) : cooldownActive && !inFlightView ? (
+                      <Notice tone="warning" title="Resets on cooldown">
+                        {ember?.cooldown_until ? (
+                          <>
+                            Available{' '}
+                            <ResetCountdown
+                              ts={new Date(ember.cooldown_until)}
+                            />
+                          </>
+                        ) : (
+                          'Try after the cooldown ends.'
+                        )}
+                      </Notice>
+                    ) : !selectedUsable && !inFlightView && eligible ? (
+                      <Notice tone="warning" title="Not usable now">
+                        The account identity or coupon availability is not
+                        confirmed.
+                      </Notice>
+                    ) : displayAdvice && !claimFeedback ? (
+                      <div role="group" aria-label="Coupon guidance">
+                        <Notice
+                          tone="warning"
+                          title={ADVICE_TITLES[displayAdvice.kind]}
+                          role="status"
+                        >
+                          {displayAdvice.message}
+                        </Notice>
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
               </>
             )}

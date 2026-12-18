@@ -5,8 +5,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub use cc_lb_domain::{
-    CredentialKind, Provider, VertexApiVersion, VertexCredentialType, VertexTarget,
-    VertexUpstreamConfig,
+    CredentialKind, CredentialMode, Provider, VertexApiVersion, VertexCredentialType, VertexTarget,
+    VertexUpstreamConfig, WifConfig, canonical_wif_config_hash, canonical_wif_config_json,
 };
 
 use crate::StorageResult;
@@ -14,6 +14,20 @@ use crate::StorageResult;
 pub use cc_lb_domain::UpstreamKind;
 /// Returns whether a credential failure reason is terminal for an upstream kind.
 pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) -> bool {
+    credential_failure_is_terminal_for_mode(kind, kind.default_credential_mode(), reason)
+}
+
+/// Returns whether a credential failure reason is terminal for `(kind, credential_mode)`.
+///
+/// Keyless WIF upstreams always use replica-local backoff and never latch permanent DB errors.
+pub fn credential_failure_is_terminal_for_mode(
+    kind: UpstreamKind,
+    credential_mode: CredentialMode,
+    reason: Option<&str>,
+) -> bool {
+    if credential_mode == CredentialMode::Wif {
+        return false;
+    }
     match kind {
         UpstreamKind::VertexCredential => {
             cc_lb_domain::vertex_credential_requires_replacement(reason)
@@ -30,6 +44,15 @@ pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) 
 /// later non-terminal status update.
 pub fn has_sticky_credential_failure(kind: UpstreamKind, reason: Option<&str>) -> bool {
     credential_failure_is_terminal(kind, reason)
+}
+
+/// Mode-aware version of [`has_sticky_credential_failure`].
+pub fn has_sticky_credential_failure_for_mode(
+    kind: UpstreamKind,
+    credential_mode: CredentialMode,
+    reason: Option<&str>,
+) -> bool {
+    credential_failure_is_terminal_for_mode(kind, credential_mode, reason)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +98,12 @@ pub struct UpstreamRecord {
     pub vertex_credential_type: Option<VertexCredentialType>,
     #[serde(default)]
     pub vertex_quota_project_id: Option<String>,
+    #[serde(default)]
+    pub credential_mode: CredentialMode,
+    #[serde(default)]
+    pub wif_config: Option<WifConfig>,
+    #[serde(default)]
+    pub wif_config_hash: Option<String>,
 }
 
 impl UpstreamRecord {
@@ -129,6 +158,21 @@ pub struct UpstreamCreate {
     pub vertex_credential_type: Option<VertexCredentialType>,
     pub vertex_quota_project_id: Option<String>,
     pub api_key_access: Option<crate::upstream_api_key::ApiKeyAccessWrite>,
+}
+
+/// Spec and non-secret WIF configuration for creating a keyless WIF upstream atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamWifCreate {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: UpstreamKind,
+    pub base_url: Option<Url>,
+    pub warmup_enabled: bool,
+    pub warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
+    pub workspace_id: Option<String>,
+    pub vertex: Option<VertexUpstreamConfig>,
+    pub vertex_quota_project_id: Option<String>,
+    pub wif_config: WifConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -187,6 +231,39 @@ pub struct OAuthRefreshFence {
 #[async_trait]
 pub trait UpstreamStore: Send + Sync {
     async fn create(&self, create: UpstreamCreate) -> StorageResult<UpstreamRecord>;
+    async fn create_wif(&self, _create: UpstreamWifCreate) -> StorageResult<UpstreamRecord> {
+        Err(crate::StorageError::Fatal {
+            message: "create_wif requires a WIF-aware storage implementation".to_owned(),
+        })
+    }
+    async fn set_wif_credential(
+        &self,
+        _id: Uuid,
+        _expected_revision: u64,
+        _wif_config: WifConfig,
+    ) -> StorageResult<UpstreamRecord> {
+        Err(crate::StorageError::Fatal {
+            message: "set_wif_credential requires a WIF-aware storage implementation".to_owned(),
+        })
+    }
+    async fn set_wif_credential_with_destination(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        base_url_update: Option<Option<Url>>,
+    ) -> StorageResult<UpstreamRecord> {
+        if base_url_update.is_none() {
+            return self
+                .set_wif_credential(id, expected_revision, wif_config)
+                .await;
+        }
+        Err(crate::StorageError::Fatal {
+            message:
+                "set_wif_credential_with_destination requires a WIF-aware storage implementation"
+                    .to_owned(),
+        })
+    }
     /// Returns the live (non-soft-deleted) record with this name.
     ///
     /// Soft-deleted rows are never returned; look them up by id with [`Self::get_by_id`].

@@ -10,6 +10,7 @@ export type ConfigSchema = Record<string, unknown>;
 
 export const OPAQUE_STORAGE_URL_SENTINEL =
   '__CC_LB_STORAGE_URL_UNCHANGED__' as const;
+export const ANTIGRAVITY_CLIENT_SECRET_PATH = 'oauth.antigravity.client_secret';
 
 export type ConfigEditorLeafKind =
   | 'string'
@@ -63,8 +64,16 @@ export const CONFIG_EDITOR_CATEGORIES = [
   {
     id: 'identity',
     label: 'Identity & access',
-    description: 'Admin authentication, proxy federation, and OAuth.',
-    roots: ['admin', 'federation', 'oauth', 'openai_oauth_compat'],
+    description:
+      'Admin authentication, proxy keys, proxy federation, and OAuth.',
+    roots: [
+      'admin',
+      'proxy_keys',
+      'federation',
+      'upstream_wif',
+      'oauth',
+      'openai_oauth_compat',
+    ],
   },
   {
     id: 'quota',
@@ -483,6 +492,43 @@ export const CONFIG_EDITOR_SECTIONS = [
         path: 'federation.allow_loopback_jwks_http',
         impact:
           'Allowing loopback HTTP OIDC/JWKS URLs is intended for local testing only.',
+      },
+    ],
+  },
+  {
+    id: 'upstream-wif',
+    categoryId: 'identity',
+    label: 'Upstream workload identity (WIF)',
+    description:
+      'Deployment-owned security boundaries for two-stage upstream workload identity federation.',
+    paths: ['upstream_wif.**'],
+    advancedPaths: [],
+    danger: [
+      {
+        path: 'upstream_wif.allow_cloud_metadata',
+        impact:
+          'Allows reading cloud instance metadata endpoints for workload tokens.',
+      },
+      {
+        path: 'upstream_wif.allowed_upstream_hosts',
+        impact:
+          'Permits overriding default upstream provider HTTPS token/API hosts.',
+      },
+    ],
+  },
+  {
+    id: 'proxy-keys',
+    categoryId: 'identity',
+    label: 'Proxy keys',
+    description:
+      'Control whether static proxy keys can authenticate or be issued.',
+    paths: ['proxy_keys.*'],
+    advancedPaths: [],
+    danger: [
+      {
+        path: 'proxy_keys.disabled',
+        impact:
+          'Enabling this blocks all static proxy key authentication and prevents issuing new proxy keys until disabled again. Existing keys are preserved and not revoked.',
       },
     ],
   },
@@ -1109,11 +1155,11 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'circuit_breaker.failures_to_open',
     guidance: {
       description:
-        'Failures inside the rolling window required to open the breaker.',
+        'Sequential CUSUM sensitivity threshold (equivalent consecutive failures; default 3) before isolating an overloaded or unreachable upstream.',
       lower:
-        'Trips sooner, failing fast on flaky upstreams but risking false positives.',
+        'Trips sooner, failing fast on overloaded upstreams but risking false positives.',
       higher:
-        'Tolerates more errors before tripping, keeping traffic flowing to a degraded upstream longer.',
+        'Tolerates more overload responses before tripping, keeping traffic flowing to a degraded upstream longer.',
       impactDimensions: ['availability', 'latency'],
     },
   },
@@ -1121,21 +1167,21 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'circuit_breaker.half_open_after_secs',
     guidance: {
       description:
-        'How long the breaker stays open before a probe request is allowed through.',
+        'Base cooldown duration (T0) before a single Half-Open probe request is permitted; repeated probe failures back off exponentially up to 16× T0.',
       lower:
-        'Retries recovery sooner but may probe a still-down upstream more often.',
+        'Retries recovery sooner but may probe a still-overloaded upstream more often.',
       higher:
-        'Gives upstreams longer to recover at the cost of extended fail-fast periods.',
+        'Gives overloaded upstreams longer to recover at the cost of extended isolation periods.',
       impactDimensions: ['availability', 'latency'],
     },
   },
   {
     pattern: 'circuit_breaker.window_secs',
     guidance: {
-      description: 'Rolling window over which upstream failures are counted.',
-      lower: 'Reacts to recent failures quickly but forgets older context.',
-      higher:
-        'Smooths the failure count over a longer period, slowing reaction to new outages.',
+      description:
+        'Deprecated legacy rolling window setting (ignored by sequential Bernoulli CUSUM overload detection; kept for TOML backwards compatibility).',
+      lower: 'No runtime effect.',
+      higher: 'No runtime effect.',
       impactDimensions: ['availability'],
     },
   },
@@ -1216,6 +1262,16 @@ const CONFIG_FIELD_GUIDANCE: readonly {
       recommendation:
         'Use a wildcard address to serve external traffic; loopback restricts the proxy to local clients.',
       impactDimensions: ['availability', 'network'],
+    },
+  },
+  {
+    pattern: 'listener.public_proxy_url',
+    guidance: {
+      description:
+        'Optional public base URL for the proxy listener (for example https://proxy.example.com) used as the default Proxy origin in Connect and Federation.',
+      recommendation:
+        'Set via CC_LB_LISTENER__PUBLIC_PROXY_URL when Admin and Proxy are exposed on separate hostnames so every team member gets the proxy URL by default.',
+      impactDimensions: ['network', 'availability'],
     },
   },
   {
@@ -1380,6 +1436,16 @@ const CONFIG_FIELD_GUIDANCE: readonly {
       higher:
         'Expires entries earlier than the dispatch-anchored TTL, resulting in fewer warm hits.',
       impactDimensions: ['latency'],
+    },
+  },
+  {
+    pattern: 'proxy_keys.disabled',
+    guidance: {
+      description:
+        'Blocks all static proxy-key authentication on the proxy path and prevents issuing new proxy keys in the admin console without revoking existing keys.',
+      recommendation:
+        'Leave false to allow static proxy keys. Set to true when enforcing Federation-only authentication; re-enabling later restores existing unrevoked keys immediately.',
+      impactDimensions: ['security', 'availability'],
     },
   },
   {
@@ -2846,7 +2912,19 @@ export function normalizeConfigDraft(
   schema: ConfigSchema,
   draft: Record<string, unknown>,
 ): Record<string, unknown> {
-  return normalizeValue(schema, schema, draft) as Record<string, unknown>;
+  const normalized = normalizeValue(schema, schema, draft) as Record<
+    string,
+    unknown
+  >;
+  const antigravity = objectValue(objectValue(normalized.oauth)?.antigravity);
+  if (
+    antigravity &&
+    antigravity.client_secret !== undefined &&
+    antigravity.client_secret !== ''
+  ) {
+    antigravity.client_secret = OPAQUE_STORAGE_URL_SENTINEL;
+  }
+  return normalized;
 }
 
 function inferredSchema(value: unknown): ConfigSchema {

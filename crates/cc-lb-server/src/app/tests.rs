@@ -4,7 +4,7 @@ mod realtime_websocket_tests {
 mod websocket_handshake_tests {
     include!("../app_websocket_handshake_tests.rs");
 }
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
@@ -27,8 +27,8 @@ use cc_lb_control::api_keys::{
 use cc_lb_control::{DynamicViewHolder, RequestEventBus};
 use cc_lb_domain::TerminalStrategy;
 use cc_lb_engine::{
-    BreakerRegistry, BreakerRuntimeConfig, BulkheadRegistry, BulkheadRuntimeConfig, Lifecycle,
-    LifecycleConfig, make_default_dispatcher,
+    BreakerRuntimeConfig, BulkheadRegistry, BulkheadRuntimeConfig, Lifecycle, LifecycleConfig,
+    make_default_dispatcher,
 };
 use cc_lb_lifecycle::LifecycleEvent;
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
@@ -42,6 +42,7 @@ use cc_lb_upstream::{
 };
 use futures_util::{SinkExt, StreamExt, stream};
 use http_body_util::BodyExt;
+use hyper::body::{Frame, SizeHint};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
@@ -114,6 +115,22 @@ fn proxy_route_template_supports_all_gemini_model_operations() {
         proxy_route_template("/v1beta/models/gemini-2.5-pro:countTokens"),
         Some("/v1beta/models/{model}:countTokens")
     );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:generateContent"),
+        Some("/v1/models/{model}:generateContent")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:streamGenerateContent"),
+        Some("/v1/models/{model}:streamGenerateContent")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:countTokens"),
+        Some("/v1/models/{model}:countTokens")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gpt-5"),
+        Some("/v1/models/{id}")
+    );
 }
 
 struct CaptureHandshakeTarget {
@@ -154,6 +171,7 @@ fn pricing_limit_cost_estimator(
             output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier,
         },
     );
@@ -527,19 +545,19 @@ async fn oversized_content_length_rejects_without_polling_body() {
 }
 
 #[tokio::test]
-async fn single_frame_body_remains_zero_copy_at_cap() {
-    // Given
+async fn single_nonempty_frame_remains_zero_copy_at_cap() {
     let input = Bytes::from_static(b"single frame");
-    let input_ptr = input.as_ptr();
+    let body = Body::from_stream(stream::iter([
+        Ok::<_, Infallible>(Bytes::new()),
+        Ok(input.clone()),
+        Ok(Bytes::new()),
+    ]));
 
-    // When
-    let (output, io_timings) =
-        read_with_timings(HeaderMap::new(), Body::from(input.clone()), input.len()).await;
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, input.len()).await;
     let output = output.expect("body at cap should collect");
 
-    // Then
     assert_eq!(output, input);
-    assert_eq!(output.as_ptr(), input_ptr);
+    assert_eq!(output.as_ptr(), input.as_ptr());
     assert_eq!(io_timings.request_body_chunk_count, Some(1));
 }
 
@@ -635,19 +653,160 @@ async fn empty_data_frames_do_not_start_data_markers_or_increment_count() {
 
 #[tokio::test]
 async fn multi_frame_body_collects_into_contiguous_bytes_at_cap() {
-    // Given
     let body = Body::from_stream(stream::iter([
         Ok::<_, Infallible>(Bytes::from_static(b"abc")),
-        Ok::<_, Infallible>(Bytes::from_static(b"def")),
+        Ok(Bytes::from_static(b"def")),
+        Ok(Bytes::from_static(b"ghi")),
     ]));
 
-    // When
-    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 6).await;
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 9).await;
     let output = output.expect("body at cap should collect");
 
-    // Then
-    assert_eq!(output, Bytes::from_static(b"abcdef"));
+    assert_eq!(output, Bytes::from_static(b"abcdefghi"));
+    assert_eq!(io_timings.request_body_chunk_count, Some(3));
+}
+
+struct ExactHintBody {
+    length: u64,
+    frames: VecDeque<Result<Frame<Bytes>, io::Error>>,
+}
+
+impl hyper::body::Body for ExactHintBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.frames.pop_front())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.length)
+    }
+}
+
+#[tokio::test]
+async fn exact_hint_bounds_growth_without_reserving_unreceived_bytes() {
+    for (length, cap, max_capacity) in [
+        (11, 1024, 11),
+        (11, 11, 11),
+        (1024, 1024, 20),
+        (10, 1024, 20),
+        (u64::MAX, 1024, 20),
+    ] {
+        let body = Body::new(ExactHintBody {
+            length,
+            frames: [
+                Ok(Frame::data(Bytes::from_static(b"abcde"))),
+                Ok(Frame::data(Bytes::new())),
+                Ok(Frame::data(Bytes::from_static(b"fghij"))),
+                Ok(Frame::data(Bytes::from_static(b"k"))),
+                Ok(Frame::trailers(HeaderMap::new())),
+            ]
+            .into(),
+        });
+
+        let (output, io_timings) = read_with_timings(HeaderMap::new(), body, cap).await;
+        let output = output.expect("transport hint must not change admitted data");
+        assert_eq!(output, Bytes::from_static(b"abcdefghijk"), "hint {length}");
+        assert_eq!(
+            io_timings.request_body_chunk_count,
+            Some(3),
+            "hint {length}"
+        );
+        let buffer = output.try_into_mut().expect("output has one owner");
+        assert!(
+            buffer.capacity() <= max_capacity,
+            "hint {length}: retained {} bytes, expected at most {max_capacity}",
+            buffer.capacity(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn exact_hint_does_not_hide_a_later_transport_error() {
+    let body = Body::new(ExactHintBody {
+        length: 3,
+        frames: [
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Err(io::Error::other("transport failed after hinted length")),
+        ]
+        .into(),
+    });
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 3).await;
+    let Err(RequestBodyReadError::Read(source)) = output else {
+        panic!("receiving the hinted length must not finish collection");
+    };
+    assert!(
+        source
+            .to_string()
+            .contains("transport failed after hinted length")
+    );
+    assert_eq!(io_timings.request_body_chunk_count, Some(1));
+}
+
+#[tokio::test]
+async fn streamed_body_cap_wins_over_a_short_exact_hint() {
+    let body = Body::new(ExactHintBody {
+        length: 3,
+        frames: [
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Ok(Frame::data(Bytes::from_static(b"def"))),
+            Ok(Frame::data(Bytes::from_static(b"ghi"))),
+        ]
+        .into(),
+    });
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 8).await;
+    assert!(matches!(output, Err(RequestBodyReadError::TooLarge)));
     assert_eq!(io_timings.request_body_chunk_count, Some(2));
+}
+
+#[tokio::test]
+async fn oversized_first_frame_is_not_counted() {
+    let body = Body::from(Bytes::from_static(b"abc"));
+
+    let (output, io_timings) = read_with_timings(HeaderMap::new(), body, 2).await;
+    assert!(matches!(output, Err(RequestBodyReadError::TooLarge)));
+    assert_eq!(io_timings.request_body_first_chunk_ms, None);
+    assert_eq!(io_timings.request_body_chunk_count, Some(0));
+}
+
+#[tokio::test]
+async fn auth_failure_leaves_oversized_chunked_body_unpolled() {
+    const CHUNK: &[u8] = &[b'x'; 16 * 1024];
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    state.body_caps.messages = CHUNK.len();
+    let body_polls = Arc::new(AtomicU64::new(0));
+    let observed_polls = body_polls.clone();
+    let body = Body::from_stream(stream::iter(0..2).map(move |_| {
+        observed_polls.fetch_add(1, Ordering::Relaxed);
+        Ok::<_, Infallible>(Bytes::from_static(CHUNK))
+    }));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(axum::http::header::TRANSFER_ENCODING, "chunked")
+        .body(body)
+        .expect("chunked request builds");
+
+    let response = super::app_router(state, 30)
+        .oneshot(request)
+        .await
+        .expect("proxy responds");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_polls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -1413,6 +1572,7 @@ fn default_fallback_preserves_existing_ok_snapshot() {
             output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: Default::default(),
         },
     );
@@ -1426,6 +1586,7 @@ fn default_fallback_preserves_existing_ok_snapshot() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: cc_lb_pricing::CatalogStatus::Ok,
     });
 
@@ -1594,7 +1755,6 @@ async fn pre_authn_timeout_emits_no_lifecycle_events() {
             acquire_timeout: Duration::from_secs(1),
         },
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         dns_resolver: cc_lb_engine::MetricDnsResolver::new(
             &cc_lb_engine::dns_cache::DnsResolverConfig::default(),
@@ -2140,7 +2300,6 @@ async fn websocket_test_state_with_affinity_store(
         storage,
         dynamic_view,
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         websocket_bulkheads: Arc::new(BulkheadRegistry::new()),
         websocket_bulkhead_config: BulkheadRuntimeConfig {
@@ -2524,6 +2683,48 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
         ),
         (
             false,
+            "POST",
+            "/xai/v1/images/generations",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "POST",
+            "/xai/v1/images/edits",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "POST",
+            "/xai/v1/videos/generations",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/v1/videos/vid_1",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "POST",
+            "/xai/v1/tts",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/v1/image-generation-models",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
             "GET",
             "/xai/nonexistent",
             StatusCode::UNAUTHORIZED,
@@ -2540,6 +2741,20 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
             true,
             "GET",
             "/xai/v1/responses",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "POST",
+            "/xai/v1/videos/edits",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "GET",
+            "/xai/v1/images/img_1",
             StatusCode::NOT_FOUND,
             "operation_not_supported",
         ),
@@ -2572,7 +2787,7 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
     }
 }
 
-struct XaiWebSocketTestSigner(cc_lb_signer_anthropic_key::ProviderKeyKind);
+struct XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind);
 
 impl ApiKeyAwareSignerFactory for XaiWebSocketTestSigner {
     fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
@@ -2586,9 +2801,10 @@ impl SignerFactory for XaiWebSocketTestSigner {
         &self,
         _upstream: &cc_lb_domain::Upstream,
     ) -> Result<Arc<dyn Signer>, SignerError> {
-        Ok(Arc::new(
-            cc_lb_signer_anthropic_key::ProviderKeySigner::new(self.0, "loopback-xai-key")?,
-        ))
+        Ok(Arc::new(cc_lb_signers::ProviderKeySigner::new(
+            self.0,
+            "loopback-xai-key",
+        )?))
     }
 }
 
@@ -2673,9 +2889,7 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
         vec![decoy.clone(), owner.clone()],
         TerminalStrategy::FirstPick,
         DrainController::new(),
-        Arc::new(XaiWebSocketTestSigner(
-            cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
-        )),
+        Arc::new(XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind::Xai)),
         Arc::new(FixtureKeyStore),
         vec!["*".to_owned()],
         Some("sqlite::memory:".to_owned()),
@@ -2838,6 +3052,133 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
 }
 
 #[tokio::test]
+async fn xai_websocket_session_hint_reconnect_fails_over_on_upgrade_rejection() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::response::IntoResponse as _;
+    use std::sync::Mutex;
+
+    const CREATE: &str = r#"{"type":"response.create","model":"grok-4","input":[],"store":false}"#;
+    let created_for = |label: &str| {
+        format!(
+            r#"{{"type":"response.created","response":{{"id":"resp_hint_fb_{label}","store":false}}}}"#
+        )
+    };
+    let completed_for = |label: &str| {
+        format!(
+            r#"{{"type":"response.completed","response":{{"id":"resp_hint_fb_{label}","store":false,"usage":{{"input_tokens":5,"output_tokens":2}}}}}}"#
+        )
+    };
+
+    let attempts = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let a_accepts = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_accepts = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let spawn_xai_ws_node = |label: &'static str,
+                             accepts: Arc<std::sync::atomic::AtomicBool>,
+                             attempts: Arc<Mutex<Vec<&'static str>>>| {
+        let created = created_for(label);
+        let completed = completed_for(label);
+        let router = Router::new().route(
+            "/v1/responses",
+            get(move |ws: WebSocketUpgrade| {
+                let accepts = accepts.clone();
+                let attempts = attempts.clone();
+                let created = created.clone();
+                let completed = completed.clone();
+                async move {
+                    attempts.lock().unwrap().push(label);
+                    if !accepts.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    ws.on_upgrade(|mut socket| async move {
+                        assert_eq!(
+                            socket.next().await.unwrap().unwrap(),
+                            Message::Text(CREATE.into())
+                        );
+                        socket.send(Message::Text(created.into())).await.unwrap();
+                        socket.send(Message::Text(completed.into())).await.unwrap();
+                    })
+                    .into_response()
+                }
+            }),
+        );
+        spawn_proxy_router(router)
+    };
+
+    let (addr_a, task_a) = spawn_xai_ws_node("xai-a", a_accepts.clone(), attempts.clone()).await;
+    let (addr_b, task_b) = spawn_xai_ws_node("xai-b", b_accepts.clone(), attempts.clone()).await;
+    let mut up_a = websocket_upstream(1, "xai-a", format!("http://{addr_a}/").parse().unwrap());
+    up_a.kind = UpstreamKind::XaiApiKey;
+    let mut up_b = websocket_upstream(2, "xai-b", format!("http://{addr_b}/").parse().unwrap());
+    up_b.kind = UpstreamKind::XaiApiKey;
+    let state = websocket_test_state_with_affinity_store(
+        vec![up_a, up_b],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(XaiWebSocketTestSigner(cc_lb_signers::ProviderKeyKind::Xai)),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+        Some("sqlite::memory:".to_owned()),
+    )
+    .await;
+    let (address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+    let make_req = || {
+        let mut req = xai_websocket_request(address);
+        req.headers_mut().insert(
+            "x-grok-conv-id",
+            "xai-ws-hint-fallback-conv".parse().unwrap(),
+        );
+        req
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Turn 1: xai-a rejects upgrade -> fails over to xai-b -> records session hint -> xai-b.
+        let (mut client1, resp1) = connect_async(make_req()).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::SWITCHING_PROTOCOLS);
+        client1
+            .send(UpstreamMessage::Text(CREATE.into()))
+            .await
+            .unwrap();
+        for expected in [created_for("xai-b"), completed_for("xai-b")] {
+            assert_eq!(
+                client1.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        drop(client1);
+
+        // Flip health: hinted xai-b now rejects WS upgrade while xai-a accepts.
+        b_accepts.store(false, Ordering::SeqCst);
+        a_accepts.store(true, Ordering::SeqCst);
+
+        // Turn 2 (unpinned reconnect): tries hinted xai-b first, then fails over to xai-a.
+        let (mut client2, resp2) = connect_async(make_req()).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+        client2
+            .send(UpstreamMessage::Text(CREATE.into()))
+            .await
+            .unwrap();
+        for expected in [created_for("xai-a"), completed_for("xai-a")] {
+            assert_eq!(
+                client2.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        assert_eq!(
+            attempts.lock().unwrap().as_slice(),
+            &["xai-a", "xai-b", "xai-b", "xai-a"]
+        );
+    })
+    .await
+    .expect("xAI hinted WS reconnect failover completes within deadline");
+
+    proxy_task.abort();
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test]
 async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
     assert_xai_websocket_idle_error_closes(false).await;
 }
@@ -2993,14 +3334,13 @@ async fn assert_xai_websocket_idle_error_closes(malformed: bool) {
 }
 
 #[tokio::test]
-async fn xai_websocket_upgrade_rejects_unauthenticated_and_subscription_only() {
+async fn xai_websocket_upgrade_rejects_unauthenticated_and_cli_proxy_api_key() {
     let mut subscription = websocket_upstream(
         1,
-        "grok-subscription",
+        "grok-cli-api-key",
         "https://cli-chat-proxy.grok.com/".parse().unwrap(),
     );
-    subscription.kind = UpstreamKind::XaiOauth;
-    subscription.base_url = None;
+    subscription.kind = UpstreamKind::XaiApiKey;
     let router = websocket_test_router(vec![subscription], TerminalStrategy::FirstPick).await;
     let (address, task) = spawn_proxy_router(router).await;
     for (authenticated, status, error_type) in [
@@ -3031,7 +3371,7 @@ async fn xai_websocket_upgrade_rejects_unauthenticated_and_subscription_only() {
 
 #[tokio::test]
 async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
-    use cc_lb_signer_anthropic_key::{ProviderKeyKind, XAI_GROK_CLIENT_VERSION};
+    use cc_lb_signers::{ProviderKeyKind, XAI_GROK_CLIENT_VERSION};
 
     let subscription = UpstreamRecord {
         id: Uuid::from_u128(1),
@@ -3046,6 +3386,7 @@ async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
         base_url: Some("https://api.x.ai/".parse().unwrap()),
         ..subscription.clone()
     };
+    let subscription_id = subscription.id;
     let state = websocket_test_state(
         vec![subscription, public.clone()],
         TerminalStrategy::FirstPick,
@@ -3081,10 +3422,16 @@ async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
             .await
             .unwrap()
             .unwrap();
-        let [candidate] = dispatch.candidates.as_slice() else {
-            panic!("only the public xAI host supports OAuth upgrades");
-        };
-        assert_eq!(candidate.upstream_id, public.id);
+        assert_eq!(
+            dispatch
+                .candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .collect::<Vec<_>>(),
+            vec![subscription_id, public.id],
+            "default xai_oauth upgrades auto-route to api.x.ai alongside explicit public host"
+        );
+        let candidate = &dispatch.candidates[0];
         let (url, upstream_headers) = gateway
             .prepare_connection(&dispatch, candidate)
             .await
@@ -5642,8 +5989,8 @@ async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
     let http = reqwest::Client::new();
     let foreign_ciphertext = "gAAAAABcliproxy_foreign";
 
-    // Scenario A: Multi-upstream pool (2 OpenAI OAuth upstreams) on empty DB
-    // must strip foreign reasoning upfront and succeed without 1/N guessing.
+    // Scenario A: An OAuth-only pool tries unknown reasoning verbatim. When
+    // the selected provider rejects it, retry once on that same upstream.
     let fake_a = spawn_fake_codex_upstream(
         FakeEncryptedBehavior::RejectForeignInvalidEncrypted,
         vec![],
@@ -5727,19 +6074,30 @@ async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
     let seen_b = fake_b.requests.lock().unwrap().clone();
     assert_eq!(
         seen_a.len(),
-        2,
-        "multi-upstream should strip upfront without retry (1 HTTP + 1 WS)"
+        4,
+        "one verbatim attempt and one retry per transport"
     );
-    assert_eq!(seen_a[0].transport, "http");
-    assert_eq!(seen_a[1].transport, "ws");
-    assert!(seen_b.is_empty());
-    for req in &seen_a {
-        let items = req.body["input"].as_array().expect("input array");
-        assert!(items.iter().all(|item| item["type"] != "reasoning"));
-        assert_eq!(items.len(), 1);
+    assert!(
+        seen_b.is_empty(),
+        "invalid encrypted content retries on the selected upstream"
+    );
+    for ([initial, retry], (transport, is_ws, user_text)) in seen_a.as_chunks::<2>().0.iter().zip([
+        ("http", false, "continue after cliproxyapi"),
+        ("ws", true, "continue ws after cliproxyapi"),
+    ]) {
+        assert_eq!(initial.transport, transport);
+        assert_eq!(retry.transport, transport);
         assert_eq!(
-            req.body["include"],
-            serde_json::json!(["reasoning.encrypted_content"])
+            initial.body,
+            codex_foreign_history_payload(
+                is_ws,
+                &[("rs_cliproxy_1", foreign_ciphertext)],
+                user_text
+            )
+        );
+        assert_eq!(
+            retry.body,
+            codex_foreign_history_payload(is_ws, &[], user_text)
         );
     }
     task_a.abort();
@@ -5980,7 +6338,7 @@ async fn codex_unknown_reasoning_e2e_mixed_turn2_history() {
         "Scenario D HTTP Turn 2 mixed history must succeed: {turn2_body}"
     );
 
-    // Now verify WS Turn 2 with mixed history where WS response binds `owned_ws` on Turn 1.
+    // Exercise the same mixed-history recovery on WebSocket.
     let mut ws_req1 = websocket_request(proxy);
     *ws_req1.uri_mut() = format!("ws://{proxy}/openai/backend-api/codex/responses")
         .parse()
@@ -6047,27 +6405,36 @@ async fn codex_unknown_reasoning_e2e_mixed_turn2_history() {
     assert_eq!(seen_a[5].body["input"][0]["encrypted_content"], owned_http);
     assert!(fake_b.requests.lock().unwrap().is_empty());
 
-    // Sending ONLY `foreign` again across `[oauth-a, oauth-b]` must NOT be pinned
-    // to `oauth-a` (multi-upstream still strips `foreign` instead of binding it).
+    // The stripped item must remain unbound. A later turn with just that
+    // item gets a fresh verbatim attempt and can recover when it is rejected.
+    let followup_message = "foreign should remain unbound";
     let post_check = http
         .post(format!("http://{proxy}/openai/backend-api/codex/responses"))
         .header("x-api-key", TEST_KEY.plaintext.as_str())
         .json(&codex_foreign_history_payload(
             false,
             &[("rs_foreign", foreign)],
-            "foreign should remain unbound",
+            followup_message,
         ))
         .send()
         .await
         .unwrap();
     assert_eq!(post_check.status(), StatusCode::OK);
     let seen_a_after = fake_a.requests.lock().unwrap().clone();
-    assert_eq!(seen_a_after.len(), 7);
     assert_eq!(
-        seen_a_after[6].body["input"].as_array().unwrap().len(),
-        1,
-        "foreign reasoning must never be bound during Turn 2 recovery"
+        seen_a_after.len(),
+        8,
+        "one follow-up attempt and one same-upstream retry"
     );
+    assert_eq!(
+        seen_a_after[6].body,
+        codex_foreign_history_payload(false, &[("rs_foreign", foreign)], followup_message)
+    );
+    assert_eq!(
+        seen_a_after[7].body,
+        codex_foreign_history_payload(false, &[], followup_message)
+    );
+    assert!(fake_b.requests.lock().unwrap().is_empty());
 
     proxy_task.abort();
     fake_a.task.abort();
@@ -6263,7 +6630,7 @@ async fn codex_backend_root_non_upgrade_returns_503_when_draining_with_zero_even
 async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstreams() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    // Unreachable peer triggers Transport error inside CircuitBreakerDispatch without waiting on network.
+    // Unreachable peer triggers Transport/Connect error without waiting on network.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
     let closed_addr = listener.local_addr().expect("local addr");
     drop(listener);
@@ -6272,6 +6639,10 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
     let mut config = Config::default();
     config.circuit_breaker.failures_to_open = 1;
     let parts = dispatcher(&config, clock.clone());
+    let availability = Arc::new(cc_lb_engine::UpstreamAvailability::new(
+        cc_lb_engine::UpstreamHealthConfig::from(config.circuit_breaker.clone()),
+        clock.clone(),
+    ));
 
     let up_a = websocket_upstream(
         1,
@@ -6344,18 +6715,29 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .unwrap()
     }
 
-    // Dispatch once to up_a (fails on closed port -> opens up_a breaker only).
+    // Dispatch once to up_a (fails on closed port -> demotes up_a only).
     let url = format!("http://{closed_addr}/v1/messages");
-    let _ = parts
+    let dispatch_err = parts
         .dispatcher
         .dispatch(signed_for(&up_a, &url).await)
         .await;
-    let breaker_a = parts
-        .breaker_registry
-        .get(&up_a.id.to_string())
-        .expect("up_a breaker registered by UUID");
-    assert_eq!(breaker_a.current_state(), cc_lb_engine::BreakerState::Open);
-    assert!(parts.breaker_registry.get(&up_b.id.to_string()).is_none());
+    assert!(dispatch_err.is_err());
+    availability.record_overload(
+        up_a.id,
+        None,
+        cc_lb_engine::HealthDegradationReason::ConnectFailed,
+    );
+    let now_ms = u64::try_from(cc_lb_clock::unix_millis(clock.now())).unwrap_or(u64::MAX);
+    assert!(availability.is_candidate_degraded(up_a.id, now_ms));
+    assert!(!availability.is_candidate_degraded(up_b.id, now_ms));
+
+    // Register up_b availability entry as well so eviction retention can assert up_b stays.
+    availability.record_overload(
+        up_b.id,
+        None,
+        cc_lb_engine::HealthDegradationReason::Overload,
+    );
+    availability.clear_rate_limit(up_b.id);
 
     // Live OK server at the same URL format on another socket? Even on the SAME URL,
     // up_b stays healthy/independent in its own breaker + bulkhead entry.
@@ -6371,16 +6753,6 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         }
     });
     let ok_url = format!("http://{ok_addr}/v1/messages");
-    let _ = parts.breaker_registry.breaker(
-        websocket_breaker_key(up_a.id),
-        parts.breaker_config,
-        clock.clone(),
-    );
-    let _ = parts.breaker_registry.breaker(
-        websocket_breaker_key(up_b.id),
-        parts.breaker_config,
-        clock.clone(),
-    );
     let _ = parts.websocket_bulkheads.semaphore_only_bulkhead(
         websocket_breaker_key(up_a.id),
         parts.websocket_bulkhead_config,
@@ -6393,11 +6765,11 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         .dispatcher
         .dispatch(signed_for(&up_b, &ok_url).await)
         .await
-        .expect("up_b unaffected by up_a breaker");
+        .expect("up_b unaffected by up_a availability");
     assert_eq!(ok_resp.status(), StatusCode::OK);
     ok_task.abort();
 
-    // Wiring DynamicViewHolder eviction removes deleted up_a from breaker, HTTP bulkhead, and WS bulkhead.
+    // Wiring DynamicViewHolder eviction removes deleted up_a from availability, HTTP bulkhead, and WS bulkhead.
     let principal_view = Arc::new(PrincipalView::for_tests(
         TEST_PRINCIPAL,
         true,
@@ -6412,7 +6784,7 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         .build();
     let holder = wire_dynamic_view_eviction(
         DynamicViewHolder::new(initial),
-        Arc::clone(&parts.breaker_registry),
+        Some(Arc::clone(&availability)),
         Arc::clone(&parts.http_bulkheads),
         Arc::clone(&parts.websocket_bulkheads),
     );
@@ -6424,13 +6796,8 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .build(),
     );
 
-    assert!(parts.breaker_registry.get(&up_a.id.to_string()).is_none());
-    assert!(
-        parts
-            .breaker_registry
-            .get(&websocket_breaker_key(up_a.id))
-            .is_none()
-    );
+    assert!(availability.slot_snapshot(up_a.id).is_none());
+    assert!(availability.slot_snapshot(up_b.id).is_some());
     assert!(parts.http_bulkheads.get(&up_a.id.to_string()).is_none());
     assert!(
         parts
@@ -6439,13 +6806,6 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .is_none()
     );
 
-    assert!(parts.breaker_registry.get(&up_b.id.to_string()).is_some());
-    assert!(
-        parts
-            .breaker_registry
-            .get(&websocket_breaker_key(up_b.id))
-            .is_some()
-    );
     assert!(parts.http_bulkheads.get(&up_b.id.to_string()).is_some());
     assert!(
         parts
@@ -6710,7 +7070,7 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
                     }
                 }
                 let status_line = if idx == 0 {
-                    "HTTP/1.1 500 Internal Server Error"
+                    "HTTP/1.1 503 Service Unavailable"
                 } else {
                     "HTTP/1.1 429 Too Many Requests"
                 };
@@ -6723,6 +7083,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
                 let _ = ws
                     .send(UpstreamMessage::Text(
                         r#"{"type":"response.created","response":{"id":"resp_recovered","store":false}}"#.into(),
+                    ))
+                    .await;
+                let _ = ws
+                    .send(UpstreamMessage::Text(
+                        r#"{"type":"response.completed","response":{"id":"resp_recovered","status":"completed","store":false}}"#.into(),
                     ))
                     .await;
             }
@@ -6745,20 +7110,33 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         vec!["*".to_owned()],
     )
     .await;
+    let availability = Arc::new(cc_lb_engine::UpstreamAvailability::new(
+        cc_lb_engine::UpstreamHealthConfig {
+            enabled: true,
+            failures_to_open: 1,
+            half_open_after: Duration::from_secs(5),
+            ..Default::default()
+        },
+        test_clock.clone(),
+    ));
+    let builtin_authn = Arc::clone(state.lifecycle.builtin_authn());
+    state.lifecycle = Arc::new(
+        Lifecycle::new_with_dynamic_view(
+            builtin_authn,
+            state.dynamic_view.clone(),
+            make_default_dispatcher(50),
+            LifecycleConfig::default(),
+            test_clock.clone(),
+        )
+        .with_upstream_availability(Arc::clone(&availability)),
+    );
     state.clock = test_clock.clone();
-    state.breaker_config = BreakerRuntimeConfig {
-        failures_to_open: 1,
-        failure_window: Duration::from_secs(10),
-        half_open_after: Duration::from_secs(5),
-        half_open_max_in_flight: 1,
-    };
-    let breaker_registry = Arc::clone(&state.breaker_registry);
     let (proxy_address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
     let (mut client, _) = connect_async(websocket_request(proxy_address))
         .await
         .unwrap();
 
-    // 1. Provider 500 opens the WS breaker.
+    // 1. Provider 503 handshake demotes upstream on Lane A.
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6767,14 +7145,14 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         .unwrap();
     let err1: Value =
         serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(err1["status"], 500);
-    let breaker = breaker_registry
-        .get(&websocket_breaker_key(up_id))
-        .expect("WS breaker exists");
-    assert_eq!(breaker.current_state(), cc_lb_engine::BreakerState::Open);
+    assert_eq!(err1["status"], 503);
+    assert_eq!(
+        availability.slot_snapshot(up_id).expect("slot").lane_a,
+        cc_lb_engine::LaneAState::Demoted
+    );
 
-    // 2. Advance clock to half-open, receive HTTP 429: slot is released without closing breaker.
-    test_clock.advance_secs(5);
+    // 2. Advance clock past demotion deadline -> probe hits HTTP 429: probe slot releases without marking Healthy.
+    test_clock.advance_secs(10);
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6784,13 +7162,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
     let err2: Value =
         serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(err2["status"], 429);
-    assert_eq!(
-        breaker.current_state(),
-        cc_lb_engine::BreakerState::HalfOpen
-    );
-    assert_eq!(breaker.half_open_in_flight(), 0);
+    let snap_mid = availability.slot_snapshot(up_id).expect("slot");
+    assert_ne!(snap_mid.lane_a, cc_lb_engine::LaneAState::Healthy);
+    assert!(!snap_mid.probe_in_flight);
 
-    // 3. Subsequent half-open probe succeeds and closes the breaker.
+    // 3. Subsequent half-open probe succeeds with response.completed and recovers to Healthy.
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6799,7 +7175,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         .unwrap();
     let ok = client.next().await.unwrap().unwrap();
     assert!(ok.to_text().unwrap().contains("resp_recovered"));
-    assert_eq!(breaker.current_state(), cc_lb_engine::BreakerState::Closed);
+    let _completed = client.next().await.unwrap().unwrap();
+    assert_eq!(
+        availability.slot_snapshot(up_id).expect("slot").lane_a,
+        cc_lb_engine::LaneAState::Healthy
+    );
 
     let _ = client.close(None).await;
     proxy_task.abort();
@@ -9333,8 +9713,18 @@ async fn ws_relay_slot_cap_one_reclaims_idle_socket_on_live_429_and_eviction_rep
     {
         let codex_recorded = codex_b_seen.lock().unwrap();
         assert_eq!(codex_recorded.len(), 1);
-        assert_eq!(codex_recorded[0]["input"].as_array().unwrap().len(), 1);
-        assert_eq!(codex_recorded[0]["input"][0]["content"], "replay turn");
+        assert_eq!(
+            codex_recorded[0]["input"],
+            serde_json::json!([
+                {
+                    "type": "reasoning",
+                    "id": "rs_ca",
+                    "summary": [],
+                    "encrypted_content": cipher_codex_a,
+                },
+                {"role": "user", "content": "replay turn"}
+            ])
+        );
     }
     let _ = codex_client.close(None).await;
     codex_task.abort();
@@ -9842,6 +10232,9 @@ async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
         "/openai/v1/responses",
         "/xai/v1/responses",
         "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+        "/gemini/v1/models/gemini-2.5-pro:generateContent",
+        "/gemini/v1/models/gemini-2.5-pro:streamGenerateContent",
+        "/v1/models/gemini-2.5-pro:generateContent",
     ] {
         let response = router
             .clone()
@@ -9860,4 +10253,101 @@ async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
             "proxy route {path} must reject unauthenticated callers"
         );
     }
+
+    // Only the root and `/gemini` scopes accept POST on `/v1/models/{id}`.
+    for path in [
+        "/anthropic/v1/models/gemini-2.5-pro:generateContent",
+        "/openai/v1/models/gemini-2.5-pro:generateContent",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("non-Gemini model action request"),
+            )
+            .await
+            .expect("non-Gemini model action response");
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{path} must stay outside the Gemini model-action surface"
+        );
+    }
+}
+
+#[tokio::test]
+async fn price_catalog_local_installer_picks_up_xai_overlay_with_base_snapshot() {
+    use cc_lb_clock::SystemClock;
+    use cc_lb_storage_api::PriceCatalogCache;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_url = format!(
+        "sqlite://{}",
+        dir.path().join("catalog-overlay.sqlite").display()
+    );
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(&db_url, Arc::new(SystemClock))
+            .await
+            .expect("open sqlite"),
+    );
+    storage.initialize().await.expect("initialize sqlite");
+
+    // Pre-populate xAI overlay without LiteLLM base snapshot first: fallback must
+    // still install Claude default base while preserving the live xAI overlay.
+    let overlay_v1 = br#"{"language_models":{"models":[{"id":"grok-4","aliases":["grok-4-alias"],"prompt_text_token_price":30000,"cached_prompt_text_token_price":7500,"completion_text_token_price":150000,"long_context_threshold":200000,"prompt_text_token_price_long_context":60000}]}}"#;
+    storage
+        .put_price_overlay(cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE, overlay_v1, 1_000)
+        .await
+        .expect("put overlay v1");
+
+    let mut config = Config::default();
+    config.price_catalog.url = "http://127.0.0.1:9/unused.json".to_owned();
+    config.price_catalog.cache_path = dir.path().join("missing-litellm-cache.json");
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    let (cancel, task) = super::bootstrap::spawn_price_catalog_local_installer(
+        &config,
+        storage.clone(),
+        catalog.clone(),
+        Arc::new(SystemClock),
+    )
+    .await;
+
+    let snap = catalog.current();
+    assert!(snap.models.contains_key("claude-fable-5"));
+    assert_eq!(
+        snap.models["xai/grok-4"]
+            .input_per_million_usd
+            .as_micros_usd(),
+        3_000_000
+    );
+    assert!(snap.models.contains_key("xai/grok-4-alias"));
+
+    // Updating the overlay in storage is picked up by the replica installer even
+    // when LiteLLM base snapshot is unchanged.
+    let overlay_v2 = br#"{"language_models":{"models":[{"id":"grok-4","prompt_text_token_price":25000,"cached_prompt_text_token_price":5000,"completion_text_token_price":125000}]}}"#;
+    storage
+        .put_price_overlay(cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE, overlay_v2, 2_000)
+        .await
+        .expect("put overlay v2");
+
+    let xai_loader = cc_lb_pricing::XaiOverlayLoader::new(
+        catalog.clone(),
+        storage.clone(),
+        Arc::new(SystemClock),
+    );
+    assert!(xai_loader.install_latest_local().await.expect("install v2"));
+    let snap_v2 = catalog.current();
+    assert_eq!(
+        snap_v2.models["xai/grok-4"]
+            .input_per_million_usd
+            .as_micros_usd(),
+        2_500_000
+    );
+    assert!(!snap_v2.models.contains_key("xai/grok-4-alias"));
+
+    cancel.cancel();
+    let _ = task.await;
 }

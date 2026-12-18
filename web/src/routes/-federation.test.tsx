@@ -40,13 +40,18 @@ vi.mock('@tanstack/react-router', async () => {
     Link: ({
       children,
       to,
+      search,
       ...rest
     }: {
       children: React.ReactNode;
       to: string;
+      search?: Record<string, string>;
       [key: string]: unknown;
     }) => (
-      <a href={to} {...rest}>
+      <a
+        href={search ? `${to}?${new URLSearchParams(search).toString()}` : to}
+        {...rest}
+      >
         {children}
       </a>
     ),
@@ -64,6 +69,8 @@ vi.mock('../lib/queries', async () => {
     useFederationSigningKeys: vi.fn(),
     usePrincipals: vi.fn(),
     usePrincipalNameMap: vi.fn(),
+    useUpstreams: vi.fn(),
+    useStatus: vi.fn(),
     useCreateFederationIssuer: vi.fn(),
     useUpdateFederationIssuer: vi.fn(),
     useDeleteFederationIssuer: vi.fn(),
@@ -116,6 +123,15 @@ beforeEach(() => {
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
     new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
   );
+  vi.mocked(queries.useUpstreams).mockReturnValue({
+    data: { upstreams: [] },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: { uptime_secs: 120 },
+    isLoading: false,
+  } as never);
 
   vi.mocked(queries.useFederationIssuers).mockReturnValue({
     data: { issuers: [] },
@@ -162,13 +178,16 @@ test('renders empty states cleanly when federation is unconfigured', () => {
   renderPage();
 
   expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
-  expect(screen.getByText('No mapping rules')).toBeDefined();
-  expect(
-    screen.getByText('No federated external identities yet'),
-  ).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
   expect(
     screen.getByText('No federated signing keys minted yet'),
   ).toBeDefined();
+  // Can still add an issuer or return to issuer setup from the rail when 0 issuers exist
+  expect(screen.getByRole('button', { name: 'Add issuer' })).toBeDefined();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Issuer setup (0 configured)' }),
+  );
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
 });
 
 test('renders populated federation tables and submits create issuer modal', async () => {
@@ -212,6 +231,7 @@ test('renders populated federation tables and submits create issuer modal', asyn
       audiences: ['cc-lb', 'mcp'],
       jwks_uri: null,
       proxy_header: null,
+      fallback_subject_claim: null,
       inline_jwks: null,
       enabled: true,
     });
@@ -289,6 +309,9 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
 
   renderPage();
 
+  // Open Signing keys pane from left rail
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
+
   // Rotate signing key dialog
   fireEvent.click(screen.getByRole('button', { name: 'Rotate signing key' }));
   fireEvent.click(screen.getByRole('button', { name: 'Rotate key' }));
@@ -304,7 +327,8 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
     expect(retireMutateAsync).toHaveBeenCalledWith('fed-old'),
   );
 
-  // 409 conflict on editing issuer shows banner
+  // Switch back to Google issuer and trigger 409 conflict on editing issuer
+  fireEvent.click(screen.getByRole('button', { name: /Google/i }));
   fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
   fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
   await waitFor(() => {
@@ -380,8 +404,7 @@ test('editing an existing rule omits unexposed exact_claims, allowed_upstreams, 
 
   renderPage();
 
-  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Engineering JIT' }));
   fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
 
   await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
@@ -426,9 +449,10 @@ test('reloads latest revision inside open edit modal and distinguishes dependenc
     .mockRejectedValueOnce(
       new ApiError(
         409,
-        'conflict',
+        'stale_revision',
         {
-          message: 'federation issuer revision conflict; current revision is 2',
+          error: 'stale_revision',
+          current_revision: 2,
         },
         'Conflict',
       ),
@@ -566,7 +590,7 @@ test('keeps Reload latest available on refetch error and ignores stale reload af
   expect(screen.queryByText('Latest revision loaded')).toBeNull();
 });
 
-test('omits untouched group matchers on rule rename and preserves commas when adding discrete groups', async () => {
+test('round-trips discrete group and audience matchers without patching untouched lists', async () => {
   const dnGroup = 'CN=Engineering,OU=Groups,DC=example,DC=com';
   const extraGroup = 'CN=Platform,OU=Teams,DC=example,DC=com';
   const updateRuleMutateAsync = vi.fn().mockResolvedValue({
@@ -585,7 +609,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
           id: 'fdis_1',
           name: 'Okta',
           issuer_url: 'https://okta.example.com',
-          audiences: ['cc-lb'],
+          audiences: ['cc-lb', 'cc-lb-build'],
           enabled: true,
           seeded_by_config: false,
           revision: 1,
@@ -608,6 +632,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
           match_claims: {
             email_domain: 'example.com',
             groups_any: [dnGroup],
+            audiences_any: ['cc-lb'],
             allow_unverified_email: false,
           },
           mapping_mode: 'jit_human',
@@ -632,13 +657,18 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   } as never);
 
   renderPage();
+  expect(screen.getByTitle('aud=cc-lb')).toBeDefined();
 
   // 1. Clicking the "groups any" label does NOT trigger a remove-group button,
   //    and renaming without touching groups_any omits groups_any from PATCH body.
-  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
+  );
   fireEvent.click(screen.getByText('groups any'));
   expect(screen.getByLabelText(`Remove group ${dnGroup}`)).toBeDefined();
+  expect(
+    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
+  ).toBeDefined();
   fireEvent.change(screen.getByDisplayValue('Original DN Rule'), {
     target: { value: 'Renamed DN Rule' },
   });
@@ -648,10 +678,11 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   const firstCall = updateRuleMutateAsync.mock.calls[0]?.[0];
   expect(firstCall?.body?.name).toBe('Renamed DN Rule');
   expect(firstCall?.body?.match_claims?.groups_any).toBeUndefined();
+  expect(firstCall?.body?.match_claims?.audiences_any).toBeUndefined();
 
   // 2. Add a group containing commas via the discrete group input -> stored as a single intact element.
   fireEvent.click(
-    screen.getAllByRole('button', { name: 'Edit' })[1] as HTMLElement,
+    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
   );
   fireEvent.change(
     screen.getByPlaceholderText('CN=Engineering,OU=Groups,DC=example,DC=com'),
@@ -660,6 +691,12 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
     },
   );
   fireEvent.click(screen.getByRole('button', { name: 'Add group' }));
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
+  );
+  fireEvent.change(screen.getByLabelText('audiences any'), {
+    target: { value: 'cc-lb-build' },
+  });
   fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
 
   await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(2));
@@ -667,6 +704,9 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   expect(secondCall?.body?.match_claims?.groups_any).toEqual([
     dnGroup,
     extraGroup,
+  ]);
+  expect(secondCall?.body?.match_claims?.audiences_any).toEqual([
+    'cc-lb-build',
   ]);
 });
 
@@ -681,6 +721,7 @@ test('distinguishes signing-key load failure from empty key list and hides rotat
   } as never);
 
   renderPage();
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
 
   expect(screen.getByText('Failed to load signing keys')).toBeDefined();
   expect(screen.queryByText('Mint signing key')).toBeNull();
@@ -710,7 +751,7 @@ test('separates Configuration and Automated setup into tabs with Connect link in
   const connectLink = screen.getByRole('link', {
     name: /User onboarding in Connect/,
   });
-  expect(connectLink.getAttribute('href')).toBe('/connect');
+  expect(connectLink.getAttribute('href')).toBe('/connect?auth=federation');
   expect(tablist.contains(connectLink)).toBe(false);
   expect(within(tablist).queryByRole('link')).toBeNull();
 
@@ -941,14 +982,8 @@ test('suppresses Empty/zero claims on error or paused pending state, keeps unfil
   const user = userEvent.setup();
   renderPage();
 
-  // Filter rules to Google only (filtered response has 1 rule)
-  await user.click(
-    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
-  );
-  await user.click(await screen.findByRole('option', { name: 'Google' }));
-  await waitFor(() => {
-    expect(screen.queryByText('Okta Rule')).toBeNull();
-  });
+  // First issuer (Google) is selected by default, scoping out Okta Rule
+  expect(screen.queryByText('Okta Rule')).toBeNull();
 
   // Switch to Automated setup -> Live state still reports unfiltered 2 rules.
   await user.click(screen.getByRole('tab', { name: 'Automated setup' }));
@@ -1019,8 +1054,126 @@ test('renders proxy_header badge on issuer row and submits proxy_header on creat
       audiences: ['aud-cf'],
       jwks_uri: null,
       proxy_header: 'cf-access-jwt-assertion',
+      fallback_subject_claim: null,
       inline_jwks: null,
       enabled: true,
+    });
+  });
+});
+
+test('renders fallback_subject_claim badge and submits create/edit/clear payloads', async () => {
+  const createMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_svc',
+    name: 'CF Service Token',
+    issuer_url: 'https://svc.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+    fallback_subject_claim: 'common_name',
+    audiences: ['aud-svc'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  const updateMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_existing',
+    name: 'CF WARP',
+    issuer_url: 'https://team.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+    fallback_subject_claim: null,
+    audiences: ['aud-1'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000010,
+  });
+  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
+    mutateAsync: createMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
+    mutateAsync: updateMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_existing',
+          name: 'CF WARP',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          fallback_subject_claim: 'common_name',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+
+  expect(screen.getByText('fallback sub: common_name')).toBeDefined();
+
+  // Create with fallback_subject_claim inside Advanced disclosure
+  fireEvent.click(screen.getByRole('button', { name: 'Add issuer' }));
+  fireEvent.change(screen.getByLabelText('Display name'), {
+    target: { value: 'CF Service Token' },
+  });
+  fireEvent.change(screen.getByLabelText('Issuer URL'), {
+    target: { value: 'https://svc.cloudflareaccess.com' },
+  });
+  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
+    target: { value: 'aud-svc' },
+  });
+  fireEvent.change(screen.getByLabelText('Fallback subject claim (optional)'), {
+    target: { value: 'common_name' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
+
+  await waitFor(() => {
+    expect(createMutateAsync).toHaveBeenCalledWith({
+      name: 'CF Service Token',
+      issuer_url: 'https://svc.cloudflareaccess.com',
+      audiences: ['aud-svc'],
+      jwks_uri: null,
+      proxy_header: null,
+      fallback_subject_claim: 'common_name',
+      inline_jwks: null,
+      enabled: true,
+    });
+  });
+
+  // Edit existing issuer: Advanced disclosure opens automatically and clearing sends null
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  const editInput = screen.getByLabelText(
+    'Fallback subject claim (optional)',
+  ) as HTMLInputElement;
+  expect(editInput.value).toBe('common_name');
+  expect(editInput.closest('details')?.open).toBe(true);
+  fireEvent.change(editInput, { target: { value: '' } });
+  expect(editInput.closest('details')?.open).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+
+  await waitFor(() => {
+    expect(updateMutateAsync).toHaveBeenCalledWith({
+      id: 'fdis_existing',
+      revision: 0,
+      body: {
+        name: 'CF WARP',
+        issuer_url: 'https://team.cloudflareaccess.com',
+        audiences: ['aud-1'],
+        jwks_uri: null,
+        proxy_header: 'cf-access-jwt-assertion',
+        fallback_subject_claim: null,
+        inline_jwks: null,
+        enabled: true,
+      },
     });
   });
 });
@@ -1157,4 +1310,610 @@ test('supports selecting JIT principal name source on create/edit and displays n
       }),
     );
   });
+});
+
+test('Automated setup defaults Proxy URL from status.public_proxy_url while keeping Admin URL on window origin', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      public_proxy_url: 'https://proxy.example.com',
+    },
+    isLoading: false,
+  } as never);
+  routeMocks.search = { tab: 'setup' };
+  renderPage();
+
+  expect((screen.getByLabelText('Proxy URL') as HTMLInputElement).value).toBe(
+    'https://proxy.example.com',
+  );
+  expect((screen.getByLabelText('Admin URL') as HTMLInputElement).value).toBe(
+    window.location.origin,
+  );
+});
+
+test('explicit_principal mapping rule target links to the principal detail page and External identities explains jit_human scope', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'k8s-demo',
+          issuer_url: 'https://issuer.example.test',
+          audiences: ['https://proxy.example.test'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_exp',
+          issuer_id: 'fdis_1',
+          name: 'worker-rule',
+          match_claims: { sub_exact: 'system:serviceaccount:ns:sa' },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: '00000000-0000-4000-8000-000000000001',
+          jit_template: null,
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  const targetLink = screen.getByRole('link', { name: '→ alice' });
+  expect(targetLink.getAttribute('href')).toBe(
+    '/principals?selectedId=00000000-0000-4000-8000-000000000001',
+  );
+  expect(
+    screen.getByRole('button', { name: 'External identities info' }),
+  ).toBeDefined();
+  expect(
+    screen.getByText(
+      'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.',
+    ),
+  ).toBeDefined();
+});
+
+test('explicit_principal rule targeting a deleted or missing principal renders unavailable text without linking', () => {
+  const missingPrincipalId = '00000000-0000-4000-8000-000000000999';
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'k8s-demo',
+          issuer_url: 'https://issuer.example.test',
+          audiences: ['https://proxy.example.test'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_orphan',
+          issuer_id: 'fdis_1',
+          name: 'orphan-rule',
+          match_claims: { sub_exact: 'system:serviceaccount:ns:old' },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: missingPrincipalId,
+          jit_template: null,
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  expect(
+    screen.queryByRole('link', { name: new RegExp(missingPrincipalId) }),
+  ).toBeNull();
+  expect(
+    screen.getByText(`→ ${missingPrincipalId} (unavailable)`),
+  ).toBeDefined();
+});
+
+test('gates Allow fallback subject claim behind explicit_principal + sub_exact and renders fallback sub badge', async () => {
+  const createRuleMutate = vi.fn().mockResolvedValue({
+    id: 'rule_fallback',
+    issuer_id: 'fdis_cf',
+    name: 'homelab-svc',
+    match_claims: {
+      sub_exact: 'svc-123.access',
+      allow_fallback_subject: true,
+    },
+    mapping_mode: 'explicit_principal',
+    target_principal_id: 'prin_1',
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  vi.mocked(queries.useCreateFederationRule).mockReturnValue({
+    mutateAsync: createRuleMutate,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_cf',
+          name: 'cloudflare-access',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          fallback_subject_claim: 'common_name',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery({
+      principals: [
+        {
+          id: 'prin_1',
+          name: 'homelab-k3s',
+          kind: 'machine',
+          enabled: true,
+          revision: 0,
+          allowed_models: [],
+          allowed_upstreams: [],
+          default_limits: [],
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({
+      rules: [
+        {
+          id: 'rule_existing',
+          issuer_id: 'fdis_cf',
+          name: 'existing-svc',
+          match_claims: {
+            sub_exact: 'existing-svc.access',
+            allow_fallback_subject: true,
+          },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: 'prin_1',
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  expect(screen.getByText('fallback sub')).toBeDefined();
+
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: 'Add rule' }));
+  fireEvent.change(screen.getByLabelText('Rule name'), {
+    target: { value: 'homelab-svc' },
+  });
+
+  // Disabled under default jit_human mode.
+  const fallbackSwitch = screen.getByRole('checkbox', {
+    name: /Allow fallback subject claim/,
+  }) as HTMLInputElement;
+  expect(fallbackSwitch.disabled).toBe(true);
+  expect(fallbackSwitch.checked).toBe(false);
+
+  // Switch to explicit_principal -> switch unlocks.
+  const modeTrigger = document.getElementById('fed-rule-mode');
+  expect(modeTrigger).not.toBeNull();
+  await user.click(modeTrigger as HTMLElement);
+  await user.click(
+    await screen.findByRole('option', {
+      name: 'explicit_principal (fixed target)',
+    }),
+  );
+  expect(fallbackSwitch.disabled).toBe(false);
+
+  // Enabling without sub_exact shows inline error and blocks submit.
+  await user.click(fallbackSwitch);
+  expect(fallbackSwitch.checked).toBe(true);
+  await user.click(screen.getByRole('button', { name: 'Create rule' }));
+  expect(
+    screen.getByText('Allow fallback subject claim requires sub exact.'),
+  ).toBeDefined();
+  expect(createRuleMutate).not.toHaveBeenCalled();
+
+  // Supplying sub_exact allows submission with allow_fallback_subject: true.
+  fireEvent.change(screen.getByLabelText('sub exact'), {
+    target: { value: 'svc-123.access' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Create rule' }));
+  await waitFor(() => {
+    expect(createRuleMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'homelab-svc',
+        mapping_mode: 'explicit_principal',
+        target_principal_id: 'prin_1',
+        match_claims: expect.objectContaining({
+          sub_exact: 'svc-123.access',
+          allow_fallback_subject: true,
+        }),
+      }),
+    );
+  });
+});
+
+test('keeps issuer filter accessible when filtered issuer has zero rules and lets operator reset filter', async () => {
+  const issuerA = {
+    id: 'fdis_a',
+    name: 'Issuer Alpha',
+    issuer_url: 'https://alpha.example.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+  const issuerB = {
+    ...issuerA,
+    id: 'fdis_b',
+    name: 'Issuer Empty',
+    issuer_url: 'https://empty.example.com',
+  };
+  const ruleA = {
+    id: 'rule_a',
+    issuer_id: 'fdis_a',
+    name: 'alpha-rule',
+    match_claims: { email_domain: 'example.com' },
+    mapping_mode: 'jit_human' as const,
+    jit_template: {
+      allowed_models: [],
+      allowed_upstreams: [],
+      default_limits: [],
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({ issuers: [issuerA, issuerB] }),
+  );
+  vi.mocked(queries.useFederationRules).mockImplementation(((
+    issuerId?: string,
+  ) =>
+    successQuery({
+      rules: issuerId === 'fdis_b' ? [] : [ruleA],
+    })) as never);
+
+  renderPage();
+  const user = userEvent.setup();
+
+  // Selecting an issuer with zero rules shows its scoped empty state with a single Add rule CTA
+  await user.click(screen.getByRole('button', { name: /Issuer Empty/i }));
+  expect(screen.getByText('No mapping rules for this issuer')).toBeDefined();
+  expect(screen.getAllByRole('button', { name: 'Add rule' })).toHaveLength(1);
+
+  // Switching back to Issuer Alpha shows its rule again
+  await user.click(screen.getByRole('button', { name: /Issuer Alpha/i }));
+  expect(screen.getByText('alpha-rule')).toBeDefined();
+});
+
+test('surfaces unmatched external identities in the rail so orphan bindings remain unlinkable', async () => {
+  const unlinkMutateAsync = vi.fn().mockResolvedValue({});
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
+    mutateAsync: unlinkMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery({
+      identities: [
+        {
+          id: 'feid_orphan',
+          authority: 'https://deleted-idp.example.com',
+          subject: 'sub-orphan-1',
+          email_snapshot: 'alice@example.com',
+          principal_id: '00000000-0000-4000-8000-000000000001',
+          last_seen_unix_secs: 1700000000,
+          created_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getByRole('button', { name: /Unmatched identities/i }),
+  );
+  expect(screen.getByText('https://deleted-idp.example.com')).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Unlink alice' }));
+  await user.click(screen.getByRole('button', { name: 'Unlink' }));
+  await waitFor(() =>
+    expect(unlinkMutateAsync).toHaveBeenCalledWith('feid_orphan'),
+  );
+});
+
+test('rule modal allows editing exact_claims, allowed_upstreams, default_limits, guides empty principals, and disables inputs while pending', async () => {
+  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
+    id: 'rule_1',
+    revision: 3,
+  });
+  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
+    mutate: vi.fn(),
+    mutateAsync: updateRuleMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery({ principals: [] }) as never,
+  );
+  vi.mocked(queries.useUpstreams).mockReturnValue(
+    successQuery({
+      upstreams: [
+        {
+          id: '00000000-0000-4000-8000-000000000077',
+          name: 'anthropic-main',
+        },
+      ],
+    }) as never,
+  );
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({
+      rules: [
+        {
+          id: 'rule_1',
+          issuer_id: 'fdis_1',
+          name: 'Editable JIT',
+          match_claims: { email_domain: 'example.com' },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_source: 'email',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 2,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: 'Edit Editable JIT' }));
+
+  // Expand Advanced claims & JIT defaults and edit exact_claims, allowed_upstreams, default_limits.
+  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+  fireEvent.change(screen.getByLabelText('Exact claim key'), {
+    target: { value: 'hd' },
+  });
+  fireEvent.change(screen.getByLabelText('Exact claim value'), {
+    target: { value: 'example.com' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Add exact claim' }));
+  await user.click(screen.getByRole('button', { name: 'anthropic-main' }));
+  await user.click(screen.getByRole('button', { name: 'Add limit' }));
+  await user.click(screen.getByRole('button', { name: 'Save rule' }));
+
+  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
+  const payload = updateRuleMutateAsync.mock.calls[0]?.[0];
+  expect(payload?.body?.match_claims?.exact_claims).toEqual({
+    hd: 'example.com',
+  });
+  expect(payload?.body?.jit_template?.allowed_upstreams).toEqual([
+    '00000000-0000-4000-8000-000000000077',
+  ]);
+  expect(payload?.body?.jit_template?.default_limits).toEqual([
+    { kind: 'requests', window_secs: 60, cap_micros: 0 },
+  ]);
+
+  // Verify 0-principal guidance renders when switching to explicit_principal.
+  await user.click(screen.getByRole('button', { name: 'Add rule' }));
+  await user.click(document.getElementById('fed-rule-mode') as HTMLElement);
+  await user.click(
+    await screen.findByRole('option', {
+      name: 'explicit_principal (fixed target)',
+    }),
+  );
+  expect(screen.getByText('No principals available')).toBeDefined();
+});
+
+test('rule modal distinguishes upstream load failure from empty upstream configuration', async () => {
+  const refetch = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(queries.useUpstreams).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: true,
+    error: new Error('upstream list unavailable'),
+    refetch,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({ rules: [] }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getAllByRole('button', { name: 'Add rule' })[0] as HTMLElement,
+  );
+  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+
+  expect(screen.getByText('Could not load upstreams.')).toBeDefined();
+  expect(
+    screen.queryByText('No upstreams configured (unrestricted by default).'),
+  ).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetch).toHaveBeenCalledTimes(1);
+});
+
+test('configuration tab pins viewport height with independent scroll panes and resets detail scroll on pane switch', async () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'gke-local',
+          issuer_url: 'https://container.googleapis.com/local',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+        {
+          id: 'fdis_2',
+          name: 'cloudflare-access',
+          issuer_url: 'https://runbear.cloudflareaccess.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000001,
+          updated_at_unix_secs: 1700000001,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({ rules: [] }),
+  );
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery({ identities: [] }),
+  );
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue(
+    successQuery({ signing_keys: [] }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+
+  const issuerScroll = screen.getByTestId('federation-issuer-list-scroll');
+  const detailScroll = screen.getByTestId('federation-detail-scroll');
+  const railFooter = screen.getByTestId('federation-rail-footer');
+
+  expect(issuerScroll.className).toContain('lg:overflow-y-auto');
+  expect(issuerScroll.className).toContain('lg:overscroll-contain');
+  expect(detailScroll.className).toContain('lg:overflow-y-auto');
+  expect(detailScroll.className).toContain('lg:overscroll-contain');
+  expect(railFooter.className).toContain('shrink-0');
+
+  const rootContainer = screen
+    .getByTestId('federation-split')
+    .closest('div.max-w-\\[90rem\\]');
+  expect(rootContainer?.className).toContain('lg:h-shell');
+  expect(rootContainer?.className).toContain('lg:min-h-[36rem]');
+
+  const scrollToSpy = vi.fn();
+  detailScroll.scrollTo = scrollToSpy;
+
+  await user.click(screen.getByRole('button', { name: /cloudflare-access/i }));
+  expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 });
+
+  await user.click(screen.getByRole('button', { name: /Signing keys/i }));
+  expect(scrollToSpy).toHaveBeenCalledTimes(2);
+
+  // Returning to the first issuer also resets detail scroll.
+  await user.click(screen.getByRole('button', { name: /gke-local/i }));
+  expect(scrollToSpy).toHaveBeenCalledTimes(3);
 });

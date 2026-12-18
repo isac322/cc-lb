@@ -22,9 +22,21 @@ impl BackendKind {
 pub struct RequestEventStreamFilters {
     pub principal_id: Option<String>,
     pub thread_id: Option<String>,
+    pub harness: Option<String>,
+    /// Exact logical session ID, independent of the raw `thread_id`.
+    pub harness_session_id: Option<String>,
+    /// Exact observed kind, falling back to the raw request kind when absent.
+    pub request_kind: Option<String>,
+    /// `harness` matches rows without an identified harness. `session` matches
+    /// rows without a logical session, raw thread, or API session ID. `kind`
+    /// matches rows whose effective kind is absent or `unknown`.
+    pub missing_identity: Option<String>,
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    /// With a provider scope, also include rows with no upstream and one of
+    /// these stored event kinds.
+    pub provider_unrouted_event_kinds: Option<Vec<cc_lb_request_log::RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     /// Endpoint classification filter. `Some(kinds)` matches rows whose
@@ -317,6 +329,52 @@ pub fn derive_pricing_completeness(input: PricingCompletenessInput) -> Option<Pr
     }
 }
 
+/// Upstream selection for a principal totals projection.
+#[derive(Debug, Clone, Copy)]
+pub enum PrincipalUsageScope<'a> {
+    All,
+    Upstreams(&'a [Uuid]),
+    /// One caller-defined partition per upstream. Each upstream may appear only once.
+    Partitioned(&'a [(Uuid, i16)]),
+}
+
+/// One principal's range totals within an optional caller-defined partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrincipalUsageTotal {
+    pub principal_id: String,
+    pub partition: Option<i16>,
+    pub pricing: PricingCompletenessInput,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_write_input_tokens: Option<u64>,
+    pub cache_write_input_tokens_30m: Option<u64>,
+    pub cache_write_input_tokens_12h: Option<u64>,
+    pub error_count: u64,
+    pub latency_count: u64,
+    pub latency_ms_sum: u64,
+    pub latency_ms_min: Option<u64>,
+    pub latency_ms_max: Option<u64>,
+    pub proxy_setup_ms_count: u64,
+    pub proxy_setup_ms_sum: u64,
+    pub shape_ms_count: u64,
+    pub shape_ms_sum: u64,
+    pub sign_ms_count: u64,
+    pub sign_ms_sum: u64,
+    pub upstream_ttfb_ms_count: u64,
+    pub upstream_ttfb_ms_sum: u64,
+    pub upstream_body_ms_count: u64,
+    pub upstream_body_ms_sum: u64,
+    pub cost_input_micros: Option<u64>,
+    pub cost_output_micros: Option<u64>,
+    pub cost_cache_creation_5m_micros: Option<u64>,
+    pub cost_cache_creation_1h_micros: Option<u64>,
+    pub cost_cache_read_micros: Option<u64>,
+    pub cost_cache_write_30m_micros: Option<u64>,
+    pub cost_cache_write_12h_micros: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageRollup {
     pub resolution: UsageRollupResolution,
@@ -408,20 +466,6 @@ pub struct OverviewExcludedErrorBucket {
     /// None is historical global-only residual; Some(nil) is an actual unknown upstream.
     pub upstream_id: Option<Uuid>,
     pub error_count: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageTokenInterval {
-    pub interval_id: u64,
-    pub upstream_id: Uuid,
-    pub start_unix_secs: u64,
-    pub end_unix_secs: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsageTokenIntervalSum {
-    pub interval_id: u64,
-    pub tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

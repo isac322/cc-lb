@@ -557,6 +557,7 @@ impl LimitEngine {
             record,
             principal_id,
             model,
+            false,
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
@@ -637,11 +638,63 @@ impl LimitEngine {
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
     ) -> Result<Reservation, RejectReason> {
+        self.reserve_async_inner(
+            view,
+            record,
+            principal_id,
+            model,
+            false,
+            max_tokens,
+            max_input_estimate,
+            cost_estimate_micros,
+        )
+        .await
+    }
+
+    /// Reserve after checking the same principal and model against this exact
+    /// `PrincipalView` snapshot. All other admission checks still apply.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_async_with_verified_model(
+        self: &Arc<Self>,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+        model: &str,
+        max_tokens: Option<i64>,
+        max_input_estimate: i64,
+        cost_estimate_micros: Option<i64>,
+    ) -> Result<Reservation, RejectReason> {
+        self.reserve_async_inner(
+            view,
+            record,
+            principal_id,
+            model,
+            true,
+            max_tokens,
+            max_input_estimate,
+            cost_estimate_micros,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reserve_async_inner(
+        self: &Arc<Self>,
+        view: &PrincipalView,
+        record: &StoredApiKeyRecord,
+        principal_id: &str,
+        model: &str,
+        model_already_allowed: bool,
+        max_tokens: Option<i64>,
+        max_input_estimate: i64,
+        cost_estimate_micros: Option<i64>,
+    ) -> Result<Reservation, RejectReason> {
         let plan = self.prepare_reservation_plan(
             view,
             record,
             principal_id,
             model,
+            model_already_allowed,
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,
@@ -727,6 +780,7 @@ impl LimitEngine {
         record: &StoredApiKeyRecord,
         principal_id: &str,
         model: &str,
+        model_already_allowed: bool,
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
@@ -756,7 +810,10 @@ impl LimitEngine {
             return Err(RejectReason::InvalidOutputCap { requested });
         }
 
-        if !model.is_empty() && !view.is_model_allowed(principal_id, model) {
+        if !model_already_allowed
+            && !model.is_empty()
+            && !view.is_model_allowed(principal_id, model)
+        {
             return Err(RejectReason::ModelNotAllowed);
         }
 
@@ -1100,6 +1157,7 @@ impl LimitEngine {
             record,
             principal_id,
             model,
+            false,
             max_tokens,
             max_input_estimate,
             cost_estimate_micros,

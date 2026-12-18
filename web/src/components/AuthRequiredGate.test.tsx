@@ -1,9 +1,15 @@
 // @vitest-environment jsdom
+import { QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
+import { qk } from '../lib/queries';
+import { queryClient } from '../lib/queryClient';
+import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
+import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
+import { RequestEventDrawer } from './ui/RequestEventDrawer';
 
 function SessionConsumer() {
   const session = useAuthSessionContext();
@@ -30,10 +36,12 @@ function unauthorizedResponse(authMode: 'static_token' | 'external') {
 describe('AuthRequiredGate', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
   });
 
   afterEach(() => {
     cleanup();
+    queryClient.clear();
     localStorage.clear();
     vi.unstubAllGlobals();
   });
@@ -50,6 +58,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),
@@ -70,6 +79,214 @@ describe('AuthRequiredGate', () => {
 
     expect(await screen.findByText('Protected content')).toBeDefined();
     expect(screen.getByText('alice:external')).toBeDefined();
+  });
+
+  it('sends X-CC-LB-View-As-Role and recovers if the viewed role is deleted', async () => {
+    setViewAsRoleId('deleted-role');
+    const seenHeaders: Array<string | null> = [];
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        const roleHeader = headers.get('X-CC-LB-View-As-Role');
+        seenHeaders.push(roleHeader);
+        if (roleHeader === 'deleted-role') {
+          return new Response(
+            JSON.stringify({
+              error: 'rbac_not_found',
+              message: 'The requested view-as role does not exist.',
+            }),
+            { status: 404, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return Response.json({
+          authority: 'https://access.example.com',
+          subject: 'alice',
+          kind: 'human',
+          provider_id: 'cloudflare',
+          email: 'alice@example.com',
+          display_name: 'Alice',
+          ...ENROLLED_SESSION_POLICY,
+          expires_at_unix_secs: null,
+          auth_mode: 'external',
+          view_as: null,
+        });
+      },
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthRequiredGate>
+        <SessionConsumer />
+      </AuthRequiredGate>,
+    );
+
+    expect(await screen.findByText('alice:external')).toBeDefined();
+    expect(seenHeaders).toEqual(['deleted-role', null]);
+    clearViewAsRoleId();
+  });
+
+  it('evicts cached request-event details when focus refresh revokes request_events:get', async () => {
+    let mayReadDetail = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          authority: 'https://access.example.com',
+          subject: 'alice',
+          kind: 'human',
+          provider_id: 'cloudflare',
+          email: null,
+          display_name: null,
+          ...ENROLLED_SESSION_POLICY,
+          mode: 'enforce',
+          permissions: mayReadDetail
+            ? ['request_events:list', 'request_events:get']
+            : ['request_events:list'],
+          expires_at_unix_secs: null,
+          auth_mode: 'external',
+          view_as: {
+            role_id: 'role-dev',
+            role_name: 'Developer',
+            role_kind: 'custom',
+          },
+        }),
+      ),
+    );
+    const slimRow = {
+      event_id: 'evt-1',
+      request_id: 'req-1',
+      ts: 1718553120,
+      ts_ms: 1718553120000,
+      status: 200,
+      duration_ms: 100,
+      _phase: 'final' as const,
+    };
+    queryClient.setQueryData(['request-event-detail', 'evt-1'], {
+      ...slimRow,
+      upstream_error_message: 'secret-detail-payload',
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthRequiredGate>
+          <SessionConsumer />
+          <RequestEventDrawer
+            event={slimRow}
+            principalName={null}
+            onClose={() => {}}
+          />
+        </AuthRequiredGate>
+      </QueryClientProvider>,
+    );
+    await screen.findByText('secret-detail-payload');
+
+    mayReadDetail = false;
+    fireEvent.focus(window);
+    await vi.waitFor(() =>
+      expect(screen.queryByText('secret-detail-payload')).toBeNull(),
+    );
+    expect(screen.getByText('Full request detail')).toBeDefined();
+    expect(
+      queryClient.getQueryData(['request-event-detail', 'evt-1']),
+    ).toBeUndefined();
+  });
+
+  it('evicts OAuth inventory and detail when account permission is revoked or the session ends', async () => {
+    let mayReadAccount = true;
+    let signedOut = false;
+    const fetchMock = vi.fn(async () =>
+      signedOut
+        ? unauthorizedResponse('external')
+        : Response.json({
+            authority: 'https://access.example.com',
+            subject: 'alice',
+            kind: 'human',
+            provider_id: 'cloudflare',
+            email: null,
+            display_name: null,
+            ...ENROLLED_SESSION_POLICY,
+            mode: 'enforce',
+            permissions: mayReadAccount
+              ? ['upstreams:read', 'upstreams:read_account']
+              : ['upstreams:read'],
+            expires_at_unix_secs: null,
+            auth_mode: 'external',
+          }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <AuthRequiredGate>
+        <SessionConsumer />
+      </AuthRequiredGate>,
+    );
+    await screen.findByText('alice:external');
+
+    const detail = qk.upstreamOauthStatus('oauth-1');
+    const metadata = qk.upstreamSubscriptionMetadata('oauth-1');
+    const seedCache = () => {
+      queryClient.setQueryData(qk.upstreams, {
+        upstreams: [
+          {
+            oauth_reconnect: { status: 'active' },
+            subscription_plan: { plan: 'pro' },
+          },
+        ],
+      });
+      queryClient.setQueryData(detail, { status: 'active' });
+      queryClient.setQueryData(metadata, {
+        account_email: 'alice@example.test',
+      });
+      queryClient.setQueryData(qk.status, { version: 'unrelated' });
+    };
+    seedCache();
+    mayReadAccount = false;
+    fireEvent.focus(window);
+    await vi.waitFor(() =>
+      expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined(),
+    );
+    expect(queryClient.getQueryData(detail)).toBeUndefined();
+    expect(queryClient.getQueryData(metadata)).toBeUndefined();
+    expect(queryClient.getQueryData(qk.status)).toEqual({
+      version: 'unrelated',
+    });
+    expect(screen.getByText('alice:external')).toBeDefined();
+
+    seedCache();
+    signedOut = true;
+    fireEvent.focus(window);
+    await screen.findByRole('heading', {
+      name: 'External authentication required',
+    });
+    expect(screen.queryByText('alice:external')).toBeNull();
+    expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined();
+    expect(queryClient.getQueryData(detail)).toBeUndefined();
+    expect(queryClient.getQueryData(metadata)).toBeUndefined();
+  });
+
+  it('tells a disabled person their access is disabled instead of offering a retry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: 'actor_disabled',
+            message: 'The target actor is disabled.',
+            details: null,
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    render(
+      <AuthRequiredGate>
+        <div>Protected content</div>
+      </AuthRequiredGate>,
+    );
+
+    expect(await screen.findByText('Admin access disabled')).toBeDefined();
+    expect(screen.queryByText('Unable to verify admin session')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByText('Protected content')).toBeNull();
   });
 
   it('renders the token form when the session is unauthorized and no token is stored', async () => {
@@ -178,6 +395,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),

@@ -101,6 +101,10 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
     if path == "/codex/realtime/calls" {
         return Body::from(b"native-sdp-response".as_slice()).into_response();
     }
+    if path == "/codex/images/generations" {
+        return Json(json!({"created": 1700000000, "data": [{"b64_json": "AAAA"}]}))
+            .into_response();
+    }
     if path == "/codex/responses" {
         let body = state.0.lock().unwrap().last().unwrap().2.clone();
         let value = serde_json::from_slice::<Value>(&body).ok();
@@ -111,6 +115,42 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
         {
             let s = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}\n\n";
             return Body::from(s).into_response();
+        }
+        if value
+            .as_ref()
+            .and_then(|value| value.get("input"))
+            .is_some_and(|input| input.to_string().contains("truncate_before_terminal"))
+        {
+            let s = concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n"
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(s))
+                .unwrap();
+        }
+        if value
+            .as_ref()
+            .and_then(|value| value.get("input"))
+            .is_some_and(|input| input.to_string().contains("keepalive_and_empty_data"))
+        {
+            let s = concat!(
+                ": pre-created keepalive\n\n",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                ": keep-alive\n\n",
+                "event: ping\n\n",
+                "data:\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"completed\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4},\"output\":[]}}\n\n"
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(s))
+                .unwrap();
         }
         if value
             .as_ref()
@@ -415,10 +455,26 @@ pub(crate) async fn setup(s: &common::TestServer, base: &str, c: &reqwest::Clien
         .await;
         assert!(d.is_object());
     }
-    let body = json!({"name":"oauth-test","kind":"openai_oauth","base_url":base,"oauth_tokens":{"access_token":"test-access","refresh_token":"","expires_at_unix_secs":4102444800u64,"account_id":"acct-test","scopes":[],"never_refresh":true},"warmup_enabled":false,"skip_preflight":true});
-    let (st, v, _) = admin(c, s, Method::POST, "/admin/v1/upstreams", Some(body), None).await;
-    assert_eq!(st, 201, "{v}");
-    v["id"].as_str().unwrap().to_owned()
+    common::create_upstream_with_credential(
+        c,
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": "oauth-test",
+            "kind": "openai_oauth",
+            "base_url": base,
+            "warmup_enabled": false,
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -522,6 +578,53 @@ async fn openai_oauth_public_responses_and_models() {
 }
 
 #[tokio::test]
+async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let s = common::spawn_test_server_with_openai_budget("").await;
+    let f = spawn().await;
+    let c = reqwest::Client::new();
+    setup(&s, &f.base, &c).await;
+    let key = &s.managed_key.plaintext;
+    let response = c
+        .post(format!(
+            "http://{}/openai/v1/chat/completions",
+            s.proxy_addr
+        ))
+        .bearer_auth(key)
+        .json(&json!({
+            "model": "gpt-test",
+            "messages": [{"role":"user","content":"keepalive_and_empty_data"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains(":\n\n"),
+        "expected canonical SSE keepalive comment in body={body}"
+    );
+    assert!(
+        !body.contains("keep-alive") && !body.contains("pre-created"),
+        "upstream comment text must not leak downstream: {body}"
+    );
+    assert!(
+        !body.contains("response.created") && !body.contains("invalid Responses SSE event"),
+        "must not leak raw Responses SSE or transform error: {body}"
+    );
+    assert!(
+        body.contains("\"content\":\"ok\""),
+        "expected translated chat content delta in body={body}"
+    );
+    assert!(
+        body.contains("data: [DONE]\n\n"),
+        "expected [DONE] sentinel in body={body}"
+    );
+}
+
+#[tokio::test]
 async fn openai_oauth_chat_stream_failure_before_output_is_http_error() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
@@ -556,23 +659,26 @@ async fn openai_oauth_chat_fanout_retries_all_choices_after_rate_limit() {
     let f = spawn_mixed_failover().await;
     let c = reqwest::Client::new();
     setup(&s, &f.base, &c).await;
-    let (status, value, _) = admin(
+    common::create_upstream_with_credential(
         &c,
-        &s,
-        Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name":"oauth-second",
-            "kind":"openai_oauth",
-            "base_url":f.base,
-            "oauth_tokens":{"access_token":"test-access-2","refresh_token":"","expires_at_unix_secs":4102444800u64,"account_id":"acct-test-2","scopes":[],"never_refresh":true},
-            "warmup_enabled":false,
-            "skip_preflight":true
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": "oauth-second",
+            "kind": "openai_oauth",
+            "base_url": f.base,
+            "warmup_enabled": false,
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access-2",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test-2",
+            "scopes": [],
+            "never_refresh": true,
         })),
-        None,
     )
     .await;
-    assert_eq!(status, 201, "{value}");
     let key = &s.managed_key.plaintext;
     let response = c
         .post(format!(
@@ -855,32 +961,26 @@ event: response.completed\ndata: {completed_ev}\n\n"
         assert_eq!(res.status(), 200);
     }
 
-    // Create OAuth upstream pointing at /codex.
-    let oauth_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    let oauth_id = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "oauth-tier-test",
             "kind": "openai_oauth",
             "base_url": format!("http://{fake_addr}/codex"),
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-tier-test",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    let oauth_status = oauth_res.status();
-    let oauth_body: Value = oauth_res.json().await.unwrap();
-    assert_eq!(oauth_status, 201, "{oauth_body}");
-    let oauth_id = oauth_body["id"].as_str().unwrap().to_owned();
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-tier-test",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await;
 
     let key = &server.managed_key.plaintext;
     let pool = SqlitePoolOptions::new()
@@ -1050,20 +1150,18 @@ event: response.completed\ndata: {completed_ev}\n\n"
         .unwrap();
     assert_eq!(disable_res.status(), 200);
 
-    let apikey_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "apikey-tier-control",
             "kind": "openai_api_key",
             "base_url": format!("http://{fake_addr}"),
-            "api_key_value": "sk-test-control",
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(apikey_res.status(), 201);
+        }),
+        common::FixtureCredential::ApiKey("sk-test-control"),
+    )
+    .await;
 
     let (api_stream_id, api_key_stream_tier, api_key_stream_cost) = send_and_wait(
         cases.len(),
@@ -1235,28 +1333,26 @@ event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_nu
         assert_eq!(res.status(), 200);
     }
 
-    let oauth_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "oauth-mixed-fanout",
             "kind": "openai_oauth",
             "base_url": format!("http://{fake_addr}/codex"),
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-fanout",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oauth_res.status(), 201);
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-fanout",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await;
 
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
@@ -1317,5 +1413,159 @@ event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_nu
             assert!(tokio::time::Instant::now() < wait_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwriting_explicit_originator()
+ {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    let fake = spawn().await;
+    let client = reqwest::Client::new();
+    setup(&server, &fake.base, &client).await;
+
+    // 1. Generic SDK client (no originator, Python-like User-Agent): must receive Codex UA + originator.
+    let res = client
+        .post(format!(
+            "http://{}/openai/v1/images/generations",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .header("user-agent", "python-urllib/3.12")
+        .json(&json!({"model": "gpt-image-2.5", "prompt": "a red square"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // 2. Caller that already supplies `originator`: preserve both originator and User-Agent.
+    let res2 = client
+        .post(format!(
+            "http://{}/openai/v1/images/generations",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .header("originator", "custom-originator")
+        .header("user-agent", "custom-client/2.0")
+        .json(&json!({"model": "gpt-image-2.5", "prompt": "a blue square"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+
+    let recorded: Vec<_> = fake
+        .state
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _, _)| path == "/codex/images/generations")
+        .cloned()
+        .collect();
+    assert_eq!(recorded.len(), 2);
+    fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    assert_eq!(recorded[0].0, "/codex/images/generations");
+    assert_eq!(header_val(&recorded[0].1, "user-agent"), Some("codex-cli"));
+    assert_eq!(
+        header_val(&recorded[0].1, "originator"),
+        Some("codex_cli_rs")
+    );
+    assert_eq!(recorded[1].0, "/codex/images/generations");
+    assert_eq!(
+        header_val(&recorded[1].1, "user-agent"),
+        Some("custom-client/2.0")
+    );
+    assert_eq!(
+        header_val(&recorded[1].1, "originator"),
+        Some("custom-originator")
+    );
+
+    // 3. Verify telemetry (`client_app`) for request 1 was NOT polluted to `codex_cli_rs`.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("sqlite://{}", server.sqlite_path.display()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = sqlx::query(
+            "SELECT client_app FROM request_events_v1 WHERE model = 'gpt-image-2.5' ORDER BY id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if rows.len() >= 2 {
+            let app0: Option<String> = rows[0].get("client_app");
+            assert_ne!(
+                app0.as_deref(),
+                Some("codex_cli_rs"),
+                "outbound Codex header normalization must not pollute client_app telemetry"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_chat_truncated_sse_surfaces_incomplete_stream_message_in_502_and_event_log()
+{
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    let fake = spawn().await;
+    let client = reqwest::Client::new();
+    setup(&server, &fake.base, &client).await;
+
+    let res = client
+        .post(format!(
+            "http://{}/openai/v1/chat/completions",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .json(&json!({
+            "model": "gpt-6-luna",
+            "stream": false,
+            "messages": [{"role": "user", "content": "truncate_before_terminal"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 502);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "upstream response ended before a terminal event"
+    );
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("sqlite://{}", server.sqlite_path.display()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = sqlx::query(
+            "SELECT upstream_error_message FROM request_events_v1 WHERE model = 'gpt-6-luna' AND list_status = 502",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if let Some(row) = rows.first() {
+            let msg: Option<String> = row.get("upstream_error_message");
+            assert_eq!(
+                msg.as_deref(),
+                Some("upstream response ended before a terminal event")
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

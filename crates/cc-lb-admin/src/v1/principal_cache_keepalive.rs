@@ -2,7 +2,7 @@ mod query;
 pub(crate) mod view;
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Path, Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
@@ -20,12 +20,13 @@ use self::{
 };
 use crate::AdminState;
 use crate::cache_keepalive_view::economics::{rates_from_catalog, renewal_avoided_micros};
+use crate::rbac::routes::ProtectedRouter;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/principals/{principal_id}/cache-keepalive",
-            get(list_cache_keepalive),
+            get(list_cache_keepalive).put(super::principals::update_cache_keepalive),
         )
         .route(
             "/admin/v1/principals/{principal_id}/cache-keepalive/detail",

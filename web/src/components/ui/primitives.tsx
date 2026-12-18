@@ -1,7 +1,7 @@
 import { AlertDialog as BaseAlertDialog } from '@base-ui/react/alert-dialog';
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
-import { Popover as BasePopover } from '@base-ui/react/popover';
+import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip';
 import {
   CircleAlert,
   CircleCheck,
@@ -14,18 +14,15 @@ import {
   type ButtonHTMLAttributes,
   cloneElement,
   createContext,
-  type FocusEventHandler,
+  Fragment,
   type HTMLAttributes,
   type InputHTMLAttributes,
   isValidElement,
   type KeyboardEvent,
-  type MouseEventHandler,
-  type PointerEventHandler,
   type ReactNode,
   useContext,
   useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -354,6 +351,23 @@ export function EmptyState({
 }
 
 // ─── Modal (Base UI Dialog) ────────────────────────────────────────────────────
+const MODAL_AUTO_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+  lg: 'max-w-[44rem]',
+} as const;
+
+const MODAL_WIZARD_SIZE_CLASS = {
+  sm: 'md:max-w-[25rem]',
+  md: 'md:max-w-[32rem]',
+  lg: 'md:max-w-[44rem]',
+} as const;
+
+const CONFIRM_SIZE_CLASS = {
+  sm: 'max-w-[25rem]',
+  md: 'max-w-[32rem]',
+} as const;
+
 export function Modal({
   open,
   onOpenChange,
@@ -362,6 +376,8 @@ export function Modal({
   children,
   footer,
   size = 'md',
+  layout = 'auto',
+  scrollResetKey,
   preventDismiss = false,
   finalFocus,
 }: {
@@ -375,12 +391,30 @@ export function Modal({
   children: ReactNode;
   footer?: ReactNode;
   size?: 'sm' | 'md' | 'lg';
+  layout?: 'auto' | 'wizard';
+  scrollResetKey?: string | number;
   preventDismiss?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: BaseDialog.Popup.Props['finalFocus'];
 }) {
-  const sizeClass =
-    size === 'sm' ? 'max-w-sm' : size === 'lg' ? 'max-w-2xl' : 'max-w-md';
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || scrollResetKey === undefined) return;
+    if (bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [open, scrollResetKey]);
+
+  const positionClass =
+    layout === 'wizard'
+      ? cx(
+          'h-dvh w-full max-w-none rounded-none border-0',
+          'md:h-[min(38rem,calc(100dvh-3rem))] md:w-full md:rounded-md md:border',
+          MODAL_WIZARD_SIZE_CLASS[size],
+        )
+      : cx(
+          'w-full max-h-[calc(100dvh-2rem)] rounded-md border md:max-h-[min(82dvh,44rem)]',
+          MODAL_AUTO_SIZE_CLASS[size],
+        );
+
   return (
     <BaseDialog.Root
       open={open}
@@ -392,48 +426,76 @@ export function Modal({
       }}
     >
       <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseDialog.Popup
-          finalFocus={finalFocus}
+        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseDialog.Viewport
+          data-slot="dialog-viewport"
           className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh]',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
-            sizeClass,
+            'fixed inset-0 z-50 flex items-center justify-center',
+            layout === 'wizard' ? 'p-0 md:p-6' : 'p-4 md:p-6',
           )}
         >
-          <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
-            <div className="min-w-0">
-              <BaseDialog.Title className="text-title-section text-text">
-                {title}
-              </BaseDialog.Title>
-              {description ? (
-                <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
-                  {description}
-                </BaseDialog.Description>
-              ) : null}
-            </div>
-            <BaseDialog.Close
-              aria-label="Close dialog"
-              disabled={preventDismiss}
-              aria-disabled={preventDismiss || undefined}
-              className={cx(
-                'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
-                'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
-                'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                'disabled:control-disabled',
-              )}
+          <BaseDialog.Popup
+            finalFocus={finalFocus}
+            data-dialog-layout={layout}
+            data-dialog-size={size}
+            className={cx(
+              'relative outline-none bg-bg-sub border-subtle-strong shadow-overlay',
+              'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+              positionClass,
+            )}
+          >
+            <div
+              data-slot="dialog-header"
+              className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle"
             >
-              <X className="w-4 h-4" />
-            </BaseDialog.Close>
-          </div>
-          <div className="flex-1 p-4 overflow-y-auto">{children}</div>
-          {footer ? (
-            <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
-              {footer}
+              <div className="min-w-0">
+                <BaseDialog.Title className="text-title-section text-text">
+                  {title}
+                </BaseDialog.Title>
+                {description ? (
+                  <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
+                    {description}
+                  </BaseDialog.Description>
+                ) : null}
+              </div>
+              <BaseDialog.Close
+                aria-label="Close dialog"
+                disabled={preventDismiss}
+                aria-disabled={preventDismiss || undefined}
+                className={cx(
+                  'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
+                  'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
+                  'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                  'disabled:control-disabled',
+                )}
+              >
+                <X className="w-4 h-4" />
+              </BaseDialog.Close>
             </div>
-          ) : null}
-        </BaseDialog.Popup>
+            <div
+              ref={bodyRef}
+              data-slot="dialog-body"
+              className={
+                layout === 'wizard'
+                  ? 'min-h-0 flex flex-col md:flex-row overflow-hidden'
+                  : 'min-h-0 overflow-y-auto p-4'
+              }
+            >
+              {children}
+            </div>
+            {footer ? (
+              <div
+                data-slot="dialog-footer"
+                className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+              >
+                {footer}
+              </div>
+            ) : null}
+          </BaseDialog.Popup>
+        </BaseDialog.Viewport>
       </BaseDialog.Portal>
     </BaseDialog.Root>
   );
@@ -446,11 +508,13 @@ export function ConfirmDialog({
   description,
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
+  size = 'sm',
   destructive = false,
   onConfirm,
   confirmDisabled = false,
   pending = false,
   closeOnConfirm = true,
+  finalFocus,
   children,
 }: {
   open: boolean;
@@ -461,11 +525,13 @@ export function ConfirmDialog({
   children?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
+  size?: 'sm' | 'md';
   destructive?: boolean;
   onConfirm: () => void;
   confirmDisabled?: boolean;
   pending?: boolean;
   closeOnConfirm?: boolean;
+  finalFocus?: BaseAlertDialog.Popup.Props['finalFocus'];
 }) {
   // While the confirmed action is in flight the dialog owns the interaction:
   // no backdrop click, Escape or Cancel may tear it down mid-request.
@@ -482,63 +548,72 @@ export function ConfirmDialog({
       }}
     >
       <BaseAlertDialog.Portal>
-        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseAlertDialog.Popup
-          className={cx(
-            'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
-            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh] max-w-sm',
-            'transition-[opacity,scale] duration-150 ease-out data-[ending-style]:opacity-0 data-[ending-style]:scale-95 data-[starting-style]:opacity-0 data-[starting-style]:scale-95',
-          )}
+        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+        <BaseAlertDialog.Viewport
+          data-slot="dialog-viewport"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
         >
-          <div className="px-4 pt-4">
-            <BaseAlertDialog.Title className="text-title-card text-text">
-              {title}
-            </BaseAlertDialog.Title>
-          </div>
-          <div className="flex-1 px-4 pt-2 pb-4 overflow-y-auto">
-            {description ? (
-              <BaseAlertDialog.Description className="text-body text-text-muted">
-                {description}
-              </BaseAlertDialog.Description>
-            ) : null}
-            {children ? <div className="mt-3">{children}</div> : null}
-          </div>
-          <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
-            {/* A destructive confirm must not be one stray Enter away: focus
+          <BaseAlertDialog.Popup
+            finalFocus={finalFocus}
+            data-dialog-size={size}
+            className={cx(
+              'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
+              'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+              CONFIRM_SIZE_CLASS[size],
+            )}
+          >
+            <div data-slot="dialog-header" className="px-4 pt-4">
+              <BaseAlertDialog.Title className="text-title-card text-text">
+                {title}
+              </BaseAlertDialog.Title>
+            </div>
+            <div
+              data-slot="dialog-body"
+              className="min-h-0 px-4 pt-2 pb-4 overflow-y-auto"
+            >
+              {description ? (
+                <BaseAlertDialog.Description className="text-body text-text-muted">
+                  {description}
+                </BaseAlertDialog.Description>
+              ) : null}
+              {children ? <div className="mt-3">{children}</div> : null}
+            </div>
+            <div
+              data-slot="dialog-footer"
+              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+            >
+              {/* A destructive confirm must not be one stray Enter away: focus
                 lands on Cancel, and on the confirm button otherwise. */}
-            <Button
-              autoFocus={destructive}
-              variant="secondary"
-              disabled={pending}
-              onClick={requestClose}
-            >
-              {cancelLabel}
-            </Button>
-            <Button
-              autoFocus={!destructive}
-              disabled={confirmDisabled}
-              loading={pending}
-              onClick={() => {
-                onConfirm();
-                if (closeOnConfirm) onOpenChange(false);
-              }}
-              variant={destructive ? 'danger-solid' : 'primary'}
-            >
-              {confirmLabel}
-            </Button>
-          </div>
-        </BaseAlertDialog.Popup>
+              <Button
+                autoFocus={destructive}
+                variant="secondary"
+                disabled={pending}
+                onClick={requestClose}
+              >
+                {cancelLabel}
+              </Button>
+              <Button
+                autoFocus={!destructive}
+                disabled={confirmDisabled}
+                loading={pending}
+                onClick={() => {
+                  onConfirm();
+                  if (closeOnConfirm) onOpenChange(false);
+                }}
+                variant={destructive ? 'danger-solid' : 'primary'}
+              >
+                {confirmLabel}
+              </Button>
+            </div>
+          </BaseAlertDialog.Popup>
+        </BaseAlertDialog.Viewport>
       </BaseAlertDialog.Portal>
     </BaseAlertDialog.Root>
   );
 }
-
-type HintChildProps = {
-  onPointerEnter?: PointerEventHandler;
-  onPointerLeave?: PointerEventHandler;
-  onFocus?: FocusEventHandler;
-  onClick?: MouseEventHandler;
-};
 
 export function Hint({
   label,
@@ -561,112 +636,71 @@ export function Hint({
    */
   openOnActivate?: boolean;
 }) {
-  const [engaged, setEngaged] = useState(false);
   const [open, setOpen] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const triggerRef = useRef<HTMLElement>(null);
-  const transferFocusRef = useRef(false);
+  const tooltipId = useId();
+  const enabled = Boolean(label);
 
-  useLayoutEffect(() => {
-    // Engagement replaces the lightweight trigger. Transfer actual focus only;
-    // a pointer hover must leave the operator's current focus alone.
-    if (engaged && transferFocusRef.current) {
-      transferFocusRef.current = false;
-      triggerRef.current?.focus({ preventScroll: true });
-    }
-  }, [engaged]);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-  const engage = (trigger: Element) => {
-    transferFocusRef.current = trigger === document.activeElement;
-    setEngaged(true);
-    setOpen(true);
-  };
-  if (!label) return children;
-
-  if (!engaged) {
-    if (isValidElement<HintChildProps>(children)) {
-      const childElement = children;
-      return cloneElement(childElement, {
-        onPointerEnter: (e) => {
-          childElement.props.onPointerEnter?.(e);
-          const trigger = e.currentTarget;
-          timerRef.current = setTimeout(() => engage(trigger), 200);
-        },
-        onPointerLeave: (e) => {
-          childElement.props.onPointerLeave?.(e);
-          if (timerRef.current) clearTimeout(timerRef.current);
-        },
-        onFocus: (e) => {
-          childElement.props.onFocus?.(e);
-          if (!openOnFocus) return;
-          engage(e.currentTarget);
-        },
-        onClick: (e) => {
-          if (stopClickPropagation) e.stopPropagation();
-          childElement.props.onClick?.(e);
-          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
-        },
-      });
-    }
-    return (
-      <span
-        onPointerEnter={(e) => {
-          const trigger = e.currentTarget;
-          timerRef.current = setTimeout(() => engage(trigger), 200);
-        }}
-        onPointerLeave={() => {
-          if (timerRef.current) clearTimeout(timerRef.current);
-        }}
-        onFocus={(e) => {
-          if (!openOnFocus) return;
-          engage(e.currentTarget);
-        }}
-        onClick={(e) => {
-          if (stopClickPropagation) e.stopPropagation();
-          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
-        }}
-      >
-        {children}
-      </span>
+  const trigger =
+    isValidElement<Pick<HTMLAttributes<HTMLElement>, 'aria-describedby'>>(
+      children,
+    ) && children.type !== Fragment ? (
+      children
+    ) : (
+      <span>{children}</span>
     );
-  }
 
+  // Mount the trigger once. Focus can open its hint between mouse down and up.
+  // Base UI mounts the portal contents only while the hint is open.
   return (
-    <BasePopover.Root open={open} onOpenChange={setOpen}>
-      <BasePopover.Trigger
-        ref={(element: HTMLElement | null) => {
-          triggerRef.current = element;
-        }}
+    <BaseTooltip.Root
+      open={open}
+      disabled={!enabled}
+      onOpenChange={(next, details) => {
+        // Blurring a closed trigger must not cancel an in-progress hover.
+        if (
+          details.reason === 'trigger-focus' &&
+          (next ? !openOnFocus : !open)
+        ) {
+          details.cancel();
+          return;
+        }
+        setOpen(next);
+      }}
+    >
+      <BaseTooltip.Trigger
         delay={200}
-        onFocus={() => {
-          if (openOnFocus) setOpen(true);
-        }}
-        onClick={(event: React.MouseEvent) => {
-          if (stopClickPropagation) event.stopPropagation();
-        }}
-        openOnHover
-        render={isValidElement(children) ? children : <span />}
-      >
-        {!isValidElement(children) ? children : null}
-      </BasePopover.Trigger>
-      <BasePopover.Portal>
-        <BasePopover.Positioner className="z-50" side={side} sideOffset={4}>
-          {/* Tall breakdowns scroll inside the popup instead of running past the viewport edge. */}
-          <BasePopover.Popup
-            initialFocus={false}
-            finalFocus={false}
-            className="max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
-          >
-            {label}
-          </BasePopover.Popup>
-        </BasePopover.Positioner>
-      </BasePopover.Portal>
-    </BasePopover.Root>
+        closeOnClick={false}
+        onFocus={enabled && openOnFocus ? () => setOpen(true) : undefined}
+        onClick={
+          enabled
+            ? (event) => {
+                if (stopClickPropagation) event.stopPropagation();
+                if (!openOnFocus) setOpen((current) => !current);
+                else if (openOnActivate) setOpen(true);
+              }
+            : undefined
+        }
+        render={
+          enabled && open && !trigger.props['aria-describedby']
+            ? cloneElement(trigger, { 'aria-describedby': tooltipId })
+            : trigger
+        }
+      />
+      {enabled ? (
+        <BaseTooltip.Portal>
+          <BaseTooltip.Positioner className="z-50" side={side} sideOffset={4}>
+            {/* Tall breakdowns scroll inside the popup instead of running past the viewport edge. */}
+            <BaseTooltip.Popup
+              id={tooltipId}
+              role="tooltip"
+              className="max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
+            >
+              {label}
+            </BaseTooltip.Popup>
+          </BaseTooltip.Positioner>
+        </BaseTooltip.Portal>
+      ) : null}
+    </BaseTooltip.Root>
   );
 }
 
@@ -784,51 +818,6 @@ export function Section({
       ) : null}
       {children}
     </section>
-  );
-}
-
-// ─── PageContainer ───────────────────────────────────────────────────────────
-export function PageContainer({
-  children,
-  className,
-  'data-testid': testId,
-}: {
-  children: ReactNode;
-  className?: string;
-  'data-testid'?: string;
-}) {
-  return (
-    <div
-      data-testid={testId}
-      className={cx(
-        'px-4 pt-5 pb-10 md:px-8 md:pt-8 lg:px-10 lg:pt-10 lg:pb-16 w-full max-w-[90rem] mx-auto space-y-12 lg:space-y-16',
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-export function FullPage({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      className={cx(
-        // Viewport-fit console with an inner scroller from `md` (`h-shell`:
-        // viewport minus top bar and, below `lg`, the tab bar); below `md`
-        // the page scrolls normally so open filters never squeeze the rows away.
-        'flex flex-col md:h-shell min-h-0 px-4 md:px-8 pt-4 md:pt-6 pb-4 w-full max-w-[120rem] mx-auto',
-        className,
-      )}
-    >
-      {children}
-    </div>
   );
 }
 

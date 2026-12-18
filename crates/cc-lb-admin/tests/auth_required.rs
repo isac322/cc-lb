@@ -30,7 +30,7 @@ fn test_state_with_auth(admin_auth: Arc<AdminAuthenticator>) -> AdminState {
         aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
-        config: Arc::new(config),
+        config: Arc::new(admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth,
@@ -202,6 +202,7 @@ impl FakeVerifiedProvider {
             display_name: Some(subject.to_owned()),
             groups: Vec::new(),
             expires_at_unix_secs: None,
+            view_as_role: None,
         }
     }
 }
@@ -285,7 +286,18 @@ async fn new_provider_plugs_into_audit_without_handler_changes() {
     let admin_auth = Arc::new(AdminAuthenticator::new(vec![Arc::new(
         FakeVerifiedProvider::from_header(),
     )]));
-    let server = admin_test_common::spawn_admin_server_with_auth(admin_auth).await;
+    let server = admin_test_common::spawn_admin_server_with_profile(
+        admin_auth,
+        cc_lb_config::AdminAuthConfig {
+            providers: vec![cc_lb_config::AdminAuthProviderConfig::CloudflareAccess {
+                id: "fake-provider".to_owned(),
+                team_domain: "https://fake.example".to_owned(),
+                audiences: vec!["fixture".to_owned()],
+                header: "x-test-user".to_owned(),
+            }],
+        },
+    )
+    .await;
 
     let draft =
         serde_json::to_value(cc_lb_config::Config::default()).expect("default config serializes");

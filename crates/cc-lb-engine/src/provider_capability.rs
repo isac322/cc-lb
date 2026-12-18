@@ -40,7 +40,24 @@ pub(crate) enum ProviderCapability {
     XaiResponses,
     XaiResponsesCompact,
     XaiChatCompletions,
+    XaiImages,
+    XaiVideos,
+    XaiVideoPoll,
+    XaiTts,
     XaiModels,
+    XaiImageModels,
+}
+
+/// Wire-level request/response schema family, independent of provider identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WireFamily {
+    AnthropicMessages,
+    AnthropicLegacy,
+    Responses,
+    ChatCompletions,
+    OpenaiLegacy,
+    GeminiNative,
+    None,
 }
 
 /// Wire-level usage formats, independent of the credential used to dispatch.
@@ -55,6 +72,7 @@ pub(crate) enum UsageShape {
     OpenaiEmbeddings,
     OpenaiAudio,
     OpenaiImages,
+    XaiImages,
     GeminiGenerateContent,
     GeminiEmbed,
     None,
@@ -96,12 +114,155 @@ impl ProviderCapability {
             Self::XaiResponses
             | Self::XaiResponsesCompact
             | Self::XaiChatCompletions
-            | Self::XaiModels => Provider::Xai,
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
+            | Self::XaiModels
+            | Self::XaiImageModels => Provider::Xai,
         }
     }
 
     pub(crate) const fn is_chat_completions_wire(self) -> bool {
         matches!(self, Self::OpenaiChatCompletions | Self::XaiChatCompletions)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn wire(self) -> WireFamily {
+        match self {
+            Self::AnthropicMessages | Self::AnthropicCountTokens => WireFamily::AnthropicMessages,
+            Self::AnthropicComplete => WireFamily::AnthropicLegacy,
+            Self::OpenaiResponses
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiResponsesCompact
+            | Self::XaiResponses
+            | Self::XaiResponsesCompact => WireFamily::Responses,
+            Self::OpenaiChatCompletions
+            | Self::GeminiOpenaiChatCompletions
+            | Self::XaiChatCompletions => WireFamily::ChatCompletions,
+            Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts => WireFamily::OpenaiLegacy,
+            Self::GeminiGenerateContent
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict => WireFamily::GeminiNative,
+            Self::AnthropicModels
+            | Self::OpenaiModels
+            | Self::GeminiModels
+            | Self::GeminiOpenaiModels
+            | Self::XaiModels
+            | Self::XaiImageModels => WireFamily::None,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn is_compaction(self) -> bool {
+        match self {
+            Self::OpenaiResponsesCompact | Self::XaiResponsesCompact => true,
+            Self::AnthropicMessages
+            | Self::AnthropicCountTokens
+            | Self::AnthropicModels
+            | Self::AnthropicComplete
+            | Self::OpenaiResponses
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiChatCompletions
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::OpenaiModels
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiGenerateContent
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict
+            | Self::GeminiModels
+            | Self::GeminiOpenaiChatCompletions
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages
+            | Self::GeminiOpenaiModels
+            | Self::XaiResponses
+            | Self::XaiChatCompletions
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
+            | Self::XaiModels
+            | Self::XaiImageModels => false,
+        }
+    }
+
+    /// Returns whether successful completion of this operation reflects real
+    /// inference/generation compute health and may claim recovery probes or
+    /// decay overload CUSUM. Metadata/catalog/token-count/polling routes stay
+    /// excluded so e.g. `GET /v1/models` 200 cannot heal an overloaded inference
+    /// upstream.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn counts_for_health_recovery(self) -> bool {
+        match self {
+            Self::AnthropicMessages
+            | Self::AnthropicComplete
+            | Self::OpenaiResponses
+            | Self::OpenaiResponsesCompact
+            | Self::OpenaiChatCompletions
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::GeminiGenerateContent
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict
+            | Self::GeminiOpenaiChatCompletions
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages
+            | Self::XaiResponses
+            | Self::XaiResponsesCompact
+            | Self::XaiChatCompletions
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiTts => true,
+            Self::AnthropicCountTokens
+            | Self::AnthropicModels
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiModels
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiModels
+            | Self::GeminiOpenaiModels
+            | Self::XaiVideoPoll
+            | Self::XaiModels
+            | Self::XaiImageModels => false,
+        }
     }
 
     pub(crate) const fn usage_shape(self) -> UsageShape {
@@ -117,6 +278,7 @@ impl ProviderCapability {
             Self::OpenaiEmbeddings | Self::GeminiOpenaiEmbeddings => UsageShape::OpenaiEmbeddings,
             Self::OpenaiAudioTranscriptions | Self::OpenaiAudio => UsageShape::OpenaiAudio,
             Self::OpenaiImages => UsageShape::OpenaiImages,
+            Self::XaiImages => UsageShape::XaiImages,
             Self::GeminiGenerateContent => UsageShape::GeminiGenerateContent,
             Self::GeminiEmbedContent => UsageShape::GeminiEmbed,
             Self::AnthropicCountTokens
@@ -136,7 +298,11 @@ impl ProviderCapability {
             | Self::GeminiModels
             | Self::GeminiOpenaiImages
             | Self::GeminiOpenaiModels
-            | Self::XaiModels => UsageShape::None,
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
+            | Self::XaiModels
+            | Self::XaiImageModels => UsageShape::None,
         }
     }
 }
@@ -178,10 +344,27 @@ pub(crate) fn classify(
         Provider::Xai => match (method, path) {
             (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
             (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
+            (&Method::POST, "/v1/images/generations" | "/v1/images/edits") => Some(C::XaiImages),
+            (&Method::POST, "/v1/videos/generations") => Some(C::XaiVideos),
             (&Method::GET, path)
-                if model_catalog(path, "/v1/models", false) && safe_openai_resource_path(path) =>
+                if safe_openai_resource_path(path)
+                    && path.strip_prefix("/v1/videos/").is_some_and(|id| {
+                        !id.is_empty() && !id.contains('/') && id != "generations"
+                    }) =>
             {
-                Some(C::XaiModels)
+                Some(C::XaiVideoPoll)
+            }
+            (&Method::POST, "/v1/tts") => Some(C::XaiTts),
+            (&Method::GET, path)
+                if (model_catalog(path, "/v1/models", false)
+                    || model_catalog(path, "/v1/image-generation-models", false))
+                    && safe_openai_resource_path(path) =>
+            {
+                Some(if path.starts_with("/v1/image-generation-models") {
+                    C::XaiImageModels
+                } else {
+                    C::XaiModels
+                })
             }
             _ => None,
         },
@@ -297,6 +480,11 @@ fn xai_scope_classifies_only_xai_native_operations() {
             C::XaiResponsesCompact,
         ),
         (Method::POST, "/v1/chat/completions", C::XaiChatCompletions),
+        (Method::POST, "/v1/images/generations", C::XaiImages),
+        (Method::POST, "/v1/images/edits", C::XaiImages),
+        (Method::POST, "/v1/videos/generations", C::XaiVideos),
+        (Method::GET, "/v1/videos/vid_123", C::XaiVideoPoll),
+        (Method::POST, "/v1/tts", C::XaiTts),
         (Method::GET, "/v1/models", C::XaiModels),
         (
             Method::GET,
@@ -304,6 +492,16 @@ fn xai_scope_classifies_only_xai_native_operations() {
             C::XaiModels,
         ),
         (Method::GET, "/v1/models/grok-4.7", C::XaiModels),
+        (
+            Method::GET,
+            "/v1/image-generation-models",
+            C::XaiImageModels,
+        ),
+        (
+            Method::GET,
+            "/v1/image-generation-models/grok-imagine-image",
+            C::XaiImageModels,
+        ),
     ] {
         assert_eq!(classify(&method, path, Some(Provider::Xai)), Some(expected));
         assert_ne!(
@@ -320,9 +518,30 @@ fn xai_scope_classifies_only_xai_native_operations() {
         &Method::POST,
         "/v1/responses/input_tokens"
     ));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/images/variations"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/images/img_1"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/generations"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/vid_1/extra"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/.."));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/vid@1"));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/videos/vid_1"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/tts"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/a/b"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/grok@preview"));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/a/b"
+    ));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/"
+    ));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/grok@preview"
+    ));
     assert!(!is_xai_http_route(&Method::POST, "/v1/messages"));
 }
 
@@ -467,8 +686,16 @@ fn gemini_cached_contents_model_supported(model: &str) -> bool {
         })
 }
 
-fn gemini_action(path: &str, action: &str) -> bool {
+/// Strips the Gemini API model collection prefix. The public API serves model
+/// actions under both the stable `v1` and the `v1beta` version; current Google
+/// Gen AI SDKs default to `v1`.
+fn gemini_model_path(path: &str) -> Option<&str> {
     path.strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+}
+
+fn gemini_action(path: &str, action: &str) -> bool {
+    gemini_model_path(path)
         .and_then(|model_path| model_path.rsplit_once(':'))
         .is_some_and(|(model, suffix)| {
             !model.is_empty() && !model.contains(['/', ':']) && suffix == action
@@ -476,7 +703,7 @@ fn gemini_action(path: &str, action: &str) -> bool {
 }
 
 fn legacy_gemini_action(path: &str, action: &str) -> bool {
-    path.strip_prefix("/v1beta/models/")
+    gemini_model_path(path)
         .and_then(|model_path| model_path.rsplit_once(':'))
         .is_some_and(|(model, suffix)| !model.is_empty() && suffix == action)
 }
@@ -506,6 +733,26 @@ mod tests {
                 Method::POST,
                 "/v1beta/models/gemini-2.5-flash:countTokens",
                 true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:generateContent",
+                true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:streamGenerateContent",
+                true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:countTokens",
+                true,
+            ),
+            (
+                Method::GET,
+                "/v1/models/gemini-2.5-flash:generateContent",
+                false,
             ),
             (Method::GET, "/v1beta/models", false),
             (Method::POST, "/v1beta/cachedContents", false),
@@ -557,6 +804,18 @@ mod tests {
             ),
             (
                 "/v1beta/models/gemini-2.5-pro:countTokens",
+                ProviderCapability::GeminiCountTokens,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:generateContent",
+                ProviderCapability::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:streamGenerateContent",
+                ProviderCapability::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:countTokens",
                 ProviderCapability::GeminiCountTokens,
             ),
         ] {
@@ -996,5 +1255,30 @@ mod tests {
                 &json!({"model": model}),
             ));
         }
+    }
+
+    #[test]
+    fn wire_family_and_compaction_flags_cover_capabilities() {
+        use super::{ProviderCapability as C, WireFamily};
+        assert_eq!(C::AnthropicMessages.wire(), WireFamily::AnthropicMessages);
+        assert_eq!(C::AnthropicComplete.wire(), WireFamily::AnthropicLegacy);
+        assert_eq!(C::OpenaiResponses.wire(), WireFamily::Responses);
+        assert_eq!(C::OpenaiResponsesCompact.wire(), WireFamily::Responses);
+        assert_eq!(C::XaiResponses.wire(), WireFamily::Responses);
+        assert_eq!(C::XaiResponsesCompact.wire(), WireFamily::Responses);
+        assert_eq!(C::OpenaiChatCompletions.wire(), WireFamily::ChatCompletions);
+        assert_eq!(C::XaiChatCompletions.wire(), WireFamily::ChatCompletions);
+        assert_eq!(
+            C::GeminiOpenaiChatCompletions.wire(),
+            WireFamily::ChatCompletions
+        );
+        assert!(C::OpenaiChatCompletions.is_chat_completions_wire());
+        assert!(C::XaiChatCompletions.is_chat_completions_wire());
+        assert!(!C::GeminiOpenaiChatCompletions.is_chat_completions_wire());
+        assert_eq!(C::GeminiGenerateContent.wire(), WireFamily::GeminiNative);
+        assert!(C::OpenaiResponsesCompact.is_compaction());
+        assert!(C::XaiResponsesCompact.is_compaction());
+        assert!(!C::XaiResponses.is_compaction());
+        assert!(!C::OpenaiResponses.is_compaction());
     }
 }

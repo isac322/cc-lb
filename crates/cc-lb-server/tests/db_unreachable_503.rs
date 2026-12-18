@@ -7,7 +7,9 @@ use std::process::{Command, Output};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::common::{build_app_for_testing_postgres, seed_app_testing_storage};
+use crate::common::{
+    POSTGRES_TEST_SCHEMA, reset_app_testing_postgres_schema, seed_app_testing_storage,
+};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, Response, StatusCode};
@@ -68,7 +70,9 @@ async fn db_unreachable_returns_503_with_retry_after() -> TestResult<()> {
     let before = proxy_messages(&app, &api_key).await?;
     assert_eq!(before.status(), StatusCode::OK);
 
-    stop_postgres()?;
+    // Keep the listener runnable on this current-thread runtime. Blocking
+    // here freezes the positive-key cache at its pre-disconnect epoch.
+    tokio::task::spawn_blocking(stop_postgres).await??;
     let started = Instant::now();
     let unavailable = proxy_messages(&app, &api_key).await?;
     let elapsed = started.elapsed();
@@ -100,8 +104,10 @@ async fn db_recovery_after_restart() -> TestResult<()> {
     let before = proxy_messages(&app, &api_key).await?;
     assert_eq!(before.status(), StatusCode::OK);
 
-    stop_postgres()?;
-    start_postgres()?;
+    // Keep the listener runnable on this current-thread runtime. Blocking
+    // here freezes the positive-key cache at its pre-disconnect epoch.
+    tokio::task::spawn_blocking(stop_postgres).await??;
+    tokio::task::spawn_blocking(start_postgres).await??;
     wait_postgres_ready(&url).await?;
 
     let after = proxy_messages(&app, &api_key).await?;
@@ -204,15 +210,17 @@ async fn build_api_key_app_for_testing_postgres(
     database_url: &str,
 ) -> TestResult<(App, RunningUpstream)> {
     let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
-    let fixture_app = build_app_for_testing_postgres(database_url, clock.clone()).await?;
-    drop(fixture_app);
-    reset_managed_key_tables(database_url).await?;
-
+    // Seed only this test's listener. Reusing the public schema leaves the
+    // previous test's upstream pointing at a closed ephemeral port.
+    reset_app_testing_postgres_schema(database_url).await?;
     let upstream = spawn_ok_upstream().await?;
+    let options = database_url
+        .parse::<sqlx::postgres::PgConnectOptions>()?
+        .options([("search_path", POSTGRES_TEST_SCHEMA)]);
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .acquire_timeout(Duration::from_millis(100))
-        .connect(database_url)
+        .connect_with(options)
         .await?;
     let managed_store: Arc<dyn ManagedKeyStore> = Arc::new(PostgresManagedKeyStore::new(
         pool.clone(),
@@ -221,6 +229,7 @@ async fn build_api_key_app_for_testing_postgres(
     ));
     let storage: Arc<dyn StorageTrait> =
         Arc::new(PostgresStorage::new(pool.clone(), clock.clone()));
+    storage.initialize().await?;
     seed_app_testing_storage(
         storage.as_ref(),
         Some(Url::parse(&format!("http://{}", upstream.addr))?),
@@ -238,21 +247,6 @@ async fn build_api_key_app_for_testing_postgres(
     .await?;
 
     Ok((app, upstream))
-}
-
-async fn reset_managed_key_tables(database_url: &str) -> TestResult<()> {
-    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(database_url)
-        .await?;
-    let storage: Arc<dyn StorageTrait> = Arc::new(PostgresStorage::new(pool.clone(), clock));
-    storage.initialize().await?;
-    sqlx::query("TRUNCATE managed_api_key_index_v1, managed_api_keys_v1")
-        .execute(&pool)
-        .await?;
-    pool.close().await;
-    Ok(())
 }
 
 #[allow(clippy::field_reassign_with_default)]
@@ -309,7 +303,6 @@ async fn issue_key(app: &App) -> TestResult<String> {
                 .body(Body::from(
                     json!({
                         "label": "db unreachable chaos key",
-                        "upstream_kind": "anthropic_key",
                     })
                     .to_string(),
                 ))?,

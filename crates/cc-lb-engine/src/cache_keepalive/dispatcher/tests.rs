@@ -1359,6 +1359,41 @@ async fn read_only_keepalive_official_header_only_has_no_eligible_prefix()
 }
 
 #[tokio::test]
+async fn stopped_openai_key_cannot_renew_an_existing_snapshot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut fixture = billing_keepalive_observation_fixture(
+        UpstreamKind::OpenaiApiKey,
+        Some("https://api.openai.com"),
+        false,
+    )?;
+    fixture.snapshot.surface = Some("responses".to_owned());
+    fixture.snapshot.ttl = cc_lb_storage_api::CacheTtl::Ttl30m;
+    let upstream = fixture
+        .dispatcher
+        .upstream_store
+        .get_by_id(fixture.snapshot.upstream_id)
+        .await?
+        .unwrap();
+    fixture.dispatcher.dynamic_view.load().api_key_stops.record(
+        &upstream,
+        cc_lb_storage_api::ApiKeyStopReason::Billing,
+        "gpt-4.1",
+    );
+    let outcome = fixture
+        .dispatcher
+        .dispatch(
+            &fixture.snapshot,
+            KeepaliveDispatchContext::new(None, "blocked".to_owned(), u64::MAX),
+        )
+        .await;
+    assert!(
+        matches!(outcome, DispatchOutcome::Error(reason) if reason == "upstream API key unavailable")
+    );
+    assert!(fixture.http.requests.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn read_only_keepalive_non_anthropic_rejects_without_dispatch_or_observation()
 -> Result<(), Box<dyn std::error::Error>> {
     for (kind, base) in [

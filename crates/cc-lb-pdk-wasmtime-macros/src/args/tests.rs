@@ -16,7 +16,7 @@ fn realtime_frame_handler_parses() {
 }
 
 #[test]
-fn filter_handler_accepts_wire_three() {
+fn filter_handler_accepts_wire_three_and_four() {
     let args = syn::parse2::<HandlerArgs>(quote::quote!(
         filter,
         provider = "openai",
@@ -36,16 +36,44 @@ fn filter_handler_accepts_wire_three() {
         args.kind.dispatch_helper(args.wire_version, true),
         Some("run_filter_v3_view")
     );
+
+    let args_v4 = syn::parse2::<HandlerArgs>(quote::quote!(
+        filter,
+        provider = "xai",
+        wire = 4,
+        description = "xAI V4 filter",
+        usage = "Test only"
+    ))
+    .expect("provider-qualified wire 4 filter parses");
+
+    assert_eq!(args_v4.provider, super::ProviderFamily::Xai);
+    assert_eq!(args_v4.wire_version, 4);
+    assert_eq!(
+        args_v4.kind.dispatch_helper(args_v4.wire_version, false),
+        Some("run_filter_v4")
+    );
+    assert_eq!(
+        args_v4.kind.dispatch_helper(args_v4.wire_version, true),
+        Some("run_filter_v4_view")
+    );
+    assert!(
+        args_v4
+            .kind
+            .fingerprint_type(4)
+            .expect("V4 fingerprint type")
+            .to_string()
+            .contains("v4 :: FilterRequest")
+    );
 }
 
 #[test]
-fn filter_handler_rejects_wire_one_and_two() {
-    for wire in [1u8, 2] {
+fn filter_handler_rejects_wire_one_two_and_five() {
+    for wire in [1u8, 2, 5] {
         let result = syn::parse2::<HandlerArgs>(quote::quote!(
             filter,
             provider = "openai",
             wire = #wire,
-            description = "Legacy filter wire",
+            description = "Unsupported filter wire",
             usage = "Test only"
         ));
         assert!(result.is_err(), "filter wire {wire} must be rejected");

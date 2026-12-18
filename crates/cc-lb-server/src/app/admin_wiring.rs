@@ -14,7 +14,9 @@ use cc_lb_admin::{
 use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_config::Config;
-use cc_lb_control::{DynamicView, PromptCacheObservationSinkLike, UpstreamRateLimitCache};
+use cc_lb_control::{
+    DynamicView, DynamicViewHolder, PromptCacheObservationSinkLike, UpstreamRateLimitCache,
+};
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
 use cc_lb_signer_anthropic_oauth::LazyRefreshHandle as _;
 use cc_lb_storage_api::{ManagedKeyStore, Storage};
@@ -202,8 +204,7 @@ async fn build_app_with_storage_inner(
     // the StorageTailPoller feeds. Kept live for the InMemory transport too —
     // AdminState holds one Sender clone so the channel never closes, and no
     // poller produces on it (finals arrive via the local bus in that mode).
-    let storage_tail_tx: tokio::sync::broadcast::Sender<cc_lb_request_log::StorageTailUpdate> =
-        tokio::sync::broadcast::channel(cc_lb_admin::events::DEFAULT_STORAGE_TAIL_CAPACITY).0;
+    let storage_tail_tx = cc_lb_admin::events::storage_tail_channel();
 
     let core = build_runtime_with_storage_core(
         config,
@@ -220,6 +221,7 @@ async fn build_app_with_storage_inner(
     .await?;
 
     let admin_rebinder: Arc<dyn DynamicViewRebinder> = Arc::new(ServerDynamicViewRebinder {
+        holder: core.dynamic_view.clone(),
         stores: core.stores.clone(),
         runtime: core.runtime.clone(),
         aead: core.aead.clone(),
@@ -233,6 +235,7 @@ async fn build_app_with_storage_inner(
             .subscription_quota
             .routing_max_staleness_secs,
         upstream_rate_limit_cache: Arc::clone(&core.dynamic_view.load().upstream_rate_limit_cache),
+        api_key_stops: Arc::clone(&core.dynamic_view.load().api_key_stops),
         clock: clock.clone(),
         gemini_config: core.config.oauth.gemini.clone(),
         antigravity_config: core.config.oauth.antigravity.clone(),
@@ -244,6 +247,15 @@ async fn build_app_with_storage_inner(
             message: error.to_string(),
         })?,
     ));
+    cc_lb_admin::rbac::reconcile_startup(
+        core.storage.as_ref(),
+        &admin_config.admin.auth,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    .map_err(|error| BuildError::AdminAuth {
+        message: error.to_string(),
+    })?;
     let admin_post_commit_tracker = cc_lb_control::PostCommitTracker::default();
     let admin_state = AdminState {
         build: BuildMeta::current().admin_build_info(),
@@ -483,6 +495,7 @@ fn map_warmup_dialect_error(
 }
 
 struct ServerDynamicViewRebinder {
+    holder: Arc<DynamicViewHolder>,
     stores: Arc<DynamicStores>,
     runtime: Arc<WasmtimeRuntime>,
     aead: Arc<AeadService>,
@@ -493,6 +506,7 @@ struct ServerDynamicViewRebinder {
     prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     subscription_quota_routing_max_staleness_secs: u64,
     upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    api_key_stops: Arc<cc_lb_control::api_key_stops::ApiKeyStops>,
     clock: ClockHandle,
     gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
@@ -504,6 +518,7 @@ impl DynamicViewRebinder for ServerDynamicViewRebinder {
         &self,
         current_generation: u64,
     ) -> anyhow::Result<Arc<DynamicView>> {
+        let resident = self.holder.load();
         Ok(build_dynamic_view_with_rate_limit_cache(
             &self.stores,
             self.gemini_config.as_ref(),
@@ -518,8 +533,97 @@ impl DynamicViewRebinder for ServerDynamicViewRebinder {
             self.prompt_cache_observation_sink.clone(),
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
+            Arc::clone(&self.api_key_stops),
             Arc::clone(&self.upstream_rate_limit_cache),
+            &resident.codex_model_catalog_cache,
         )
         .await?)
+    }
+}
+
+#[cfg(all(test, feature = "storage-sqlite"))]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use cc_lb_storage_api::{AuditQueryScope, AuditStore, MetaStore, RbacStore};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn unconfigured_admin_does_not_claim_policy_or_block_monolith_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let sqlite_path = dir.path().join("storage.sqlite");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite(
+                &format!("sqlite://{}", sqlite_path.display()),
+                clock.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        storage.initialize().await.unwrap();
+        let mut config = Config {
+            storage: cc_lb_config::StorageConfig::Sqlite { path: sqlite_path },
+            ..Config::default()
+        };
+        config.runtime.data_dir = Some(dir.path().to_path_buf());
+        config.price_catalog.url = "http://127.0.0.1:9/price-catalog.json".to_owned();
+        config.price_catalog.cache_path = dir.path().join("price-catalog.json");
+        let app = build_app_with_storage(
+            config,
+            None,
+            storage.clone(),
+            storage.clone(),
+            Arc::new(AeadService::from_master_key([0; 32])),
+            clock,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            app.shutdown.server_state.current(),
+            crate::state_machine::ServerState::Ready
+        );
+        let health = app
+            .router
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        let path = "/admin/v1/auth/session";
+        let admin = app
+            .admin_router
+            .oneshot(
+                Request::get(path)
+                    .header("authorization", "Bearer no-provider")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin.status(), StatusCode::UNAUTHORIZED);
+        let rejections = storage
+            .query_recent_audit(
+                AuditQueryScope::AdminActionRoute {
+                    action: "auth_rejected",
+                    route: path,
+                },
+                0,
+                u64::MAX,
+                1,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rejections[0].payload.as_ref().unwrap()["reason"],
+            "not_configured"
+        );
+        let policy = storage.rbac_snapshot().await.unwrap();
+        assert_eq!(policy.settings.catalog_epoch, 0);
+        assert!(policy.settings.admission_profile_fingerprint.is_none());
+        assert!(policy.roles.is_empty());
+        assert!(policy.actors.is_empty());
     }
 }

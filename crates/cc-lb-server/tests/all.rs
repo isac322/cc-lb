@@ -5,6 +5,9 @@ mod backend_api_codex_ws;
 #[path = "keepalive_support/mod.rs"]
 mod keepalive_support;
 
+#[cfg(feature = "storage-sqlite")]
+#[path = "admin_profile_cli.rs"]
+mod admin_profile_cli;
 #[path = "admin_security_headers.rs"]
 mod admin_security_headers;
 #[path = "admin_separate_listener.rs"]
@@ -139,6 +142,8 @@ mod thinking_budget_service_tier_e2e;
 mod tls_common;
 #[path = "ulimit_low_warns.rs"]
 mod ulimit_low_warns;
+#[path = "upstream_health_multi_replica.rs"]
+mod upstream_health_multi_replica;
 #[path = "upstream_rate_limit_persisted_end_to_end.rs"]
 mod upstream_rate_limit_persisted_end_to_end;
 #[path = "upstream_warmup_attempts_persist.rs"]

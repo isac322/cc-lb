@@ -260,7 +260,7 @@ fn test_state(
         limit_reset_usage_refresh: None,
         dynamic_view: crate::admin_test_common::dynamic_view_holder(&config),
         dynamic_view_rebinder: None,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         scheduler: Some(scheduler),
         admin_auth: crate::admin_test_common::static_token_auth(TEST_TOKEN),
         start_time: std::time::Instant::now(),

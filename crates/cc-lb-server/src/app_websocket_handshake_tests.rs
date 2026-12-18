@@ -139,16 +139,16 @@ async fn websocket_handshake_responses_provider_500_opens_local_breaker_after_fi
         .expect("downstream handshake succeeds");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-    for attempt in 0..6 {
+    for attempt in 0..4 {
         client
             .send(UpstreamMessage::Text(RESPONSE_CREATE.into()))
             .await
             .expect("response.create sends");
         let error = receive_error(&mut client).await;
-        if attempt < 5 {
+        if attempt < 3 {
             assert_eq!(error["status"], 500, "provider status is preserved");
         } else {
-            assert_eq!(error["status"], 502, "the sixth attempt is breaker-open");
+            assert_eq!(error["status"], 502, "the fourth attempt is breaker-open");
             assert_eq!(error["error"]["code"], "upstream_unavailable");
             assert!(error["error"]["message"]
                 .as_str()
@@ -160,7 +160,7 @@ async fn websocket_handshake_responses_provider_500_opens_local_breaker_after_fi
         assert!(!serialized.contains("provider-secret-cookie"));
     }
 
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
     let _ = client.close(None).await;
     proxy_task.abort();
     provider_task.abort();
@@ -358,7 +358,7 @@ async fn websocket_handshake_responses_same_host_breakers_are_scoped_to_upstream
     let router = proxy_router(state.clone(), 30);
     let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
 
-    for _ in 0..5 {
+    for _ in 0..3 {
         let (mut client, response) = connect_async(websocket_request(proxy_address))
             .await
             .expect("downstream handshake succeeds");
@@ -371,7 +371,7 @@ async fn websocket_handshake_responses_same_host_breakers_are_scoped_to_upstream
         assert_eq!(error["status"], 500);
         let _ = client.close(None).await;
     }
-    assert_eq!(failing_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(failing_requests.load(Ordering::SeqCst), 3);
 
     replace_websocket_upstreams(&state, vec![healthy]);
     for _ in 0..10 {
@@ -478,15 +478,12 @@ async fn websocket_handshake_candidate_loop_caps_attempts_at_three_and_skips_ope
     )
     .await;
     for id in [101_u128, 102, 103] {
-        let breaker = state.breaker_registry.breaker(
-            responses_websocket::websocket_breaker_key(Uuid::from_u128(id)),
-            state.breaker_config,
-            state.clock.clone(),
-        );
         for _ in 0..state.breaker_config.failures_to_open {
-            if let Ok(permit) = breaker.permit() {
-                permit.record_failure();
-            }
+            state.lifecycle.record_upstream_overload(
+                Uuid::from_u128(id),
+                None,
+                cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+            );
         }
     }
     let router = proxy_router(state, 30);
@@ -692,7 +689,6 @@ async fn subscription_websocket_state(
         storage,
         dynamic_view,
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         websocket_bulkheads: Arc::new(BulkheadRegistry::new()),
         websocket_bulkhead_config: BulkheadRuntimeConfig {
@@ -788,15 +784,12 @@ async fn websocket_handshake_public_reserves_final_attempt_for_api_key_and_codex
     // 1. Public `/v1/responses`: open breaker on oauth-1 is skipped; oauth-2 and oauth-3 fail 429;
     //    attempt 3 is reserved for the API key instead of trying oauth-4.
     let state = subscription_websocket_state(records.clone(), quota_cache.clone()).await;
-    let breaker = state.breaker_registry.breaker(
-        responses_websocket::websocket_breaker_key(Uuid::from_u128(1)),
-        state.breaker_config,
-        state.clock.clone(),
-    );
     for _ in 0..state.breaker_config.failures_to_open {
-        if let Ok(permit) = breaker.permit() {
-            permit.record_failure();
-        }
+        state.lifecycle.record_upstream_overload(
+            Uuid::from_u128(1),
+            None,
+            cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+        );
     }
     let router = proxy_router(state, 30);
     let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
@@ -1289,15 +1282,12 @@ async fn websocket_handshake_public_skips_open_breaker_on_first_api_key_and_reac
     let state = subscription_websocket_state(records, quota_cache).await;
     // Open breakers on the first 14 OAuth upstreams (so 15 & 16 fail 429) AND on the first API key.
     for id in (1..=14_u128).chain(std::iter::once(101_u128)) {
-        let breaker = state.breaker_registry.breaker(
-            responses_websocket::websocket_breaker_key(Uuid::from_u128(id)),
-            state.breaker_config,
-            state.clock.clone(),
-        );
         for _ in 0..state.breaker_config.failures_to_open {
-            if let Ok(permit) = breaker.permit() {
-                permit.record_failure();
-            }
+            state.lifecycle.record_upstream_overload(
+                Uuid::from_u128(id),
+                None,
+                cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+            );
         }
     }
 
@@ -2161,4 +2151,551 @@ async fn websocket_relay_bounded_drain_delivers_client_interrupt_under_continuou
     let _ = client.close(None).await;
     proxy_task.abort();
     provider_task.abort();
+}
+
+async fn spawn_responses_multi_turn_provider() -> (Url, Arc<AtomicUsize>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("provider listener binds");
+    let address = listener
+        .local_addr()
+        .expect("provider listener has an address");
+    let turns = Arc::new(AtomicUsize::new(0));
+    let turns_task = turns.clone();
+    let task = tokio::spawn(async move {
+        let mut idx = 0_usize;
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let Ok(mut provider) = accept_async(socket).await else {
+                continue;
+            };
+            let turns_conn = turns_task.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = provider.next().await {
+                    if message.is_text() {
+                        idx += 1;
+                        turns_conn.fetch_add(1, Ordering::SeqCst);
+                        let resp_id = format!("healthy_t{idx}");
+                        let created = serde_json::json!({
+                            "type": "response.created",
+                            "response": {"id": resp_id, "status": "in_progress", "store": false}
+                        })
+                        .to_string();
+                        let completed = serde_json::json!({
+                            "type": "response.completed",
+                            "response": {
+                                "id": resp_id,
+                                "status": "completed",
+                                "store": false,
+                                "output": [],
+                                "usage": {"input_tokens": 2, "output_tokens": 0}
+                            }
+                        })
+                        .to_string();
+                        if provider
+                            .send(UpstreamMessage::Text(created.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        if provider
+                            .send(UpstreamMessage::Text(completed.into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (
+        Url::parse(&format!("http://{address}/")).expect("provider URL parses"),
+        turns,
+        task,
+    )
+}
+
+#[tokio::test]
+async fn websocket_prewarm_does_not_claim_probe_on_probe_ready_upstream() {
+    use cc_lb_clock::Clock as _;
+    use cc_lb_engine::upstream_health::{
+        CandidateHealth, HealthDegradationReason, LaneAState, UpstreamAvailability,
+        UpstreamHealthConfig,
+    };
+
+    let (provider_url, turns, provider_task) = spawn_responses_multi_turn_provider().await;
+    let mut up = websocket_upstream(1, "oauth-1", provider_url);
+    up.kind = UpstreamKind::OpenaiOauth;
+    let up_id = up.id;
+
+    let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(
+        cc_lb_clock::unix_secs(std::time::SystemTime::now()),
+    ));
+    let clock_handle: ClockHandle = clock.clone();
+    let sqlite = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock_handle.clone())
+            .await
+            .expect("in-memory storage opens"),
+    );
+    let storage: Arc<dyn Storage> = sqlite;
+    let builtin_authn = Arc::new(BuiltinAuthn::new(
+        Arc::new(KeyStore::new(Arc::new(FixtureKeyStore))),
+        clock_handle.clone(),
+    ));
+    let filter: Arc<dyn cc_lb_routing::FilterPlugin> = Arc::new(
+        cc_lb_routing_eval::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
+            clock_handle.clone(),
+        ),
+    );
+    let principal_view = Arc::new(PrincipalView::for_tests(
+        TEST_PRINCIPAL,
+        true,
+        vec!["*".to_owned()],
+        Vec::new(),
+        HashMap::from([(
+            TEST_PRINCIPAL.to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache {
+                    user_filters: vec![filter],
+                    terminal: TerminalStrategy::FirstPick,
+                    instantiation_error: None,
+                    provider_filters: None,
+                })),
+                DialectCache::Inherit,
+            ),
+        )]),
+    ));
+    let quota_cache = Arc::new(crate::subscription_quota_cache::SubscriptionQuotaCache::new());
+    seed_subscription_quota(&quota_cache, up_id, 0.05, 0.05, false);
+    let dynamic_view = Arc::new(DynamicViewHolder::new(
+        cc_lb_control::dynamic_view::DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(WebSocketTestSignerFactory))
+            .principal_view(principal_view)
+            .subscription_quota_cache(quota_cache)
+            .subscription_quota_routing_max_staleness_secs(60)
+            .upstream_records(vec![up])
+            .build(),
+    ));
+    let availability = Arc::new(UpstreamAvailability::new(
+        UpstreamHealthConfig {
+            failures_to_open: 2,
+            half_open_after: Duration::from_secs(30),
+            ..UpstreamHealthConfig::default()
+        },
+        clock_handle.clone(),
+    ));
+    let lifecycle = Arc::new(
+        Lifecycle::new_with_dynamic_view(
+            builtin_authn,
+            dynamic_view.clone(),
+            make_default_dispatcher(50),
+            LifecycleConfig::default(),
+            clock_handle.clone(),
+        )
+        .with_upstream_availability(availability.clone()),
+    );
+    let state = ProxyState {
+        lifecycle,
+        body_caps: RequestBodyCaps {
+            messages: 1024 * 1024,
+            files: 1024 * 1024,
+        },
+        server_state: Arc::new(ServerStateHandle::new_starting()),
+        start_time: Instant::now(),
+        drain_controller: DrainController::new(),
+        aead: Arc::new(AeadService::from_master_key([0; 32])),
+        storage,
+        dynamic_view,
+        clock: clock_handle,
+        breaker_config: BreakerRuntimeConfig::default(),
+        websocket_bulkheads: Arc::new(BulkheadRegistry::new()),
+        websocket_bulkhead_config: BulkheadRuntimeConfig {
+            max_conns_per_upstream: 50,
+            semaphore_permits: 100,
+            acquire_timeout: Duration::from_secs(1),
+        },
+        dns_resolver: cc_lb_engine::MetricDnsResolver::new(
+            &cc_lb_engine::dns_cache::DnsResolverConfig::default(),
+        )
+        .expect("default DNS resolver builds"),
+        upstream_connect_timeout: Duration::from_secs(30),
+        federation_service: None,
+    };
+
+    // Put oauth-1 into ProbeReady.
+    availability.record_overload(up_id, None, HealthDegradationReason::Overload);
+    availability.record_overload(up_id, None, HealthDegradationReason::Overload);
+    clock.advance(Duration::from_secs(35));
+    let now_ms = u64::try_from(cc_lb_clock::unix_millis(clock.now())).expect("clock ms");
+    assert_eq!(
+        availability.classify_candidate(up_id, now_ms),
+        CandidateHealth::ProbeReady
+    );
+    let cusum_before = availability.slot_snapshot(up_id).expect("slot").cusum_milli;
+
+    let router = proxy_router(state, 30);
+    let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
+    let mut codex_req = websocket_request(proxy_address);
+    *codex_req.uri_mut() = format!("ws://{proxy_address}/openai/backend-api/codex/responses")
+        .parse()
+        .expect("codex WS URI parses");
+    let (mut client, _) = connect_async(codex_req).await.expect("codex WS connects");
+
+    // 1. Prewarm turn (`generate: false`) runs on ProbeReady oauth-1 (panic mode) and completes,
+    //    but MUST NOT claim ProbeGuard or heal Demoted/CUSUM.
+    client
+        .send(UpstreamMessage::Text(
+            r#"{"type":"response.create","model":"gpt-5.4","generate":false,"store":false,"input":[]}"#
+                .into(),
+        ))
+        .await
+        .expect("prewarm sends");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("prewarm completes")
+            .unwrap()
+            .unwrap();
+        if let UpstreamMessage::Text(text) = msg {
+            assert!(
+                !text.contains("\"error\""),
+                "unexpected error frame during prewarm: {text}"
+            );
+            if text.contains("\"response.completed\"") {
+                break;
+            }
+        }
+    }
+    let after_prewarm = availability.slot_snapshot(up_id).expect("slot");
+    assert_eq!(after_prewarm.lane_a, LaneAState::Demoted);
+    assert!(!after_prewarm.probe_in_flight);
+    assert_eq!(after_prewarm.cusum_milli, cusum_before);
+
+    // 2. Control: a fresh socket's real generation turn DOES claim ProbeGuard on connect
+    //    and heal oauth-1 to Healthy.
+    let mut codex_req2 = websocket_request(proxy_address);
+    *codex_req2.uri_mut() = format!("ws://{proxy_address}/openai/backend-api/codex/responses")
+        .parse()
+        .expect("codex WS URI parses");
+    let (mut client2, _) = connect_async(codex_req2).await.expect("second codex WS connects");
+    client2
+        .send(UpstreamMessage::Text(
+            r#"{"type":"response.create","model":"gpt-5.4","store":false,"input":[]}"#.into(),
+        ))
+        .await
+        .expect("real turn sends");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), client2.next())
+            .await
+            .expect("real turn completes")
+            .unwrap()
+            .unwrap();
+        if let UpstreamMessage::Text(text) = msg {
+            assert!(
+                !text.contains("\"error\""),
+                "unexpected error frame during real generation turn: {text}"
+            );
+            if text.contains("\"response.completed\"") {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        availability.slot_snapshot(up_id).expect("slot").lane_a,
+        LaneAState::Healthy
+    );
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+
+    let _ = client2.close(None).await;
+    let _ = client.close(None).await;
+    proxy_task.abort();
+    provider_task.abort();
+}
+
+#[tokio::test]
+async fn websocket_connect_dial_503_excludes_upstream_for_session_and_falls_back() {
+    use cc_lb_engine::upstream_health::LaneAState;
+
+    let (fail_url, fail_reqs, fail_task) = spawn_http_error_provider(
+        503,
+        r#"{"error":{"code":"server_is_overloaded","message":"The server is currently overloaded"}}"#
+            .to_owned(),
+    )
+    .await;
+    let (ok_url, ok_turns, ok_task) = spawn_responses_multi_turn_provider().await;
+
+    let mut up1 = websocket_upstream(1, "oauth-bear-503", fail_url);
+    up1.kind = UpstreamKind::OpenaiOauth;
+    let up1_id = up1.id;
+    let mut up2 = websocket_upstream(2, "oauth-isac-ok", ok_url);
+    up2.kind = UpstreamKind::OpenaiOauth;
+    let up2_id = up2.id;
+
+    let quota_cache = Arc::new(crate::subscription_quota_cache::SubscriptionQuotaCache::new());
+    seed_subscription_quota(&quota_cache, up1_id, 0.05, 0.05, false);
+    seed_subscription_quota(&quota_cache, up2_id, 0.20, 0.20, false);
+
+    let state = subscription_websocket_state(vec![up1, up2], quota_cache).await;
+    let lifecycle = state.lifecycle.clone();
+    let router = proxy_router(state, 30);
+    let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
+    let mut codex_req = websocket_request(proxy_address);
+    *codex_req.uri_mut() = format!("ws://{proxy_address}/openai/backend-api/codex/responses")
+        .parse()
+        .expect("codex WS URI parses");
+    let (mut client, _) = connect_async(codex_req).await.expect("codex WS connects");
+
+    // Turn 1: oauth-bear-503 rejects handshake with 503 -> falls back to oauth-isac-ok.
+    // oauth-bear-503 stays globally Healthy (1 < failures_to_open=3), but is added to session_overloaded_upstreams.
+    client
+        .send(UpstreamMessage::Text(
+            r#"{"type":"response.create","model":"gpt-5.4","store":false,"input":[]}"#.into(),
+        ))
+        .await
+        .expect("turn 1 sends");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("turn 1 completes on fallback")
+            .unwrap()
+            .unwrap();
+        if let UpstreamMessage::Text(text) = msg {
+            assert!(
+                !text.contains("\"error\""),
+                "unexpected error frame during turn 1: {text}"
+            );
+            if text.contains("\"response.completed\"") {
+                break;
+            }
+        }
+    }
+    assert_eq!(fail_reqs.load(Ordering::SeqCst), 1);
+    assert_eq!(ok_turns.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        lifecycle
+            .upstream_availability()
+            .slot_snapshot(up1_id)
+            .expect("slot")
+            .lane_a,
+        LaneAState::Healthy
+    );
+
+    // Turn 2 on the same WS session: must NOT hit oauth-bear-503 again despite lower utilization (0.05 < 0.20)
+    // and global Healthy state; goes straight to oauth-isac-ok.
+    client
+        .send(UpstreamMessage::Text(
+            r#"{"type":"response.create","model":"gpt-5.4","store":false,"input":[]}"#.into(),
+        ))
+        .await
+        .expect("turn 2 sends");
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("turn 2 completes")
+            .unwrap()
+            .unwrap();
+        if let UpstreamMessage::Text(text) = msg {
+            assert!(
+                !text.contains("\"error\""),
+                "unexpected error frame during turn 2: {text}"
+            );
+            if text.contains("\"response.completed\"") {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        fail_reqs.load(Ordering::SeqCst),
+        1,
+        "Turn 2 must skip dial-503 upstream for remainder of WS session"
+    );
+    assert_eq!(ok_turns.load(Ordering::SeqCst), 2);
+
+    let _ = client.close(None).await;
+    proxy_task.abort();
+    fail_task.abort();
+    ok_task.abort();
+}
+
+#[tokio::test]
+async fn responses_websocket_handshake_401_refreshes_once_and_second_401_notifies() {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+
+    #[derive(Clone)]
+    struct RefreshWsSigner {
+        token: &'static str,
+        on_unauth_calls: Arc<AtomicUsize>,
+        on_retry_unauth_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Signer for RefreshWsSigner {
+        async fn sign(
+            &self,
+            mut shaped: ShapedRequest,
+            capability: &mut SigningCapability,
+        ) -> Result<SignedRequest, SignerError> {
+            shaped.headers_mut().insert(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {}", self.token)).unwrap(),
+            );
+            Ok(SignedRequest::from_shaped(shaped, capability))
+        }
+
+        async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+            self.on_unauth_calls.fetch_add(1, Ordering::SeqCst);
+            RetryDecision::Refresh {
+                new_signer: Arc::new(Self {
+                    token: "ws-token-2",
+                    on_unauth_calls: Arc::clone(&self.on_unauth_calls),
+                    on_retry_unauth_calls: Arc::clone(&self.on_retry_unauth_calls),
+                }),
+            }
+        }
+
+        async fn on_retry_unauthorized(&self, _err: &UpstreamError) {
+            self.on_retry_unauth_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct Factory(Arc<AtomicUsize>, Arc<AtomicUsize>);
+    impl ApiKeyAwareSignerFactory for Factory {
+        fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+            Arc::new(Self(Arc::clone(&self.0), Arc::clone(&self.1)))
+        }
+    }
+    #[async_trait]
+    impl SignerFactory for Factory {
+        async fn build(&self, _upstream: &cc_lb_domain::Upstream) -> Result<Arc<dyn Signer>, SignerError> {
+            Ok(Arc::new(RefreshWsSigner {
+                token: "ws-token-1",
+                on_unauth_calls: Arc::clone(&self.0),
+                on_retry_unauth_calls: Arc::clone(&self.1),
+            }))
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn spawn_auth_ws_server(
+        reject_second: bool,
+    ) -> (Url, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let result = tokio_tungstenite::accept_hdr_async(
+                        stream,
+                        |req: &Request, res: Response| -> Result<Response, ErrorResponse> {
+                            hits_conn.fetch_add(1, Ordering::SeqCst);
+                            let auth = req
+                                .headers()
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default();
+                            if !reject_second && auth == "Bearer ws-token-2" {
+                                Ok(res)
+                            } else {
+                                Err(http::Response::builder()
+                                    .status(401)
+                                    .body(Some("expired".to_owned()))
+                                    .unwrap())
+                            }
+                        },
+                    )
+                    .await;
+                    if let Ok(mut ws) = result
+                        && let Some(Ok(UpstreamMessage::Text(_))) = ws.next().await
+                    {
+                        let _ = ws
+                            .send(UpstreamMessage::Text(
+                                r#"{"type":"response.created","response":{"id":"resp_ok","object":"response","status":"in_progress","store":false}}"#.into(),
+                            ))
+                            .await;
+                        let _ = ws
+                            .send(UpstreamMessage::Text(
+                                r#"{"type":"response.completed","response":{"id":"resp_ok","object":"response","status":"completed","store":false,"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#.into(),
+                            ))
+                            .await;
+                        while let Some(Ok(_)) = ws.next().await {}
+                    }
+                });
+            }
+        });
+        (Url::parse(&format!("http://{addr}/")).unwrap(), hits, task)
+    }
+
+    // Case 1: 401 on initial dial -> refreshes once -> second dial connects & completes turn.
+    let (url_ok, hits_ok, srv_ok) = spawn_auth_ws_server(false).await;
+    let on_unauth_ok = Arc::new(AtomicUsize::new(0));
+    let on_retry_ok = Arc::new(AtomicUsize::new(0));
+    let state_ok = websocket_test_state(
+        vec![websocket_upstream(1, "ws-refresh-ok", url_ok)],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(Factory(Arc::clone(&on_unauth_ok), Arc::clone(&on_retry_ok))),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let (proxy_ok, proxy_task_ok) = spawn_proxy_router(proxy_router(state_ok, 30)).await;
+    let (mut client_ok, _) = connect_async(websocket_request(proxy_ok)).await.unwrap();
+    client_ok
+        .send(UpstreamMessage::Text(RESPONSE_CREATE.into()))
+        .await
+        .unwrap();
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(5), client_ok.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = msg.to_text().unwrap();
+        assert!(!text.contains("\"error\""), "unexpected error: {text}");
+        if text.contains("response.completed") {
+            break;
+        }
+    }
+    assert_eq!(hits_ok.load(Ordering::SeqCst), 2);
+    assert_eq!(on_unauth_ok.load(Ordering::SeqCst), 1);
+    assert_eq!(on_retry_ok.load(Ordering::SeqCst), 0);
+    let _ = client_ok.close(None).await;
+    proxy_task_ok.abort();
+    srv_ok.abort();
+
+    // Case 2: 401 on initial dial -> refreshes once -> second 401 calls on_retry_unauthorized.
+    let (url_fail, hits_fail, srv_fail) = spawn_auth_ws_server(true).await;
+    let on_unauth_fail = Arc::new(AtomicUsize::new(0));
+    let on_retry_fail = Arc::new(AtomicUsize::new(0));
+    let state_fail = websocket_test_state(
+        vec![websocket_upstream(2, "ws-refresh-fail", url_fail)],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(Factory(Arc::clone(&on_unauth_fail), Arc::clone(&on_retry_fail))),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let (proxy_fail, proxy_task_fail) = spawn_proxy_router(proxy_router(state_fail, 30)).await;
+    let (mut client_fail, _) = connect_async(websocket_request(proxy_fail)).await.unwrap();
+    client_fail
+        .send(UpstreamMessage::Text(RESPONSE_CREATE.into()))
+        .await
+        .unwrap();
+    let err = receive_error(&mut client_fail).await;
+    assert_eq!(err["status"], 401);
+    assert_eq!(hits_fail.load(Ordering::SeqCst), 2);
+    assert_eq!(on_unauth_fail.load(Ordering::SeqCst), 1);
+    assert_eq!(on_retry_fail.load(Ordering::SeqCst), 1);
+    let _ = client_fail.close(None).await;
+    proxy_task_fail.abort();
+    srv_fail.abort();
 }

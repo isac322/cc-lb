@@ -43,10 +43,17 @@ use crate::UsdPerMillion;
 /// pricing rules apply on top of the dynamic network catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PricingContext {
-    /// API-key, Vertex, Gemini, Anthropic, or unspecified upstream: uses pure
-    /// dynamic catalog rates without OpenAI subscription overrides.
+    /// API-key, Anthropic, OpenAI API, or unspecified upstream: uses pure
+    /// dynamic catalog rates without subscription overrides.
     #[default]
     Api,
+    /// Gemini Developer API or Gemini OAuth upstream (`gemini_api_key`, `gemini_oauth`):
+    /// prefers `gemini/<model>` catalog entries when unqualified model keys are absent.
+    Gemini,
+    /// Vertex AI upstream (`vertex_api_key`, `vertex_credential`):
+    /// prefers `vertex_ai/<model>` catalog entries (falling back to `gemini/<model>`
+    /// and bare `<model>`).
+    Vertex,
     /// xAI upstream (`xai_api_key` or `xai_oauth`): uses dynamic catalog rates
     /// with unqualified `xai/<model>` lookup, strict missing-cache-read handling,
     /// and provider-reported `cost_in_usd_ticks` fallback on catalog miss.
@@ -77,6 +84,10 @@ impl PricingContext {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
             cc_lb_storage_api::UpstreamKind::XaiApiKey
             | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Xai,
+            cc_lb_storage_api::UpstreamKind::GeminiApiKey
+            | cc_lb_storage_api::UpstreamKind::GeminiOauth => Self::Gemini,
+            cc_lb_storage_api::UpstreamKind::VertexApiKey
+            | cc_lb_storage_api::UpstreamKind::VertexCredential => Self::Vertex,
             _ => Self::Api,
         }
     }
@@ -91,6 +102,18 @@ impl PricingContext {
                     || kind.eq_ignore_ascii_case("xai_oauth") =>
             {
                 Self::Xai
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("gemini_api_key")
+                    || kind.eq_ignore_ascii_case("gemini_oauth") =>
+            {
+                Self::Gemini
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("vertex_api_key")
+                    || kind.eq_ignore_ascii_case("vertex_credential") =>
+            {
+                Self::Vertex
             }
             _ => Self::Api,
         }
@@ -190,6 +213,51 @@ pub(crate) fn included_speed_multiplier(
         "ultrafast" => rule.included_ultrafast,
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct XaiSubscriptionVariantRule {
+    pub(crate) variant: &'static str,
+    pub(crate) base_model: &'static str,
+    pub(crate) base_multiplier: (u64, u64),
+    pub(crate) long_context_multiplier: (u64, u64),
+}
+
+/// Documented Grok Build / SuperGrok subscription (`xai_oauth`) fast variants
+/// exposed on `cli-chat-proxy.grok.com/v1/models` rather than the public
+/// `api.x.ai` catalog.
+///
+/// Rates are derived from the dynamic catalog entry for `base_model` instead of
+/// hardcoded dollar figures:
+/// - `<200k` prompt tokens: `2x` (`(2, 1)`) standard `grok-4.7` rates
+///   (`cli-chat-proxy.grok.com/v1/models` description: `"Fast variant. 2x the price."`)
+/// - `>=200k` prompt tokens: `1.5x` (`(3, 2)`) `grok-4.7` long-context rates
+///   (matching Grok Build documentation and observed `cost_in_usd_ticks` billing).
+const XAI_SUBSCRIPTION_VARIANT_RULES: &[XaiSubscriptionVariantRule] =
+    &[XaiSubscriptionVariantRule {
+        variant: "grok-4.7-build-fast",
+        base_model: "grok-4.7",
+        base_multiplier: (2, 1),
+        long_context_multiplier: (3, 2),
+    }];
+
+pub(crate) fn xai_subscription_variant_rule(
+    model: &str,
+    pricing_context: PricingContext,
+) -> Option<&'static XaiSubscriptionVariantRule> {
+    if pricing_context != PricingContext::Xai {
+        return None;
+    }
+    let bare = if let Some(rest) = model.strip_prefix("xai/") {
+        rest
+    } else if model.contains('/') {
+        return None;
+    } else {
+        model
+    };
+    XAI_SUBSCRIPTION_VARIANT_RULES
+        .iter()
+        .find(|rule| bare.eq_ignore_ascii_case(rule.variant))
 }
 
 /// Returns whether the billing context is exempt from API long-context
@@ -433,5 +501,56 @@ mod tests {
             assert!(exempt_from_long_context_surcharge(sub_ctx));
         }
         assert!(!exempt_from_long_context_surcharge(PricingContext::Api));
+    }
+
+    #[test]
+    fn xai_subscription_variant_rules_are_valid_and_scoped_to_xai_context() {
+        let mut seen = std::collections::HashSet::new();
+        for rule in XAI_SUBSCRIPTION_VARIANT_RULES {
+            assert!(!rule.variant.is_empty());
+            assert!(!rule.base_model.is_empty());
+            assert_ne!(rule.variant, rule.base_model);
+            assert!(
+                seen.insert(rule.variant),
+                "duplicate variant `{}` in XAI_SUBSCRIPTION_VARIANT_RULES",
+                rule.variant
+            );
+            assert!(rule.base_multiplier.0 > 0 && rule.base_multiplier.1 > 0);
+            assert!(rule.long_context_multiplier.0 > 0 && rule.long_context_multiplier.1 > 0);
+        }
+
+        let rule = xai_subscription_variant_rule("grok-4.7-build-fast", PricingContext::Xai)
+            .expect("bare variant in Xai context");
+        assert_eq!(rule.base_model, "grok-4.7");
+        assert_eq!(rule.base_multiplier, (2, 1));
+        assert_eq!(rule.long_context_multiplier, (3, 2));
+
+        assert_eq!(
+            xai_subscription_variant_rule("xai/grok-4.7-build-fast", PricingContext::Xai),
+            Some(rule)
+        );
+        assert_eq!(
+            xai_subscription_variant_rule("GROK-4.7-BUILD-FAST", PricingContext::Xai),
+            Some(rule)
+        );
+        assert_eq!(
+            xai_subscription_variant_rule("grok-4.7-build-fast", PricingContext::Api),
+            None
+        );
+        assert_eq!(
+            xai_subscription_variant_rule(
+                "grok-4.7-build-fast",
+                PricingContext::openai_subscription(None),
+            ),
+            None
+        );
+        assert_eq!(
+            xai_subscription_variant_rule("openai/grok-4.7-build-fast", PricingContext::Xai),
+            None
+        );
+        assert_eq!(
+            xai_subscription_variant_rule("grok-4.7", PricingContext::Xai),
+            None
+        );
     }
 }

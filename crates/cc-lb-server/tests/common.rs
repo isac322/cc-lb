@@ -384,13 +384,20 @@ pub async fn spawn_test_server_with_extra_config(extra_toml: &str) -> TestServer
 /// Test server whose request budget fits realistic OpenAI request and
 /// response bodies (the default single-topology budget is 256 bytes).
 pub async fn spawn_test_server_with_openai_budget(extra_toml: &str) -> TestServer {
+    spawn_test_server_with_messages_cap(extra_toml, 1 << 20).await
+}
+
+pub async fn spawn_test_server_with_messages_cap(
+    extra_toml: &str,
+    messages_cap_bytes: u64,
+) -> TestServer {
     spawn_test_server_with_options(
         extra_toml,
         AppConfig::default(),
         Vec::new(),
         TestTopology::Single,
         &[],
-        Some(1 << 20),
+        Some(messages_cap_bytes),
     )
     .await
 }
@@ -494,6 +501,88 @@ pub async fn lock_custom_catalog() -> CustomCatalogGuard {
     let _guard = global_catalog_lock().write().await;
     let prev = (*cc_lb_pricing::global_catalog().current()).clone();
     CustomCatalogGuard { prev, _guard }
+}
+
+pub enum FixtureCredential<'a> {
+    ApiKey(&'a str),
+    OAuth(serde_json::Value),
+}
+
+pub async fn create_upstream_with_credential(
+    client: &reqwest::Client,
+    admin_addr: SocketAddr,
+    admin_token: &str,
+    mut spec: serde_json::Value,
+    credential: FixtureCredential<'_>,
+) -> String {
+    use reqwest::{StatusCode, header};
+    use serde_json::{Value, json};
+
+    let url = format!("http://{admin_addr}/admin/v1/upstreams");
+    let base_url = spec
+        .as_object_mut()
+        .expect("upstream spec")
+        .remove("base_url");
+    let created = client
+        .post(&url)
+        .bearer_auth(admin_token)
+        .json(&spec)
+        .send()
+        .await
+        .expect("create test upstream");
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "create test upstream: {}",
+        created.text().await.expect("read error response")
+    );
+    let mut etag = created
+        .headers()
+        .get(header::ETAG)
+        .expect("create ETag")
+        .clone();
+    let created: Value = created.json().await.expect("created upstream JSON");
+    let id = created["id"].as_str().expect("created upstream ID");
+    let (route, mut body) = match credential {
+        FixtureCredential::ApiKey(key) => (
+            "api-key",
+            json!({"api_key_value": key, "skip_preflight": true}),
+        ),
+        FixtureCredential::OAuth(tokens) => ("oauth-credential", json!({"oauth_tokens": tokens})),
+    };
+    if let Some(base_url) = base_url.filter(|value| !value.is_null()) {
+        if route == "api-key" {
+            body["base_url"] = base_url;
+        } else {
+            // These proxy fixtures use synthetic OAuth tokens and may not
+            // serve a model catalog. Set the destination on the empty shell.
+            let destination = client
+                .put(format!("{url}/{id}/destination"))
+                .bearer_auth(admin_token)
+                .header(header::IF_MATCH, etag)
+                .json(&json!({"base_url": base_url}))
+                .send()
+                .await
+                .expect("set test upstream destination");
+            assert_eq!(destination.status(), StatusCode::OK);
+            etag = destination.headers()[header::ETAG].clone();
+        }
+    }
+    let installed = client
+        .put(format!("{url}/{id}/{route}"))
+        .bearer_auth(admin_token)
+        .header(header::IF_MATCH, etag)
+        .json(&body)
+        .send()
+        .await
+        .expect("install test upstream credential");
+    assert_eq!(
+        installed.status(),
+        StatusCode::OK,
+        "install test upstream credential: {}",
+        installed.text().await.expect("read error response")
+    );
+    id.to_owned()
 }
 
 pub struct InProcessServer {
@@ -1031,7 +1120,7 @@ id = "test"
 token_env = "{admin_token_env}"
 
 [circuit_breaker]
-failures_to_open = 5
+failures_to_open = 3
 window_secs = 10
 half_open_after_secs = 30
 
@@ -1486,10 +1575,10 @@ pub async fn build_app_for_testing(
 }
 
 #[cfg(feature = "postgres")]
-const POSTGRES_TEST_SCHEMA: &str = "cc_lb_app_test";
+pub(crate) const POSTGRES_TEST_SCHEMA: &str = "cc_lb_app_test";
 
 #[cfg(feature = "postgres")]
-async fn reset_app_testing_postgres_schema(
+pub(crate) async fn reset_app_testing_postgres_schema(
     database_url: &str,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use sqlx::postgres::PgPoolOptions;

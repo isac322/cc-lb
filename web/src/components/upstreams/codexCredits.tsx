@@ -1,22 +1,12 @@
-import { memo, useMemo } from 'react';
-import {
-  Line,
-  LineChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
+import { memo } from 'react';
 import type { QuotaSnapshot } from '../../lib/api';
 import {
   type CreditMiniData,
-  creditChartCoordinate,
   formatCreditInteger,
 } from '../../lib/creditHistory';
 import { useTimezone } from '../../lib/locale';
 import { formatInTimezone } from '../../lib/timezone';
-import { CHART_CURSOR } from '../ui/charts';
-import { Skeleton, StatusBadge } from '../ui/primitives';
+import { cx, Skeleton, StatusBadge } from '../ui/primitives';
 
 export interface CodexCreditFacts {
   status:
@@ -464,7 +454,7 @@ export function CodexCreditSummary({ facts }: { facts: CodexCreditFacts }) {
   );
 }
 
-/** History and the current balance for the Overview credits column. */
+/** Current credit balance for the Overview credits column. */
 export const CodexCreditMini = memo(function CodexCreditMini({
   data,
   pending = false,
@@ -475,16 +465,6 @@ export const CodexCreditMini = memo(function CodexCreditMini({
   balance?: string | null;
 }) {
   const { effective: timeZone } = useTimezone();
-  const points = useMemo(
-    () =>
-      data?.history?.series?.map((point) => ({
-        unix: point.at_unix_millis / 1000,
-        value: creditChartCoordinate(point.balance),
-        raw: point.balance,
-        observed: point.observed_at_unix_millis,
-      })) ?? [],
-    [data],
-  );
   const latest = data?.history?.latest;
   const current =
     latest == null ? balance : latest.state === 'fresh' ? latest.balance : null;
@@ -496,66 +476,20 @@ export const CodexCreditMini = memo(function CodexCreditMini({
       : latest?.state === 'stale'
         ? 'Stale credit reading'
         : 'No credit balance reading';
-  const numericPoints = points.filter((point) => point.value != null).length;
   return (
     <span
-      className="inline-flex max-w-full min-w-0 items-center justify-end gap-2 text-caption tabular-nums text-text-muted"
+      className={cx(
+        'inline-flex max-w-full min-w-0 items-center text-body font-medium tabular-nums',
+        value === '—' ? 'text-text-faint' : 'text-text',
+      )}
       data-testid="codex-credit-mini"
       title={title}
     >
-      <span className="inline-block h-6 w-12 shrink-0">
-        {numericPoints > 0 ? (
-          <ResponsiveContainer
-            width="100%"
-            height="100%"
-            minWidth={48}
-            minHeight={24}
-          >
-            <LineChart
-              data={points}
-              margin={{ top: 3, right: 2, bottom: 3, left: 2 }}
-              accessibilityLayer={false}
-            >
-              <XAxis
-                hide
-                dataKey="unix"
-                type="number"
-                domain={[data?.start ?? 0, data?.end ?? 0]}
-                allowDataOverflow
-              />
-              <YAxis hide domain={['auto', 'auto']} />
-              <Tooltip
-                cursor={CHART_CURSOR}
-                content={({ active, payload, label }) =>
-                  active && payload?.length ? (
-                    <span className="glass-strong inline-block whitespace-nowrap rounded-md px-3 py-2 text-caption text-text">
-                      <span className="block text-text-muted">
-                        {formatInTimezone(Number(label) * 1000, timeZone)}
-                      </span>
-                      Credits: {formatCreditInteger(payload[0].payload.raw)}
-                    </span>
-                  ) : null
-                }
-              />
-              <Line
-                type="stepAfter"
-                dataKey="value"
-                stroke="var(--color-text-muted)"
-                strokeWidth={1.25}
-                dot={numericPoints === 1 ? { r: 1.5 } : false}
-                activeDot={false}
-                connectNulls={false}
-                isAnimationActive={false}
-              />
-            </LineChart>
-          </ResponsiveContainer>
-        ) : null}
-      </span>
       {pending && data == null && balance == null ? (
-        <Skeleton as="span" className="inline-block h-3 w-8" />
+        <Skeleton as="span" className="inline-block h-5 w-12" />
       ) : (
         <span
-          className="max-w-[10ch] truncate text-right"
+          className="truncate"
           aria-label={value === '—' ? title : `Credits: ${value}`}
         >
           {value}

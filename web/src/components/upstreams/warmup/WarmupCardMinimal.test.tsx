@@ -116,7 +116,10 @@ describe('WarmupCardMinimal provider availability', () => {
   test.each(['anthropic_api_key', 'openai_api_key', 'gemini_api_key'] as const)(
     '%s has no warmup control',
     (kind) => {
-      const plugin = { wasm_registry_id: 'unsupported-shape', config: {} };
+      const plugin = {
+        wasm_registry_id: 'unsupported-shape',
+        config_set: true,
+      };
       setSummaryQuery(makeSummary(makeAttempt(), plugin), false);
       render(
         <WarmupCardMinimal
@@ -133,70 +136,17 @@ describe('WarmupCardMinimal provider availability', () => {
   );
 });
 describe('WarmupCardMinimal current plugin config', () => {
-  test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
-    '%s opens the effective plugin snapshot',
-    async (kind) => {
-      const plugin: queries.WarmupDialectPluginSnapshot = {
-        wasm_registry_id: `${kind}-shape`,
-        wire_version: 7,
-        config: { provider: kind, timeout_ms: 123 },
-      };
-      setSummaryQuery(makeSummary(makeAttempt(), plugin), false);
-      render(<WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />);
-
-      await userEvent
-        .setup()
-        .click(screen.getByRole('button', { name: 'View plugin config' }));
-
-      const dialog = screen.getByRole('dialog', { name: /-shape/ });
-      expect(dialog.textContent).toContain(plugin.wasm_registry_id);
-      expect(dialog.textContent).toContain('wire v7');
-      expect(dialog.querySelector('pre')?.textContent).toBe(
-        JSON.stringify(plugin.config, null, 2),
-      );
-      expect(screen.getByRole('button', { name: 'Copy JSON' })).toBeTruthy();
-    },
-  );
-
-  test('prefers the summary snapshot over the configured plugin', async () => {
-    const configuredPlugin: queries.WarmupDialectPluginSnapshot = {
-      wasm_registry_id: 'configured-shape',
-      wire_version: 2,
-      config: { source: 'configured' },
-    };
-    const summaryPlugin: queries.WarmupDialectPluginSnapshot = {
-      wasm_registry_id: 'summary-shape',
-      wire_version: 8,
-      config: { source: 'summary' },
-    };
-    setSummaryQuery(makeSummary(makeAttempt(), summaryPlugin), false);
-    render(
-      <WarmupCardMinimal
-        upstream={makeOauthUpstream({
-          warmup_dialect_plugin: configuredPlugin,
-        })}
-      />,
-    );
-
-    await userEvent
-      .setup()
-      .click(screen.getByRole('button', { name: 'View plugin config' }));
-
-    const dialog = screen.getByRole('dialog', { name: /summary-shape/ });
-    expect(dialog.textContent).toContain('"source": "summary"');
-    expect(dialog.textContent).not.toContain('configured-shape');
-    expect(dialog.textContent).not.toContain('"source": "configured"');
-  });
+  const configuredPlugin: queries.WarmupDialectPluginSnapshot = {
+    wasm_registry_id: 'configured-shape',
+    wire_version: 2,
+    config_set: true,
+  };
 
   test.each([false, true])(
-    'falls back to the configured plugin with summary pending=%s',
-    async (pending) => {
-      const configuredPlugin: queries.WarmupDialectPluginSnapshot = {
-        wasm_registry_id: 'configured-shape',
-        config: { source: 'configured' },
-      };
+    'shows only config presence with summary pending=%s',
+    (pending) => {
       setSummaryQuery(
-        pending ? undefined : makeSummary(makeAttempt()),
+        pending ? undefined : makeSummary(makeAttempt(), configuredPlugin),
         pending,
       );
       render(
@@ -206,116 +156,37 @@ describe('WarmupCardMinimal current plugin config', () => {
           })}
         />,
       );
-
-      await userEvent
-        .setup()
-        .click(screen.getByRole('button', { name: 'View plugin config' }));
-
-      const dialog = screen.getByRole('dialog', { name: /configured-shape/ });
-      expect(dialog.querySelector('pre')?.textContent).toBe(
-        JSON.stringify(configuredPlugin.config, null, 2),
-      );
-      expect(dialog.textContent).not.toContain('wire v');
+      expect(screen.getByText('Plugin config set')).toBeDefined();
+      expect(
+        screen.queryByRole('button', { name: 'View plugin config' }),
+      ).toBeNull();
     },
   );
 
-  test('ignores an unsaved plugin selection when opening the snapshot', async () => {
-    const summaryPlugin: queries.WarmupDialectPluginSnapshot = {
-      wasm_registry_id: 'summary-shape',
-      config: { source: 'summary' },
-    };
-    setSummaryQuery(makeSummary(makeAttempt(), summaryPlugin), false);
-    vi.mocked(queries.usePluginRegistry).mockReturnValue({
-      data: {
-        entries: [
-          {
-            id: 'new-shape',
-            name: 'New shape',
-            sha256_hex: 'a'.repeat(64),
-            original_filename: 'new-shape.wasm',
-            description: 'fixture',
-            usage: 'fixture',
-            hook_metadata: {
-              shape_anthropic: {
-                wire_version: 2,
-                description: 'fixture',
-                usage: 'fixture',
-                mode: 'active',
-              },
-            },
-            label: null,
-            size_bytes: 1,
-            refcount: 0,
-            revision: 1,
-            uploaded_at_unix_secs: 1,
-            metadata: null,
-            supported_slots: ['shape'],
-          },
-        ],
-      },
+  test('toggling warm-up omits the configured plugin', async () => {
+    const mutate = vi.fn();
+    vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue({
       isPending: false,
+      mutate,
     } as never);
     render(
       <WarmupCardMinimal
         upstream={makeOauthUpstream({
-          warmup_dialect_plugin: null,
+          warmup_dialect_plugin: configuredPlugin,
         })}
       />,
     );
-
-    const user = userEvent.setup();
-    await user.click(screen.getByTestId('warmup-plugin-select'));
-    await user.click(await screen.findByRole('option', { name: 'New shape' }));
-    await user.click(
-      screen.getByRole('button', { name: 'View plugin config' }),
+    await userEvent
+      .setup()
+      .click(screen.getByRole('switch', { name: 'Toggle warmup' }));
+    expect(mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ body: { warmup_enabled: false } }),
+      expect.any(Object),
     );
-
-    const dialog = screen.getByRole('dialog', { name: /summary-shape/ });
-    expect(dialog.textContent).toContain('"source": "summary"');
-    expect(dialog.textContent).not.toContain('new-shape');
+    expect(mutate.mock.calls[0]?.[0].body).not.toHaveProperty(
+      'warmup_dialect_plugin',
+    );
   });
-
-  test('copies the pretty config without editing', async () => {
-    const writeText = vi
-      .spyOn(navigator.clipboard, 'writeText')
-      .mockResolvedValue(undefined);
-
-    try {
-      const plugin: queries.WarmupDialectPluginSnapshot = {
-        wasm_registry_id: 'copy-shape',
-        config: { enabled: true, nested: { value: 42 } },
-      };
-      setSummaryQuery(makeSummary(makeAttempt(), plugin), false);
-      render(<WarmupCardMinimal upstream={upstream} />);
-
-      const user = userEvent.setup();
-      await user.click(
-        screen.getByRole('button', { name: 'View plugin config' }),
-      );
-      await user.click(screen.getByRole('button', { name: 'Copy JSON' }));
-
-      const copied = await screen.findByRole('button', { name: 'Copied' });
-      expect(copied).toBeTruthy();
-      expect(writeText).toHaveBeenCalledWith(
-        JSON.stringify(plugin.config, null, 2),
-      );
-      expect(screen.queryByRole('button', { name: 'Save' })).toBeNull();
-    } finally {
-      writeText.mockRestore();
-    }
-  });
-
-  test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
-    '%s does not show an opener without an effective snapshot',
-    (kind) => {
-      render(<WarmupCardMinimal upstream={makeOauthUpstream({ kind })} />);
-      expect(screen.getByTestId('warmup-card')).toBeTruthy();
-      expect(
-        screen.queryByRole('button', { name: 'View plugin config' }),
-      ).toBeNull();
-      expect(screen.queryByRole('dialog')).toBeNull();
-    },
-  );
 });
 
 test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
@@ -1031,11 +902,17 @@ describe('WarmupCardMinimal fire now lanes', () => {
     try {
       const initialUpstream = makeOauthUpstream({
         name: 'Primary Claude Account',
-        warmup_dialect_plugin: { wasm_registry_id: 'shape-a', config: {} },
+        warmup_dialect_plugin: {
+          wasm_registry_id: 'shape-a',
+          config_set: false,
+        },
       });
       const updatedUpstream = makeOauthUpstream({
         name: 'Primary Claude Account',
-        warmup_dialect_plugin: { wasm_registry_id: 'shape-b', config: {} },
+        warmup_dialect_plugin: {
+          wasm_registry_id: 'shape-b',
+          config_set: false,
+        },
       });
       const user = userEvent.setup();
       const { rerender } = render(

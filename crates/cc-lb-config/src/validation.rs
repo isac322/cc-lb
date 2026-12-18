@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use thiserror::Error;
 
@@ -26,6 +26,7 @@ impl ValidationError {
 
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_admin_auth(config)?;
+    validate_listener(config)?;
     validate_body(config)?;
     validate_timeouts(config)?;
     validate_tls_filesystem(config)?;
@@ -34,6 +35,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
+    validate_upstream_wif(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
     validate_scheduler_keepalive_dispatch_timeout(config)?;
@@ -43,6 +45,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
 
 pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigError> {
     validate_admin_auth(config)?;
+    validate_listener(config)?;
     validate_body(config)?;
     validate_timeouts(config)?;
     validate_tls(config)?;
@@ -50,6 +53,7 @@ pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigE
     validate_oauth(config)?;
     validate_federation(config)?;
     validate_upstream_affinity(config)?;
+    validate_upstream_wif(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
     validate_scheduler_keepalive_dispatch_timeout(config)?;
@@ -109,6 +113,60 @@ fn validate_admin_auth(config: &Config) -> Result<(), ValidationError> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_listener(config: &Config) -> Result<(), ValidationError> {
+    let Some(raw) = config.listener.public_proxy_url.as_deref() else {
+        return Ok(());
+    };
+    let field = "listener.public_proxy_url";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not be empty when set",
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not contain whitespace or control characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| ValidationError::new(field, "public proxy URL must be a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must use http:// or https:// with a valid host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not contain embedded URL credentials",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not include a query string or fragment",
+        ));
+    }
+    let raw_path = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+        .unwrap_or("");
+    if raw_path.contains(['[', ']', '{', '}']) || parsed.path().contains(['[', ']', '{', '}']) {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL path must not contain brackets",
+        ));
+    }
     Ok(())
 }
 
@@ -434,6 +492,12 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
         }
         cc_lb_domain::normalize_and_validate_proxy_header(issuer.proxy_header.as_deref())
             .map_err(|reason| ValidationError::new(format!("{prefix}.proxy_header"), reason))?;
+        cc_lb_domain::normalize_and_validate_fallback_subject_claim(
+            issuer.fallback_subject_claim.as_deref(),
+        )
+        .map_err(|reason| {
+            ValidationError::new(format!("{prefix}.fallback_subject_claim"), reason)
+        })?;
         if issuer.audiences.is_empty()
             || issuer
                 .audiences
@@ -482,6 +546,26 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 ),
             ));
         }
+        let issuer = fed.issuers.iter().find(|issuer| {
+            issuer.id.as_deref() == Some(rule.issuer_id.as_str()) || issuer.name == rule.issuer_id
+        });
+        for audience in &rule.match_claims.audiences_any {
+            let audience = audience.trim();
+            if audience.is_empty() || audience.contains('\0') {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.audiences_any"),
+                    "audiences_any entries must not be empty or contain NUL",
+                ));
+            }
+            // Bootstrap validates rules against storage if no issuers are configured.
+            if issuer.is_some_and(|issuer| !issuer.audiences.iter().any(|value| value == audience))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.audiences_any"),
+                    format!("audience {audience:?} is not configured on the issuer"),
+                ));
+            }
+        }
         if rule.name.trim().is_empty() || rule.name.contains('\0') {
             return Err(ValidationError::new(
                 format!("{prefix}.name"),
@@ -493,6 +577,28 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 format!("{prefix}.token_ttl_secs"),
                 "token_ttl_secs must be between 1 and 3600",
             ));
+        }
+        if rule.match_claims.allow_fallback_subject {
+            if !matches!(
+                rule.mapping_mode,
+                crate::types::FederationMappingModeConfig::ExplicitPrincipal
+            ) {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires mapping_mode = explicit_principal",
+                ));
+            }
+            if rule
+                .match_claims
+                .sub_exact
+                .as_deref()
+                .is_none_or(|sub| sub.trim().is_empty())
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires non-empty sub_exact",
+                ));
+            }
         }
         match rule.mapping_mode {
             crate::types::FederationMappingModeConfig::ExplicitPrincipal => {
@@ -635,6 +741,332 @@ pub fn validate_postgres_url(url: &str) -> Result<(), ConfigError> {
         });
     }
 
+    Ok(())
+}
+
+fn validate_upstream_wif(config: &Config) -> Result<(), ValidationError> {
+    let wif = &config.upstream_wif;
+    for (idx, root) in wif.allowed_file_roots.iter().enumerate() {
+        let field = format!("upstream_wif.allowed_file_roots[{idx}]");
+        validate_clean_absolute_path(&field, root)?;
+    }
+    for (idx, host) in wif.allowed_upstream_hosts.iter().enumerate() {
+        let field = format!("upstream_wif.allowed_upstream_hosts[{idx}]");
+        let is_ipv6 = host.parse::<std::net::Ipv6Addr>().is_ok();
+        if host.is_empty()
+            || host != &host.to_ascii_lowercase()
+            || host.contains('*')
+            || host.contains('/')
+            || host
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || (!is_ipv6 && (host.contains(':') || host.split('.').any(str::is_empty)))
+        {
+            return Err(ValidationError::new(
+                field,
+                "allowed_upstream_hosts entries must be lowercase hostnames or IP literals without scheme, port, brackets, path, or wildcards",
+            ));
+        }
+    }
+    if let Some(socket) = wif.spiffe_socket_path.as_deref() {
+        validate_clean_absolute_path("upstream_wif.spiffe_socket_path", socket)?;
+    }
+
+    let mut seen_ids = HashSet::new();
+    for (idx, identity) in wif.identities.iter().enumerate() {
+        let prefix = format!("upstream_wif.identities[{idx}]");
+        validate_wif_identity(&prefix, identity, &mut seen_ids)?;
+    }
+    Ok(())
+}
+
+fn validate_wif_identity(
+    prefix: &str,
+    identity: &crate::UpstreamWifIdentityConfig,
+    seen_ids: &mut HashSet<String>,
+) -> Result<(), ValidationError> {
+    use crate::UpstreamWifIdentityKind as Kind;
+
+    validate_wif_identity_id(&format!("{prefix}.id"), &identity.id)?;
+    if !seen_ids.insert(identity.id.clone()) {
+        return Err(ValidationError::new(
+            format!("{prefix}.id"),
+            format!("duplicate upstream_wif identity id `{}`", identity.id),
+        ));
+    }
+
+    if let Some(label) = identity.label.as_deref()
+        && (label.trim().is_empty() || label.bytes().any(|b| b == 0 || b.is_ascii_control()))
+    {
+        return Err(ValidationError::new(
+            format!("{prefix}.label"),
+            "must not be empty or contain control characters",
+        ));
+    }
+
+    let mut seen_providers = HashSet::new();
+    for (p_idx, provider) in identity.allowed_providers.iter().enumerate() {
+        let field = format!("{prefix}.allowed_providers[{p_idx}]");
+        if !seen_providers.insert(*provider) {
+            return Err(ValidationError::new(field, "duplicate provider entry"));
+        }
+        if !identity.kind.supports_target_provider(*provider) {
+            return Err(ValidationError::new(
+                field,
+                format!(
+                    "identity kind `{}` does not support target provider `{}` (aws_sts emits Google SigV4 GetCallerIdentity and only supports gemini/vertex)",
+                    identity.kind.as_str(),
+                    provider.as_str()
+                ),
+            ));
+        }
+    }
+
+    if let Some(aud) = identity.fixed_audience.as_deref() {
+        let trimmed = aud.trim();
+        if trimmed.is_empty()
+            || aud.len() > 512
+            || aud.contains('*')
+            || aud
+                .bytes()
+                .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(ValidationError::new(
+                format!("{prefix}.fixed_audience"),
+                "must be a non-empty non-wildcard string without whitespace (max 512 chars)",
+            ));
+        }
+    }
+
+    if let Some(issuer) = identity.issuer_url.as_deref() {
+        let parsed = url::Url::parse(issuer).map_err(|err| {
+            ValidationError::new(
+                format!("{prefix}.issuer_url"),
+                format!("invalid URL: {err}"),
+            )
+        })?;
+        if parsed.scheme() != "https"
+            || parsed.host_str().map(str::is_empty).unwrap_or(true)
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(ValidationError::new(
+                format!("{prefix}.issuer_url"),
+                "must be an https:// URL with host and without userinfo",
+            ));
+        }
+    }
+
+    let reject_unused = |cond: bool, field: &str| -> Result<(), ValidationError> {
+        if cond {
+            Err(ValidationError::new(
+                format!("{prefix}.{field}"),
+                format!(
+                    "field `{field}` is not valid for identity kind `{}`",
+                    identity.kind.as_str()
+                ),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    reject_unused(
+        identity.kind != Kind::File && identity.path.is_some(),
+        "path",
+    )?;
+    reject_unused(
+        identity.kind != Kind::K8sTokenRequest && identity.namespace.is_some(),
+        "namespace",
+    )?;
+    reject_unused(
+        !matches!(identity.kind, Kind::K8sTokenRequest | Kind::GcpMetadata)
+            && identity.service_account.is_some(),
+        "service_account",
+    )?;
+    reject_unused(
+        identity.kind != Kind::K8sTokenRequest && identity.expiration_seconds.is_some(),
+        "expiration_seconds",
+    )?;
+    reject_unused(
+        identity.kind != Kind::AwsSts && identity.region.is_some(),
+        "region",
+    )?;
+    reject_unused(
+        identity.kind != Kind::AzureImds && identity.client_id.is_some(),
+        "client_id",
+    )?;
+    reject_unused(
+        identity.kind != Kind::AzureImds && identity.object_id.is_some(),
+        "object_id",
+    )?;
+    reject_unused(
+        identity.kind != Kind::AzureImds && identity.msi_res_id.is_some(),
+        "msi_res_id",
+    )?;
+    reject_unused(
+        identity.kind != Kind::SpiffeSocket && identity.spiffe_id.is_some(),
+        "spiffe_id",
+    )?;
+    reject_unused(
+        identity.kind != Kind::SpiffeSocket && identity.socket_path.is_some(),
+        "socket_path",
+    )?;
+
+    match identity.kind {
+        Kind::File => {
+            let path = identity.path.as_deref().ok_or_else(|| {
+                ValidationError::new(format!("{prefix}.path"), "required for file identity")
+            })?;
+            validate_clean_absolute_path(&format!("{prefix}.path"), path)?;
+        }
+        Kind::K8sTokenRequest => {
+            let ns = identity.namespace.as_deref().ok_or_else(|| {
+                ValidationError::new(
+                    format!("{prefix}.namespace"),
+                    "required for k8s_token_request identity",
+                )
+            })?;
+            validate_safe_url_segment(&format!("{prefix}.namespace"), ns)?;
+            let sa = identity.service_account.as_deref().ok_or_else(|| {
+                ValidationError::new(
+                    format!("{prefix}.service_account"),
+                    "required for k8s_token_request identity",
+                )
+            })?;
+            validate_safe_url_segment(&format!("{prefix}.service_account"), sa)?;
+            if let Some(exp) = identity.expiration_seconds
+                && exp < 600
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.expiration_seconds"),
+                    "must be at least 600 seconds",
+                ));
+            }
+        }
+        Kind::GcpMetadata => {
+            if let Some(sa) = identity.service_account.as_deref() {
+                validate_safe_url_segment(&format!("{prefix}.service_account"), sa)?;
+            }
+        }
+        Kind::AwsSts => {
+            if let Some(region) = identity.region.as_deref()
+                && (region.is_empty()
+                    || !region
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.region"),
+                    "must be a lowercase AWS region identifier (e.g. us-east-1)",
+                ));
+            }
+        }
+        Kind::AzureImds => {
+            let selectors = [
+                identity.client_id.is_some(),
+                identity.object_id.is_some(),
+                identity.msi_res_id.is_some(),
+            ]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
+            if selectors > 1 {
+                return Err(ValidationError::new(
+                    prefix,
+                    "specify at most one of client_id, object_id, or msi_res_id",
+                ));
+            }
+            if let Some(v) = identity.client_id.as_deref() {
+                validate_non_empty_no_ws(&format!("{prefix}.client_id"), v)?;
+            }
+            if let Some(v) = identity.object_id.as_deref() {
+                validate_non_empty_no_ws(&format!("{prefix}.object_id"), v)?;
+            }
+            if let Some(v) = identity.msi_res_id.as_deref()
+                && (v.trim().is_empty() || v.bytes().any(|b| b == 0 || b.is_ascii_control()))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.msi_res_id"),
+                    "must not be empty or contain control characters",
+                ));
+            }
+        }
+        Kind::SpiffeSocket => {
+            if let Some(spiffe_id) = identity.spiffe_id.as_deref() {
+                validate_non_empty_no_ws(&format!("{prefix}.spiffe_id"), spiffe_id)?;
+                if !spiffe_id.starts_with("spiffe://") {
+                    return Err(ValidationError::new(
+                        format!("{prefix}.spiffe_id"),
+                        "must start with `spiffe://`",
+                    ));
+                }
+            }
+            if let Some(socket) = identity.socket_path.as_deref() {
+                validate_clean_absolute_path(&format!("{prefix}.socket_path"), socket)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_wif_identity_id(field: &str, id: &str) -> Result<(), ValidationError> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(ValidationError::new(
+            field,
+            "identity id must be 1..=64 characters of `[a-zA-Z0-9._-]`",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_non_empty_no_ws(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.trim().is_empty()
+        || value
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(ValidationError::new(
+            field,
+            "must be non-empty and must not contain whitespace or control characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_safe_url_segment(field: &str, value: &str) -> Result<(), ValidationError> {
+    validate_non_empty_no_ws(field, value)?;
+    if value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('%')
+    {
+        return Err(ValidationError::new(
+            field,
+            "must be a safe URL path segment without `/`, `\\`, `?`, `#`, `%`, `.`, or `..`",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_clean_absolute_path(field: &str, path: &Path) -> Result<(), ValidationError> {
+    if !path.is_absolute() {
+        return Err(ValidationError::new(field, "must be an absolute path"));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(ValidationError::new(
+            field,
+            "must not contain parent directory (`..`) segments",
+        ));
+    }
     Ok(())
 }
 

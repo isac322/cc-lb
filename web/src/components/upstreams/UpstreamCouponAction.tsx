@@ -1,6 +1,8 @@
 import { Ticket } from 'lucide-react';
 import type { QuotaSnapshot } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import type { CouponInventory } from '../../lib/couponInventory';
+import type { CouponNudge } from '../../lib/couponNudge';
 import { capabilitiesOf } from '../../lib/providers';
 import { type Upstream, useUpstreamOAuthStatus } from '../../lib/queries';
 import { cx, Skeleton } from '../ui/primitives';
@@ -10,6 +12,7 @@ interface Props {
   upstream: Upstream;
   inventory?: CouponInventory;
   loading?: boolean;
+  nudge?: CouponNudge | null;
 }
 
 /** One table-level owner survives row reordering and collapsed-list changes. */
@@ -45,13 +48,18 @@ export function UpstreamCouponTrigger({
   upstream,
   inventory,
   loading,
+  nudge,
   onClick,
   disabled = false,
 }: Props & {
   onClick: (trigger: HTMLButtonElement) => void;
   disabled?: boolean;
 }) {
-  if (!capabilitiesOf(upstream.kind).limitReset) {
+  const can = useOrdinaryPermission();
+  if (
+    !can('upstreams:read_account') ||
+    !capabilitiesOf(upstream.kind).limitReset
+  ) {
     return null;
   }
   const count = inventory?.total ?? null;
@@ -64,21 +72,34 @@ export function UpstreamCouponTrigger({
   const breakdown = inventory?.groups
     .map((group) => `${group.label}: ${group.resets}`)
     .join(' · ');
+  const activeNudge = nudge?.kind === 'expiry' ? nudge : null;
+  const expiresSoon = activeNudge != null;
+  const toneClass = expiresSoon
+    ? 'border-warn/40 bg-warn/12 px-1.5 py-0.5 text-warn-text hover:bg-warn/20'
+    : 'border-transparent px-1 py-1 text-text-muted hover:bg-overlay-5 hover:text-text';
+  const tooltip =
+    [activeNudge?.detail, breakdown].filter(Boolean).join(' · ') ||
+    (count === null ? 'Coupon inventory not reported' : 'No active coupons');
+  const ariaLabel = `Coupons for ${upstream.name}: ${summary}${
+    activeNudge?.label ? `, ${activeNudge.label}` : ''
+  }`;
   return (
     <button
-      aria-label={`Coupons for ${upstream.name}: ${summary}`}
+      aria-label={ariaLabel}
       aria-haspopup="dialog"
       className={cx(
-        'inline-flex w-auto items-center justify-center gap-1 rounded-sm px-1 py-1 text-caption tabular-nums text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+        'inline-flex w-auto items-center justify-center gap-1 rounded-sm border text-caption tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+        toneClass,
         disabled && 'control-disabled',
       )}
+      data-expires-soon={expiresSoon ? 'true' : undefined}
+      data-nudge={
+        count !== null ? (expiresSoon ? 'expiry' : 'quiet') : undefined
+      }
       data-testid="upstream-coupons"
       disabled={disabled}
       onClick={(event) => onClick(event.currentTarget)}
-      title={
-        breakdown ||
-        (count === null ? 'Coupon inventory not reported' : 'No active coupons')
-      }
+      title={tooltip}
       type="button"
     >
       <Ticket

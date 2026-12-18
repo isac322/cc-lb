@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import {
   apiKeyAccessOf,
+  type CredentialMode,
   type RequestEventKind,
   type Upstream,
   type UpstreamKind,
@@ -48,9 +49,10 @@ export const REQUEST_EVENT_KINDS_BY_PROVIDER: Record<
     'gemini_count_tokens',
     'chat_completions',
     'embeddings',
+    'images',
     'gemini_predict',
   ],
-  xai: ['openai_responses', 'chat_completions'],
+  xai: ['openai_responses', 'chat_completions', 'images', 'audio'],
 };
 
 export function requestEventKindsForProvider(
@@ -90,12 +92,16 @@ export function upstreamAuthMode(kind: UpstreamKind): UpstreamAuthMode {
   return UPSTREAM_AUTH_MODES[kind];
 }
 
-export type UpstreamAuthFilter = 'oauth' | 'api_key' | 'credential';
+export type UpstreamAuthFilter = 'oauth' | 'api_key' | 'credential' | 'wif';
 
 export function upstreamMatchesAuthFilter(
   kind: UpstreamKind,
   filter: UpstreamAuthFilter,
+  credentialMode: CredentialMode = 'stored_secret',
 ): boolean {
+  if (credentialMode === 'wif') {
+    return filter === 'wif';
+  }
   const mode = upstreamAuthMode(kind);
   return (
     (filter === 'oauth' && mode === 'subscription') ||
@@ -127,7 +133,13 @@ export function isOAuthUpstreamKind(kind: UpstreamKind): boolean {
 
 export function upstreamTypeLabel(
   kind: UpstreamKind,
-): 'Subscription' | 'API key' | 'Google credential' {
+  credentialMode: CredentialMode = 'stored_secret',
+):
+  | 'Subscription'
+  | 'API key'
+  | 'Google credential'
+  | 'Workload identity (WIF)' {
+  if (credentialMode === 'wif') return 'Workload identity (WIF)';
   switch (upstreamAuthMode(kind)) {
     case 'subscription':
       return 'Subscription';
@@ -138,10 +150,16 @@ export function upstreamTypeLabel(
   }
 }
 
-export function upstreamKindLabel(kind: UpstreamKind): string {
+export function upstreamKindLabel(
+  kind: UpstreamKind,
+  credentialMode: CredentialMode = 'stored_secret',
+): string {
+  if (kind === 'vertex_credential' && credentialMode === 'wif') {
+    return 'Vertex Workload identity (WIF)';
+  }
   if (kind === 'vertex_api_key') return 'Vertex API key';
   if (kind === 'vertex_credential') return 'Vertex credential';
-  return `${PROVIDER_LABELS[providerOf(kind)]} ${upstreamTypeLabel(kind)}`;
+  return `${PROVIDER_LABELS[providerOf(kind)]} ${upstreamTypeLabel(kind, credentialMode)}`;
 }
 
 /** Canonical order also makes URL parameters and query-cache identities stable. */
@@ -161,8 +179,7 @@ export interface ProviderCapabilities {
   limitReset: boolean;
   warmup: boolean;
   cacheKeepalive: boolean;
-  apiKeyUsageReport: boolean;
-  credits: boolean;
+  anthropicBillingNotice: boolean;
 }
 const NONE: ProviderCapabilities = {
   subscriptionQuota: false,
@@ -171,12 +188,10 @@ const NONE: ProviderCapabilities = {
   limitReset: false,
   warmup: false,
   cacheKeepalive: false,
-  apiKeyUsageReport: false,
-  credits: false,
+  anthropicBillingNotice: false,
 };
 /** UI-exposed backend capabilities. Subscription quota is available for
- * imported OpenAI/Gemini credentials through the shared quota endpoints.
- * API-key reporting remains Anthropic-specific today.
+ * imported OpenAI/Gemini/xAI credentials through the shared quota endpoints.
  */
 export const PROVIDER_CAPABILITIES: Record<
   UpstreamKind,
@@ -190,9 +205,9 @@ export const PROVIDER_CAPABILITIES: Record<
     limitReset: true,
     warmup: true,
     cacheKeepalive: true,
-    credits: true,
+    anthropicBillingNotice: true,
   },
-  anthropic_api_key: { ...NONE, cacheKeepalive: true, apiKeyUsageReport: true },
+  anthropic_api_key: { ...NONE, cacheKeepalive: true },
   openai_oauth: {
     ...NONE,
     subscriptionQuota: true,
@@ -211,7 +226,12 @@ export const PROVIDER_CAPABILITIES: Record<
     warmup: true,
   },
   gemini_api_key: NONE,
-  xai_oauth: { ...NONE, subscriptionQuota: true, quotaHistory: true },
+  xai_oauth: {
+    ...NONE,
+    subscriptionQuota: true,
+    routingQuota: true,
+    quotaHistory: true,
+  },
   xai_api_key: NONE,
   vertex_api_key: NONE,
   vertex_credential: NONE,
@@ -290,7 +310,21 @@ export function classifyVertexCredential(
   return reason?.startsWith('vertex_credential_') ? 'warning' : 'ok';
 }
 
+/**
+ * The runtime reports an upstream created without a credential (the first
+ * step of create-then-install) as an apply error. That is a setup step, not a
+ * failure. Matches the validation messages in cc-lb-control.
+ */
+export function isMissingCredentialError(
+  error: string | null | undefined,
+): boolean {
+  return /\bmissing (?:api_key_ciphertext|oauth credentials|credential ciphertext|wif_config)$/.test(
+    error ?? '',
+  );
+}
+
 export type UpstreamAttentionReason =
+  | 'credential_missing'
   | 'apply_error'
   | 'key_unverified'
   | 'credential_check';
@@ -302,6 +336,8 @@ export function upstreamAttentionReason(
   upstream: Upstream,
 ): UpstreamAttentionReason | null {
   if (!upstream.enabled) return null;
+  if (isMissingCredentialError(upstream.status.last_apply_error))
+    return 'credential_missing';
   if (upstream.status.last_apply_error) return 'apply_error';
   if (apiKeyAccessOf(upstream)?.verified === false) return 'key_unverified';
   if (

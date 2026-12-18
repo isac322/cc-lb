@@ -23,6 +23,8 @@ import {
   validateProfileName,
 } from '../components/federation/setupGenerators';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -32,11 +34,10 @@ import {
   INPUT_CLASS,
   INPUT_SM_CLASS,
   Notice,
-  PageContainer,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
+  Skeleton,
 } from '../components/ui/primitives';
 import { Select } from '../components/ui/Select';
 import {
@@ -47,12 +48,17 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
-import type { FederationIssuer, FederationRule } from '../lib/api';
-import { useProxyOrigin } from '../lib/proxyOrigin';
+import {
+  type FederationIssuer,
+  type FederationRule,
+  isPermissionDenied,
+} from '../lib/api';
+import { resolveDefaultProxyOrigin } from '../lib/proxyOrigin';
 import {
   useFederationIssuers,
   useFederationRules,
   usePrincipals,
+  useStatus,
 } from '../lib/queries';
 import { useCopyButton } from '../lib/useCopyButton';
 
@@ -165,7 +171,11 @@ function CodePanel({
 }
 
 function ConnectPage() {
-  const { defaultProxyOrigin } = useProxyOrigin();
+  const statusQuery = useStatus();
+  const defaultProxyOrigin = resolveDefaultProxyOrigin(
+    statusQuery.data?.public_proxy_url,
+  );
+  const proxyKeysDisabled = statusQuery.data?.proxy_keys_disabled === true;
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
 
@@ -192,14 +202,16 @@ function ConnectPage() {
     [enabledRules, enabledIssuerIds],
   );
 
-  const federationLoaded = !issuersQuery.isPending && !rulesQuery.isPending;
+  const federationError = Boolean(issuersQuery.isError || rulesQuery.isError);
+  const federationLoaded =
+    !issuersQuery.isPending && !rulesQuery.isPending && !federationError;
   const preferredIssuerId = useMemo(
     () => selectPreferredIssuerId(enabledIssuers, enabledRules),
     [enabledIssuers, enabledRules],
   );
 
   const [authKind, setAuthKind] = useState<ConnectAuthKind>(
-    () => search.auth ?? 'static',
+    () => search.auth ?? (proxyKeysDisabled ? 'federation' : 'static'),
   );
   const [userPickedAuth, setUserPickedAuth] = useState(Boolean(search.auth));
 
@@ -211,11 +223,22 @@ function ConnectPage() {
   }, [search.auth]);
 
   // Automatically default to Static when Federation has no working enabled
-  // issuer + rule pair, unless the user explicitly clicked the Federation tab.
+  // issuer + rule pair, unless static proxy keys are disabled by config or
+  // the user explicitly clicked a tab.
   useEffect(() => {
-    if (!federationLoaded || userPickedAuth) return;
+    if (userPickedAuth) return;
+    if (proxyKeysDisabled) {
+      setAuthKind('federation');
+      return;
+    }
+    if (!federationLoaded) return;
     setAuthKind(hasWorkingFederation ? 'federation' : 'static');
-  }, [federationLoaded, hasWorkingFederation, userPickedAuth]);
+  }, [
+    federationLoaded,
+    hasWorkingFederation,
+    proxyKeysDisabled,
+    userPickedAuth,
+  ]);
 
   const [client, setClient] = useState<ConnectClientId>(
     () => search.tool ?? 'claude',
@@ -240,6 +263,8 @@ function ConnectPage() {
     '$HOME/.config/cc-lb-auth/config.toml',
   );
   const [cfAppUrl, setCfAppUrl] = useState(defaultProxyOrigin);
+  const [hasLocalCfAppUrlOverride, setHasLocalCfAppUrlOverride] =
+    useState(false);
   const [oidcClientId, setOidcClientId] = useState('');
   const [assertionFilePath, setAssertionFilePath] = useState(
     '/var/run/secrets/oidc/token',
@@ -254,6 +279,12 @@ function ConnectPage() {
       setProxyOrigin(defaultProxyOrigin);
     }
   }, [defaultProxyOrigin, hasLocalOverride]);
+
+  useEffect(() => {
+    if (!hasLocalCfAppUrlOverride) {
+      setCfAppUrl(defaultProxyOrigin);
+    }
+  }, [defaultProxyOrigin, hasLocalCfAppUrlOverride]);
 
   useEffect(() => {
     if (!editingOrigin) return;
@@ -327,10 +358,12 @@ function ConnectPage() {
     if (authKind === 'static') {
       return validateStaticProxyOrigin(proxyOrigin, 'Proxy Origin URL');
     }
-    const originErr = validateEndpointInput(proxyOrigin, 'Proxy Origin URL');
+    const originErr = validateEndpointInput(proxyOrigin, 'Proxy Origin URL', {
+      allowClusterHttp: true,
+    });
     if (originErr) {
       if (originErr.includes('loopback')) {
-        return 'Federation (cc-lb-auth) requires https:// (http:// is allowed only for loopback hosts). Use Static proxy key for plain HTTP IP/LAN endpoints.';
+        return 'Federation (cc-lb-auth) requires https:// (http:// is allowed only for loopback hosts or Kubernetes Service names such as cc-lb.<namespace>.svc.cluster.local). Use Static proxy key for plain HTTP IP/LAN endpoints.';
       }
       return originErr;
     }
@@ -414,13 +447,18 @@ function ConnectPage() {
   const selectedClientLabel =
     CLIENT_OPTIONS.find((option) => option.value === client)?.label ?? 'Client';
   const principalsCount = principalsQuery.data?.principals.length ?? 0;
-  const federationBlocked = authKind === 'federation' && !hasWorkingFederation;
+  const federationLoading =
+    authKind === 'federation' && !federationError && !federationLoaded;
+  const federationBlocked =
+    authKind === 'federation' &&
+    federationLoaded &&
+    !federationError &&
+    !hasWorkingFederation;
+  const staticBlocked = authKind === 'static' && proxyKeysDisabled;
   const idPrefix = 'connect-setup';
 
   return (
-    <PageContainer>
-      <PageHeader title="Connect" />
-
+    <DocumentFrame title="Connect">
       <div className="glass rounded-md p-4 md:p-6 space-y-5">
         <h2 className="sr-only">Client setup</h2>
         {/* Authentication method + Quiet Proxy Endpoint line */}
@@ -457,7 +495,7 @@ function ConnectPage() {
               Proxy origin:
               <HelpIcon
                 label="Proxy origin default"
-                text="Defaults to this browser origin or the override saved in Settings."
+                text="Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
               />
             </span>
             {editingOrigin ? (
@@ -550,7 +588,35 @@ function ConnectPage() {
           </div>
         </div>
 
-        {federationBlocked ? (
+        {authKind === 'federation' &&
+        (isPermissionDenied(issuersQuery.error) ||
+          isPermissionDenied(rulesQuery.error)) ? (
+          <PermissionState />
+        ) : authKind === 'federation' && federationError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load federation status"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  void issuersQuery.refetch();
+                  void rulesQuery.refetch();
+                }}
+              >
+                Retry
+              </Button>
+            }
+          >
+            Could not verify configured OIDC issuers and mapping rules.
+          </Notice>
+        ) : federationLoading ? (
+          <div className="well space-y-2 p-3.5" aria-busy="true">
+            <Skeleton className="h-4 w-48" />
+            <Skeleton className="h-4 w-72" />
+          </div>
+        ) : federationBlocked ? (
           <Notice
             tone="warning"
             title="Federation is not configured yet"
@@ -651,7 +717,10 @@ function ConnectPage() {
                     />
                   </Field>
                 ) : (
-                  <Field label="Mapping rule (optional)">
+                  <Field
+                    label="Mapping rule (optional)"
+                    hint="By default, the server picks the single most specific matching rule and denies access if it cannot pick one."
+                  >
                     <Select
                       aria-label="Mapping rule"
                       value={selectedRuleId}
@@ -669,7 +738,10 @@ function ConnectPage() {
                     <input
                       type="url"
                       value={cfAppUrl}
-                      onChange={(e) => setCfAppUrl(e.target.value)}
+                      onChange={(e) => {
+                        setCfAppUrl(e.target.value);
+                        setHasLocalCfAppUrlOverride(true);
+                      }}
                       className={cx(INPUT_CLASS, 'font-mono text-data')}
                     />
                   </Field>
@@ -720,7 +792,51 @@ function ConnectPage() {
               </div>
             ) : null}
           </div>
-        ) : !principalsQuery.isPending && principalsCount === 0 ? (
+        ) : staticBlocked ? (
+          <Notice
+            tone="warning"
+            title="Static proxy keys are disabled"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setUserPickedAuth(true);
+                    setAuthKind('federation');
+                    void navigate({
+                      search: (prev) => ({ ...prev, auth: 'federation' }),
+                      replace: true,
+                      resetScroll: false,
+                    });
+                  }}
+                >
+                  Use Federation
+                </Button>
+                <Link
+                  to="/settings"
+                  search={{
+                    category: 'identity',
+                    field: 'proxy_keys.disabled',
+                    q: undefined,
+                  }}
+                  className={buttonClassName('ghost', 'sm')}
+                >
+                  <span>Open Settings</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+            }
+          >
+            Server configuration blocks static proxy-key authentication and new
+            key issuance (
+            <code className="font-mono text-data">
+              proxy_keys.disabled = true
+            </code>
+            ). Existing keys are preserved without being revoked. Use Federation
+            to connect clients.
+          </Notice>
+        ) : principalsQuery.isSuccess && principalsCount === 0 ? (
           <Notice tone="warning" title="No principal exists yet">
             Create a principal and issue its first proxy key in{' '}
             <Link
@@ -752,6 +868,7 @@ function ConnectPage() {
         )}
 
         {!federationBlocked &&
+        !staticBlocked &&
         !(
           authKind === 'federation' &&
           hasWorkingFederation &&
@@ -861,6 +978,6 @@ function ConnectPage() {
           </Table>
         </div>
       </Section>
-    </PageContainer>
+    </DocumentFrame>
   );
 }

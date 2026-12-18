@@ -16,12 +16,12 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useMemo, useRef } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import {
-  type AggregateResponse,
   type AnthropicWorkspace,
   ApiError,
   type Upstream as ApiUpstream,
+  type AuditCategory,
   type AuditQueryResponse,
   appendQueryParams,
   type ConfigDraftSavedResponse,
@@ -31,6 +31,7 @@ import {
   type ConfigValidationReport,
   type CreateFederationIssuerInput,
   type CreateFederationRuleInput,
+  type CredentialMode,
   type CreditHistoryResponse,
   completeOauthDraft,
   createFederationIssuer,
@@ -48,6 +49,7 @@ import {
   fetchEventsHistogram,
   fetchWithAuth,
   getJson,
+  isPermissionDenied,
   type KeyListResponse,
   type LatestResponse,
   listFederationIdentities,
@@ -61,6 +63,7 @@ import {
   type OAuthStartResponse,
   type OAuthTokenMode,
   type PoolHistoryResponse,
+  type PrincipalTotalsByProviderResponse,
   patchJson,
   postJson,
   preflightApiKey,
@@ -76,11 +79,16 @@ import {
   triggerSubscriptionMetadataRefresh,
   type UpdateFederationIssuerInput,
   type UpdateFederationRuleInput,
+  type UpstreamCatalog,
+  type UpstreamDestinationRequest,
   type UpstreamKeyUsageResponse,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
   updateFederationIssuer,
   updateFederationRule,
+  updateUpstreamDestination,
+  type VertexCredentialType,
+  type WifConfig,
 } from './api';
 
 import {
@@ -108,7 +116,6 @@ export const POLLING_INTERVALS = {
   SUMMARY_MS: 5_000,
   USAGE_MS: 5_000,
   QUOTA_LATEST_MS: 5_000,
-  QUOTA_AGGREGATE_MS: 30_000,
   QUOTA_SERIES_MS: 30_000,
   QUOTA_POOL_HISTORY_MS: 30_000,
   STATUS_MS: 15_000,
@@ -122,7 +129,7 @@ export const POLLING_INTERVALS = {
 };
 
 export type Upstream = ApiUpstream;
-export type UpstreamWarmupDialectPlugin = NonNullable<
+export type WarmupDialectPluginSnapshot = NonNullable<
   Upstream['warmup_dialect_plugin']
 >;
 
@@ -227,6 +234,7 @@ export interface PluginEntry {
   version?: string | null;
   metadata: PluginMetadata | null;
   supported_slots?: ChainSlot[];
+  supported_providers?: string[];
 }
 interface PluginListResp {
   entries: PluginEntry[];
@@ -270,6 +278,8 @@ interface StatusResponse {
   uptime_secs: number;
   build: { rust_version: string; profile: string; target: string };
   generation: number;
+  public_proxy_url?: string | null;
+  proxy_keys_disabled?: boolean;
   upstreams: StatusUpstream[];
 }
 
@@ -279,16 +289,12 @@ interface QuotaQueryIdentity {
   readonly source?: string;
   readonly providers?: string;
   readonly provider?: ProviderFamily;
+  readonly projection?: 'chart' | 'overview';
 }
 
 function hasSameQuotaIdentity(
   previousQueryKey: readonly unknown[] | undefined,
-  resource:
-    | 'latest'
-    | 'series'
-    | 'aggregate'
-    | 'pool-history'
-    | 'credit-history',
+  resource: 'latest' | 'series' | 'pool-history' | 'credit-history',
   currentParams: QuotaQueryIdentity,
 ): boolean {
   const previousParams = previousQueryKey?.[2];
@@ -307,7 +313,8 @@ function hasSameQuotaIdentity(
     previous.windows === currentParams.windows &&
     previous.source === currentParams.source &&
     previous.providers === currentParams.providers &&
-    previous.provider === currentParams.provider
+    previous.provider === currentParams.provider &&
+    previous.projection === currentParams.projection
   );
 }
 
@@ -347,6 +354,11 @@ function hasSameEventFilters(
 // ─────────────────────────────────────────────────────────────────────────────
 // Query keys
 
+const UPSTREAM_OAUTH_STATUS_KEY = ['upstream-oauth-status'] as const;
+const UPSTREAM_SUBSCRIPTION_METADATA_KEY = [
+  'upstream-subscription-metadata',
+] as const;
+
 export const qk = {
   health: ['health'] as const,
   status: ['status'] as const,
@@ -371,7 +383,10 @@ export const qk = {
       providers ?? null,
       principalId ?? null,
     ] as const,
+  principalTotalsByProvider: (range: string, step: string, providers: string) =>
+    ['principal-totals-by-provider', range, step, providers] as const,
   upstreams: ['upstreams'] as const,
+  upstreamCatalog: ['upstream-catalog'] as const,
   upstreamWorkspaces: (id: string) => ['upstream-workspaces', id] as const,
   upstreamKeyUsage: (id: string, range: string, step: string) =>
     ['upstream-key-usage', id, range, step] as const,
@@ -389,17 +404,18 @@ export const qk = {
     ['events', filters] as const,
   audit: (filters: Record<string, string | undefined>) =>
     ['audit', filters] as const,
-  upstreamOauthStatus: (id: string) => ['upstream-oauth-status', id] as const,
+  upstreamOauthStatuses: UPSTREAM_OAUTH_STATUS_KEY,
+  upstreamOauthStatus: (id: string) =>
+    [...UPSTREAM_OAUTH_STATUS_KEY, id] as const,
   upstreamSubscriptionMetadata: (id: string) =>
-    ['upstream-subscription-metadata', id] as const,
+    [...UPSTREAM_SUBSCRIPTION_METADATA_KEY, id] as const,
+  upstreamSubscriptionMetadataAll: UPSTREAM_SUBSCRIPTION_METADATA_KEY,
   configEditor: ['config', 'editor'] as const,
   configHistory: ['config', 'history'] as const,
   subscriptionQuotaLatest: (params: Record<string, any>) =>
     ['subscription-quota', 'latest', params] as const,
   subscriptionQuotaSeries: (params: Record<string, any>) =>
     ['subscription-quota', 'series', params] as const,
-  subscriptionQuotaAggregate: (params: Record<string, any>) =>
-    ['subscription-quota', 'aggregate', params] as const,
   subscriptionQuotaPoolHistory: (params: Record<string, any>) =>
     ['subscription-quota', 'pool-history', params] as const,
   subscriptionCreditHistory: (params: Record<string, unknown>) =>
@@ -551,6 +567,38 @@ export function useUsage(
     POLLING_INTERVALS.USAGE_MS,
   );
 }
+/** The caller supplies the effective providers shown in the principal table. */
+export function usePrincipalTotalsByProvider(
+  range: string,
+  step: string,
+  providers: readonly ProviderFamily[],
+) {
+  const providerKey = providers.join(',');
+  return usePolledData(
+    {
+      queryKey: qk.principalTotalsByProvider(range, step, providerKey),
+      enabled: providerKey !== '',
+      queryFn: ({ signal }) => {
+        const params = new URLSearchParams({
+          range,
+          step,
+          group_by: 'principal',
+          projection: 'totals',
+          by_provider: 'true',
+          providers: providerKey,
+        });
+        return getJson<PrincipalTotalsByProviderResponse>(
+          `/admin/v1/dashboard/usage?${params.toString()}`,
+          { signal },
+        );
+      },
+      placeholderData: (previousData, previousQuery) =>
+        previousQuery?.queryKey[3] === providerKey ? previousData : undefined,
+    },
+    POLLING_INTERVALS.USAGE_MS,
+  );
+}
+
 /** Full inventory stays in one cache entry; preview filtering is observer-local. */
 export function useUpstreams() {
   const { previewProviders } = usePreviewControls();
@@ -664,8 +712,10 @@ export function useEventsHistogram(
     // trailing bucket would only grow when a bucket boundary rolls over.
     // Matches the request list interval so both advance together. A parked
     // historical view does not poll: those buckets cannot change.
-    refetchInterval:
-      options?.poll === false ? false : POLLING_INTERVALS.RECENT_EVENTS_MS,
+    refetchInterval: (query) =>
+      options?.poll === false || isPermissionDenied(query.state.error)
+        ? false
+        : POLLING_INTERVALS.RECENT_EVENTS_MS,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[0] === 'events' &&
       previousQuery.queryKey[1] === 'histogram' &&
@@ -792,14 +842,63 @@ export function useUpstreamNameMap(): Map<string, string> {
     return m;
   }, [upstreams.data]);
 }
-export function useAudit(filters: Record<string, string | undefined>) {
-  const params = new URLSearchParams();
-  for (const [k, v] of Object.entries(filters)) if (v) params.set(k, v);
-  return useQuery({
-    queryKey: qk.audit(filters),
-    queryFn: () =>
-      getJson<AuditQueryResponse>(`/admin/v1/audit?${params.toString()}`),
+export function useAudit(filters: {
+  category?: AuditCategory;
+  principal_id?: string;
+  since?: string;
+  until?: string;
+}) {
+  const scope = useId();
+  const key = qk.audit(filters);
+  const filterHash = hashKey(key);
+  const [trail, setTrail] = useState({
+    filterHash,
+    revision: 0,
+    refresh: false,
   });
+  // A return to previously used filters starts at the newest entry too.
+  if (trail.filterHash !== filterHash) {
+    setTrail({ filterHash, revision: trail.revision + 1, refresh: false });
+  }
+  const query = useInfiniteQuery({
+    queryKey: [...key, scope, trail.revision],
+    initialPageParam: null as string | null,
+    queryFn: ({ pageParam, signal }) => {
+      const params = new URLSearchParams({ limit: '200', admin_only: 'true' });
+      appendQueryParams(params, filters);
+      if (pageParam != null) params.set('before', pageParam);
+      return getJson<AuditQueryResponse>(`/admin/v1/audit?${params}`, {
+        signal,
+      });
+    },
+    getNextPageParam: (page) => page.next_cursor,
+    // Previous rows and cursors belong to the old filter or refresh generation.
+    placeholderData: undefined,
+    meta: { inlineError: true },
+    // Only an explicit Refresh replaces this trail's cursor chain.
+    staleTime: Infinity,
+    gcTime: 0,
+  });
+  const restart = () => {
+    setTrail((current) =>
+      current === trail
+        ? { ...current, revision: current.revision + 1, refresh: true }
+        : current,
+    );
+  };
+  return {
+    data: query.data,
+    error: query.error,
+    fetchNextPage: query.fetchNextPage,
+    hasNextPage: query.hasNextPage,
+    isError: query.isError,
+    isFetching: query.isFetching,
+    isFetchingNextPage: query.isFetchingNextPage,
+    isFetchNextPageError: query.isFetchNextPageError,
+    isPending: query.isPending,
+    isRefreshing: trail.refresh && query.isPending,
+    restart,
+  };
 }
 export function useUpstreamOAuthStatus(id: string | null | undefined) {
   return useQuery({
@@ -810,48 +909,44 @@ export function useUpstreamOAuthStatus(id: string | null | undefined) {
         { signal },
       ),
     placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[0] === 'upstream-oauth-status' &&
+      previousQuery?.queryKey[0] === qk.upstreamOauthStatuses[0] &&
       previousQuery.queryKey[1] === (id ?? '')
         ? previousData
         : undefined,
     enabled: Boolean(id),
   });
 }
-export function upstreamSubscriptionMetadataQueryOptions(
-  upstreamId: string | null | undefined,
-) {
-  return queryOptions({
-    queryKey: qk.upstreamSubscriptionMetadata(upstreamId ?? ''),
-    staleTime: POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
-    queryFn: ({ signal }) =>
-      getJson<SubscriptionMetadataResponse>(
-        `/admin/v1/upstreams/${upstreamId}/subscription-metadata`,
-        { signal },
-      ),
-    placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[0] === 'upstream-subscription-metadata' &&
-      previousQuery.queryKey[1] === upstreamId
-        ? previousData
-        : undefined,
-    enabled: !!upstreamId,
-  });
-}
-
 export function useUpstreamSubscriptionMetadata(
   upstreamId: string | null | undefined,
 ) {
   return usePolledData(
-    upstreamSubscriptionMetadataQueryOptions(upstreamId),
+    {
+      queryKey: qk.upstreamSubscriptionMetadata(upstreamId ?? ''),
+      staleTime: POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
+      queryFn: ({ signal }) =>
+        getJson<SubscriptionMetadataResponse>(
+          `/admin/v1/upstreams/${upstreamId}/subscription-metadata`,
+          { signal },
+        ),
+      placeholderData: (previousData, previousQuery) =>
+        previousQuery?.queryKey[0] === UPSTREAM_SUBSCRIPTION_METADATA_KEY[0] &&
+        previousQuery.queryKey[1] === upstreamId
+          ? previousData
+          : undefined,
+      enabled: !!upstreamId,
+    },
     POLLING_INTERVALS.UPSTREAM_SUB_META_MS,
   );
 }
 export function useTriggerSubscriptionMetadataRefresh() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: (upstreamId: string) =>
       triggerSubscriptionMetadataRefresh(upstreamId),
     onSuccess: (data, upstreamId) => {
       qc.setQueryData(qk.upstreamSubscriptionMetadata(upstreamId), data);
+      qc.invalidateQueries({ queryKey: qk.upstreams });
       qc.invalidateQueries({
         queryKey: qk.upstreamSubscriptionMetadata(upstreamId),
       });
@@ -987,70 +1082,25 @@ export function useSubscriptionQuotaSeries(params: {
   );
 }
 
-export function useSubscriptionQuotaAggregate(params: {
-  upstreamIds?: string;
-  windows?: string;
-  source?: string;
-  provider?: ProviderFamily;
-  maxStalenessSecs?: number;
-  enabled?: boolean;
-}) {
-  const providers = useEffectiveProviders(
-    params.provider === undefined ? undefined : [params.provider],
-  );
-  const provider =
-    params.provider !== undefined && providers?.includes(params.provider)
-      ? params.provider
-      : undefined;
-  const scopedParams = {
-    ...params,
-    enabled: undefined,
-    provider: params.provider,
-    providers: providers?.join(','),
-  };
-  const enabled =
-    params.enabled !== false &&
-    (params.provider === undefined
-      ? providers === undefined || providers.includes('anthropic')
-      : provider !== undefined);
-  const searchParams = new URLSearchParams();
-  if (params.upstreamIds) searchParams.set('upstream_ids', params.upstreamIds);
-  if (params.windows) searchParams.set('windows', params.windows);
-  if (params.source) searchParams.set('source', params.source);
-  if (provider) searchParams.set('provider', provider);
-  if (params.maxStalenessSecs !== undefined)
-    searchParams.set('max_staleness_secs', String(params.maxStalenessSecs));
-
-  return usePolledData(
-    {
-      queryKey: qk.subscriptionQuotaAggregate(scopedParams),
-      enabled,
-      queryFn: ({ signal }) =>
-        getJson<AggregateResponse>(
-          `/admin/v1/subscription-quotas/aggregate?${searchParams.toString()}`,
-          { signal },
-        ),
-      placeholderData: (previousData, previousQuery) =>
-        hasSameQuotaIdentity(previousQuery?.queryKey, 'aggregate', scopedParams)
-          ? previousData
-          : undefined,
-    },
-    POLLING_INTERVALS.QUOTA_AGGREGATE_MS,
-  );
-}
-
 type PoolHistoryQueryData = PoolHistoryResponse & {
   readonly range_secs: number;
 };
 
-export function useSubscriptionQuotaPoolHistory(params: {
-  windows?: string;
-  rangeSecs: number;
-  windowQuantumSecs?: number;
-  maxPointsPerSeries?: number;
-  provider?: ProviderFamily;
-  enabled?: boolean;
-}) {
+export function useSubscriptionQuotaPoolHistory(
+  params: {
+    windows?: string;
+    rangeSecs: number;
+    provider?: ProviderFamily;
+    enabled?: boolean;
+  } & (
+    | { projection: 'overview' }
+    | {
+        projection?: 'chart';
+        windowQuantumSecs?: number;
+        maxPointsPerSeries?: number;
+      }
+  ),
+) {
   const providers = useEffectiveProviders(
     params.provider === undefined ? undefined : [params.provider],
   );
@@ -1074,12 +1124,18 @@ export function useSubscriptionQuotaPoolHistory(params: {
       queryKey: qk.subscriptionQuotaPoolHistory(scopedParams),
       enabled,
       queryFn: async ({ signal }) => {
-        const quantumSecs = params.windowQuantumSecs ?? 0;
+        const overview = params.projection === 'overview';
+        const quantumSecs = overview ? 60 : (params.windowQuantumSecs ?? 0);
         const searchParams = new URLSearchParams();
-        searchParams.set('series_projection', 'chart');
+        searchParams.set('series_projection', params.projection ?? 'chart');
         if (params.windows) searchParams.set('windows', params.windows);
         if (provider) searchParams.set('provider', provider);
-        if (provider === 'openai' || provider === 'gemini') {
+        if (
+          overview ||
+          provider === 'openai' ||
+          provider === 'gemini' ||
+          provider === 'xai'
+        ) {
           // Query and display bounds must share the server's clock so skew
           // cannot make a clamped ancient anchor look like recent history.
           searchParams.set('relative_range_secs', String(params.rangeSecs));
@@ -1096,7 +1152,7 @@ export function useSubscriptionQuotaPoolHistory(params: {
           );
           searchParams.set('until_unix_secs', String(untilUnixSecs));
         }
-        if (params.maxPointsPerSeries !== undefined)
+        if (!overview && params.maxPointsPerSeries !== undefined)
           searchParams.set(
             'max_points_per_series',
             String(params.maxPointsPerSeries),
@@ -1107,7 +1163,7 @@ export function useSubscriptionQuotaPoolHistory(params: {
         );
         return {
           ...response,
-          range_secs: params.rangeSecs,
+          range_secs: response.range_secs ?? params.rangeSecs,
         } satisfies PoolHistoryQueryData;
       },
       placeholderData: (previousData, previousQuery) =>
@@ -1163,21 +1219,30 @@ export function useCreditHistory(
 // ─────────────────────────────────────────────────────────────────────────────
 // Mutations
 
+export function useUpstreamCatalog(enabled = true) {
+  return useQuery({
+    queryKey: qk.upstreamCatalog,
+    enabled,
+    retry: false,
+    meta: { inlineError: true },
+    queryFn: () => getJson<UpstreamCatalog>('/admin/v1/upstreams/catalog'),
+  });
+}
+
 export interface CreateUpstreamRequest {
   name: string;
   kind: string;
+  credential_mode?: CredentialMode;
+  wif_config?: WifConfig;
   base_url?: string | null;
-  api_key_value?: string | null;
-  oauth_token_bundle?: Record<string, unknown> | null;
+  skip_preflight?: boolean;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
+  vertex_credential_type?: VertexCredentialType;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
   workspace_id?: string | null;
-  /** Save an API key Anthropic could not be asked about; stored unverified. */
-  skip_preflight?: boolean;
 }
 
 /**
@@ -1209,17 +1274,12 @@ export function useDeleteUpstream() {
 }
 export interface UpdateUpstreamRequest {
   name?: string | null;
-  base_url?: string | null;
-  clear_base_url?: boolean;
-  api_key_value?: string | null;
   project_id?: string | null;
   location?: string | null;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
   /**
-   * Org-scoped API keys only; the server re-probes before persisting. Like
-   * `base_url`, `null` keeps the stored value: clearing needs
-   * `clear_workspace_id`.
+   * Org-scoped API keys only; the server re-probes before persisting.
+   * `null` keeps the stored value: clearing needs `clear_workspace_id`.
    */
   workspace_id?: string | null;
   clear_workspace_id?: boolean;
@@ -1229,7 +1289,11 @@ export interface UpdateUpstreamRequest {
 export interface UpdateUpstreamWarmupSettingsRequest {
   enabled?: boolean;
   warmup_enabled?: boolean;
-  warmup_dialect_plugin?: UpstreamWarmupDialectPlugin | null;
+  warmup_dialect_plugin?: {
+    wasm_registry_id: string;
+    wire_version?: number;
+    config?: Record<string, unknown>;
+  };
 }
 
 export type FireNowErrorReason =
@@ -1267,10 +1331,135 @@ export function useUpdateUpstream({
       ),
     onSuccess: (_d, vars) => {
       qc.invalidateQueries({ queryKey: qk.upstreams });
-      // Key, workspace and endpoint edits change whose usage the card reads
-      // and which workspaces the key lists.
+      // Workspace and project edits change the usage read by the card.
       qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) });
       qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
+    },
+  });
+}
+
+export function useUpdateUpstreamDestination() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: UpstreamDestinationRequest;
+      spec_revision: number;
+    }) => updateUpstreamDestination(id, spec_revision, body),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
+interface InstallUpstreamApiKeyRequest {
+  api_key_value: string;
+  base_url?: string;
+  workspace_id?: string;
+  clear_workspace_id?: boolean;
+  skip_preflight?: boolean;
+}
+
+export function useInstallUpstreamApiKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamApiKeyRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamApiKeyRequest>(
+        `/admin/v1/upstreams/${id}/api-key`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
+interface InstallUpstreamGoogleCredentialRequest {
+  google_credential: string;
+  vertex_credential_type: VertexCredentialType;
+  base_url?: string;
+}
+
+export function useInstallUpstreamGoogleCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamGoogleCredentialRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamGoogleCredentialRequest>(
+        `/admin/v1/upstreams/${id}/google-credential`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
+      ]);
+    },
+  });
+}
+
+export interface InstallUpstreamWifCredentialRequest {
+  wif_config: WifConfig;
+  base_url?: string;
+  clear_base_url?: boolean;
+  skip_preflight?: boolean;
+}
+
+export function useInstallUpstreamWifCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamWifCredentialRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamWifCredentialRequest>(
+        `/admin/v1/upstreams/${id}/wif-credential`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
+      ]);
     },
   });
 }
@@ -1480,7 +1669,11 @@ export function useOAuthStart() {
     meta: { inlineError: true },
   });
 }
-export function useOAuthComplete() {
+export function useOAuthComplete({
+  deferInventoryRefresh = false,
+}: {
+  deferInventoryRefresh?: boolean;
+} = {}) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({
@@ -1506,9 +1699,11 @@ export function useOAuthComplete() {
         | OAuthCompletePendingResponse,
         { state_token: string; code?: string }
       >(`/admin/v1/upstreams/${id}/oauth/complete`, { state_token, code }),
-    onSuccess: async (_data, { id }) => {
+    onSuccess: async (data, { id }) => {
       await Promise.all([
-        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        deferInventoryRefresh && data.status !== 'pending'
+          ? undefined
+          : qc.invalidateQueries({ queryKey: qk.upstreams }),
         qc.invalidateQueries({ queryKey: qk.status }),
         qc.invalidateQueries({ queryKey: qk.upstreamOauthStatus(id) }),
         qc.invalidateQueries({
@@ -1636,11 +1831,14 @@ export function useUpdatePrincipalCacheKeepalive() {
       expected_revision,
     }: {
       id: string;
-      cache_keepalive: Principal['cache_keepalive'];
+      cache_keepalive: NonNullable<Principal['cache_keepalive']> | null;
       expected_revision: number;
     }) =>
-      patchJson<Principal, { cache_keepalive: Principal['cache_keepalive'] }>(
-        `/admin/v1/principals/${id}`,
+      putJson<
+        Principal,
+        { cache_keepalive: NonNullable<Principal['cache_keepalive']> | null }
+      >(
+        `/admin/v1/principals/${id}/cache-keepalive`,
         { cache_keepalive },
         { ifMatch: expected_revision },
       ),
@@ -1805,15 +2003,18 @@ export function useDeletePlugin() {
       cascade?: boolean;
       referenceFingerprint?: string;
     }) => {
-      const headers: Record<string, string> = {};
-      if (referenceFingerprint) {
-        headers['X-Reference-Fingerprint'] = referenceFingerprint;
-      }
-      const qs = cascade ? '?cascade=references' : '';
-      return deleteJson(`/admin/v1/plugins/registry/${id}${qs}`, {
-        ifMatch: revision,
-        headers,
-      });
+      const route = `/admin/v1/plugins/registry/${id}`;
+      if (!cascade) return deleteJson(route, { ifMatch: revision });
+      return postJson(
+        `${route}/delete-with-references`,
+        {},
+        {
+          ifMatch: revision,
+          headers: referenceFingerprint
+            ? { 'X-Reference-Fingerprint': referenceFingerprint }
+            : undefined,
+        },
+      );
     },
     onSuccess: async (_data, vars) => {
       const invalidations = [
@@ -2038,10 +2239,12 @@ export function useValidateConfig() {
       expected_revision,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
     }: {
       expected_revision: number;
       storage_url_replacement?: string;
       storage_listener_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
     }) =>
       postJson<
         ConfigValidationReport,
@@ -2049,10 +2252,12 @@ export function useValidateConfig() {
           expected_revision: number;
           storage_url_replacement?: string;
           storage_listener_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
         }
       >('/admin/v1/config/draft/validate', {
         expected_revision,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
@@ -2089,11 +2294,13 @@ export function useSaveConfigFile() {
       expected_fingerprint,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
       confirm_self_lockout,
     }: {
       expected_revision: number;
       expected_fingerprint: string | null;
       storage_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
       storage_listener_url_replacement?: string;
       confirm_self_lockout: boolean;
     }) =>
@@ -2103,6 +2310,7 @@ export function useSaveConfigFile() {
           expected_revision: number;
           expected_fingerprint: string | null;
           storage_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
           storage_listener_url_replacement?: string;
           confirm_self_lockout: boolean;
         }
@@ -2110,6 +2318,7 @@ export function useSaveConfigFile() {
         expected_revision,
         expected_fingerprint,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
@@ -2201,12 +2410,6 @@ export type WarmupLaneIneligibleReason =
   | 'profile_unsupported'
   | 'quota_group_absent';
 
-export interface WarmupDialectPluginSnapshot {
-  wasm_registry_id: string;
-  wire_version?: number;
-  config: Record<string, unknown>;
-}
-
 export interface WarmupAttempt {
   id: string;
   upstream_id: string;
@@ -2229,8 +2432,7 @@ export interface WarmupAttempt {
   replica_id: string | null;
   lease_holder: string | null;
   upstream_spec_revision: number;
-  dialect_plugin_snapshot: WarmupDialectPluginSnapshot | null;
-  error_detail: string | null;
+  dialect_plugin: WarmupDialectPluginSnapshot | null;
 }
 
 export interface WarmupLaneSummary {
@@ -2374,8 +2576,8 @@ export function useCacheKeepaliveSessions(
     queryKey: overviewKey,
     enabled: enabled && Boolean(principalId),
     meta: { inlineError: true },
-    refetchInterval:
-      enabled && !isHidden
+    refetchInterval: (query) =>
+      enabled && !isHidden && !isPermissionDenied(query.state.error)
         ? POLLING_INTERVALS.CACHE_KEEPALIVE_SESSIONS_MS
         : false,
     queryFn: () =>
@@ -2547,7 +2749,12 @@ export function useCacheKeepaliveSessionDetail(
     refetchOnWindowFocus: (query) => !isMissing(query.state.error),
     refetchOnReconnect: (query) => !isMissing(query.state.error),
     refetchInterval: (query) => {
-      if (isHidden || isMissing(query.state.error)) return false;
+      if (
+        isHidden ||
+        isMissing(query.state.error) ||
+        isPermissionDenied(query.state.error)
+      )
+        return false;
       const detail = query.state.data as CacheKeepaliveDetail | undefined;
       return detail?.is_active === true ||
         detail?.state === 'in_request' ||
@@ -2611,6 +2818,7 @@ export function useCreateFederationIssuer() {
   return useMutation({
     mutationFn: (body: CreateFederationIssuerInput) =>
       createFederationIssuer(body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
   });
@@ -2628,6 +2836,7 @@ export function useUpdateFederationIssuer() {
       revision: number;
       body: UpdateFederationIssuerInput;
     }) => updateFederationIssuer(id, revision, body),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
@@ -2641,6 +2850,7 @@ export function useDeleteFederationIssuer() {
   return useMutation({
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteFederationIssuer(id, revision),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
@@ -2653,6 +2863,7 @@ export function useCreateFederationRule() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateFederationRuleInput) => createFederationRule(body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2670,6 +2881,7 @@ export function useUpdateFederationRule() {
       revision: number;
       body: UpdateFederationRuleInput;
     }) => updateFederationRule(id, revision, body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2680,6 +2892,7 @@ export function useDeleteFederationRule() {
   return useMutation({
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteFederationRule(id, revision),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2689,6 +2902,7 @@ export function useUnlinkFederationIdentity() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => deleteFederationIdentity(id),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'identities'] }),
@@ -2701,6 +2915,7 @@ export function useRotateFederationSigningKey() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => rotateFederationSigningKey(),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
   });
@@ -2710,6 +2925,7 @@ export function useRetireFederationSigningKey() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (kid: string) => retireFederationSigningKey(kid),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
   });

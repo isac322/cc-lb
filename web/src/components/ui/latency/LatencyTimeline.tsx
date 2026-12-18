@@ -152,6 +152,9 @@ function stageDescription(
     if (provider === 'gemini') {
       return 'Run the shape plugin: adapt the request dialect and shape the outbound body for Gemini.';
     }
+    if (provider === 'xai') {
+      return 'Run the shape plugin: adapt the request dialect and shape the outbound body for xAI.';
+    }
   }
   if (protocol === 'websocket') {
     if (key === 'upstream_wait') {

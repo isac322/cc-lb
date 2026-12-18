@@ -7,6 +7,7 @@ import {
   buildUserManualSnippets,
   buildUserOnboardingPrompt,
   inferAuthModeForIssuer,
+  normalizeAndValidateFallbackSubjectClaim,
   normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   shellSingleQuote,
@@ -89,6 +90,13 @@ describe('federation setupGenerators', () => {
     expect(inferAuthModeForIssuer(cfIssuer)).toBe('cloudflare_access');
     expect(inferAuthModeForIssuer(googleIssuer)).toBe('oidc');
     expect(inferAuthModeForIssuer(ghaIssuer)).toBe('workload_file');
+    expect(
+      inferAuthModeForIssuer({
+        ...ghaIssuer,
+        issuer_url:
+          'https://container.googleapis.com/v1/projects/p/locations/us-east4/clusters/c',
+      }),
+    ).toBe('workload_file');
     expect(inferAuthModeForIssuer(null)).toBe('cloudflare_access');
   });
 
@@ -153,6 +161,47 @@ describe('federation setupGenerators', () => {
     ).toMatch(/brackets/);
   });
 
+  test('Kubernetes Service HTTP is accepted only where cc-lb-auth accepts it', () => {
+    const clusterUrls = [
+      'http://cc-lb.llm-proxy.svc.cluster.local:8080',
+      'http://cc-lb.llm-proxy.svc:8080',
+      'http://pod-0.cc-lb.llm-proxy.svc.cluster.local:8080',
+    ];
+    for (const url of clusterUrls) {
+      expect(
+        validateEndpointInput(url, 'Proxy URL', { allowClusterHttp: true }),
+      ).toBeNull();
+      // Admin and issuer URLs keep the loopback-only boundary.
+      expect(validateEndpointInput(url, 'Admin URL')).toMatch(
+        /allowed only for loopback hosts\)/,
+      );
+    }
+    for (const url of [
+      'http://proxy.example.com',
+      'http://10.0.0.12:8080',
+      'http://cc-lb:8080',
+      'http://cc-lb.llm-proxy:8080',
+      'http://llm-proxy.svc:8080',
+      'http://cc-lb.llm-proxy.svc.example.com:8080',
+      'http://cc_lb.llm-proxy.svc:8080',
+    ]) {
+      expect(
+        validateEndpointInput(url, 'Proxy URL', { allowClusterHttp: true }),
+      ).toMatch(/Kubernetes Service names/);
+    }
+
+    const toml = buildAuthCliConfigToml({
+      proxyUrl: 'http://cc-lb.llm-proxy.svc.cluster.local:8080',
+      authMode: 'workload_file',
+      assertionFilePath: '/var/run/secrets/cc-lb/token',
+    });
+    expect(toml).toContain(
+      'proxy_url = "http://cc-lb.llm-proxy.svc.cluster.local:8080"',
+    );
+    expect(toml).toContain('allow_insecure_http = true');
+    expect(toml).toContain('assertion_file = "/var/run/secrets/cc-lb/token"');
+  });
+
   test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {
     // Safe defaults per preset
     expect(parseAndValidateMatchClaims('', 'cloudflare_access', false)).toEqual(
@@ -189,6 +238,36 @@ describe('federation setupGenerators', () => {
       true,
     );
     expect(emptyAllowed).toEqual({ claims: {}, error: null });
+  });
+
+  test('accepts audiences as a claim constraint and rejects invalid audience lists', () => {
+    const parse = (json: string) =>
+      parseAndValidateMatchClaims(json, 'google_workspace', false);
+    expect(parse('{"audiences_any":[" cc-lb "] }')).toEqual({
+      claims: { audiences_any: ['cc-lb'] },
+      error: null,
+    });
+    for (const input of ['"cc-lb"', '[1]', '[" "]']) {
+      expect(parse(`{"audiences_any":${input}}`).error).toContain(
+        'Claim filter "audiences_any" must be an array of non-empty strings.',
+      );
+    }
+    expect(parse('{"audiences_any":[]}').error).toContain(
+      'Allow unrestricted rule',
+    );
+  });
+  test('generates a bootstrap rule with audience filters', () => {
+    const snippets = buildAdminManualSnippets({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      customAudiences: 'cc-lb',
+      mappingMode: 'jit_human',
+      matchHint: '{"audiences_any":["cc-lb"]}',
+    });
+    expect(
+      snippets.find((snippet) => snippet.id === 'toml-seed')?.code,
+    ).toContain('audiences_any = ["cc-lb"]');
   });
 
   test('buildAuthCliConfigToml formats all three assertion modes, loopback flag, and Windows paths', () => {
@@ -387,6 +466,9 @@ describe('federation setupGenerators', () => {
     expect(zeroCliPrompt).toContain('Zero-CLI');
     expect(zeroCliPrompt).toContain('cf-access-jwt-assertion');
     expect(zeroCliPrompt).toContain('"warp"');
+    expect(zeroCliPrompt).toContain('%{http_code} %{content_type}');
+    expect(zeroCliPrompt).toContain('"200 application/json"*');
+    expect(zeroCliPrompt).not.toContain('curl -fsS');
     expect(zeroCliPrompt).not.toContain('cc-lb-auth token');
 
     const zeroCliSnippets = buildUserManualSnippets({
@@ -442,6 +524,9 @@ describe('federation setupGenerators', () => {
       'x-forwarded-for',
       'x-session-id',
       'x-app',
+      'x-grok-conv-id',
+      'x-grok-client-version',
+      'x-xai-token-auth',
       'x-custom-\u212aey',
       '123',
       '-bad',
@@ -453,5 +538,62 @@ describe('federation setupGenerators', () => {
         `${invalid} should fail`,
       ).not.toBeNull();
     }
+  });
+
+  test('includes optional fallback_subject_claim in setup outputs and enforces validation rules', () => {
+    expect(normalizeAndValidateFallbackSubjectClaim('  common_name  ')).toEqual(
+      {
+        value: 'common_name',
+        error: null,
+      },
+    );
+    expect(normalizeAndValidateFallbackSubjectClaim('clientId')).toEqual({
+      value: 'clientId',
+      error: null,
+    });
+    for (const invalid of [
+      'sub',
+      'SUB',
+      'email',
+      '1bad',
+      'bad claim',
+      'a'.repeat(65),
+    ]) {
+      expect(
+        normalizeAndValidateFallbackSubjectClaim(invalid).error,
+        `${invalid} should fail`,
+      ).not.toBeNull();
+    }
+
+    const prompt = buildAdminSetupPrompt({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'explicit_principal',
+      proxyHeader: 'cf-access-jwt-assertion',
+      fallbackSubjectClaim: 'common_name',
+      matchHint: '{"sub_exact":"svc-123.access"}',
+    });
+    expect(prompt).toContain('"fallback_subject_claim": "common_name"');
+    expect(prompt).toContain('`fallback_subject_claim` (`"common_name"`)');
+    expect(prompt).toContain('"allow_fallback_subject": true');
+
+    const snippets = buildAdminManualSnippets({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'explicit_principal',
+      fallbackSubjectClaim: 'common_name',
+      matchHint: '{"sub_exact":"svc-123.access","allow_fallback_subject":true}',
+    });
+    expect(snippets[0]?.code).toContain(
+      '"fallback_subject_claim": "common_name"',
+    );
+    expect(snippets[0]?.code).toContain('"allow_fallback_subject":true');
+    expect(snippets[0]?.code).toContain('REPLACE_FALLBACK_SUBJECT_CLAIM');
+    expect(snippets[1]?.code).toContain(
+      'fallback_subject_claim = "common_name"',
+    );
+    expect(snippets[1]?.code).toContain('allow_fallback_subject = true');
   });
 });

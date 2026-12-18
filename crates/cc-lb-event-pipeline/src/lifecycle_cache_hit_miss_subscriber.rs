@@ -261,6 +261,7 @@ fn emit_metric(metrics_hook: &dyn EngineMetricsHook, partial: &Partial, status: 
         let provider = match native.provider.as_str() {
             "openai" => "openai",
             "gemini" => "gemini",
+            "xai" => "xai",
             _ => "unknown",
         };
         let mode = match native.mode.as_str() {
@@ -530,6 +531,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         }

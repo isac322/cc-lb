@@ -45,6 +45,13 @@ impl storage_api::AuditStore for TestStorage {
         Ok(Vec::new())
     }
 
+    async fn query_audit_page(
+        &self,
+        _query: storage_api::AuditPageQuery<'_>,
+    ) -> storage_api::StorageResult<storage_api::AuditPage> {
+        Ok(storage_api::AuditPage::default())
+    }
+
     async fn query_audit_by_actor(
         &self,
         _authority: &str,

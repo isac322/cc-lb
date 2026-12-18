@@ -164,8 +164,12 @@ try {
     ['gemini', 'gemini_api_key', 'AIzaSyLocalSyntheticGeminiKey1234567890'],
     ['anthropic', 'anthropic_api_key', 'sk-ant-api03-local-synthetic-anthropic-key'],
   ]) {
-    const upstream = (await admin('POST', '/admin/v1/upstreams', { name: `slots-${name}`, kind, base_url: `http://127.0.0.1:${providerPort}`, api_key_value: syntheticKey, warmup_enabled: false })).data;
+    const upstream = (await admin('POST', '/admin/v1/upstreams', {
+      name: `slots-${name}`, kind, warmup_enabled: false,
+    })).data;
     await recordAdmin('upstream', upstream);
+    await admin('PUT', `/admin/v1/upstreams/${upstream.id}/api-key`,
+      { api_key_value: syntheticKey, base_url: `http://127.0.0.1:${providerPort}` }, upstream.spec_revision);
   }
   const form = new FormData();
   form.append('bytes', new Blob([wasmBytes], { type: 'application/wasm' }), 'dual-slot.wasm');

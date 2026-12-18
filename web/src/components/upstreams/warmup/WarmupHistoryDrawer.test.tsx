@@ -46,8 +46,7 @@ function makeAttempt(
     replica_id: 'replica-1',
     lease_holder: 'replica-1',
     upstream_spec_revision: 1,
-    dialect_plugin_snapshot: null,
-    error_detail: null,
+    dialect_plugin: null,
     ...overrides,
   };
 }
@@ -198,10 +197,21 @@ describe('WarmupHistoryDrawer outcome colors', () => {
     expect(dot).toBeNull();
   });
 
-  test('attempt detail narrative follows the row severity', () => {
-    setAttemptsQuery([
-      makeAttempt({ status: 'permanent_failure', reason: 'auth_failed' }),
-    ]);
+  test('shows a failed attempt and plugin identity without provider payloads', () => {
+    const attempt = {
+      ...makeAttempt({
+        status: 'permanent_failure',
+        reason: 'auth_failed',
+        dialect_plugin: {
+          wasm_registry_id: 'attempt-shape',
+          wire_version: 2,
+          config_set: true,
+        },
+      }),
+      error_detail: 'provider-private-detail',
+      dialect_plugin_snapshot: { config: { private: 'legacy-config-value' } },
+    };
+    setAttemptsQuery([attempt]);
     renderDrawer();
 
     const list = screen.getByRole('list');
@@ -211,6 +221,14 @@ describe('WarmupHistoryDrawer outcome colors', () => {
 
     const narrative = screen.getByText(/Auth rejected \(401\)\./);
     expect(narrative.classList.contains('text-danger-text')).toBe(true);
+    expect(screen.getByText('attempt-shape')).toBeDefined();
+    expect(screen.getByText(/wire v2 · Config set/)).toBeDefined();
+    expect(
+      screen.queryByText(/provider-private-detail|legacy-config-value/),
+    ).toBeNull();
+    expect(
+      screen.queryByRole('button', { name: 'Raw attempt record' }),
+    ).toBeNull();
   });
 
   test('overview counts carry the severity colors', () => {

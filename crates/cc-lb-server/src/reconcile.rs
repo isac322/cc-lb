@@ -47,6 +47,8 @@ pub struct Reconciler {
     pub gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     pub antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
     pub plugin_scope: DynamicViewPluginScope,
+    pub upstream_health_store: Option<Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>>,
+    pub upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     transient_plugin_retry: Mutex<TransientPluginRetryState>,
 }
 
@@ -86,8 +88,20 @@ impl Reconciler {
             gemini_config,
             antigravity_config,
             plugin_scope: DynamicViewPluginScope::All,
+            upstream_health_store: None,
+            upstream_availability: None,
             transient_plugin_retry: Mutex::new(TransientPluginRetryState::default()),
         }
+    }
+
+    pub fn with_upstream_health_sync(
+        mut self,
+        store: Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>,
+        availability: Arc<cc_lb_engine::UpstreamAvailability>,
+    ) -> Self {
+        self.upstream_health_store = Some(store);
+        self.upstream_availability = Some(availability);
+        self
     }
 
     pub fn with_plugin_scope(mut self, plugin_scope: DynamicViewPluginScope) -> Self {
@@ -197,6 +211,12 @@ impl Reconciler {
 
     async fn reconcile_once_inner(&self, is_fast_retry: bool) -> StorageResult<()> {
         self.hydrate_subscription_quota_cache().await;
+        if let (Some(store), Some(availability)) = (
+            self.upstream_health_store.as_ref(),
+            self.upstream_availability.as_ref(),
+        ) {
+            crate::upstream_health_sync::hydrate_from_store(availability, &**store).await;
+        }
 
         // Lock-free fast path: an unchanged signature needs no rebuild unless
         // a transient plugin admission failure requires recovery. Ordinary periodic
@@ -213,6 +233,7 @@ impl Reconciler {
             && (!is_fast_retry || self.transient_retry_attempts_for(hash).is_some());
         if !hash_changed && !retry_transient {
             self.hydrate_upstream_rate_limit_cache().await;
+            self.hydrate_codex_model_catalog_cache().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -236,6 +257,7 @@ impl Reconciler {
             drop(current);
             drop(_rebuild_guard);
             self.hydrate_upstream_rate_limit_cache().await;
+            self.hydrate_codex_model_catalog_cache().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -245,7 +267,6 @@ impl Reconciler {
             self.record_transient_retry_attempt(hash);
         }
         let generation = current.generation;
-        drop(current);
         match build_dynamic_view_with_scope_and_rate_limit_cache(
             &self.stores,
             self.gemini_config.as_ref(),
@@ -260,8 +281,10 @@ impl Reconciler {
             self.prompt_cache_observation_sink.clone(),
             self.subscription_quota_routing_max_staleness_secs,
             self.clock.clone(),
+            Arc::clone(&self.holder.load().api_key_stops),
             Arc::clone(&self.upstream_rate_limit_cache),
             self.plugin_scope,
+            Some(&current.codex_model_catalog_cache),
         )
         .await
         {
@@ -347,6 +370,26 @@ impl Reconciler {
                 tracing::warn!(%error, "periodic upstream rate limit cache hydrate failed");
             }
         }
+    }
+
+    async fn hydrate_codex_model_catalog_cache(&self) {
+        if !self
+            .holder
+            .load()
+            .upstreams_snapshot()
+            .iter()
+            .any(|u| u.kind == cc_lb_storage_api::UpstreamKind::OpenaiOauth)
+        {
+            return;
+        }
+        let _guard = self.holder.lock_rebuild().await;
+        let view = self.holder.load();
+        crate::dynamic_view_builder::refresh_codex_catalog_from_store(
+            &*self.stores.anthropic_compatibility_kv,
+            &view.codex_model_catalog_cache,
+            None,
+        )
+        .await;
     }
 }
 
@@ -530,6 +573,15 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
         record.api_key_ciphertext.as_deref().unwrap_or_default(),
         record.revision,
     );
+    let material = xxh3_64_with_seed(record.credential_mode.as_str().as_bytes(), material);
+    let material = xxh3_64_with_seed(
+        record
+            .wif_config_hash
+            .as_deref()
+            .unwrap_or_default()
+            .as_bytes(),
+        material,
+    );
     // OAuth reconnects and refreshes bump no spec revision but always advance
     // this monotonic generation. Folding it in keeps a reconnect that clears
     // the reconnect-required marker distinguishable from the pre-failure
@@ -539,8 +591,9 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
     // A runtime refresh failure that requires an operator reconnect is a
     // status write without NOTIFY; fold it in so the periodic reconcile
     // rebuilds the view and routing stops picking the dead OAuth account.
-    let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal(
+    let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal_for_mode(
         record.kind,
+        record.credential_mode,
         record.last_apply_error.as_deref(),
     );
     let material = if reconnect_required {

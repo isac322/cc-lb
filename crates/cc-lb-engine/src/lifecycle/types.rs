@@ -24,6 +24,19 @@ impl CompatBodyTimingGuard {
         }
     }
 
+    pub(super) fn start_or_resume(
+        observer: LifecycleContext,
+        existing: Option<compat_response::CompatBodyTiming>,
+    ) -> Self {
+        match existing {
+            Some(timing) => Self {
+                observer: Some(observer),
+                timing,
+            },
+            None => Self::start(observer),
+        }
+    }
+
     pub(super) fn publish(&mut self) {
         let Some(observer) = self.observer.take() else {
             return;
@@ -102,7 +115,12 @@ pub enum RequestKind {
     XaiResponses,
     XaiResponsesCompact,
     XaiChatCompletions,
+    XaiImages,
+    XaiVideos,
+    XaiVideoPoll,
+    XaiTts,
     XaiModels,
+    XaiImageModels,
 }
 
 impl RequestKind {
@@ -116,6 +134,12 @@ impl RequestKind {
         use StorageUpstreamKind as K;
         if self.provider() != record.kind.provider() {
             return false;
+        }
+        if matches!(
+            self,
+            Self::XaiImageModels | Self::XaiTts | Self::XaiResponsesCompact
+        ) {
+            return crate::xai::request::xai_record_api_host_eligible(record);
         }
         match record.kind {
             K::VertexApiKey => {
@@ -197,7 +221,12 @@ impl RequestKind {
             Self::XaiResponses => ProviderCapability::XaiResponses,
             Self::XaiResponsesCompact => ProviderCapability::XaiResponsesCompact,
             Self::XaiChatCompletions => ProviderCapability::XaiChatCompletions,
+            Self::XaiImages => ProviderCapability::XaiImages,
+            Self::XaiVideos => ProviderCapability::XaiVideos,
+            Self::XaiVideoPoll => ProviderCapability::XaiVideoPoll,
+            Self::XaiTts => ProviderCapability::XaiTts,
             Self::XaiModels => ProviderCapability::XaiModels,
+            Self::XaiImageModels => ProviderCapability::XaiImageModels,
         }
     }
 
@@ -242,7 +271,12 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::XaiResponses => Self::XaiResponses,
             ProviderCapability::XaiResponsesCompact => Self::XaiResponsesCompact,
             ProviderCapability::XaiChatCompletions => Self::XaiChatCompletions,
+            ProviderCapability::XaiImages => Self::XaiImages,
+            ProviderCapability::XaiVideos => Self::XaiVideos,
+            ProviderCapability::XaiVideoPoll => Self::XaiVideoPoll,
+            ProviderCapability::XaiTts => Self::XaiTts,
             ProviderCapability::XaiModels => Self::XaiModels,
+            ProviderCapability::XaiImageModels => Self::XaiImageModels,
         }
     }
 }
@@ -333,6 +367,10 @@ pub enum DispatchError {
     InvalidUri { reason: String },
     #[error("upstream request build failed: {reason}")]
     RequestBuild { reason: String },
+    #[error("upstream dispatch failed: {source}")]
+    Connect {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// Transport failure with the typed source preserved: `source()` yields
     /// the hyper/connect/io error chain so terminal classification can
     /// distinguish DNS, TCP, TLS, and timeout failures without string
@@ -590,7 +628,8 @@ impl AttemptFailure {
                         InternalErrorKind::ConfigError,
                         source.to_string(),
                     ),
-                    DispatchError::Transport { source: transport } => {
+                    DispatchError::Connect { source: transport }
+                    | DispatchError::Transport { source: transport } => {
                         let failure_kind =
                             crate::bulkhead::classify_transport_error(transport.as_ref());
                         let chain =
@@ -789,6 +828,43 @@ pub trait LimitCostEstimator: Send + Sync {
             service_tier,
         )
     }
+
+    /// Prices a request-level prompt-cache hint whose cached prefix is part of
+    /// the request's own body. Implementations without a catalog keep the
+    /// opaque worst-case bound.
+    fn estimate_max_body_bounded_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            max_input,
+            max_output,
+            0,
+            true,
+            use_image_rates,
+            service_tier,
+            pricing_context,
+        )
+    }
+
+    /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
+    fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<i64> {
+        let _ = (model, image_count, quality, resolution, size);
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -803,7 +879,11 @@ pub(super) struct LimitRejectionInfo {
     pub(super) request_summary: cc_lb_lifecycle::LimitRequestSummary,
     pub(super) route_summary: cc_lb_lifecycle::RouteSummary,
     pub(super) limit_violation: Option<String>,
-    pub(super) reason_label: String,
+    pub(super) error_code: &'static str,
+    pub(super) client_message: String,
+    pub(super) status: u16,
+    pub(super) terminal_classification: Option<crate::terminal_observer::TerminalClassification>,
+    pub(super) ws_origin: crate::responses_websocket::WebSocketErrorOrigin,
 }
 
 pub(super) struct LimitRejectionErr {
@@ -854,16 +934,21 @@ pub(super) struct ResponseAffinityContext {
     pub(super) upstream_id: Uuid,
     pub(super) pending_request_keys: Vec<UpstreamAffinityKey>,
     pub(super) observe_response_keys: bool,
+    /// Whether the effective request can create a stored Responses object.
+    pub(super) response_storage_allowed: bool,
     pub(super) owner_epoch: Option<u64>,
     pub(super) ttl_secs: u64,
     pub(super) session_hint_keys: Vec<String>,
+    pub(super) counts_for_health_recovery: bool,
+    pub(super) codex_catalog_eligible_oauth_ids: Vec<Uuid>,
 }
 
 pub(super) async fn bind_upstream_affinity_keys(
     context: &ResponseAffinityContext,
     keys: &[UpstreamAffinityKey],
     now_unix_secs: u64,
-    expires_at_unix_secs: Option<u64>,
+    cached_content_expiry: Option<u64>,
+    stored_response_id: Option<[u8; 32]>,
 ) -> Result<(), ()> {
     if keys.is_empty() {
         return Ok(());
@@ -872,6 +957,11 @@ pub(super) async fn bind_upstream_affinity_keys(
         return Err(());
     };
     let owner_epoch = context.owner_epoch.ok_or(())?;
+    // Anthropic containers and stored Responses objects can outlive the
+    // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
+    const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
+    let durable_expiry =
+        now_unix_secs.saturating_add(context.ttl_secs.max(PROVIDER_STATE_RETENTION_SECS));
     let mut seen = HashSet::with_capacity(keys.len());
     let mut bindings = Vec::with_capacity(keys.len());
     for key in keys {
@@ -881,7 +971,18 @@ pub(super) async fn bind_upstream_affinity_keys(
                 upstream_id: context.upstream_id,
                 owner_epoch,
                 observed_at_unix_secs: now_unix_secs,
-                expires_at_unix_secs,
+                expires_at_unix_secs: match key.kind {
+                    UpstreamAffinityKind::AnthropicContainerId
+                    | UpstreamAffinityKind::OpenaiConversationId => Some(durable_expiry),
+                    UpstreamAffinityKind::OpenaiResponseId
+                        if context.response_storage_allowed
+                            && stored_response_id == Some(key.value_sha256) =>
+                    {
+                        Some(durable_expiry)
+                    }
+                    UpstreamAffinityKind::GeminiCachedContent => cached_content_expiry,
+                    _ => None,
+                },
             });
         }
     }
@@ -973,7 +1074,9 @@ pub(super) fn raw_passthrough_request(
             }
         }
         Upstream::GeminiDirect { .. } => default_base_url(StorageUpstreamKind::GeminiApiKey),
-        Upstream::XaiDirect { .. } => default_base_url(StorageUpstreamKind::XaiApiKey),
+        Upstream::XaiDirect { base_url } => base_url
+            .clone()
+            .unwrap_or_else(|| default_base_url(StorageUpstreamKind::XaiApiKey)),
     });
     let shape_context = ctx.dialect_shape_context();
     shape_request(
@@ -1000,17 +1103,23 @@ impl UpstreamDialect for RawPassthroughDialect {
     fn shape(
         &self,
         context: &DialectShapeContext,
-        _upstream: &Upstream,
+        upstream: &Upstream,
         _principal: &Principal,
         builder: &mut ShapedRequestBuilder,
     ) -> Result<ShapedRequest, DialectError> {
+        let effective_base_url = match upstream {
+            Upstream::XaiDirect {
+                base_url: Some(url),
+            } => url,
+            _ => &self.base_url,
+        };
         let scrubbed_query = context
             .query
             .as_deref()
             .map(cc_lb_upstream::scrub_query_api_key);
         let scrubbed_query = scrubbed_query.as_deref().filter(|query| !query.is_empty());
         let url = if self.openai_oauth && context.path == "/v1/audio/transcriptions" {
-            let mut url = crate::openai_compat::transcription::transcribe_url(&self.base_url);
+            let mut url = crate::openai_compat::transcription::transcribe_url(effective_base_url);
             url.set_query(scrubbed_query);
             url
         } else if let Some(suffix) = context
@@ -1018,13 +1127,13 @@ impl UpstreamDialect for RawPassthroughDialect {
             .strip_prefix("/v1/")
             .filter(|_| self.openai_oauth)
         {
-            let mut url = self.base_url.clone();
+            let mut url = effective_base_url.clone();
             let path = format!("{}/{suffix}", url.path().trim_end_matches('/'));
             url.set_path(&path);
             url.set_query(scrubbed_query);
             url
         } else {
-            cc_lb_upstream::upstream_request_url(&self.base_url, &context.path, scrubbed_query)
+            cc_lb_upstream::upstream_request_url(effective_base_url, &context.path, scrubbed_query)
         };
         Ok(builder.shaped_request(
             url,
@@ -1116,6 +1225,10 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         service_tier: u.service_tier.clone(),
         funding: u.funding,
         provider_cost_usd_ticks: u.provider_cost_usd_ticks,
+        num_server_side_tools_used: u.num_server_side_tools_used,
+        num_sources_used: u.num_sources_used,
+        server_side_tool_usage: u.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
     }
 }
 
@@ -1179,6 +1292,22 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
             &mut combined.cache_write_input_tokens_12h,
             call.cache_write_input_tokens_12h,
         );
+        add_opt_u64(
+            &mut combined.num_server_side_tools_used,
+            call.num_server_side_tools_used,
+        );
+        add_opt_u64(&mut combined.num_sources_used, call.num_sources_used);
+        if let Some(tool_usage) = call.server_side_tool_usage.as_ref() {
+            let acc = combined
+                .server_side_tool_usage
+                .get_or_insert_with(Default::default);
+            for (tool, count) in tool_usage {
+                acc.entry(tool.clone())
+                    .and_modify(|existing| *existing = existing.saturating_add(*count))
+                    .or_insert(*count);
+            }
+        }
+        combined.prefer_provider_cost_when_zero_token |= call.prefer_provider_cost_when_zero_token;
         combined.cache_creation_evidence = merge_fanout_evidence(
             combined.cache_creation_evidence,
             call.cache_creation_evidence,
@@ -1275,6 +1404,84 @@ pub(super) async fn multipart_request_model(
         }
     }
     None
+}
+
+const MAX_XAI_IMAGE_MULTIPART_TEXT_FIELD_BYTES: usize = 4 * 1024;
+
+async fn read_bounded_multipart_text(
+    field: &mut multer::Field<'_>,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|_| "malformed multipart/form-data field")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("multipart/form-data control field exceeds maximum size");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "multipart/form-data control field must be valid UTF-8")
+}
+
+/// Parses bounded text metadata fields (`model`, `deferred`, `n`, `quality`,
+/// `resolution`, `size`) from a `multipart/form-data` xAI `/v1/images/edits`
+/// request post-authentication while ignoring file fields and failing closed
+/// on malformed boundaries, duplicate control fields, or invalid values.
+pub(super) async fn multipart_xai_image_body_value(
+    _auth: &crate::authn_rail::Authenticated,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Value, &'static str> {
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing or invalid Content-Type header")?;
+    let boundary =
+        multer::parse_boundary(content_type).map_err(|_| "invalid multipart/form-data boundary")?;
+    let stream = Body::from(body.clone()).into_data_stream();
+    let mut multipart = multer::Multipart::new(stream, boundary);
+    let mut map = serde_json::Map::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| "malformed multipart/form-data request body")?
+    {
+        let Some(name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+        if !matches!(
+            name.as_str(),
+            "model" | "deferred" | "n" | "quality" | "resolution" | "size"
+        ) {
+            continue;
+        }
+        if field.file_name().is_some() {
+            return Err("xAI image edit control field must not include a filename");
+        }
+        if map.contains_key(&name) {
+            return Err("duplicate xAI image edit control field");
+        }
+        let text =
+            read_bounded_multipart_text(&mut field, MAX_XAI_IMAGE_MULTIPART_TEXT_FIELD_BYTES)
+                .await?;
+        let value = match name.as_str() {
+            "deferred" => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Value::Bool(true),
+                "false" | "0" => Value::Bool(false),
+                _ => return Err("invalid deferred value in xAI image edit multipart request"),
+            },
+            "n" => match text.trim().parse::<u64>() {
+                Ok(n) if n >= 1 => Value::from(n),
+                _ => return Err("invalid image count n in xAI image edit multipart request"),
+            },
+            _ => Value::String(text),
+        };
+        map.insert(name, value);
+    }
+    Ok(Value::Object(map))
 }
 
 pub(super) fn unsupported_operation_response(
@@ -1631,6 +1838,10 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         iterations: u.iterations.clone(),
         pricing_slices: u.pricing_slices.clone(),
         provider_cost_usd_ticks: u.provider_cost_usd_ticks,
+        num_server_side_tools_used: u.num_server_side_tools_used,
+        num_sources_used: u.num_sources_used,
+        server_side_tool_usage: u.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
     }
 }
 

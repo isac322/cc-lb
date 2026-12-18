@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 use crate::dashboard::parse_provider_families;
-use cc_lb_request_log::RequestEventKind;
+use cc_lb_request_log::{HarnessIdentity, RequestEventKind};
 use cc_lb_storage_api::{
     RequestEvent, RequestEventHistogramBucket, RequestEventHistogramQuery, RequestEventListItem,
     RequestEventListQuery, RequestEventStreamFilters, StatusClass, Storage, StorageError,
@@ -47,9 +47,14 @@ pub struct RecentEventsParams {
     pub limit: usize,
     pub principal_id: Option<String>,
     pub thread_id: Option<String>,
+    pub harness: Option<String>,
+    pub harness_session_id: Option<String>,
+    pub request_kind: Option<String>,
+    pub missing_identity: Option<String>,
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -60,9 +65,14 @@ pub struct RecentEventsParams {
 pub struct StreamFilters {
     pub principal_id: Option<String>,
     pub thread_id: Option<String>,
+    pub harness: Option<String>,
+    pub harness_session_id: Option<String>,
+    pub request_kind: Option<String>,
+    pub missing_identity: Option<String>,
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -130,6 +140,7 @@ pub enum EventsError {
     InvalidProviders,
     InvalidStatusClass,
     InvalidEventKind,
+    InvalidMissingIdentity,
     Storage(StorageError),
 }
 
@@ -182,9 +193,14 @@ pub fn parse_recent_params(
         limit,
         principal_id: filters.principal_id,
         thread_id: filters.thread_id,
+        harness: filters.harness,
+        harness_session_id: filters.harness_session_id,
+        request_kind: filters.request_kind,
+        missing_identity: filters.missing_identity,
         model: filters.model,
         upstream_id: filters.upstream_id,
         provider_upstream_ids: filters.provider_upstream_ids,
+        provider_unrouted_event_kinds: filters.provider_unrouted_event_kinds,
         status_class: filters.status_class,
         errors_only: filters.errors_only,
         source_kind: filters.source_kind,
@@ -279,9 +295,8 @@ pub fn sse_id_from_cursor(cursor: u64) -> String {
     cursor.to_string()
 }
 
-pub fn storage_tail_channel() -> broadcast::Sender<StorageTailUpdate> {
-    let (tx, _) = broadcast::channel(DEFAULT_STORAGE_TAIL_CAPACITY);
-    tx
+pub fn storage_tail_channel() -> broadcast::Sender<Arc<StorageTailUpdate>> {
+    broadcast::channel(DEFAULT_STORAGE_TAIL_CAPACITY).0
 }
 
 pub async fn build_delta_events_payload(
@@ -323,6 +338,16 @@ pub fn parse_stream_filters(map: &HashMap<String, String>) -> Result<StreamFilte
     Ok(StreamFilters {
         principal_id: map.get("principal_id").cloned(),
         thread_id: map.get("thread_id").cloned(),
+        harness: map.get("harness").cloned(),
+        harness_session_id: map.get("harness_session_id").cloned(),
+        request_kind: map.get("request_kind").cloned(),
+        missing_identity: match map.get("missing_identity") {
+            Some(value) if matches!(value.as_str(), "harness" | "session" | "kind") => {
+                Some(value.clone())
+            }
+            Some(_) => return Err(EventsError::InvalidMissingIdentity),
+            None => None,
+        },
         model: map
             .get("model")
             .map(|value| value.trim())
@@ -335,6 +360,7 @@ pub fn parse_stream_filters(map: &HashMap<String, String>) -> Result<StreamFilte
             None => None,
         },
         provider_upstream_ids: None,
+        provider_unrouted_event_kinds: None,
         status_class: match map.get("status_class") {
             Some(value) if value == "errors" => None,
             Some(value) => Some(parse_status_class(value)?),
@@ -373,6 +399,13 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
     {
         return false;
     }
+    if !filters.matches_identity(
+        event.harness_identity.as_ref(),
+        event.thread_id.as_deref(),
+        event.request_kind.as_deref(),
+    ) {
+        return false;
+    }
     if let Some(model) = filters.model.as_deref()
         && !model_filter_matches(model, event.model.as_deref())
     {
@@ -383,12 +416,17 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
     {
         return false;
     }
-    if let Some(provider_upstream_ids) = filters.provider_upstream_ids.as_ref()
-        && !event
-            .upstream_id
-            .is_some_and(|id| provider_upstream_ids.contains(&id))
-    {
-        return false;
+    if let Some(ids) = filters.provider_upstream_ids.as_deref() {
+        let matches = match event.upstream_id {
+            Some(id) => ids.contains(&id),
+            None => filters
+                .provider_unrouted_event_kinds
+                .as_deref()
+                .is_some_and(|kinds| event.event_kind.is_some_and(|kind| kinds.contains(&kind))),
+        };
+        if !matches {
+            return false;
+        }
     }
     if let Some(status_class) = filters.status_class
         && !status_class.matches(event.status)
@@ -459,9 +497,14 @@ impl RecentEventsParams {
         StreamFilters {
             principal_id: self.principal_id.clone(),
             thread_id: self.thread_id.clone(),
+            harness: self.harness.clone(),
+            harness_session_id: self.harness_session_id.clone(),
+            request_kind: self.request_kind.clone(),
+            missing_identity: self.missing_identity.clone(),
             model: self.model.clone(),
             upstream_id: self.upstream_id,
             provider_upstream_ids: self.provider_upstream_ids.clone(),
+            provider_unrouted_event_kinds: self.provider_unrouted_event_kinds.clone(),
             status_class: self.status_class,
             errors_only: self.errors_only,
             source_kind: self.source_kind.clone(),
@@ -476,7 +519,7 @@ impl RecentEventsParams {
             until_ts_ms: self.until_ts_ms,
             until_event_id: self.until_event_id.clone(),
             limit: self.limit,
-            filters: self.stream_filters().storage_filters(),
+            filters: self.stream_filters().into_storage_filters(),
             source_kind: self.source_kind.clone(),
         }
     }
@@ -496,22 +539,76 @@ impl HistogramParams {
 }
 
 impl StreamFilters {
+    pub(crate) fn has_identity_filter(&self) -> bool {
+        self.harness.is_some()
+            || self.harness_session_id.is_some()
+            || self.request_kind.is_some()
+            || self.missing_identity.is_some()
+    }
+
+    pub(crate) fn matches_identity(
+        &self,
+        identity: Option<&HarnessIdentity>,
+        raw_thread_id: Option<&str>,
+        raw_kind: Option<&str>,
+    ) -> bool {
+        let harness = identity.and_then(|value| value.harness.as_deref());
+        let session = identity.and_then(|value| value.session_id.as_deref());
+        let kind = identity
+            .and_then(|value| value.kind.as_deref())
+            .or(raw_kind);
+        if self
+            .harness
+            .as_deref()
+            .is_some_and(|value| harness != Some(value))
+            || self
+                .harness_session_id
+                .as_deref()
+                .is_some_and(|value| session != Some(value))
+            || self
+                .request_kind
+                .as_deref()
+                .is_some_and(|value| kind != Some(value))
+        {
+            return false;
+        }
+        match self.missing_identity.as_deref() {
+            None => true,
+            Some("harness") => {
+                harness.is_none() || identity.is_none_or(|value| value.detection != "identified")
+            }
+            Some("session") => {
+                session.is_none()
+                    && raw_thread_id.is_none()
+                    && identity.is_none_or(|value| value.api_session_id.is_none())
+            }
+            Some("kind") => matches!(kind, None | Some("unknown")),
+            Some(_) => false,
+        }
+    }
+
     pub fn storage_filters(&self) -> RequestEventStreamFilters {
+        self.clone().into_storage_filters()
+    }
+
+    fn into_storage_filters(self) -> RequestEventStreamFilters {
+        let exclude_renewal = self.source_kind.is_none() && self.event_kinds.is_none();
         RequestEventStreamFilters {
-            principal_id: self.principal_id.clone(),
-            thread_id: self.thread_id.clone(),
-            model: self.model.clone(),
+            principal_id: self.principal_id,
+            thread_id: self.thread_id,
+            harness: self.harness,
+            harness_session_id: self.harness_session_id,
+            request_kind: self.request_kind,
+            missing_identity: self.missing_identity,
+            model: self.model,
             upstream_id: self.upstream_id,
-            provider_upstream_ids: self.provider_upstream_ids.clone(),
+            provider_upstream_ids: self.provider_upstream_ids,
+            provider_unrouted_event_kinds: self.provider_unrouted_event_kinds,
             status_class: self.status_class,
             errors_only: self.errors_only,
-            event_kinds: self.event_kinds.clone(),
-            source_kind: self
-                .source_kind
-                .as_ref()
-                .filter(|source_kind| source_kind.as_str() != "all")
-                .cloned(),
-            exclude_renewal: self.source_kind.is_none() && self.event_kinds.is_none(),
+            event_kinds: self.event_kinds,
+            source_kind: self.source_kind.filter(|source_kind| source_kind != "all"),
+            exclude_renewal,
         }
     }
 }
@@ -532,6 +629,7 @@ impl EventsError {
             Self::InvalidProviders => "invalid_providers",
             Self::InvalidStatusClass => "invalid_status_class",
             Self::InvalidEventKind => "invalid_event_kind",
+            Self::InvalidMissingIdentity => "invalid_missing_identity",
             Self::Storage(_) => "storage_error",
         }
     }

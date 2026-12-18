@@ -46,14 +46,14 @@ const HIDDEN_SERVICE_TIERS = new Set([
   'auto',
 ]);
 
-/** Service-tier badge text: the trimmed tier verbatim, or null when it is a default/base/absent tier. */
+/** Service-tier badge text, omitting default and absent tiers. */
 export function serviceTierBadgeText(
   tier: string | null | undefined,
 ): string | null {
-  const trimmed = tier?.trim();
-  if (!trimmed) return null;
-  if (HIDDEN_SERVICE_TIERS.has(trimmed.toLowerCase())) return null;
-  return trimmed;
+  const normalized = tier?.trim().toLowerCase();
+  return normalized && !HIDDEN_SERVICE_TIERS.has(normalized)
+    ? normalized
+    : null;
 }
 
 /** Badge text combining requested reasoning effort/tier with actual thinking tokens used. */
@@ -61,13 +61,11 @@ export function reasoningBadgeText(
   effort: string | null | undefined,
   budget: number | null | undefined,
   thinkingTokens: number | null | undefined,
+  thinkingLevel?: string | null,
 ): string | null {
-  const requested =
-    effort != null && effort !== ''
-      ? effort
-      : budgetToTier(budget) !== 'none'
-        ? budgetToTier(budget)
-        : null;
+  const explicitTier = effort?.trim() || thinkingLevel?.trim();
+  const tier = explicitTier ? explicitTier.toLowerCase() : budgetToTier(budget);
+  const requested = explicitTier || tier !== 'none' ? tier : null;
   let actual: string | null = null;
   if (
     thinkingTokens != null &&

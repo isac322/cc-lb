@@ -1,8 +1,9 @@
 import { WINDOW_DURATION_SECS } from './colors';
-import { formatWait } from './couponNudge';
+import { formatWait, openAICouponExpiryRisk } from './couponNudge';
 import {
   type CouponEffectRow,
   type CouponEffects,
+  type CouponQuotaWindow,
   isFableRebateGrant,
 } from './couponPresentation';
 import type { LimitResetGrant } from './limitResets';
@@ -12,7 +13,6 @@ export type CouponAdviceKind =
   | 'nothing_to_restore'
   | 'wait'
   | 'save'
-  | 'useful_now'
   | 'expiry'
   | 'unknown';
 
@@ -25,6 +25,8 @@ export interface CouponAdviceInput {
   grant: LimitResetGrant;
   effects: CouponEffects;
   nowMs: number;
+  /** Page reset times can be newer than the native OpenAI observation. */
+  quotaWindows?: readonly CouponQuotaWindow[];
   /** Provider gates and unresolved operations always take precedence. */
   blocked?: boolean;
 }
@@ -69,9 +71,25 @@ export function deriveCouponAdvice({
   grant,
   effects,
   nowMs,
+  quotaWindows,
   blocked = false,
 }: CouponAdviceInput): CouponAdvice | null {
   if (blocked) return null;
+  const expiresAtMs = grant.ends_at == null ? NaN : Date.parse(grant.ends_at);
+  if (grant.openai_credit) {
+    const risk = openAICouponExpiryRisk(grant, expiresAtMs, nowMs, (name) =>
+      quotaWindows?.find((window) => window.window === name),
+    );
+    if (risk) {
+      return {
+        kind: 'expiry',
+        message:
+          risk === '24h'
+            ? 'This coupon expires within 24 hours.'
+            : 'This coupon expires by the next natural reset of a covered allowance.',
+      };
+    }
+  }
   const nowSeconds = nowMs / 1000;
   const rows = effects.rows;
   const restored = rows.filter((row) => row.effect === 'reset');
@@ -132,7 +150,7 @@ export function deriveCouponAdvice({
       ? [fableWeeklyRow]
       : []),
   ];
-  const expiry = grant.ends_at == null ? NaN : Date.parse(grant.ends_at) / 1000;
+  const expiry = expiresAtMs / 1000;
   const expiryKnown = Number.isFinite(expiry) && expiry > nowSeconds;
   // For Fable rebates, 7d_fable alone does not restore shared Weekly when 7d < 100%;
   // only non-Fable reset targets count as direct full limits here.
@@ -195,27 +213,8 @@ export function deriveCouponAdvice({
     };
   }
 
-  if (hasFullTarget) {
-    const fullRows: CouponEffectRow[] = [
-      ...directRestored.filter((row) => (freshUsage(row) ?? -1) >= 100),
-      ...(fableUnblocksWeekly && fableWeeklyRow ? [fableWeeklyRow] : []),
-    ];
-    const expiresBeforeReset =
-      expiryKnown &&
-      fullRows.some((row) => {
-        const reset = resetSeconds(row, nowSeconds);
-        return reset != null && expiry <= reset;
-      });
-    return {
-      kind: 'useful_now',
-      message:
-        fableUnblocksWeekly && !hasDirectFullTarget
-          ? `This coupon resets Weekly (Fable) and restores the Fable portion of your full Weekly limit.${expiresBeforeReset ? ' It expires by the time that limit resets naturally.' : ''}`
-          : `This coupon can restore a full limit if you need to keep working.${expiresBeforeReset ? ' It expires by the time that limit resets naturally.' : ''}`,
-    };
-  }
-
   const expiryBeforeReset =
+    !grant.openai_credit &&
     expiryKnown &&
     rows.some((row) => {
       if (row.effect === 'unchanged') return false;

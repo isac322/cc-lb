@@ -57,8 +57,8 @@ describe('RequestEventsTable', () => {
       completions: null,
       embeddings: null,
       moderations: 'openai',
-      audio: 'openai',
-      images: 'openai',
+      audio: null,
+      images: null,
       codex_auxiliary: 'openai',
       gemini_predict: 'gemini',
       models: null,
@@ -104,6 +104,18 @@ describe('RequestEventsTable', () => {
       providerForEvent({
         event_kind: 'chat_completions',
         model: 'grok-4',
+      } as RequestEventWithPhase),
+    ).toBe('xai');
+    expect(
+      providerForEvent({
+        event_kind: 'images',
+        model: 'grok-imagine-image',
+      } as RequestEventWithPhase),
+    ).toBe('xai');
+    expect(
+      providerForEvent({
+        event_kind: 'audio',
+        model: 'grok-tts',
       } as RequestEventWithPhase),
     ).toBe('xai');
 
@@ -402,16 +414,17 @@ describe('RequestEventsTable', () => {
     ].findIndex((th) => th.textContent === 'Kind');
     const kindCol = container.querySelectorAll('colgroup col')[kindColumnIndex];
     const kindWidth = kindCol?.getAttribute('style') ?? '';
-    expect(kindWidth).toContain('4rem');
+    expect(kindWidth).toContain('3.5rem');
     const shareMatch = /\* (0\.\d+)/.exec(kindWidth);
     const tableStyle =
       container.querySelector('table')?.getAttribute('style') ?? '';
-    expect(tableStyle).toContain('--events-desktop-w: 71.5rem');
+    expect(tableStyle).toContain('--events-min-w: 43.25rem');
+    expect(tableStyle).toContain('--events-desktop-w: 64.25rem');
     const tabletSpanMatch = /--events-tablet-span:\s*([\d.]+)rem/.exec(
       tableStyle,
     );
     expect(
-      4 + Number(tabletSpanMatch?.[1]) * Number(shareMatch?.[1]),
+      3.5 + Number(tabletSpanMatch?.[1]) * Number(shareMatch?.[1]),
     ).toBeCloseTo(4.75, 5);
     const unclassifiedRow = container.querySelectorAll('tbody > tr')[1];
     expect(
@@ -921,14 +934,9 @@ describe('RequestEventsTable', () => {
       expect(
         screen.queryByRole('dialog', { name: 'Request detail' }),
       ).toBeNull();
-      // The click opens the icon's Hint. Base UI moves focus into that open
-      // popup, so dismiss it before using the next row's icon.
       expect(
         await screen.findByText('HTTP 499 · client_closed_request'),
       ).toBeDefined();
-      // Let user.click()'s pointerenter 200ms Hint timer flush while the popover is
-      // already open so it cannot reopen immediately after Escape.
-      await new Promise((resolve) => setTimeout(resolve, 220));
       await user.keyboard('{Escape}');
       await waitFor(() => {
         expect(
@@ -1204,7 +1212,7 @@ describe('RequestEventsTable', () => {
   });
 
   describe('Badges', () => {
-    it('shows the requested Gemini thinking level alongside the observed tier and retains reasoning in the drawer', async () => {
+    it('shows only the service tier badge in the table and keeps Gemini reasoning in the drawer', async () => {
       const user = userEvent.setup();
       const event = {
         event_id: 'evt_gemini_metadata',
@@ -1214,10 +1222,10 @@ describe('RequestEventsTable', () => {
         status: 200,
         duration_ms: 100,
         model: 'gemini-2.5-pro',
-        thinking_level: 'high',
-        thinking_budget_tokens: 18000,
+        thinking_level: 'HIGH',
+        thinking_budget_tokens: 1024,
         thinking_tokens: 8200,
-        service_tier: 'priority',
+        service_tier: 'PRIORITY',
         _phase: 'final',
       } satisfies RequestEventWithPhase;
 
@@ -1231,15 +1239,14 @@ describe('RequestEventsTable', () => {
       const row = screen.getByRole('row', {
         name: 'View request evt_gemini_metadata',
       });
-      expect(within(row).getByText('high')).toBeDefined();
       expect(within(row).getByText('priority')).toBeDefined();
+      expect(within(row).queryByText('high')).toBeNull();
       expect(within(row).queryByText('high · 8.2k')).toBeNull();
+      expect(within(row).queryByText('low · 8.2k')).toBeNull();
 
       await user.click(row);
 
-      expect(
-        screen.getByText('Thinking level').parentElement?.textContent,
-      ).toContain('high');
+      expect(screen.queryByText('Thinking level')).toBeNull();
       expect(
         screen.getByText('Reasoning').parentElement?.textContent,
       ).toContain('high · 8.2k');
@@ -1251,11 +1258,10 @@ describe('RequestEventsTable', () => {
     it.each([
       ['claude-sonnet-4-5', undefined],
       ['gpt-5', undefined],
+      ['gemini-2.5-pro', 'HIGH'],
       ['gemini-2.5-pro', null],
-      ['gemini-2.5-pro', ''],
-      ['gemini-2.5-pro', '  '],
     ] as const)(
-      'does not infer a thinking-level badge for %s when level is %s',
+      'omits reasoning and thinking level badges from the table for %s (thinking_level=%s) while showing priority tier',
       (model, thinkingLevel) => {
         render(
           <RequestEventsTable
@@ -1309,9 +1315,8 @@ describe('RequestEventsTable', () => {
       );
 
       expect(screen.queryByText('max · 8.2k')).toBeNull();
-      expect(
-        screen.queryByText(/low ·|medium ·|high ·|xhigh ·|max ·/),
-      ).toBeNull();
+      expect(screen.queryByText('high · 8.2k')).toBeNull();
+      expect(screen.queryByText(/low|medium|high|xhigh|max/)).toBeNull();
     });
 
     it('renders no reasoning badge when thinking_budget_tokens, reasoning_effort, and thinking_tokens are omitted', () => {
@@ -1554,6 +1559,69 @@ describe('RequestEventsTable', () => {
       expect(screen.queryByText('priority')).toBeNull();
       expect(screen.queryByText('standard')).toBeNull();
       expect(screen.queryByText('batch')).toBeNull();
+    });
+  });
+
+  describe('Responsive table floor and Cost cell edge padding', () => {
+    it('keeps min-w at the 43.25rem card threshold for 9-col and 10-col layouts without *:pr-0! on Cost and adapts SessionChip compactly', () => {
+      const event: RequestEventWithPhase = {
+        event_id: 'evt_floor',
+        request_id: 'req_floor',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 100,
+        thread_id: 'sess-abcdef123456',
+        cost_usd_micros: 4_000,
+        _phase: 'final',
+      };
+
+      const { container, rerender } = render(
+        <RequestEventsTable
+          events={[event]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+
+      const tenColStyle =
+        container.querySelector('table')?.getAttribute('style') ?? '';
+      expect(tenColStyle).toContain('--events-min-w: 43.25rem');
+      expect(tenColStyle).toContain('--events-desktop-w: 64.25rem');
+      const tenColCostTd = container.querySelector('tbody tr td:last-child');
+      expect(tenColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
+      expect(tenColCostTd?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:p-0!',
+      );
+      const tenColSessionChip = container.querySelector(
+        'tbody span[title="sess-abcdef123456"]',
+      );
+      expect(tenColSessionChip?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:@max-[64.25rem]/events:px-1',
+      );
+
+      rerender(
+        <RequestEventsTable
+          events={[event]}
+          principalNameMap={principalNameMap}
+          columns={{ principal: false }}
+        />,
+      );
+
+      const nineColStyle =
+        container.querySelector('table')?.getAttribute('style') ?? '';
+      expect(nineColStyle).toContain('--events-min-w: 43.25rem');
+      expect(nineColStyle).toContain('--events-desktop-w: 57.5rem');
+      const nineColCostTd = container.querySelector('tbody tr td:last-child');
+      expect(nineColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
+      expect(nineColCostTd?.className.split(/\s+/)).toContain(
+        '@min-[57.5rem]/events:last:*:pr-4',
+      );
+      const nineColSessionChip = container.querySelector(
+        'tbody span[title="sess-abcdef123456"]',
+      );
+      expect(nineColSessionChip?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:@max-[57.5rem]/events:px-1',
+      );
     });
   });
 });

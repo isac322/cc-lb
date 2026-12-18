@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,11 @@ use tokio::sync::Semaphore;
 #[cfg(test)]
 use super::analyze_v3_prompt_cache;
 use super::{
-    CacheBlockRef, PrefixBlockSerializer, PromptCachePolicy, SerializationScratch,
-    V3PromptCacheAnalysis, V3StructuralBreakpoint, analyze_v3_prompt_cache_structure,
-    analyze_v3_prompt_cache_with_tokenize_duration,
-    cacheable_breakpoint_prefix_keys_for_breakpoints_with_duration,
-    cacheable_breakpoint_prefix_keys_with_tokenize_duration, finish_structural_analysis,
-    unanalyzable_prompt_cache,
+    CacheBlockRef, PrefixBlockSerializer, PrefixSerializer, PromptCachePolicy,
+    SerializationScratch, V3BorrowedAnalysis, V3PromptCacheAnalysis, V3PromptCacheBlock,
+    V3PromptCacheBreakpoint, V3StructuralBreakpoint, analyze_reference,
+    analyze_v3_prompt_cache_structure, eligible_prefix_keys, finish_structural_analysis,
+    is_billing_header,
 };
 
 const TOKEN_PREFIX_KEY_DOMAIN: &[u8] = b"cc-lb-token-prefix-v1\0";
@@ -187,11 +187,30 @@ impl Drop for LeaderFlightsGuard<'_> {
     }
 }
 
-struct ExactPrefixBatch {
-    open_prefix_bytes: Vec<u8>,
-    breakpoint_offsets: Vec<usize>,
-    suffix_bytes: Vec<u8>,
-    token_prefix_keys: Vec<TokenPrefixKey>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ExactPrefix {
+    key: TokenPrefixKey,
+    bytes: PrefixBytes,
+}
+
+struct CountingHashWriter {
+    bytes: u64,
+    hasher: blake3::Hasher,
+    hashing: Duration,
+}
+
+impl Write for CountingHashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes += bytes.len() as u64;
+        let started = Instant::now();
+        self.hasher.update(bytes);
+        self.hashing += started.elapsed();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -209,6 +228,35 @@ pub struct PromptCacheAnalysisOutput {
     pub cacheable_breakpoint_prefix_keys: Vec<String>,
     pub literal_cacheable_breakpoint_prefix_keys: Vec<String>,
     pub timings: PromptCacheAnalysisTimings,
+}
+
+/// Routing metadata whose block indices refer to the original flattened request.
+#[derive(Default)]
+pub struct RoutingPromptCacheAnalysisOutput {
+    pub breakpoints: Vec<V3PromptCacheBreakpoint>,
+    pub literal_breakpoints: Vec<V3PromptCacheBreakpoint>,
+    pub has_billing_header: bool,
+    pub cacheable_breakpoint_prefix_keys: Vec<String>,
+    pub literal_cacheable_breakpoint_prefix_keys: Vec<String>,
+    pub timings: PromptCacheAnalysisTimings,
+}
+
+impl From<PromptCacheAnalysisOutput> for RoutingPromptCacheAnalysisOutput {
+    fn from(output: PromptCacheAnalysisOutput) -> Self {
+        let analysis = output.analysis;
+        Self {
+            has_billing_header: analysis
+                .blocks
+                .iter()
+                .any(|block| is_billing_header(block.source, &block.path, &block.value)),
+            breakpoints: analysis.breakpoints,
+            literal_breakpoints: analysis.literal_breakpoints,
+            cacheable_breakpoint_prefix_keys: output.cacheable_breakpoint_prefix_keys,
+            literal_cacheable_breakpoint_prefix_keys: output
+                .literal_cacheable_breakpoint_prefix_keys,
+            timings: output.timings,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -237,38 +285,19 @@ fn duration_ms_f64(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
 }
 
-fn reference_fallback(
-    value: &Value,
+fn reference_fallback<'a>(
+    value: &'a Value,
     canonical_model: &str,
     mut durations: PromptCacheAnalysisDurations,
 ) -> (
-    V3PromptCacheAnalysis,
+    V3BorrowedAnalysis<'a>,
     PromptCacheAnalysisStats,
     PromptCacheAnalysisDurations,
 ) {
-    let (analysis, tokenization_duration) =
-        analyze_v3_prompt_cache_with_tokenize_duration(value, canonical_model);
+    let analysis = analyze_reference(value, canonical_model, PromptCachePolicy::AnthropicOfficial);
     durations.count_lookup = Some(Duration::ZERO);
-    durations.tokenize = Some(tokenization_duration);
+    durations.tokenize = Some(Duration::ZERO);
     (analysis, PromptCacheAnalysisStats::default(), durations)
-}
-
-#[cfg(test)]
-impl ExactPrefixBatch {
-    fn owned_serialized_storage(&self) -> (usize, usize) {
-        let ExactPrefixBatch {
-            open_prefix_bytes,
-            breakpoint_offsets: _,
-            suffix_bytes,
-            token_prefix_keys: _,
-        } = self;
-        (
-            open_prefix_bytes.len().saturating_add(suffix_bytes.len()),
-            open_prefix_bytes
-                .capacity()
-                .saturating_add(suffix_bytes.capacity()),
-        )
-    }
 }
 #[derive(Clone, Copy, Debug, Default)]
 struct PromptCacheAnalysisStats {
@@ -297,129 +326,86 @@ fn record_analysis_metrics(stats: PromptCacheAnalysisStats, total_duration: Dura
     }
 }
 
-#[cfg(test)]
-fn prepare_exact_prefix_batch(
+fn stream_exact_prefixes(
     canonical_model: &str,
     blocks: &[CacheBlockRef<'_>],
     breakpoints: &[V3StructuralBreakpoint],
-) -> serde_json::Result<ExactPrefixBatch> {
-    let mut batch = serialize_exact_prefix_batch(canonical_model, blocks, breakpoints)?;
-    batch.token_prefix_keys = compute_token_prefix_keys(&batch, &[0; 32])
-        .expect("serialized breakpoint offsets are valid and ordered");
-    Ok(batch)
-}
-
-fn serialize_exact_prefix_batch(
-    canonical_model: &str,
-    blocks: &[CacheBlockRef<'_>],
-    breakpoints: &[V3StructuralBreakpoint],
-) -> serde_json::Result<ExactPrefixBatch> {
+    cache_scope: &[u8; 32],
+    hashing: &mut Duration,
+) -> serde_json::Result<Vec<ExactPrefix>> {
     #[cfg(test)]
     if FORCE_SERIALIZATION_ERROR.with(|force| force.replace(false)) {
-        return Err(serde_json::Error::io(std::io::Error::other(
+        return Err(serde_json::Error::io(io::Error::other(
             "forced exact-prefix serialization failure",
         )));
     }
-    if breakpoints.is_empty() {
-        return Ok(ExactPrefixBatch {
-            open_prefix_bytes: Vec::new(),
-            breakpoint_offsets: Vec::new(),
-            suffix_bytes: Vec::new(),
-            token_prefix_keys: Vec::new(),
-        });
-    }
 
-    let mut suffix_bytes = b"],\"model\":".to_vec();
-    serde_json::to_writer(&mut suffix_bytes, canonical_model)?;
-    suffix_bytes.push(b'}');
-
-    let mut positions_by_block = HashMap::<usize, Vec<usize>>::new();
-    for (position, breakpoint) in breakpoints.iter().enumerate() {
-        positions_by_block
-            .entry(breakpoint.block_index as usize)
-            .or_default()
-            .push(position);
-    }
-
-    let mut open_prefix_bytes = b"{\"content_blocks\":[".to_vec();
-    let mut breakpoint_offsets = vec![0; breakpoints.len()];
-    let token_prefix_keys = Vec::new();
-    let deepest = breakpoints
-        .iter()
-        .map(|breakpoint| breakpoint.block_index as usize)
-        .max();
-
-    for (block_index, block) in blocks.iter().enumerate() {
-        if deepest.is_some_and(|deepest| block_index > deepest) {
-            break;
-        }
-        if block_index > 0 {
-            open_prefix_bytes.push(b',');
-        }
-        serde_json::to_writer(&mut open_prefix_bytes, &PrefixBlockSerializer(block))?;
-
-        if let Some(positions) = positions_by_block.get(&block_index) {
-            for &position in positions {
-                breakpoint_offsets[position] = open_prefix_bytes.len();
-            }
-        }
-    }
-
-    Ok(ExactPrefixBatch {
-        open_prefix_bytes,
-        breakpoint_offsets,
-        suffix_bytes,
-        token_prefix_keys,
-    })
-}
-
-fn compute_token_prefix_keys(
-    batch: &ExactPrefixBatch,
-    cache_scope: &[u8; 32],
-) -> Option<Vec<TokenPrefixKey>> {
-    if batch
-        .breakpoint_offsets
-        .iter()
-        .any(|&offset| offset > batch.open_prefix_bytes.len())
-        || batch
-            .breakpoint_offsets
+    let Some(last) = breakpoints.last() else {
+        return Ok(Vec::new());
+    };
+    let deepest = last.block_index;
+    if deepest >= blocks.len() as u64
+        || breakpoints
             .windows(2)
-            .any(|offsets| offsets[0] > offsets[1])
+            .any(|pair| pair[0].block_index > pair[1].block_index)
     {
-        return None;
+        return Err(serde_json::Error::io(io::Error::other(
+            "invalid exact-prefix breakpoint order or index",
+        )));
     }
 
-    let mut keys = Vec::with_capacity(batch.breakpoint_offsets.len());
+    let mut suffix = b"],\"model\":".to_vec();
+    serde_json::to_writer(&mut suffix, canonical_model)?;
+    suffix.push(b'}');
+
+    let started = Instant::now();
     let mut hasher = blake3::Hasher::new();
     hasher.update(TOKEN_PREFIX_KEY_DOMAIN);
     hasher.update(cache_scope);
-    let mut cursor = 0;
-    for &offset in &batch.breakpoint_offsets {
-        let segment = batch.open_prefix_bytes.get(cursor..offset)?;
-        hasher.update(segment);
-        cursor = offset;
-        let mut prefix_hasher = hasher.clone();
-        prefix_hasher.update(&batch.suffix_bytes);
-        keys.push(TokenPrefixKey(*prefix_hasher.finalize().as_bytes()));
-    }
-    Some(keys)
-}
-
-fn full_prefix_bytes(batch: &ExactPrefixBatch) -> Vec<PrefixBytes> {
-    let suffix_len = batch.suffix_bytes.len() as u64;
-    batch
-        .breakpoint_offsets
-        .iter()
-        .map(|&offset| {
-            let bytes = batch
-                .open_prefix_bytes
-                .get(..offset)
-                .map(|prefix| prefix.len() as u64)
-                .unwrap_or(0)
-                .saturating_add(suffix_len);
-            PrefixBytes::new(bytes)
-        })
-        .collect()
+    let sink = CountingHashWriter {
+        bytes: 0,
+        hasher,
+        hashing: started.elapsed(),
+    };
+    // JSON escaping can produce many short writes. Keep the BLAKE3 updates
+    // batched without ever retaining the whole serialized prefix.
+    let mut writer = BufWriter::with_capacity(16 * 1024, sink);
+    let result = (|| {
+        let mut prefixes = Vec::with_capacity(breakpoints.len());
+        writer
+            .write_all(b"{\"content_blocks\":[")
+            .map_err(serde_json::Error::io)?;
+        for (index, block) in blocks[..=deepest as usize].iter().enumerate() {
+            if index != 0 {
+                writer.write_all(b",").map_err(serde_json::Error::io)?;
+            }
+            serde_json::to_writer(&mut writer, &PrefixBlockSerializer(block))?;
+            if breakpoints
+                .get(prefixes.len())
+                .is_some_and(|bp| bp.block_index == index as u64)
+            {
+                writer.flush().map_err(serde_json::Error::io)?;
+                let sink = writer.get_mut();
+                let started = Instant::now();
+                let mut hasher = sink.hasher.clone();
+                hasher.update(&suffix);
+                let prefix = ExactPrefix {
+                    key: TokenPrefixKey(*hasher.finalize().as_bytes()),
+                    bytes: PrefixBytes::new(sink.bytes + suffix.len() as u64),
+                };
+                sink.hashing += started.elapsed();
+                while breakpoints
+                    .get(prefixes.len())
+                    .is_some_and(|bp| bp.block_index == index as u64)
+                {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+        Ok(prefixes)
+    })();
+    *hashing = writer.get_ref().hashing;
+    result
 }
 
 #[cfg(test)]
@@ -430,16 +416,16 @@ fn analyze_v3_prompt_cache_optimized(
 ) -> (V3PromptCacheAnalysis, PromptCacheAnalysisStats) {
     let (analysis, stats, _) =
         analyze_v3_prompt_cache_optimized_scoped(value, canonical_model, &[0; 32], cache);
-    (analysis, stats)
+    (analysis.into_owned(), stats)
 }
 
-fn analyze_v3_prompt_cache_optimized_scoped(
-    value: &Value,
+fn analyze_v3_prompt_cache_optimized_scoped<'a>(
+    value: &'a Value,
     canonical_model: &str,
     cache_scope: &[u8; 32],
     cache: &PromptTokenCountCache,
 ) -> (
-    V3PromptCacheAnalysis,
+    V3BorrowedAnalysis<'a>,
     PromptCacheAnalysisStats,
     PromptCacheAnalysisDurations,
 ) {
@@ -455,43 +441,40 @@ fn analyze_v3_prompt_cache_optimized_scoped(
     durations.structure = Some(structure_started.elapsed());
     let Some(structural) = structural else {
         return (
-            unanalyzable_prompt_cache(),
+            V3BorrowedAnalysis::default(),
             PromptCacheAnalysisStats::default(),
             durations,
         );
     };
 
-    // Exact-prefix byte materialization and credential-scoped hashing are
-    // deliberately timed separately. Neither interval includes cache access
-    // or tokenization.
     let serialize_started = Instant::now();
-    let batch =
-        serialize_exact_prefix_batch(canonical_model, &structural.blocks, &structural.breakpoints);
-    durations.serialize = Some(serialize_started.elapsed());
-    let Ok(mut batch) = batch else {
+    let mut hashing = Duration::ZERO;
+    let prefixes = stream_exact_prefixes(
+        canonical_model,
+        &structural.blocks,
+        &structural.breakpoints,
+        cache_scope,
+        &mut hashing,
+    );
+    durations.serialize = Some(serialize_started.elapsed().saturating_sub(hashing));
+    durations.token_key = (prefixes.is_ok() || !hashing.is_zero()).then_some(hashing);
+    let Ok(prefixes) = prefixes else {
         return reference_fallback(value, canonical_model, durations);
     };
-    let token_key_started = Instant::now();
-    let token_prefix_keys = compute_token_prefix_keys(&batch, cache_scope);
-    durations.token_key = Some(token_key_started.elapsed());
-    let Some(token_prefix_keys) = token_prefix_keys else {
-        return reference_fallback(value, canonical_model, durations);
-    };
-    batch.token_prefix_keys = token_prefix_keys;
 
     let mut stats = PromptCacheAnalysisStats::default();
     let mut count_lookup_duration = Duration::ZERO;
-    let mut claims = Vec::with_capacity(batch.token_prefix_keys.len());
+    let mut claims = Vec::with_capacity(prefixes.len());
     let mut leader_flights = Vec::new();
-    for key in &batch.token_prefix_keys {
+    for prefix in &prefixes {
         let lookup_started = Instant::now();
-        let claim = cache.claim(*key);
+        let claim = cache.claim(prefix.key);
         count_lookup_duration = count_lookup_duration.saturating_add(lookup_started.elapsed());
         match &claim {
             CacheClaim::Hit(_) => stats.cache_hits += 1,
             CacheClaim::Leader(flight) => {
                 stats.cache_misses += 1;
-                leader_flights.push((*key, Arc::clone(flight)));
+                leader_flights.push((prefix.key, Arc::clone(flight)));
             }
             CacheClaim::Follower(_) => stats.cache_coalesced += 1,
         }
@@ -499,29 +482,22 @@ fn analyze_v3_prompt_cache_optimized_scoped(
     }
 
     let mut leader_guard = LeaderFlightsGuard::new(cache, leader_flights);
-    let mut computed_counts = None;
     if !leader_guard.flights.is_empty() {
-        let counts = full_prefix_bytes(&batch);
         let lookup_started = Instant::now();
-        for (position, claim) in claims.iter().enumerate() {
+        for (claim, prefix) in claims.iter().zip(&prefixes) {
             if let CacheClaim::Leader(flight) = claim {
-                cache.complete(batch.token_prefix_keys[position], flight, counts[position]);
+                cache.complete(prefix.key, flight, prefix.bytes);
             }
         }
         leader_guard.complete();
         count_lookup_duration = count_lookup_duration.saturating_add(lookup_started.elapsed());
-        computed_counts = Some(counts);
     }
 
     let mut prefix_bytes = Vec::with_capacity(claims.len());
-    for (position, claim) in claims.into_iter().enumerate() {
+    for (claim, prefix) in claims.into_iter().zip(prefixes) {
         let value = match claim {
             CacheClaim::Hit(value) => value,
-            CacheClaim::Leader(_) => computed_counts
-                .as_ref()
-                .and_then(|counts| counts.get(position))
-                .copied()
-                .unwrap_or_else(|| full_prefix_bytes(&batch)[position]),
+            CacheClaim::Leader(_) => prefix.bytes,
             CacheClaim::Follower(flight) => {
                 let lookup_started = Instant::now();
                 let waited = flight.wait();
@@ -530,13 +506,11 @@ fn analyze_v3_prompt_cache_optimized_scoped(
                 match waited {
                     Some(value) => value,
                     None => {
-                        let counts = full_prefix_bytes(&batch);
-                        let value = counts[position];
                         let lookup_started = Instant::now();
-                        cache.insert_value(batch.token_prefix_keys[position], value);
+                        cache.insert_value(prefix.key, prefix.bytes);
                         count_lookup_duration =
                             count_lookup_duration.saturating_add(lookup_started.elapsed());
-                        value
+                        prefix.bytes
                     }
                 }
             }
@@ -546,8 +520,8 @@ fn analyze_v3_prompt_cache_optimized_scoped(
 
     durations.count_lookup = Some(count_lookup_duration);
     durations.tokenize = Some(Duration::ZERO);
-    let analysis = finish_structural_analysis(structural, prefix_bytes, canonical_model)
-        .unwrap_or_else(unanalyzable_prompt_cache);
+    let analysis =
+        finish_structural_analysis(structural, prefix_bytes, canonical_model).unwrap_or_default();
     (analysis, stats, durations)
 }
 
@@ -672,21 +646,23 @@ impl TestExecutionGate {
 }
 
 fn analysis_output(
-    analysis: V3PromptCacheAnalysis,
+    analysis: V3BorrowedAnalysis<'_>,
     canonical_model: &str,
     token_threshold: Option<usize>,
     mut durations: PromptCacheAnalysisDurations,
     tokenize_ambiguous: bool,
-) -> PromptCacheAnalysisOutput {
-    let (cacheable_breakpoint_prefix_keys, threshold_tokenization_duration) = token_threshold
-        .map(|threshold| {
-            cacheable_breakpoint_prefix_keys_with_tokenize_duration(
-                &analysis,
-                canonical_model,
-                threshold,
-                tokenize_ambiguous,
-            )
+    include_blocks: bool,
+) -> (RoutingPromptCacheAnalysisOutput, Vec<V3PromptCacheBlock>) {
+    let eligible = |breakpoints: &[V3PromptCacheBreakpoint], threshold| {
+        eligible_prefix_keys(breakpoints, threshold, tokenize_ambiguous, |index| {
+            Some(PrefixSerializer {
+                model: canonical_model,
+                blocks: analysis.blocks.get(..=index)?,
+            })
         })
+    };
+    let (cacheable_breakpoint_prefix_keys, threshold_tokenization_duration) = token_threshold
+        .map(|threshold| eligible(&analysis.breakpoints, threshold))
         .unwrap_or_default();
     let (literal_cacheable_breakpoint_prefix_keys, literal_duration) = token_threshold
         .map(|threshold| {
@@ -707,13 +683,7 @@ fn analysis_output(
                     continue;
                 }
                 let (extra_keys, extra_duration) =
-                    cacheable_breakpoint_prefix_keys_for_breakpoints_with_duration(
-                        &analysis,
-                        std::slice::from_ref(literal_breakpoint),
-                        canonical_model,
-                        threshold,
-                        tokenize_ambiguous,
-                    );
+                    eligible(std::slice::from_ref(literal_breakpoint), threshold);
                 keys.extend(extra_keys);
                 duration = duration.saturating_add(extra_duration);
             }
@@ -729,12 +699,26 @@ fn analysis_output(
                 .saturating_add(literal_duration),
         );
     }
-    PromptCacheAnalysisOutput {
-        analysis,
-        cacheable_breakpoint_prefix_keys,
-        literal_cacheable_breakpoint_prefix_keys,
-        timings: durations.into_timings(),
-    }
+    let blocks = if include_blocks {
+        analysis
+            .blocks
+            .into_iter()
+            .map(CacheBlockRef::into_owned)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (
+        RoutingPromptCacheAnalysisOutput {
+            breakpoints: analysis.breakpoints,
+            literal_breakpoints: analysis.literal_breakpoints,
+            has_billing_header: analysis.has_billing_header,
+            cacheable_breakpoint_prefix_keys,
+            literal_cacheable_breakpoint_prefix_keys,
+            timings: durations.into_timings(),
+        },
+        blocks,
+    )
 }
 
 #[derive(Clone)]
@@ -777,6 +761,42 @@ impl PromptCacheAnalysisExecutor {
         cache_scope: [u8; 32],
         token_threshold: Option<usize>,
     ) -> PromptCacheAnalysisOutput {
+        let (routing, blocks) = self
+            .run_analysis(value, canonical_model, cache_scope, token_threshold, true)
+            .await;
+        PromptCacheAnalysisOutput {
+            analysis: V3PromptCacheAnalysis {
+                blocks,
+                breakpoints: routing.breakpoints,
+                literal_breakpoints: routing.literal_breakpoints,
+            },
+            cacheable_breakpoint_prefix_keys: routing.cacheable_breakpoint_prefix_keys,
+            literal_cacheable_breakpoint_prefix_keys: routing
+                .literal_cacheable_breakpoint_prefix_keys,
+            timings: routing.timings,
+        }
+    }
+
+    pub async fn analyze_for_routing(
+        &self,
+        value: Arc<Value>,
+        canonical_model: String,
+        cache_scope: [u8; 32],
+        token_threshold: Option<usize>,
+    ) -> RoutingPromptCacheAnalysisOutput {
+        self.run_analysis(value, canonical_model, cache_scope, token_threshold, false)
+            .await
+            .0
+    }
+
+    async fn run_analysis(
+        &self,
+        value: Arc<Value>,
+        canonical_model: String,
+        cache_scope: [u8; 32],
+        token_threshold: Option<usize>,
+        include_blocks: bool,
+    ) -> (RoutingPromptCacheAnalysisOutput, Vec<V3PromptCacheBlock>) {
         let queue_started = Instant::now();
         let permit = Arc::clone(&self.semaphore).acquire_owned().await;
         let queue_duration = queue_started.elapsed();
@@ -785,20 +805,21 @@ impl PromptCacheAnalysisExecutor {
             "stage" => "queue"
         )
         .record(queue_duration.as_secs_f64());
-        let Ok(permit) = permit else {
-            let (analysis, _, durations) = reference_fallback(
-                &value,
-                &canonical_model,
-                PromptCacheAnalysisDurations::default(),
-            );
-            let mut output = analysis_output(
+        let fallback = |value: &Value, model: &str| {
+            let (analysis, _, durations) =
+                reference_fallback(value, model, PromptCacheAnalysisDurations::default());
+            analysis_output(
                 analysis,
-                &canonical_model,
+                model,
                 token_threshold,
                 durations,
                 false,
-            );
-            output.timings.cache_tokenizer_queue_ms = Some(duration_ms_f64(queue_duration));
+                include_blocks,
+            )
+        };
+        let Ok(permit) = permit else {
+            let mut output = fallback(&value, &canonical_model);
+            output.0.timings.cache_tokenizer_queue_ms = Some(duration_ms_f64(queue_duration));
             return output;
         };
 
@@ -839,28 +860,26 @@ impl PromptCacheAnalysisExecutor {
                 &cache,
             );
             record_analysis_metrics(stats, total_started.elapsed());
-            let mut output =
-                analysis_output(analysis, &canonical_model, token_threshold, durations, true);
-            output.timings.cache_tokenizer_queue_ms = Some(duration_ms_f64(queue_duration));
-            output
+            analysis_output(
+                analysis,
+                &canonical_model,
+                token_threshold,
+                durations,
+                true,
+                include_blocks,
+            )
         });
 
-        match task.await {
+        let mut output = match task.await {
             Ok(output) => output,
             Err(error) => {
                 tracing::error!(error = %error, "prompt-cache analysis worker failed; using exact synchronous fallback");
                 metrics::counter!("cc_lb_prompt_cache_analysis_worker_failed_total").increment(1);
-                let (analysis, _, durations) = reference_fallback(
-                    &fallback_value,
-                    &fallback_model,
-                    PromptCacheAnalysisDurations::default(),
-                );
-                let mut output =
-                    analysis_output(analysis, &fallback_model, token_threshold, durations, false);
-                output.timings.cache_tokenizer_queue_ms = Some(duration_ms_f64(queue_duration));
-                output
+                fallback(&fallback_value, &fallback_model)
             }
-        }
+        };
+        output.0.timings.cache_tokenizer_queue_ms = Some(duration_ms_f64(queue_duration));
+        output
     }
 }
 
@@ -1034,7 +1053,8 @@ mod tests {
             assert_eq!(analysis.breakpoints.len(), 1);
             assert_eq!(analysis.literal_breakpoints.len(), 2);
             crate::tokenizer::reset_tokenizer_call_count();
-            let output = super::analysis_output(analysis, MODEL, Some(1_024), durations, true);
+            let (output, _) =
+                super::analysis_output(analysis, MODEL, Some(1_024), durations, true, false);
             assert_eq!(crate::tokenizer::tokenizer_call_count(), 1);
             assert_eq!(output.cacheable_breakpoint_prefix_keys.len(), expected_keys);
             assert_eq!(
@@ -1105,37 +1125,42 @@ mod tests {
     }
 
     #[test]
-    fn token_prefix_keys_reject_invalid_offsets_without_scope_free_sentinels() {
-        let valid = ExactPrefixBatch {
-            open_prefix_bytes: b"abc".to_vec(),
-            breakpoint_offsets: vec![1, 3],
-            suffix_bytes: b"-suffix".to_vec(),
-            token_prefix_keys: Vec::new(),
-        };
-        let first_scope = compute_token_prefix_keys(&valid, &[1; 32]).expect("valid offsets");
-        let second_scope = compute_token_prefix_keys(&valid, &[2; 32]).expect("valid offsets");
-        assert_ne!(first_scope, second_scope);
-        assert!(
-            first_scope
-                .iter()
-                .chain(&second_scope)
-                .all(|key| *key != TokenPrefixKey([0; 32]))
-        );
-
-        let descending = ExactPrefixBatch {
-            breakpoint_offsets: vec![3, 1],
-            ..valid
-        };
-
-        assert!(compute_token_prefix_keys(&descending, &[1; 32]).is_none());
-        let out_of_range = ExactPrefixBatch {
-            open_prefix_bytes: b"abc".to_vec(),
-            breakpoint_offsets: vec![4],
-            suffix_bytes: b"-suffix".to_vec(),
-            token_prefix_keys: Vec::new(),
-        };
-        assert!(compute_token_prefix_keys(&out_of_range, &[1; 32]).is_none());
+    fn exact_prefixes_preserve_duplicate_boundaries_and_reject_invalid_order() {
+        let request = four_breakpoint_request("duplicate");
+        let structural = analyze_v3_prompt_cache_structure(
+            &request,
+            MODEL,
+            PromptCachePolicy::AnthropicOfficial,
+            &mut SerializationScratch::default(),
+        )
+        .unwrap();
+        let first = structural.breakpoints[0].clone();
+        let last = structural.breakpoints[3].clone();
+        let mut hashing = Duration::ZERO;
+        let ordered = [first.clone(), first.clone(), last.clone()];
+        let prefixes =
+            stream_exact_prefixes(MODEL, &structural.blocks, &ordered, &[1; 32], &mut hashing)
+                .unwrap();
+        assert_eq!(prefixes.len(), ordered.len());
+        assert_eq!(prefixes[0], prefixes[1]);
+        assert_ne!(prefixes[1], prefixes[2]);
+        let other_scope =
+            stream_exact_prefixes(MODEL, &structural.blocks, &ordered, &[2; 32], &mut hashing)
+                .unwrap();
+        for (one, two) in prefixes.iter().zip(other_scope) {
+            assert_eq!(one.bytes, two.bytes);
+            assert_ne!(one.key, two.key);
+        }
+        let mut invalid = last.clone();
+        invalid.block_index = structural.blocks.len() as u64;
+        for points in [[last, first.clone()], [first, invalid]] {
+            assert!(
+                stream_exact_prefixes(MODEL, &structural.blocks, &points, &[1; 32], &mut hashing)
+                    .is_err()
+            );
+        }
     }
+
     #[test]
     fn reference_fallback_records_zero_tokenizer_time_and_zero_lookup() {
         let request = four_breakpoint_request("serialization-fallback");
@@ -1148,7 +1173,7 @@ mod tests {
 
         let (analysis, stats, durations) = reference_fallback(&request, MODEL, durations);
 
-        assert_eq!(analysis, reference);
+        assert_eq!(analysis.into_owned(), reference);
         assert_eq!(stats.cache_hits, 0);
         assert_eq!(stats.cache_misses, 0);
         assert_eq!(durations.count_lookup, Some(Duration::ZERO));
@@ -1157,31 +1182,52 @@ mod tests {
         assert_eq!(durations.serialize, Some(Duration::from_micros(2)));
     }
 
+    fn serialized_reference_prefix(
+        model: &str,
+        blocks: &[CacheBlockRef<'_>],
+        scope: &[u8; 32],
+    ) -> ExactPrefix {
+        let bytes = serde_json::to_vec(&PrefixSerializer { model, blocks }).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(TOKEN_PREFIX_KEY_DOMAIN);
+        hasher.update(scope);
+        hasher.update(&bytes);
+        ExactPrefix {
+            key: TokenPrefixKey(*hasher.finalize().as_bytes()),
+            bytes: PrefixBytes::new(bytes.len() as u64),
+        }
+    }
+
     #[test]
-    fn exact_batch_prefix_bytes_match_reference_serializer() {
-        let request = four_breakpoint_request("bytes }], 한글🙂");
-        let mut structural_scratch = SerializationScratch::default();
+    fn streamed_prefixes_match_reference_serializer_with_escaped_model_and_text() {
+        let model = "model\"\\\né";
+        let request = four_breakpoint_request("bytes }], \\ 한글🙂\n\r\t\u{0001}");
         let structural = analyze_v3_prompt_cache_structure(
             &request,
-            MODEL,
+            model,
             PromptCachePolicy::AnthropicOfficial,
-            &mut structural_scratch,
+            &mut SerializationScratch::default(),
         )
         .unwrap();
-        let batch =
-            prepare_exact_prefix_batch(MODEL, &structural.blocks, &structural.breakpoints).unwrap();
-        let mut reference_scratch = SerializationScratch::default();
-        for (position, breakpoint) in structural.breakpoints.iter().enumerate() {
-            let expected = super::super::serialized_prefix(
-                MODEL,
-                &structural.blocks[..=breakpoint.block_index as usize],
-                &mut reference_scratch,
-            )
-            .to_vec();
-            let offset = batch.breakpoint_offsets[position];
-            let mut actual = batch.open_prefix_bytes[..offset].to_vec();
-            actual.extend_from_slice(&batch.suffix_bytes);
-            assert_eq!(actual, expected);
+        let scope = [7; 32];
+        let mut hashing = Duration::ZERO;
+        let prefixes = stream_exact_prefixes(
+            model,
+            &structural.blocks,
+            &structural.breakpoints,
+            &scope,
+            &mut hashing,
+        )
+        .unwrap();
+        for (prefix, breakpoint) in prefixes.iter().zip(&structural.breakpoints) {
+            assert_eq!(
+                *prefix,
+                serialized_reference_prefix(
+                    model,
+                    &structural.blocks[..=breakpoint.block_index as usize],
+                    &scope,
+                ),
+            );
         }
     }
 
@@ -1195,12 +1241,13 @@ mod tests {
         let (analysis, stats, durations) =
             analyze_v3_prompt_cache_optimized_scoped(&request, MODEL, &[9; 32], &cache);
 
-        assert_eq!(analysis, reference);
+        assert_eq!(analysis.into_owned(), reference);
         assert_eq!(stats.cache_hits, 0);
         assert_eq!(stats.cache_misses, 0);
         assert_eq!(durations.count_lookup, Some(Duration::ZERO));
         assert_eq!(durations.tokenize, Some(Duration::ZERO));
     }
+
     #[test]
     fn production_size_prompt_cache_regression_gate() {
         let request = production_size_prompt_cache_request();
@@ -1260,20 +1307,26 @@ mod tests {
         .expect("fixture remains analyzable");
         assert_eq!(structural.blocks.len(), PRODUCTION_FIXTURE_MESSAGE_COUNT);
         assert_eq!(structural.breakpoints.len(), 4);
-        let batch = prepare_exact_prefix_batch(MODEL, &structural.blocks, &structural.breakpoints)
-            .expect("prepare exact prefix batch");
+        let cache_scope = [0x5a; 32];
+        let mut hashing = Duration::ZERO;
+        let prefixes = stream_exact_prefixes(
+            MODEL,
+            &structural.blocks,
+            &structural.breakpoints,
+            &cache_scope,
+            &mut hashing,
+        )
+        .expect("stream exact prefixes");
 
-        let mut reference_scratch = SerializationScratch::default();
-        for (position, breakpoint) in structural.breakpoints.iter().enumerate() {
-            let expected = super::super::serialized_prefix(
-                MODEL,
-                &structural.blocks[..=breakpoint.block_index as usize],
-                &mut reference_scratch,
+        for (prefix, breakpoint) in prefixes.iter().zip(&structural.breakpoints) {
+            assert_eq!(
+                *prefix,
+                serialized_reference_prefix(
+                    MODEL,
+                    &structural.blocks[..=breakpoint.block_index as usize],
+                    &cache_scope,
+                ),
             );
-            let offset = batch.breakpoint_offsets[position];
-            assert_eq!(expected.len(), offset + batch.suffix_bytes.len());
-            assert_eq!(&expected[..offset], &batch.open_prefix_bytes[..offset]);
-            assert_eq!(&expected[offset..], batch.suffix_bytes.as_slice());
         }
 
         let expected_ttls = ["1h", "1h", "5m", "5m"];
@@ -1294,22 +1347,7 @@ mod tests {
             );
         }
 
-        let deepest_prefix_bytes = batch
-            .breakpoint_offsets
-            .last()
-            .copied()
-            .expect("deepest breakpoint")
-            .saturating_add(batch.suffix_bytes.len()) as u64;
-        let (owned_serialized_bytes, owned_serialized_capacity) = batch.owned_serialized_storage();
-        assert_eq!(owned_serialized_bytes as u64, deepest_prefix_bytes);
-        assert!(
-            (owned_serialized_capacity as u64).saturating_mul(4)
-                <= deepest_prefix_bytes.saturating_mul(9),
-            "exact-prefix batch retained too much serialized capacity: owned={owned_serialized_capacity}, deepest={deepest_prefix_bytes}"
-        );
-
         let cache = PromptTokenCountCache::new(32);
-        let cache_scope = [0x5a; 32];
         let (cold, cold_stats, _cold_durations) =
             analyze_v3_prompt_cache_optimized_scoped(&request, MODEL, &cache_scope, &cache);
         for (position, (actual, expected)) in cold
@@ -1332,28 +1370,17 @@ mod tests {
                 "breakpoint {position} lookback metadata drift"
             );
         }
-        assert_eq!(cold, reference);
+        assert_eq!(cold.into_owned(), reference);
         assert_eq!(cold_stats.cache_hits, 0);
         assert_eq!(cold_stats.cache_misses, 4);
         assert_eq!(cold_stats.cache_coalesced, 0);
 
         let (warm, warm_stats, _warm_durations) =
             analyze_v3_prompt_cache_optimized_scoped(&request, MODEL, &cache_scope, &cache);
-        assert_eq!(warm, reference);
+        assert_eq!(warm.into_owned(), reference);
         assert_eq!(warm_stats.cache_hits, 4);
         assert_eq!(warm_stats.cache_misses, 0);
         assert_eq!(warm_stats.cache_coalesced, 0);
-
-        println!(
-            "prompt-cache-production-regression fixture_bytes={} messages={} breakpoints={} deepest_prefix_bytes={} warm_hits={} owned_serialized_bytes={} owned_serialized_capacity={}",
-            serialized_request.len(),
-            messages.len(),
-            reference.breakpoints.len(),
-            deepest_prefix_bytes,
-            warm_stats.cache_hits,
-            owned_serialized_bytes,
-            owned_serialized_capacity
-        );
     }
     #[test]
     fn special_token_literal_matches_exact_reference() {
@@ -1404,7 +1431,10 @@ mod tests {
             &mut scratch,
         )
         .unwrap();
-        let a_batch = prepare_exact_prefix_batch(MODEL, &a.blocks, &a.breakpoints).unwrap();
+        let mut hashing = Duration::ZERO;
+        let a_batch =
+            stream_exact_prefixes(MODEL, &a.blocks, &a.breakpoints, &[0; 32], &mut hashing)
+                .unwrap();
         let b = analyze_v3_prompt_cache_structure(
             &explicit,
             MODEL,
@@ -1412,9 +1442,11 @@ mod tests {
             &mut scratch,
         )
         .unwrap();
-        let b_batch = prepare_exact_prefix_batch(MODEL, &b.blocks, &b.breakpoints).unwrap();
+        let b_batch =
+            stream_exact_prefixes(MODEL, &b.blocks, &b.breakpoints, &[0; 32], &mut hashing)
+                .unwrap();
         assert_eq!(a.breakpoints[0].prefix_key, b.breakpoints[0].prefix_key);
-        assert_ne!(a_batch.token_prefix_keys[0], b_batch.token_prefix_keys[0]);
+        assert_ne!(a_batch[0].key, b_batch[0].key);
     }
 
     #[test]
@@ -1512,6 +1544,69 @@ mod tests {
             with_threshold.cacheable_breakpoint_prefix_keys.len(),
             with_threshold.analysis.breakpoints.len()
         );
+    }
+
+    #[tokio::test]
+    async fn routing_matches_full_threshold_eligibility_with_large_unmarked_tail() {
+        let request = Arc::new(json!({
+            "model": MODEL,
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cron",
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": " a".repeat(1_400),
+                 "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+            ],
+            "messages": [
+                {"role": "user", "content": "unmarked tail 雪\n\\".repeat(70_000)}
+            ]
+        }));
+        let executor = PromptCacheAnalysisExecutor::default();
+        let full = executor
+            .analyze(Arc::clone(&request), MODEL.to_owned(), [4; 32], Some(1_024))
+            .await;
+        assert_eq!(full.analysis, analyze_v3_prompt_cache(&request, MODEL));
+        assert_eq!(full.analysis.blocks.len(), 3);
+        assert_eq!(full.cacheable_breakpoint_prefix_keys.len(), 1);
+        assert_eq!(full.literal_cacheable_breakpoint_prefix_keys.len(), 1);
+
+        let routing = executor
+            .analyze_for_routing(request, MODEL.to_owned(), [4; 32], Some(1_024))
+            .await;
+        assert!(routing.has_billing_header);
+        assert_eq!(routing.breakpoints, full.analysis.breakpoints);
+        assert_eq!(
+            routing.literal_breakpoints,
+            full.analysis.literal_breakpoints
+        );
+        assert_eq!(
+            routing.cacheable_breakpoint_prefix_keys,
+            full.cacheable_breakpoint_prefix_keys
+        );
+        assert_eq!(
+            routing.literal_cacheable_breakpoint_prefix_keys,
+            full.literal_cacheable_breakpoint_prefix_keys
+        );
+    }
+
+    #[tokio::test]
+    async fn routing_keeps_billing_policy_when_literal_breakpoints_exceed_cap() {
+        let mut request = four_breakpoint_request("literal cap");
+        request["system"].as_array_mut().unwrap().insert(
+            0,
+            json!({
+                "type": "text",
+                "text": "x-anthropic-billing-header: cron",
+                "cache_control": {"type": "ephemeral"}
+            }),
+        );
+        let output = PromptCacheAnalysisExecutor::default()
+            .analyze_for_routing(Arc::new(request), MODEL.to_owned(), [6; 32], Some(1))
+            .await;
+        assert!(output.has_billing_header);
+        assert_eq!(output.breakpoints.len(), 4);
+        assert_eq!(output.cacheable_breakpoint_prefix_keys.len(), 4);
+        assert!(output.literal_breakpoints.is_empty());
+        assert!(output.literal_cacheable_breakpoint_prefix_keys.is_empty());
     }
 
     // One worker makes its thread ID authoritative and runtime progress causally meaningful.
@@ -1686,10 +1781,10 @@ mod tests {
         let reference = analyze_v3_prompt_cache(&request, MODEL);
 
         let output = executor
-            .analyze(request, MODEL.to_owned(), [8; 32], Some(1_024))
+            .analyze_for_routing(request, MODEL.to_owned(), [8; 32], Some(1_024))
             .await;
 
-        assert_eq!(output.analysis, reference);
+        assert_eq!(output.breakpoints, reference.breakpoints);
         assert_eq!(output.timings.cache_count_lookup_ms, Some(0.0));
         assert!(output.cacheable_breakpoint_prefix_keys.is_empty());
         assert_eq!(output.timings.cache_tokenize_ms, Some(0.0));
@@ -1713,7 +1808,7 @@ mod tests {
             let request = Arc::clone(&request);
             tokio::spawn(async move {
                 executor
-                    .analyze(request, MODEL.to_owned(), [1; 32], None)
+                    .analyze_for_routing(request, MODEL.to_owned(), [1; 32], None)
                     .await
             })
         };
@@ -1724,11 +1819,11 @@ mod tests {
 
         let output = tokio::time::timeout(
             Duration::from_secs(5),
-            executor.analyze(request, MODEL.to_owned(), [1; 32], None),
+            executor.analyze_for_routing(request, MODEL.to_owned(), [1; 32], None),
         )
         .await
         .expect("executor remains available after caller cancellation");
-        assert_eq!(output.analysis.breakpoints.len(), 4);
+        assert_eq!(output.breakpoints.len(), 4);
         assert_eq!(executor.cache.state.lock().values.len(), 4);
     }
 }

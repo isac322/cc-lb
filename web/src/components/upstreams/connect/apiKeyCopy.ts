@@ -3,7 +3,11 @@
 // way everywhere. The fix must match the key type: a workspace-bound key can
 // never read usage reports, so "raise the role" would be a false promise.
 
-import type { ApiKeyClass, ApiKeyType } from '../../../lib/api';
+import type {
+  ApiKeyClass,
+  ApiKeyType,
+  RemediationCode,
+} from '../../../lib/api';
 import { DEFAULT_ANTHROPIC_BASE_URL } from '../../../lib/constants';
 
 /** Console's API keys page. There is no create-key URL with prefilled fields. */
@@ -16,6 +20,36 @@ export const CONSOLE_WORKSPACES_URL =
 /** Console's Billing page: the only place the credit balance is shown. */
 export const CONSOLE_BILLING_URL =
   'https://platform.claude.com/settings/billing';
+
+const REMEDIATION_MESSAGE: Record<RemediationCode, string> = {
+  key_admin: 'Use an inference key, not an admin key.',
+  key_enterprise_scoped:
+    'Use an inference key, not an enterprise management key.',
+  key_oat: 'Use an API key, not an OAuth token.',
+  key_invalid: 'Check for a typo or an expired or deleted key.',
+  key_forbidden: 'Check that the key has permission to use this endpoint.',
+  workspace_required: 'Select a workspace for this key.',
+  workspace_not_found:
+    'Check that the workspace still exists and the key can access it.',
+  workspace_id_malformed: 'Workspace IDs start with wrkspc_.',
+  workspace_list_denied: 'The key cannot list workspaces.',
+  key_workspace_scoped_usage_unavailable:
+    'Workspace keys cannot read reported usage.',
+  role_insufficient: 'The key does not have permission to read reported usage.',
+  key_id_unresolved:
+    'The provider did not identify this key for usage reporting.',
+  usage_never_checked: 'This key has not been checked.',
+  non_anthropic_base_url:
+    'Anthropic organization checks require api.anthropic.com.',
+  probe_unreachable: 'Could not reach the endpoint to check the key.',
+  usage_poll_failed: 'Could not retrieve reported usage.',
+};
+
+export function apiKeyRemediationMessage(
+  code: RemediationCode | null | undefined,
+) {
+  return code ? REMEDIATION_MESSAGE[code] : undefined;
+}
 
 export const KEY_TYPE_LABEL: Record<ApiKeyType, string> = {
   personal: 'Personal',

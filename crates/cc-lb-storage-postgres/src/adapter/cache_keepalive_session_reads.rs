@@ -10,7 +10,7 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use super::{
     PostgresStorage,
     cache_keepalive_session_read_row::{list_item_from_row, turn_from_row},
-    cache_keepalive_sessions::row_to_record,
+    cache_keepalive_sessions::finish_payload_query,
     u64_to_i64,
 };
 use crate::error_map::map_sqlx_error;
@@ -679,9 +679,10 @@ impl CacheKeepaliveSessionReadStore for PostgresStorage {
         principal_id: &str,
         session_key_hash: &str,
     ) -> StorageResult<Option<cc_lb_storage_api::CacheKeepaliveSessionRecord>> {
+        let mut conn = self.pool.acquire().await.map_err(map_sqlx_error)?;
         let row = sqlx::query("SELECT * FROM cache_keepalive_sessions WHERE principal_id = $1 AND session_key_hash = $2")
-            .bind(principal_id).bind(session_key_hash).fetch_optional(&self.pool).await.map_err(map_sqlx_error)?;
-        row.map(row_to_record).transpose()
+            .bind(principal_id).bind(session_key_hash).fetch_optional(&mut *conn).await;
+        finish_payload_query(&mut conn, row, 0)
     }
 
     async fn list_cache_keepalive_turns(

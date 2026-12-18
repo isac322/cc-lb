@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
 import type { PluginEntry } from '../../lib/queries';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Card, Section } from '../ui/primitives';
@@ -18,13 +19,29 @@ const SLOT_DESCRIPTIONS: Record<string, string> = {
 };
 
 function getSlotForHook(hookName: string): string {
-  if (hookName === 'filter') return 'Router';
+  if (
+    hookName === 'filter' ||
+    hookName.startsWith('filter_') ||
+    hookName.startsWith('cc_lb_filter_')
+  ) {
+    return 'Router';
+  }
   if (
     hookName === 'shape' ||
+    hookName.startsWith('shape_') ||
+    hookName.startsWith('cc_lb_shape_') ||
     hookName === 'transform_response' ||
-    hookName === 'transform_sse_event'
-  )
+    hookName.startsWith('transform_response_') ||
+    hookName.startsWith('cc_lb_transform_response_') ||
+    hookName === 'transform_sse_event' ||
+    hookName.startsWith('transform_sse_event_') ||
+    hookName.startsWith('cc_lb_transform_sse_event_') ||
+    hookName === 'transform_realtime_frame' ||
+    hookName.startsWith('transform_realtime_frame_') ||
+    hookName.startsWith('cc_lb_transform_realtime_frame_')
+  ) {
     return 'Shape';
+  }
   return 'Unknown';
 }
 
@@ -85,6 +102,21 @@ export function PluginDetailUnderstand({ plugin }: { plugin: PluginEntry }) {
                 )}
               </dd>
             </div>
+            {plugin.supported_providers &&
+            plugin.supported_providers.length > 0 ? (
+              <div>
+                <dt className="text-label text-text-muted">Providers</dt>
+                <dd className="mt-1.5 flex flex-wrap gap-2">
+                  {plugin.supported_providers.map((provider) => (
+                    <Badge key={provider} tone="neutral" className="shrink-0">
+                      {Object.hasOwn(PROVIDER_LABELS, provider)
+                        ? PROVIDER_LABELS[provider as ProviderFamily]
+                        : provider}
+                    </Badge>
+                  ))}
+                </dd>
+              </div>
+            ) : null}
           </dl>
           {plugin.metadata && (
             <div className="mt-10">

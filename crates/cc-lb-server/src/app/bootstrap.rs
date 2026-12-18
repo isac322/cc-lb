@@ -22,10 +22,9 @@ use cc_lb_control::{
     spawn_audit_writer,
 };
 use cc_lb_engine::{
-    BreakerRegistry, BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry,
-    BulkheadRuntimeConfig, CircuitBreakerDispatch, DrainController, Lifecycle, LifecycleConfig,
-    MetricDnsResolver, SubscriptionQuotaSink, UpstreamDispatch,
-    cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
+    BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry, BulkheadRuntimeConfig,
+    DrainController, Lifecycle, LifecycleConfig, MetricDnsResolver, SubscriptionQuotaSink,
+    UpstreamDispatch, cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
     make_shared_dispatcher,
 };
 use cc_lb_event_pipeline::{
@@ -671,7 +670,9 @@ pub fn resolve_data_dir(
 pub(super) async fn build_runtime_with_storage_core(
     config: Config,
     role: ProxyRole,
-    storage_tail_tx: Option<tokio::sync::broadcast::Sender<cc_lb_request_log::StorageTailUpdate>>,
+    storage_tail_tx: Option<
+        tokio::sync::broadcast::Sender<Arc<cc_lb_request_log::StorageTailUpdate>>,
+    >,
     managed_store: Arc<dyn ManagedKeyStore>,
     storage: Arc<dyn Storage>,
     aead: Arc<AeadService>,
@@ -700,7 +701,10 @@ pub(super) async fn build_runtime_with_storage_core(
     ensure_wasm_cache_dirs(&data_dir)?;
     let stores = Arc::new(DynamicStores {
         upstreams: storage_for_dynamic.clone(),
-        vertex_state: Arc::new(VertexState::new(storage_for_dynamic.clone())),
+        vertex_state: Arc::new(VertexState::new_with_wif(
+            storage_for_dynamic.clone(),
+            config.upstream_wif.clone(),
+        )),
         principals: storage_for_dynamic.clone(),
         plugin_registry: storage_for_dynamic.clone(),
         upstream_rate_limits: storage_for_dynamic.clone(),
@@ -742,7 +746,6 @@ pub(super) async fn build_runtime_with_storage_core(
             )))
         }
     };
-    let thread_sticky_subagent_latch = Arc::new(cc_lb_engine::ThreadStickySubagentLatch::new());
     let price_catalog = cc_lb_pricing::global_catalog().clone();
     let (price_catalog_install_cancel, price_catalog_install_task) =
         spawn_price_catalog_local_installer(
@@ -814,12 +817,14 @@ pub(super) async fn build_runtime_with_storage_core(
             Option<cc_lb_control::api_keys::limit_engine::ReservationTtlSweeperHandle>,
         >,
     > = Arc::new(tokio::sync::Mutex::new(limit_reservation_ttl_handle));
-    let builtin_authn = Arc::new(BuiltinAuthn::new(key_store.clone(), clock.clone()));
+    let builtin_authn = Arc::new(
+        BuiltinAuthn::new(key_store.clone(), clock.clone())
+            .with_proxy_keys_disabled(config.proxy_keys.disabled),
+    );
     let DispatcherParts {
         dispatcher,
         dns_resolver,
         upstream_connect_timeout,
-        breaker_registry,
         breaker_config,
         http_bulkheads,
         websocket_bulkheads,
@@ -828,6 +833,24 @@ pub(super) async fn build_runtime_with_storage_core(
     let replica_identity = Some(cc_lb_domain::ReplicaIdentity {
         id: replica::load_or_create_replica_id_or_ephemeral(&data_dir),
     });
+    let upstream_availability = Arc::new(
+        cc_lb_engine::UpstreamAvailability::new(
+            cc_lb_engine::UpstreamHealthConfig::from(config.circuit_breaker.clone()),
+            clock.clone(),
+        )
+        .with_replica_id(
+            replica_identity
+                .as_ref()
+                .map(|identity| identity.id.to_string())
+                .unwrap_or_else(|| "local".to_owned()),
+        ),
+    );
+    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
+        crate::upstream_health_sync::spawn_upstream_health_sync(
+            Arc::clone(&upstream_availability),
+            Arc::clone(&storage),
+        ),
+    )));
 
     let prompt_cache_grace_margin_secs = config.prompt_cache_shadow.grace_margin_secs;
     let observation_store_kind = match &config.storage {
@@ -902,6 +925,10 @@ pub(super) async fn build_runtime_with_storage_core(
     } else {
         DynamicViewPluginScope::All
     };
+    let stop_changes = storage.subscribe().await?;
+    let stops = Arc::new(cc_lb_control::api_key_stops::ApiKeyStops::with_store(
+        storage.clone(),
+    ));
     let initial_view = build_dynamic_view_with_scope(
         &stores,
         config.oauth.gemini.as_ref(),
@@ -916,12 +943,13 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observation_sink.clone(),
         config.subscription_quota.routing_max_staleness_secs,
         clock.clone(),
+        stops.clone(),
         plugin_scope,
     )
     .await?;
     let dynamic_view_holder = Arc::new(wire_dynamic_view_eviction(
         DynamicViewHolder::new(initial_view.clone()),
-        Arc::clone(&breaker_registry),
+        Some(Arc::clone(&upstream_availability)),
         Arc::clone(&http_bulkheads),
         Arc::clone(&websocket_bulkheads),
     ));
@@ -944,7 +972,6 @@ pub(super) async fn build_runtime_with_storage_core(
                 .subscription_quota
                 .routing_max_staleness_secs,
             key_store: Some(Arc::clone(&key_store)),
-            thread_sticky_subagent_latch: Some(Arc::clone(&thread_sticky_subagent_latch)),
             clock: clock.clone(),
             gemini_config: config.oauth.gemini.clone(),
             antigravity_config: config.oauth.antigravity.clone(),
@@ -955,8 +982,16 @@ pub(super) async fn build_runtime_with_storage_core(
     let notifier_task = {
         let notifier = Arc::clone(&notifier);
         let cancel = notify_cancel.clone();
+        let stop_storage = storage.clone();
         Some(tokio::spawn(async move {
-            if let Err(error) = notifier.run(cancel).await {
+            let sync = crate::api_key_recovery::synchronize(
+                stops,
+                stop_storage,
+                stop_changes,
+                cancel.clone(),
+            );
+            let (result, ()) = tokio::join!(notifier.run(cancel), sync);
+            if let Err(error) = result {
                 tracing::error!(error = %error, "runtime change notifier task failed");
             }
         }))
@@ -1242,11 +1277,6 @@ pub(super) async fn build_runtime_with_storage_core(
     lifecycle = lifecycle.with_upstream_affinity_store(
         storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamAffinityStore>
     );
-    lifecycle = lifecycle
-        .with_thread_sticky_subagent_latch(thread_sticky_subagent_latch)
-        .with_thread_sticky_subagent_store(
-            storage.clone() as Arc<dyn cc_lb_storage_api::ThreadStickySubagentStore>
-        );
     lifecycle = lifecycle.with_cache_keepalive_enqueuer(cache_keepalive_enqueuer);
     lifecycle = lifecycle.with_limit_engine(limit_engine.clone(), builtin_authn.clone());
     lifecycle = lifecycle.with_limit_cost_estimator(Arc::new(PricingLimitCostEstimator {
@@ -1258,6 +1288,7 @@ pub(super) async fn build_runtime_with_storage_core(
         lifecycle = lifecycle.with_subscription_metadata_hook(subscription_metadata_hook);
     }
     lifecycle = lifecycle.with_subscription_quota_cache(subscription_quota_cache.clone());
+    lifecycle = lifecycle.with_upstream_availability(Arc::clone(&upstream_availability));
     let lifecycle = Arc::new(lifecycle);
     let dynamic_view = lifecycle.dynamic_view();
 
@@ -1446,6 +1477,16 @@ pub(super) async fn build_runtime_with_storage_core(
     }
     {
         let api_key_usage_slot = api_key_usage_slot.clone();
+        let health_sync_slot = Arc::clone(&upstream_health_sync_slot);
+        signals.add_shutdown_hook(move || {
+            let health_sync_slot = Arc::clone(&health_sync_slot);
+            async move {
+                let mut guard = health_sync_slot.lock().await;
+                if let Some(handle) = guard.take() {
+                    handle.shutdown().await;
+                }
+            }
+        });
         signals.add_shutdown_hook(move || {
             let api_key_usage_slot = api_key_usage_slot.clone();
             async move {
@@ -1492,9 +1533,17 @@ pub(super) async fn build_runtime_with_storage_core(
     let scheduler_tasks = if role == ProxyRole::ProxyOnly {
         Vec::new()
     } else {
-        opened_scheduler
+        let mut tasks = opened_scheduler
             .spawn(scheduler_ctx, scheduler_cancel.clone())
-            .await?
+            .await?;
+        tasks.push(tokio::spawn(crate::api_key_recovery::run(
+            initial_view.api_key_stops.clone(),
+            storage.clone(),
+            anthropic_org_api.clone(),
+            aead.clone(),
+            scheduler_cancel.clone(),
+        )));
+        tasks
     };
     *scheduler_tasks_slot.lock().await = scheduler_tasks;
     let reconcile_cancel = CancellationToken::new();
@@ -1516,6 +1565,10 @@ pub(super) async fn build_runtime_with_storage_core(
         gemini_config: config.oauth.gemini.clone(),
         antigravity_config: config.oauth.antigravity.clone(),
         plugin_scope,
+        upstream_health_store: Some(
+            storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>
+        ),
+        upstream_availability: Some(Arc::clone(&upstream_availability)),
     });
     let trigger_reconcile = Arc::clone(&reconciler);
     let reconcile_callback: Arc<
@@ -1576,7 +1629,6 @@ pub(super) async fn build_runtime_with_storage_core(
         storage: storage.clone(),
         dynamic_view: dynamic_view.clone(),
         clock: clock.clone(),
-        breaker_registry,
         breaker_config,
         websocket_bulkheads,
         websocket_bulkhead_config,
@@ -1744,28 +1796,33 @@ pub(super) struct ReconcilerParams {
     pub(super) gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     pub(super) antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
     pub(super) plugin_scope: DynamicViewPluginScope,
+    pub(super) upstream_health_store: Option<Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>>,
+    pub(super) upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
 }
 
 pub(super) fn spawn_reconciler(params: ReconcilerParams) -> Arc<Reconciler> {
-    let reconciler = Arc::new(
-        Reconciler::new(
-            params.stores,
-            params.holder,
-            params.runtime,
-            params.aead,
-            params.lazy_refresher,
-            params.cancel,
-            params.data_dir,
-            params.subscription_quota_cache,
-            params.prompt_cache_grace_margin_secs,
-            params.prompt_cache_observation_sink,
-            params.subscription_quota_routing_max_staleness_secs,
-            params.clock,
-            params.gemini_config,
-            params.antigravity_config,
-        )
-        .with_plugin_scope(params.plugin_scope),
-    );
+    let mut reconciler = Reconciler::new(
+        params.stores,
+        params.holder,
+        params.runtime,
+        params.aead,
+        params.lazy_refresher,
+        params.cancel,
+        params.data_dir,
+        params.subscription_quota_cache,
+        params.prompt_cache_grace_margin_secs,
+        params.prompt_cache_observation_sink,
+        params.subscription_quota_routing_max_staleness_secs,
+        params.clock,
+        params.gemini_config,
+        params.antigravity_config,
+    )
+    .with_plugin_scope(params.plugin_scope);
+    if let (Some(store), Some(avail)) = (params.upstream_health_store, params.upstream_availability)
+    {
+        reconciler = reconciler.with_upstream_health_sync(store, avail);
+    }
+    let reconciler = Arc::new(reconciler);
     tokio::spawn(Arc::clone(&reconciler).run());
     reconciler
 }
@@ -1832,7 +1889,7 @@ pub(super) struct ProxyState {
     pub(super) storage: Arc<dyn Storage>,
     pub(super) dynamic_view: Arc<DynamicViewHolder>,
     pub(super) clock: ClockHandle,
-    pub(super) breaker_registry: Arc<BreakerRegistry>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) breaker_config: BreakerRuntimeConfig,
     pub(super) websocket_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkhead_config: BulkheadRuntimeConfig,
@@ -1851,26 +1908,28 @@ pub(super) async fn spawn_price_catalog_local_installer(
     let storage_cache: Arc<dyn cc_lb_storage_api::PriceCatalogCache> = storage;
     let loader = cc_lb_pricing::LiteLlmLoader::new(
         price_catalog.clone(),
-        storage_cache,
+        storage_cache.clone(),
         cfg.url.clone(),
         cfg.cache_path.clone(),
         clock.clone(),
     );
+    let xai_overlay_loader =
+        cc_lb_pricing::XaiOverlayLoader::new(price_catalog.clone(), storage_cache, clock.clone());
     if tokio::time::timeout(
         Duration::from_secs(5),
-        run_price_catalog_local_install(&loader),
+        run_price_catalog_local_install(&loader, &xai_overlay_loader),
     )
     .await
     .is_err()
     {
-        tracing::warn!("timed out waiting for initial LiteLLM price catalog local install");
+        tracing::warn!("timed out waiting for initial price catalog local install");
     }
     install_default_fallback_if_uninitialized(&price_catalog, &*clock);
 
     tracing::info!(
         local_install_interval_secs = PRICE_CATALOG_LOCAL_INSTALL_INTERVAL.as_secs(),
         cache_path = %cfg.cache_path.display(),
-        "starting LiteLLM price catalog local installer",
+        "starting price catalog local installer",
     );
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
@@ -1886,17 +1945,27 @@ pub(super) async fn spawn_price_catalog_local_installer(
                 _ = task_cancel.cancelled() => return,
                 _ = interval.tick() => {}
             }
-            run_price_catalog_local_install(&loader).await;
+            run_price_catalog_local_install(&loader, &xai_overlay_loader).await;
         }
     });
     (cancel, task)
 }
 
-async fn run_price_catalog_local_install(loader: &cc_lb_pricing::LiteLlmLoader) {
+async fn run_price_catalog_local_install(
+    loader: &cc_lb_pricing::LiteLlmLoader,
+    xai_overlay_loader: &cc_lb_pricing::XaiOverlayLoader,
+) {
     match loader.install_latest_local().await {
         Ok(true) => tracing::info!("installed latest local LiteLLM price catalog"),
         Ok(false) => tracing::debug!("LiteLLM price catalog local snapshot already current"),
         Err(error) => tracing::warn!(error = %error, "LiteLLM price catalog local install failed"),
+    }
+    match xai_overlay_loader.install_latest_local().await {
+        Ok(true) => tracing::info!("installed latest local xAI price catalog overlay"),
+        Ok(false) => tracing::debug!("xAI price catalog overlay already current or absent"),
+        Err(error) => {
+            tracing::warn!(error = %error, "xAI price catalog overlay local install failed")
+        }
     }
 }
 
@@ -1904,7 +1973,10 @@ pub(super) fn install_default_fallback_if_uninitialized(
     price_catalog: &cc_lb_pricing::PriceCatalog,
     clock: &dyn cc_lb_clock::Clock,
 ) {
-    if !matches!(price_catalog.status(), cc_lb_pricing::CatalogStatus::Ok) {
+    if !matches!(
+        price_catalog.base_snapshot().status,
+        cc_lb_pricing::CatalogStatus::Ok
+    ) {
         price_catalog.install_snapshot(claude_default_snapshot(clock));
     }
 }
@@ -2004,6 +2076,7 @@ pub(super) fn claude_default_snapshot(
                 output_per_million_usd: UsdPerMillion::from_micros_usd(*output),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: Default::default(),
             },
         );
@@ -2045,6 +2118,7 @@ pub(super) fn claude_default_snapshot(
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates,
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     }
 }
@@ -2223,19 +2297,23 @@ pub async fn open_storage_for_role(
 
 pub(super) fn wire_dynamic_view_eviction(
     holder: DynamicViewHolder,
-    breaker_registry: Arc<BreakerRegistry>,
+    upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     http_bulkheads: Arc<BulkheadRegistry>,
     websocket_bulkheads: Arc<BulkheadRegistry>,
 ) -> DynamicViewHolder {
     holder.with_on_store(Arc::new(move |view| {
         let snapshot = view.upstreams_snapshot();
+        let live_uuids: std::collections::HashSet<uuid::Uuid> =
+            snapshot.iter().map(|u| u.id).collect();
+        if let Some(ref availability) = upstream_availability {
+            availability.retain_upstreams(&live_uuids);
+        }
         let live_http: std::collections::HashSet<String> =
             snapshot.iter().map(|u| u.id.to_string()).collect();
         let live_ws: std::collections::HashSet<String> = snapshot
             .iter()
             .map(|u| websocket_breaker_key(u.id))
             .collect();
-        breaker_registry.retain_keys(|key| live_http.contains(key) || live_ws.contains(key));
         http_bulkheads.retain_keys(|key| live_http.contains(key));
         websocket_bulkheads.retain_keys(|key| live_ws.contains(key));
     }))
@@ -2245,14 +2323,14 @@ pub(super) struct DispatcherParts {
     pub(super) dispatcher: Arc<dyn UpstreamDispatch>,
     pub(super) dns_resolver: MetricDnsResolver,
     pub(super) upstream_connect_timeout: Duration,
-    pub(super) breaker_registry: Arc<BreakerRegistry>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) breaker_config: BreakerRuntimeConfig,
     pub(super) http_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkhead_config: BulkheadRuntimeConfig,
 }
 
-pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts {
+pub(super) fn dispatcher(config: &Config, _clock: ClockHandle) -> DispatcherParts {
     let bulkhead_config = BulkheadRuntimeConfig::from(config.bulkhead.clone());
     let breaker_config = BreakerRuntimeConfig::from(config.circuit_breaker.clone());
     let upstream_connect_timeout =
@@ -2266,7 +2344,6 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
             .or_else(|| request.url().host_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| cc_lb_observability::UNRESOLVED_ATTRIBUTION_LABEL.to_owned())
     });
-    let breaker_registry = Arc::new(BreakerRegistry::new());
     let http_bulkheads = Arc::new(BulkheadRegistry::new());
     let websocket_bulkheads = Arc::new(BulkheadRegistry::new());
     let base = make_shared_dispatcher(
@@ -2279,13 +2356,7 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
         dns_resolver.clone(),
         upstream_connect_timeout,
     ));
-    let shared_inner: Arc<dyn UpstreamDispatch> = Arc::new(CircuitBreakerDispatch::new(
-        base,
-        breaker_registry.clone(),
-        breaker_config,
-        upstream_name.clone(),
-        clock,
-    ));
+    let shared_inner: Arc<dyn UpstreamDispatch> = base;
     let dispatcher_factory = Arc::new(move |_| Arc::clone(&shared_inner));
     DispatcherParts {
         dispatcher: Arc::new(BulkheadDispatch::with_dispatcher_factory(
@@ -2296,7 +2367,6 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
         )),
         dns_resolver,
         upstream_connect_timeout,
-        breaker_registry,
         breaker_config,
         http_bulkheads,
         websocket_bulkheads,

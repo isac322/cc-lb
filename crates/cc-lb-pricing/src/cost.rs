@@ -1,3 +1,6 @@
+use std::collections::{BTreeMap, HashMap};
+
+use crate::catalog_parser::GeminiModelRates;
 use crate::subscription_rules::{
     PricingContext, exempt_from_long_context_surcharge, has_separate_cache_write_surcharge,
     included_speed_multiplier, scale_price,
@@ -207,12 +210,68 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     service_tier: Option<&str>,
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
+    virtual_cost_with_gemini_rates(
+        snapshot,
+        model,
+        input,
+        output,
+        input_image_tokens,
+        output_image_tokens,
+        cache_creation_input_tokens,
+        cache_creation_5m_input,
+        cache_creation_1h_input,
+        cache_read_input,
+        cache_write_input,
+        cache_write_30m_input,
+        cache_write_12h_input,
+        service_tier,
+        pricing_context,
+        GeminiCostOptions::default(),
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct GeminiCostOptions<'a> {
+    pub(crate) model_rates: Option<&'a HashMap<String, GeminiModelRates>>,
+    pub(crate) regional_vertex: bool,
+    pub(crate) tools: Option<&'a BTreeMap<String, u64>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn virtual_cost_with_gemini_rates(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    input: u64,
+    output: u64,
+    input_image_tokens: u64,
+    output_image_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_creation_5m_input: u64,
+    cache_creation_1h_input: u64,
+    cache_read_input: u64,
+    cache_write_input: Option<u64>,
+    cache_write_30m_input: Option<u64>,
+    cache_write_12h_input: Option<u64>,
+    service_tier: Option<&str>,
+    pricing_context: PricingContext,
+    gemini: GeminiCostOptions<'_>,
+) -> Option<ComputedCostBreakdown> {
     let normalized = normalize_model_id(model);
-    let Some((model_key, pricing)) =
-        snapshot.lookup_model_entry_for_context(model, pricing_context)
+    let Some(resolved_entry) = snapshot.resolve_model_entry_for_context(model, pricing_context)
     else {
         record_missing_price_field(&normalized, "model");
         return None;
+    };
+    let pricing = resolved_entry.pricing.as_ref();
+    let gemini_rates = if matches!(
+        pricing_context,
+        PricingContext::Gemini | PricingContext::Vertex
+    ) {
+        gemini
+            .model_rates
+            .and_then(|rates| rates.get(resolved_entry.model_key.as_ref()))
+    } else {
+        None
     };
 
     let tier = canonical_service_tier(service_tier);
@@ -227,25 +286,24 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     let mut input_price = base_rate.input_per_million_usd;
     let mut output_price = base_rate.output_per_million_usd;
     let mut cache_creation_price = resolve_optional_price(
-        snapshot
-            .cache_creation_per_million_usd
-            .get(model_key)
-            .copied(),
-        snapshot
+        resolved_entry.cache_creation_per_million_usd,
+        resolved_entry
             .cache_creation_per_million_usd_by_tier
-            .get(model_key),
+            .as_deref(),
         effective_tier,
     );
     let native_pricing = pricing.native.as_ref().filter(|native| {
         matches!(
             native.provider,
-            crate::NativePricingProvider::OpenAi | crate::NativePricingProvider::Gemini
+            crate::NativePricingProvider::OpenAi
+                | crate::NativePricingProvider::Gemini
+                | crate::NativePricingProvider::Xai
         )
     });
     let mut cache_read_price = if native_pricing.is_none() {
         resolve_optional_price(
-            snapshot.cache_read_per_million_usd.get(model_key).copied(),
-            snapshot.cache_read_per_million_usd_by_tier.get(model_key),
+            resolved_entry.cache_read_per_million_usd,
+            resolved_entry.cache_read_per_million_usd_by_tier.as_deref(),
             effective_tier,
         )
     } else {
@@ -287,7 +345,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         .saturating_add(write_total);
     if !skip_long_context {
         apply_threshold_bands(
-            snapshot.above_tokens_rates.get(model_key),
+            resolved_entry.above_tokens_rates.as_deref(),
             gross_input_tokens,
             effective_tier,
             &mut input_price,
@@ -307,7 +365,14 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
             .then_some(rate.price_per_million_usd)
             .flatten();
     }
-    let (input_image_price, output_image_price) = if let Some((num, den)) = speed_override {
+    let price_multiplier = if pricing_context == PricingContext::Vertex && gemini.regional_vertex {
+        gemini_rates
+            .and_then(|rates| rates.regional_endpoint_uplift_ppm)
+            .map(|ppm| (ppm, 1_000_000))
+    } else {
+        speed_override
+    };
+    let (input_image_price, output_image_price) = if let Some((num, den)) = price_multiplier {
         input_price = scale_price(input_price, num, den);
         output_price = scale_price(output_price, num, den);
         cache_creation_price = cache_creation_price.map(|price| scale_price(price, num, den));
@@ -353,7 +418,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         (0, 0)
     };
     let is_xai = pricing_context == PricingContext::Xai
-        || model_key.starts_with("xai/")
+        || resolved_entry.model_key.starts_with("xai/")
         || model.starts_with("xai/");
     if (native_pricing.is_some() || is_xai) && cache_read_input > 0 && cache_read_price.is_none() {
         record_missing_price_field(&normalized, "cache_read_per_million_usd");
@@ -418,12 +483,39 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     let write_i = write_micros.map(to_i64);
     let write_30m_i = write_30m_micros.map(to_i64);
     let write_12h_i = write_12h_micros.map(to_i64);
-    let total = input_i
+    let mut total = input_i
         .saturating_add(output_i)
         .saturating_add(cc5_i)
         .saturating_add(cc1_i)
         .saturating_add(cr_i)
         .saturating_add(write_i.unwrap_or_default());
+
+    if let Some(tools) = gemini.tools {
+        let queries = tools.get("web_search").copied().unwrap_or_default();
+        let grounded_request = tools
+            .get("google_search_grounded_request")
+            .is_some_and(|&n| n > 0);
+        if queries > 0 || grounded_request {
+            let Some((rates, per_search_micros)) =
+                gemini_rates.and_then(|rates| Some((rates, rates.search_micros?)))
+            else {
+                record_missing_price_field(&normalized, "search_context_cost_per_query");
+                return Some(ComputedCostBreakdown::unknown());
+            };
+            let units = if rates.search_per_query {
+                if queries == 0 && per_search_micros > 0 {
+                    record_missing_price_field(&normalized, "web_search_query_count");
+                    return Some(ComputedCostBreakdown::unknown());
+                }
+                queries
+            } else {
+                1
+            };
+            // Grounding contributes to the catalog total, not to a token component.
+            let search_micros = to_i64(u128::from(units) * u128::from(per_search_micros));
+            total = total.saturating_add(search_micros);
+        }
+    }
 
     Some(ComputedCostBreakdown {
         input_micros: input_i,
@@ -604,12 +696,47 @@ mod tests {
             ..UsageSnapshot::default()
         };
         let fallback_cost = crate::compute_usage_snapshot_cost_with_context(
-            "grok-4.7-build-fast",
+            "grok-unlisted-preview",
             &unlisted_with_ticks,
             true,
             PricingContext::from_upstream_kind(cc_lb_storage_api::UpstreamKind::XaiOauth, None),
         );
         assert_eq!(fallback_cost, ComputedCostBreakdown::known_total_only(2036));
+
+        global_catalog().install_snapshot(
+            parse_litellm_json(
+                br#"{
+                    "xai/grok-4.7": {
+                        "input_cost_per_token": 0.000002,
+                        "output_cost_per_token": 0.000006,
+                        "cache_read_input_token_cost": 0.0000005,
+                        "litellm_provider": "xai",
+                        "mode": "chat"
+                    }
+                }"#,
+                &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+            )
+            .expect("xai/grok-4.7 catalog"),
+        );
+        let derived_usage = UsageSnapshot {
+            input_tokens: 65,
+            output_tokens: 32,
+            cache_read_input_tokens: 1152,
+            provider_cost_usd_ticks: Some(17_960_000),
+            ..UsageSnapshot::default()
+        };
+        let derived_cost = crate::compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &derived_usage,
+            true,
+            PricingContext::from_upstream_kind(cc_lb_storage_api::UpstreamKind::XaiOauth, None),
+        );
+        assert_eq!(derived_cost.pricing_status, PricingStatus::Known);
+        assert!(!derived_cost.total_only);
+        assert_eq!(derived_cost.input_micros, 260);
+        assert_eq!(derived_cost.output_micros, 384);
+        assert_eq!(derived_cost.cache_read_micros, 1_152);
+        assert_eq!(derived_cost.total_micros, 1_796);
     }
     use crate::{
         CatalogSnapshot, CatalogStatus, GLOBAL_TEST_LOCK, LocalCacheInputEstimate, Pricing,
@@ -635,6 +762,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_micros_usd(15_000_000),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -648,6 +776,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -672,6 +801,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(8)),
                     output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(32)),
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "priority".to_owned(),
                         TierRate {
@@ -694,6 +824,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -755,6 +886,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(99)),
                     output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(99)),
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -765,6 +897,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -806,6 +939,7 @@ mod tests {
                     output_per_million_usd: base_output,
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -816,6 +950,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -883,6 +1018,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier,
                 },
             )]),
@@ -898,6 +1034,7 @@ mod tests {
                 BTreeMap::from([("priority".to_owned(), UsdPerMillion::from_whole_usd(2))]),
             )]),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -957,6 +1094,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -967,6 +1105,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -994,6 +1133,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_micros_usd(15_000_000),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                 },
             )]),
@@ -1006,6 +1146,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -1052,6 +1193,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };
         if let Some(price) = cache_creation_5m {
@@ -1086,6 +1228,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1124,6 +1267,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1162,6 +1306,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1220,6 +1365,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
@@ -1301,6 +1447,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(1),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -2607,6 +2754,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -2692,6 +2840,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },

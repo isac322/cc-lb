@@ -24,6 +24,7 @@ cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
 cc-lb-quota.workspace = true
 cc-lb-request-log.workspace = true
 cc-lb-domain.workspace = true
+cc-lb-provider-xai.workspace = true
 cc-lb-routing.workspace = true
 cc-lb-upstream.workspace = true
 cc-lb-vertex-auth.workspace = true
@@ -42,6 +43,7 @@ reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
+sonic-rs.workspace = true
 subtle = "2.6.1"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

@@ -11,12 +11,12 @@
 //! `tokio::sync::broadcast`. Slow consumers receive `RecvError::Lagged(n)` and
 //! emit a `resync_required` UI signal instead of back-pressuring the producer.
 //!
-//! [`RequestEventBus::publish`] is synchronous and non-blocking; a
-//! `SendError` from no live receivers is silently swallowed.
+//! [`RequestEventBus::publish`] is synchronous and non-blocking. Events with
+//! no live receivers are not retained.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cc_lb_lifecycle::{LifecycleEvent, UsageSource};
@@ -77,11 +77,7 @@ pub const DEFAULT_LIFECYCLE_API_KEY_METRICS_CAPACITY: usize = 4096;
 pub const DEFAULT_LIFECYCLE_CACHE_HIT_MISS_CAPACITY: usize = 4096;
 pub const DEFAULT_LIFECYCLE_ROUTING_TIER_CAPACITY: usize = 4096;
 
-/// Default single-process implementation.
-///
-/// Holds a broadcast channel for ephemeral SSE subscribers and an optional
-/// mpsc channel for the durable DB writer. `publish` synchronously fans out
-/// to both.
+/// Default single-process event bus for ephemeral broadcasts and lifecycle fanout.
 #[derive(Clone)]
 pub struct InMemoryBus {
     inner: Arc<InMemoryBusInner>,
@@ -141,8 +137,11 @@ struct DispatcherChannel {
 }
 
 struct InMemoryBusInner {
-    broadcast_tx: broadcast::Sender<RequestEventUpdate>,
-    lifecycle_broadcast_tx: broadcast::Sender<LifecycleEvent>,
+    broadcast_capacity: usize,
+    // Raw Tokio receivers can resubscribe. Keep each ring after its first
+    // subscription so these receivers remain on the same channel.
+    broadcast_tx: OnceLock<broadcast::Sender<RequestEventUpdate>>,
+    lifecycle_broadcast_tx: OnceLock<broadcast::Sender<LifecycleEvent>>,
     subscribers: ArcSwap<LifecycleSubscribers>,
     /// Serializes `attach_lifecycle_*` copy-on-write updates; never acquired on `publish_lifecycle`.
     attach_lock: Mutex<()>,
@@ -175,13 +174,12 @@ impl InMemoryBus {
 
     /// Construct with an explicit broadcast channel capacity.
     pub fn with_capacity(capacity: usize) -> Self {
-        let bounded_capacity = capacity.max(1);
-        let (broadcast_tx, _) = broadcast::channel(bounded_capacity);
-        let (lifecycle_broadcast_tx, _) = broadcast::channel(DEFAULT_LIFECYCLE_BROADCAST_CAPACITY);
+        let capacity = capacity.max(1);
         Self {
             inner: Arc::new(InMemoryBusInner {
-                broadcast_tx,
-                lifecycle_broadcast_tx,
+                broadcast_capacity: capacity,
+                broadcast_tx: OnceLock::new(),
+                lifecycle_broadcast_tx: OnceLock::new(),
                 subscribers: ArcSwap::from_pointee(LifecycleSubscribers::default()),
                 attach_lock: Mutex::new(()),
                 dispatcher: ArcSwapOption::empty(),
@@ -540,15 +538,21 @@ fn try_send_subscriber(
     }
 }
 
+fn broadcast_lifecycle(inner: &InMemoryBusInner, event: &LifecycleEvent) {
+    if let Some(tx) = inner.lifecycle_broadcast_tx.get()
+        && tx.receiver_count() > 0
+    {
+        let _ = tx.send(event.clone());
+    }
+}
+
 fn fanout_lifecycle_event(inner: &Arc<InMemoryBusInner>, event: LifecycleEvent) {
     let subs = inner.subscribers.load();
     if matches!(&event, LifecycleEvent::RequestActivity { .. }) {
         // Advisory heartbeat: keep broadcast listeners and stateful
         // subscribers warm without spawning assembler overflow tasks or
         // waking the stateless limit-rejection audit subscriber.
-        if inner.lifecycle_broadcast_tx.receiver_count() > 0 {
-            let _ = inner.lifecycle_broadcast_tx.send(event.clone());
-        }
+        broadcast_lifecycle(inner, &event);
         let targets = [
             (subs.writer_tx.as_ref(), "lifecycle_writer_activity_dropped"),
             (
@@ -649,9 +653,7 @@ fn fanout_lifecycle_event(inner: &Arc<InMemoryBusInner>, event: LifecycleEvent) 
                 upstream_error_code: None,
                 retry_after: Some(retry_after),
             };
-            if inner.lifecycle_broadcast_tx.receiver_count() > 0 {
-                let _ = inner.lifecycle_broadcast_tx.send(sanitized.clone());
-            }
+            broadcast_lifecycle(inner, &sanitized);
             if let Some(tx) = subs.rate_limit_header_tx.as_ref() {
                 let _ = tx.try_send(sanitized);
             }
@@ -660,9 +662,7 @@ fn fanout_lifecycle_event(inner: &Arc<InMemoryBusInner>, event: LifecycleEvent) 
     }
     // Advisory broadcast copy for live dashboards; the durable request
     // row does not depend on it, so a dropped send is acceptable.
-    if inner.lifecycle_broadcast_tx.receiver_count() > 0 {
-        let _ = inner.lifecycle_broadcast_tx.send(event.clone());
-    }
+    broadcast_lifecycle(inner, &event);
 
     send_to_assembler(&subs, event.clone());
     let routes = [
@@ -736,12 +736,18 @@ impl RequestEventBus for InMemoryBus {
     fn publish(&self, update: RequestEventUpdate) {
         // Advisory: this broadcast feeds live admin SSE dashboards only; the
         // durable request row does not depend on it, so a full channel or an
-        // absent subscriber may drop the update.
-        let _ = self.inner.broadcast_tx.send(update);
+        // absent subscriber may drop the update. Once initialized, Tokio
+        // checks for receivers inside send without a separate lock acquisition.
+        if let Some(tx) = self.inner.broadcast_tx.get() {
+            let _ = tx.send(update);
+        }
     }
 
     fn subscribe(&self) -> broadcast::Receiver<RequestEventUpdate> {
-        self.inner.broadcast_tx.subscribe()
+        self.inner
+            .broadcast_tx
+            .get_or_init(|| broadcast::channel(self.inner.broadcast_capacity).0)
+            .subscribe()
     }
 
     fn publish_lifecycle(&self, event: LifecycleEvent) {
@@ -795,7 +801,10 @@ impl RequestEventBus for InMemoryBus {
     }
 
     fn subscribe_lifecycle(&self) -> broadcast::Receiver<LifecycleEvent> {
-        self.inner.lifecycle_broadcast_tx.subscribe()
+        self.inner
+            .lifecycle_broadcast_tx
+            .get_or_init(|| broadcast::channel(DEFAULT_LIFECYCLE_BROADCAST_CAPACITY).0)
+            .subscribe()
     }
 
     fn assembler_overflow_in_flight(&self) -> usize {
@@ -856,10 +865,63 @@ mod tests {
         assert_eq!(sse_b.event_id(), "event-req-2");
     }
 
-    #[tokio::test]
-    async fn publish_with_no_subscribers_is_noop() {
+    #[test]
+    fn durable_fanout_does_not_allocate_either_ephemeral_ring() {
         let bus = InMemoryBus::new();
+        let mut writer = bus.attach_lifecycle_writer(1);
         bus.publish(RequestEventUpdate::final_(sample_event("orphan"), 1));
+        bus.publish_lifecycle(sample_lifecycle_event("durable"));
+
+        assert_eq!(
+            writer.try_recv().expect("writer delivery").event_id(),
+            "evt-durable"
+        );
+        assert!(bus.inner.broadcast_tx.get().is_none());
+        assert!(bus.inner.lifecycle_broadcast_tx.get().is_none());
+    }
+
+    #[test]
+    fn concurrent_first_subscribers_share_both_rings_and_observe_closure() {
+        let bus = InMemoryBus::with_capacity(1);
+        bus.publish(RequestEventUpdate::final_(sample_event("before"), 1));
+        bus.publish_lifecycle(sample_lifecycle_event("before"));
+
+        let start = std::sync::Barrier::new(2);
+        let subscribe = || {
+            start.wait();
+            (bus.subscribe(), bus.subscribe_lifecycle())
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(subscribe);
+            let second = scope.spawn(subscribe);
+            (
+                first.join().expect("first subscriber thread"),
+                second.join().expect("second subscriber thread"),
+            )
+        });
+
+        bus.publish(RequestEventUpdate::final_(sample_event("after"), 2));
+        bus.publish_lifecycle(sample_lifecycle_event("after"));
+        drop(bus);
+
+        for (mut requests, mut lifecycle) in [first, second] {
+            assert_eq!(
+                requests.try_recv().expect("request update").event_id(),
+                "event-after"
+            );
+            assert_eq!(
+                lifecycle.try_recv().expect("lifecycle event").event_id(),
+                "evt-after"
+            );
+            assert!(matches!(
+                requests.try_recv(),
+                Err(broadcast::error::TryRecvError::Closed)
+            ));
+            assert!(matches!(
+                lifecycle.try_recv(),
+                Err(broadcast::error::TryRecvError::Closed)
+            ));
+        }
     }
 
     #[tokio::test]

@@ -21,6 +21,7 @@ fn install_tierless_pricing() {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::<String, TierRate>::new(),
             },
         )]),
@@ -30,6 +31,7 @@ fn install_tierless_pricing() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 }
@@ -122,6 +124,7 @@ fn observed_gemini_flex_priority_and_omitted_tiers_price_each_component() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             native: None,
             by_tier: BTreeMap::from([
                 (
@@ -221,6 +224,7 @@ fn pricing_slices_price_each_fanout_call_independently_regardless_of_order() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             native: None,
             by_tier: BTreeMap::from([(
                 "priority".to_owned(),
@@ -307,6 +311,7 @@ fn compute_usage_slices_cost_uses_single_coherent_snapshot_regardless_of_global_
                 output_per_million_usd: UsdPerMillion::from_whole_usd(base),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
@@ -425,6 +430,7 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         }),
         routing_trace: None,
     };
@@ -820,6 +826,7 @@ fn openai_oauth_fanout_slices_carry_per_slice_funding_across_included_credits_ro
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                vertex_regional_endpoint: false,
             }),
             routing_trace: None,
         },
@@ -960,6 +967,7 @@ fn openai_oauth_symmetric_headerless_and_credits_2xx_ambiguity_and_singleton_sli
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         }),
         routing_trace: None,
     };
@@ -1166,6 +1174,7 @@ fn openai_oauth_terminal_funding_recovers_dropped_quota_frame_when_response_id_m
                         quota_urgency_7d: None,
                         quota_urgency_combined: None,
                         quota_warning_multiplier: None,
+                        vertex_regional_endpoint: false,
                     }),
                     routing_trace: None,
                 },
@@ -1312,6 +1321,7 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             },
@@ -1461,6 +1471,7 @@ fn openai_oauth_route_skips_272k_threshold_band_while_api_key_applies_it() {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             },
@@ -1671,6 +1682,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover() {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             },
@@ -1776,6 +1788,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover() {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             },
@@ -2003,6 +2016,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    vertex_regional_endpoint: false,
                 }),
                 routing_trace: None,
             },
@@ -2141,6 +2155,7 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            vertex_regional_endpoint: false,
         }),
         routing_trace: None,
     };

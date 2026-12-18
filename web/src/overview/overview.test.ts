@@ -91,12 +91,7 @@ describe('overview request feeds', () => {
 });
 
 describe('provider pool query keys', () => {
-  it('separates pool aggregate and history by provider', () => {
-    expect(
-      qk.subscriptionQuotaAggregate({ windows: '5h', provider: 'anthropic' }),
-    ).not.toEqual(
-      qk.subscriptionQuotaAggregate({ windows: '5h', provider: 'openai' }),
-    );
+  it('separates pool history by provider', () => {
     expect(
       qk.subscriptionQuotaPoolHistory({
         windows: '5h',

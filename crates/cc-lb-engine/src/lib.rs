@@ -17,6 +17,7 @@ pub mod cache_keepalive;
 mod circuit_breaker;
 #[cfg(not(loom))]
 pub mod codex_quota_observation;
+pub mod upstream_health;
 #[cfg(not(loom))]
 pub(crate) use cc_lb_proxy_telemetry::{
     completion_observer, instrumented_connector, request_timing,
@@ -29,6 +30,8 @@ pub mod dns_cache;
 mod downstream_stream_drop_guard;
 #[cfg(not(loom))]
 mod drain;
+#[cfg(not(loom))]
+mod error_envelope;
 #[cfg(not(loom))]
 mod error_format;
 #[cfg(not(loom))]
@@ -60,7 +63,11 @@ pub(crate) mod response_transform;
 #[cfg(not(loom))]
 pub mod responses_websocket;
 #[cfg(not(loom))]
+pub(crate) mod responses_wire;
+#[cfg(not(loom))]
 mod sse_error_frame;
+#[cfg(not(loom))]
+mod sse_frame;
 #[cfg(not(loom))]
 pub mod subscription_quota_events;
 #[cfg(not(loom))]
@@ -71,6 +78,8 @@ pub(crate) mod upstream_affinity;
 pub mod usage_decoder;
 #[cfg(not(loom))]
 mod usage_parser;
+#[cfg(not(loom))]
+pub(crate) mod xai;
 #[cfg(not(loom))]
 pub use authn_rail::{Authenticated, authenticate_first, reject_unauthenticated_for_route};
 #[cfg(not(loom))]
@@ -89,6 +98,7 @@ pub use circuit_breaker::{
 pub use dns_cache::MetricDnsResolver;
 #[cfg(not(loom))]
 pub use drain::{DrainController, proxy_drain_middleware};
+pub use error_envelope::parse_retry_after_from_headers;
 #[cfg(not(loom))]
 pub use error_format::{anthropic_error_response, provider_scope_error_response};
 #[cfg(not(loom))]
@@ -100,8 +110,7 @@ pub use hop_by_hop::{
 #[cfg(not(loom))]
 pub use lifecycle::{
     AuthLimitSubject, Body, DispatchError, Lifecycle, LifecycleConfig, LimitCostEstimator,
-    LimitSubjectProvider, ProxyError, RequestKind, ThreadStickySubagentLatch, UpstreamDispatch,
-    build_candidates,
+    LimitSubjectProvider, ProxyError, RequestKind, UpstreamDispatch, build_candidates,
 };
 #[cfg(not(loom))]
 pub use provider_capability::{is_unscoped_gemini_http_route, is_xai_http_route};
@@ -110,4 +119,9 @@ pub use subscription_quota_events::{SubscriptionQuotaEnqueueError, SubscriptionQ
 #[cfg(not(loom))]
 pub use terminal_observer::{
     InternalFailure, LifecycleContext, TerminalClassification, UpstreamErrorCode,
+};
+pub use upstream_health::{
+    CandidateHealth, HealthDegradationReason, HealthTransitionSink, LaneAState, PartitionOutcome,
+    PeerHealthSnapshot, ProbeGuard, SlotSnapshot, UpstreamAvailability, UpstreamHealthConfig,
+    UpstreamHealthTransition,
 };

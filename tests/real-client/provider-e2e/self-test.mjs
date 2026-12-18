@@ -445,6 +445,13 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
         bodyText,
       });
 
+      const probePath = new URL(req.url, 'http://loopback').pathname;
+      if ((req.method === 'GET' && probePath === '/models') ||
+          (req.method === 'POST' && probePath.endsWith(':fetchAvailableModels'))) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
       if (req.method === 'GET' && req.url === '/v1/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: [{ id: 'gpt-5.2' }] }));
@@ -688,37 +695,37 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const oaKeyUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-openai-api-key',
     kind: 'openai_api_key',
-    base_url: mockBaseUrl,
-    api_key_value: 'sk-openai-mock-secret',
     warmup_enabled: false,
   });
   assert.equal(oaKeyUp.status, 201, `create openai_api_key failed: ${oaKeyUp.text}`);
   const oaKeyUpstreamId = oaKeyUp.json.id;
+  const oaKeyInstall = await adminCall('PUT', `/admin/v1/upstreams/${oaKeyUpstreamId}/api-key`,
+    { api_key_value: 'sk-openai-mock-secret', base_url: mockBaseUrl }, { 'If-Match': oaKeyUp.headers.get('etag') });
+  assert.equal(oaKeyInstall.status, 200, `install OpenAI API key failed: ${oaKeyInstall.text}`);
 
   const gmKeyUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-gemini-api-key',
     kind: 'gemini_api_key',
-    base_url: mockBaseUrl,
-    api_key_value: 'AIzaSyMockGeminiSecretKey123456',
     warmup_enabled: false,
   });
   assert.equal(gmKeyUp.status, 201, `create gemini_api_key failed: ${gmKeyUp.text}`);
   const gmKeyUpstreamId = gmKeyUp.json.id;
+  const gmKeyInstall = await adminCall('PUT', `/admin/v1/upstreams/${gmKeyUpstreamId}/api-key`,
+    { api_key_value: 'AIzaSyMockGeminiSecretKey123456', base_url: mockBaseUrl }, { 'If-Match': gmKeyUp.headers.get('etag') });
+  assert.equal(gmKeyInstall.status, 200, `install Gemini API key failed: ${gmKeyInstall.text}`);
   assert.equal(
-    oaKeyUp.headers.get('cache-control')?.includes('no-store'),
+    oaKeyInstall.headers.get('cache-control')?.includes('no-store'),
     true,
-    'openai_api_key create response must set Cache-Control: no-store',
+    'OpenAI API-key install response must set Cache-Control: no-store',
   );
   assert.equal(
-    gmKeyUp.headers.get('cache-control')?.includes('no-store'),
+    gmKeyInstall.headers.get('cache-control')?.includes('no-store'),
     true,
-    'gemini_api_key create response must set Cache-Control: no-store',
+    'Gemini API-key install response must set Cache-Control: no-store',
   );
   const invalidWarmupUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-invalid-openai-warmup',
     kind: 'openai_api_key',
-    base_url: mockBaseUrl,
-    api_key_value: 'sk-openai-warmup-reject',
     warmup_enabled: true,
   });
   assert.equal(invalidWarmupUp.status, 400, 'non-AnthropicOauth warmup_enabled:true must be rejected with 400');
@@ -729,9 +736,12 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const oaOauthUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-openai-oauth',
     kind: 'openai_oauth',
-    base_url: mockBaseUrl,
-    enabled: false,
     warmup_enabled: false,
+  });
+  assert.equal(oaOauthUp.status, 201, `create openai_oauth failed: ${oaOauthUp.text}`);
+  const oaOauthUpstreamId = oaOauthUp.json.id;
+  const oaOauthInstall = await adminCall('PUT', `/admin/v1/upstreams/${oaOauthUpstreamId}/oauth-credential`, {
+    base_url: mockBaseUrl,
     oauth_tokens: {
       access_token: 'oa-oauth-mock-token',
       refresh_token: '',
@@ -740,9 +750,8 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
       never_refresh: true,
       account_id: 'acct-mock-1',
     },
-  });
-  assert.equal(oaOauthUp.status, 201, `create openai_oauth failed: ${oaOauthUp.text}`);
-  const oaOauthUpstreamId = oaOauthUp.json.id;
+  }, { 'If-Match': oaOauthUp.headers.get('etag') });
+  assert.equal(oaOauthInstall.status, 200, `install OpenAI OAuth credential failed: ${oaOauthInstall.text}`);
   const setUpstreamEnabled = async (id, enabled) => {
     const cur = await adminCall('GET', `/admin/v1/upstreams/${id}`);
     const etag = cur.headers.get('etag') ?? `"${cur.json.revision}"`;
@@ -754,10 +763,12 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const gmOauthUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-gemini-oauth',
     kind: 'gemini_oauth',
-    base_url: mockBaseUrl,
-    project_id: 'proj-mock-1',
-    enabled: false,
     warmup_enabled: false,
+  });
+  assert.equal(gmOauthUp.status, 201, `create gemini_oauth failed: ${gmOauthUp.text}`);
+  const gmOauthUpstreamId = gmOauthUp.json.id;
+  const gmOauthInstall = await adminCall('PUT', `/admin/v1/upstreams/${gmOauthUpstreamId}/oauth-credential`, {
+    base_url: mockBaseUrl,
     oauth_tokens: {
       access_token: 'gm-oauth-mock-token',
       refresh_token: '',
@@ -766,9 +777,8 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
       never_refresh: true,
       project_id: 'proj-mock-1',
     },
-  });
-  assert.equal(gmOauthUp.status, 201, `create gemini_oauth failed: ${gmOauthUp.text}`);
-  const gmOauthUpstreamId = gmOauthUp.json.id;
+  }, { 'If-Match': gmOauthUp.headers.get('etag') });
+  assert.equal(gmOauthInstall.status, 200, `install Gemini OAuth credential failed: ${gmOauthInstall.text}`);
   await setUpstreamEnabled(gmOauthUpstreamId, false);
 
   // 3. Verify D1 (Preflight & Recheck & Access projection)

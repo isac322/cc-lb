@@ -46,6 +46,7 @@ export interface AccountIdentity {
   rateLimitTier: string | null;
   plan: string | null;
   planName?: string | null;
+  teamName?: string | null;
   projectId: string | null;
 }
 export type IdentityVerdict =
@@ -80,6 +81,7 @@ export function identityOf(
     organizationType: org.organization_type,
     rateLimitTier: org.rate_limit_tier,
     plan: null,
+    teamName: null,
     projectId: null,
   };
 }
@@ -93,6 +95,7 @@ export function identityOfResult(
         | 'account_id'
         | 'plan'
         | 'plan_name'
+        | 'account_team_name'
         | 'project_id'
       >
     | null
@@ -109,6 +112,7 @@ export function identityOfResult(
       rateLimitTier: fromOrg.rateLimitTier ?? result.plan ?? null,
       plan: result.plan ?? fromOrg.plan,
       planName: result.plan_name ?? null,
+      teamName: result.account_team_name ?? null,
       projectId: result.project_id ?? fromOrg.projectId,
     };
   }
@@ -118,7 +122,8 @@ export function identityOfResult(
     !result.account_id &&
     !result.project_id &&
     !result.plan &&
-    !result.plan_name
+    !result.plan_name &&
+    !result.account_team_name
   )
     return null;
   return {
@@ -130,6 +135,7 @@ export function identityOfResult(
     rateLimitTier: result.plan ?? null,
     plan: result.plan ?? null,
     planName: result.plan_name ?? null,
+    teamName: result.account_team_name ?? null,
     projectId: result.project_id ?? null,
   };
 }
@@ -235,7 +241,7 @@ export interface OAuthConnectSession {
   complete: (code?: string) => Promise<ConnectOutcome | null>;
   completing: boolean;
   polling: boolean;
-  completeError: string | null;
+  completeError: { message: string; metadataRequiresReconnect?: true } | null;
   clearCompleteError: () => void;
   outcome: ConnectOutcome | null;
 }
@@ -261,16 +267,20 @@ export function useOAuthConnectSession(
   const startDraft = useStartOauthDraft();
   const completeDraft = useCompleteOauthDraft();
   const startUpstream = useOAuthStart();
-  const completeUpstream = useOAuthComplete();
   const { provider } = target;
   const upstreamId = target.mode === 'reconnect' ? target.upstreamId : null;
+  const refreshAfterExchange = upstreamId !== null && provider === 'anthropic';
+  const completeUpstream = useOAuthComplete({
+    deferInventoryRefresh: refreshAfterExchange,
+  });
   const [session, setSession] = useState<Session | null>(null);
   const [phase, setPhase] = useState<SessionPhase>('starting');
   const [startError, setStartError] = useState<string | null>(null);
   const [startNotice, setStartNotice] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
   const [polling, setPolling] = useState(false);
-  const [completeError, setCompleteError] = useState<string | null>(null);
+  const [completeError, setCompleteError] =
+    useState<OAuthConnectSession['completeError']>(null);
   const [outcome, setOutcome] = useState<ConnectOutcome | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const generation = useRef(0);
@@ -385,6 +395,7 @@ export function useOAuthConnectSession(
       const completionGeneration = generation.current;
       setCompleting(true);
       setCompleteError(null);
+      let refreshInventory = false;
       try {
         const response =
           upstreamId === null
@@ -397,8 +408,10 @@ export function useOAuthConnectSession(
                 state_token: session.stateToken,
                 code,
               });
+        const pending = isPending(response);
+        refreshInventory = refreshAfterExchange && !pending;
         if (completionGeneration !== generation.current) return null;
-        if (isPending(response)) {
+        if (pending) {
           const pollIntervalMs =
             Math.max(
               1,
@@ -425,7 +438,21 @@ export function useOAuthConnectSession(
                   );
             qc.setQueryData(qk.upstreamSubscriptionMetadata(upstreamId), meta);
             account = identityOfResult(meta);
-          } catch {
+          } catch (error) {
+            if (
+              error instanceof ApiError &&
+              error.status === 409 &&
+              error.code === 'stale_oauth_credential'
+            ) {
+              setCompleteError({
+                message: 'Reconnect to refresh account metadata.',
+                metadataRequiresReconnect: true,
+              });
+              setPolling(false);
+              phaseRef.current = 'expired';
+              setPhase('expired');
+              return null;
+            }
             account = null;
           }
         }
@@ -449,7 +476,7 @@ export function useOAuthConnectSession(
       } catch (error) {
         if (completionGeneration !== generation.current) return null;
         const message = oauthCompleteErrorMessage(error, provider);
-        setCompleteError(message);
+        setCompleteError({ message });
         setPolling(false);
         const errorCode = error instanceof ApiError ? error.code : null;
         const terminalDeviceError =
@@ -467,6 +494,11 @@ export function useOAuthConnectSession(
         }
         return null;
       } finally {
+        // Anthropic changes account data twice. Read the inventory once,
+        // after the follow-up refresh, even if that request failed.
+        if (refreshInventory) {
+          void qc.invalidateQueries({ queryKey: qk.upstreams });
+        }
         setCompleting(false);
       }
     },
@@ -480,6 +512,7 @@ export function useOAuthConnectSession(
       qc,
       previousAccount,
       provider,
+      refreshAfterExchange,
     ],
   );
 
