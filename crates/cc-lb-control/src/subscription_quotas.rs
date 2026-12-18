@@ -244,6 +244,10 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     } = params;
     let weighting = pool_provider_weighting(provider);
     let xai = provider == PoolQuotaProvider::Xai;
+    let account_scoped = matches!(
+        provider,
+        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini
+    );
     let provider_kind = pool_provider_kind(provider);
     let now_unix_millis = now_unix_millis(clock);
     let now_unix_secs = now_unix_millis / 1_000;
@@ -280,9 +284,24 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let capacity_ratios =
         capacity_ratios_by_upstream(&subscription_metadata, &organization_metadata);
 
+    let allowed_sources = sources_for_merge(source);
+    let current_sources: Option<HashSet<_>> = account_scoped.then(|| {
+        durable_latest
+            .iter()
+            .filter(|sample| {
+                allowed_sources.contains(&sample.source)
+                    && duration_windows.contains(&sample.window)
+            })
+            .map(|sample| (sample.upstream_id, sample.window, sample.source))
+            .collect()
+    });
     // xAI checkpoints have ordering timestamps, not the observation timestamps
     // used to accept current readings. Its current lots come from durable latest.
-    let provider_lots = if xai || upstreams.is_empty() || duration_windows.is_empty() {
+    let provider_lots = if xai
+        || upstreams.is_empty()
+        || duration_windows.is_empty()
+        || current_sources.as_ref().is_some_and(HashSet::is_empty)
+    {
         Vec::new()
     } else {
         let query_start = duration_windows
@@ -295,7 +314,8 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
             .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
                 upstream_ids: upstreams.iter().map(|upstream| upstream.id).collect(),
                 windows: duration_windows.clone(),
-                sources: sources_for_merge(source),
+                sources: allowed_sources.clone(),
+                current_sources,
                 since_unix_millis: query_start.saturating_mul(1_000),
                 until_unix_millis: now_unix_millis,
                 source_merge: source,
@@ -305,7 +325,6 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     };
 
     let dynamic_view = dynamic_view.load();
-    let allowed_sources = sources_for_merge(source);
     let durable_by_window = index_current_quota_samples(&durable_latest, &allowed_sources);
     // Compare absence to the raw checkpoints, not the freshness overlay below.
     let mut max_raw_lot_observed_at = HashMap::<(Uuid, SubscriptionQuotaWindow), u64>::new();
@@ -319,14 +338,30 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let mut current_observations = HashMap::new();
     let mut absent_windows = HashSet::new();
     for upstream in &upstreams {
-        let snapshots = dynamic_view
-            .subscription_quota_cache
-            .snapshot_for_upstream_kind(
-                upstream.id,
-                domain_upstream_kind(upstream.kind),
-                now_unix_millis,
-                max_staleness_secs,
-            );
+        let snapshots = if account_scoped {
+            // The durable fallback below supplies observed lots. Keep an
+            // explicit unknown lot for members without a current reading.
+            windows
+                .iter()
+                .copied()
+                .filter(|window| !durable_by_window.contains_key(&(upstream.id, *window)))
+                .map(|window| {
+                    crate::subscription_quota_snapshots::unobserved_candidate(
+                        window,
+                        max_staleness_secs,
+                    )
+                })
+                .collect()
+        } else {
+            dynamic_view
+                .subscription_quota_cache
+                .snapshot_for_upstream_kind(
+                    upstream.id,
+                    domain_upstream_kind(upstream.kind),
+                    now_unix_millis,
+                    max_staleness_secs,
+                )
+        };
         for window in &windows {
             let key = (upstream.id, *window);
             if let Some(observation) = current_quota_observation(

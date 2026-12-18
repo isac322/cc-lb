@@ -706,6 +706,7 @@ async fn quota_provider_lots_preserve_reset_cycles_without_full_records() {
 
     let lots = storage
         .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
+            current_sources: None,
             upstream_ids: vec![upstream_id],
             windows: vec![SubscriptionQuotaWindow::FiveHour],
             sources: vec![

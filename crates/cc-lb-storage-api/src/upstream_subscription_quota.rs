@@ -477,6 +477,11 @@ pub struct SubscriptionQuotaProviderLotQuery {
     pub upstream_ids: Vec<Uuid>,
     pub windows: Vec<SubscriptionQuotaWindow>,
     pub sources: Vec<SubscriptionQuotaSource>,
+    /// Current readings allowed to contribute checkpoint lots, if restricted.
+    /// Apply this before merging sources so a source with no current row
+    /// cannot supply quota from a previous OAuth credential.
+    pub current_sources:
+        Option<std::collections::HashSet<(Uuid, SubscriptionQuotaWindow, SubscriptionQuotaSource)>>,
     pub since_unix_millis: u64,
     pub until_unix_millis: u64,
     pub source_merge: SubscriptionQuotaSourceMerge,

@@ -1135,6 +1135,7 @@ scenario!(
         ] {
             let lots = storage
                 .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
+                    current_sources: None,
                     upstream_ids: vec![upstream],
                     windows: vec![SubscriptionQuotaWindow::FiveHour],
                     sources: vec![
@@ -1191,6 +1192,7 @@ scenario!(
 
         let lots = storage
             .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
+                current_sources: None,
                 upstream_ids: vec![upstream],
                 windows: vec![SubscriptionQuotaWindow::FiveHour],
                 sources: vec![SubscriptionQuotaSource::Header],

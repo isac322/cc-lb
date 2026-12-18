@@ -898,14 +898,12 @@ async fn build_latest_response(
         // These OAuth providers publish only after committing the fenced
         // observation. Storage is authoritative during a replica rebind.
         let snapshots = if durable_oauth || db_only_split {
-            let durable_samples =
-                durable_latest_by_upstream
-                    .get_mut(&upstream.id)
-                    .map_or(&[][..], |samples| {
-                        let sources = sources_for_merge(source);
-                        samples.retain(|sample| sources.contains(&sample.source));
-                        samples.as_slice()
-                    });
+            let sources = sources_for_merge(source);
+            let durable_samples = durable_latest_by_upstream
+                .get(&upstream.id)
+                .into_iter()
+                .flatten()
+                .filter(|sample| sources.contains(&sample.source));
             cc_lb_control::subscription_quota_snapshots::candidate_snapshots_from_samples(
                 durable_samples,
                 now_unix_millis,

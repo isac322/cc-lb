@@ -70,6 +70,7 @@ async fn quota_aggregate_parity_is_byte_equal() -> Result<()> {
         until_unix_millis: 180_000,
     };
     let lot_query = SubscriptionQuotaProviderLotQuery {
+        current_sources: None,
         upstream_ids: vec![upstream_id],
         windows: vec![SubscriptionQuotaWindow::FiveHour],
         sources: vec![

@@ -163,8 +163,11 @@ impl SchedulerDispatch {
             upstream.kind,
             UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
         ) {
+            // Gemini orders each window by its own receipt time. A delayed
+            // fallback can still carry useful raw meters for another group.
+            let sequence = (upstream.kind == UpstreamKind::OpenaiOauth).then_some(sequence);
             self.subscription_quota_cache
-                .publish_oauth(upstream.id, generation, Some(sequence), records)
+                .publish_oauth(upstream.id, generation, sequence, records)
                 .await
         } else {
             self.subscription_quota_cache

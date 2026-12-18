@@ -2882,6 +2882,7 @@ async fn absence_tombstone_and_recovery() {
             .unwrap();
         assert_eq!(checkpoints.len(), 2);
         let lot_query = cc_lb_storage_api::SubscriptionQuotaProviderLotQuery {
+            current_sources: None,
             upstream_ids: vec![first],
             windows: vec![window],
             sources: vec![SubscriptionQuotaSource::Api],
@@ -3420,8 +3421,8 @@ async fn latest_period_unknown_meters_contract() {
         "same-poll durable absence must not suppress raw meters",
     );
 
-    // Cache-only canonical data suppresses just its own group. Unobserved
-    // placeholders never suppress, even when they carry a later timestamp.
+    // A peer cache can still carry a previous account's quota after import.
+    // Only a newer committed canonical row can suppress a raw group.
     let mut third_party = same_poll_absent.clone();
     third_party.window = SubscriptionQuotaWindow::ThirdPartySevenDay;
     third_party.observed_at_unix_millis = observed_at + 1;
@@ -3439,8 +3440,11 @@ async fn latest_period_unknown_meters_contract() {
     let meters = period_unknown_upstream(&body, gemini)["period_unknown_meters"]
         .as_array()
         .unwrap();
-    assert_eq!(meters.len(), 1);
-    assert_eq!(meters[0]["group"], "gemini");
+    assert_eq!(
+        meters.len(),
+        2,
+        "cache-only data cannot suppress raw meters"
+    );
 
     absence_set_cache(&server, Arc::new(cc_lb_control::NoopSubscriptionQuotaCache));
     let mut newer_canonical = same_poll_absent;
@@ -3461,6 +3465,19 @@ async fn latest_period_unknown_meters_contract() {
     assert_eq!(
         meters[0]["group"], "third_party",
         "durable rows suppress on a cold-cache peer"
+    );
+    third_party.sample_id = Uuid::new_v4();
+    server
+        .storage
+        .record_subscription_quota_samples(&[third_party])
+        .await
+        .unwrap();
+    let body = period_unknown_latest(&server, "").await;
+    assert!(
+        period_unknown_upstream(&body, gemini)
+            .get("period_unknown_meters")
+            .is_none(),
+        "newer committed canonical rows suppress both groups",
     );
 
     for invalid in [
