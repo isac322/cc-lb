@@ -138,6 +138,135 @@ describe('WifSetupGuide & WifPreflightStages', () => {
     );
   });
 
+  test('clears previous identity guidance immediately on switch, aborts in-flight request, and renders new guide once resolved', async () => {
+    const signals: AbortSignal[] = [];
+    let resolveSecond!: (val: api.WifStage1InspectResponse) => void;
+    const secondPromise = new Promise<api.WifStage1InspectResponse>((res) => {
+      resolveSecond = res;
+    });
+
+    vi.spyOn(api, 'inspectWifStage1')
+      .mockImplementationOnce(async (_body, opts) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return {
+          identity_id: 'gke-main',
+          provider: 'openai',
+          exchange_kind: 'openai_rfc8693',
+          compatible: true,
+          incompatibility_reason: null,
+          recommended_alternative: null,
+          console_url:
+            'https://platform.openai.com/settings/organization/security/workload-identity-provider',
+          console_label: 'Open OpenAI Console',
+          probe_ok: false,
+          probe_error: 'stage 2 transport failed: token_transport_network',
+          issuer_reachability: 'public',
+          claims: null,
+          default_audience: 'https://api.openai.com/v1',
+          requires_custom_audience: false,
+          warnings: [],
+          registration_steps: [
+            {
+              title: 'Step 1 · Create Workload Identity Provider',
+              action: 'Google OIDC issuer',
+              fields: [
+                {
+                  label: 'OIDC Issuer URL',
+                  value: 'https://accounts.google.com',
+                  copyable: true,
+                  hint: null,
+                },
+              ],
+              note: null,
+              cli_label: null,
+              cli_command: null,
+              cli_expanded_by_default: false,
+            },
+          ],
+        };
+      })
+      .mockImplementationOnce((_body, opts) => {
+        if (opts?.signal) signals.push(opts.signal);
+        return secondPromise;
+      });
+
+    const onInspectChange = vi.fn();
+    const { rerender } = render(
+      <WifSetupGuide
+        identityId="gke-main"
+        provider="openai"
+        onInspectChange={onInspectChange}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('https://accounts.google.com')).toBeTruthy();
+    });
+
+    // Switch identity while the second request stays pending: stale GKE guidance
+    // must disappear immediately and the previous signal must be aborted.
+    rerender(
+      <WifSetupGuide
+        identityId="azure-mi"
+        provider="openai"
+        onInspectChange={onInspectChange}
+      />,
+    );
+
+    expect(screen.queryByText('https://accounts.google.com')).toBeNull();
+    expect(
+      screen.queryByRole('link', { name: /Open OpenAI Console/ }),
+    ).toBeNull();
+    expect(signals[0]?.aborted).toBe(true);
+    expect(onInspectChange).toHaveBeenLastCalledWith(null);
+
+    resolveSecond({
+      identity_id: 'azure-mi',
+      provider: 'openai',
+      exchange_kind: 'openai_rfc8693',
+      compatible: true,
+      incompatibility_reason: null,
+      recommended_alternative: null,
+      console_url:
+        'https://platform.openai.com/settings/organization/security/workload-identity-provider',
+      console_label: 'Open OpenAI Console',
+      probe_ok: false,
+      probe_error: 'stage 1 live probe timed out after 1.5s',
+      issuer_reachability: 'public',
+      claims: null,
+      default_audience: 'https://api.openai.com/v1',
+      requires_custom_audience: true,
+      warnings: [],
+      registration_steps: [
+        {
+          title: 'Step 1 · Create Workload Identity Provider (Azure Entra ID)',
+          action: 'Ensure Entra App Registration sets `api://<APP_ID>`:',
+          fields: [
+            {
+              label: 'Audience',
+              value: 'api://<AZURE_APP_ID>',
+              copyable: true,
+              hint: null,
+            },
+          ],
+          note: null,
+          cli_label: null,
+          cli_command: null,
+          cli_expanded_by_default: false,
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'Step 1 · Create Workload Identity Provider (Azure Entra ID)',
+        ),
+      ).toBeTruthy();
+    });
+    expect(screen.getByText('api://<AZURE_APP_ID>')).toBeTruthy();
+  });
+
   test('renders 3-stage WifPreflightStages with pass, fail, and skip badges', () => {
     render(
       <WifPreflightStages

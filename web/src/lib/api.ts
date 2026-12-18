@@ -1683,14 +1683,18 @@ export type WifCandidatePreflightResponse = z.infer<
   typeof WifCandidatePreflightResponseSchema
 >;
 
-export async function inspectWifStage1(body: {
-  identity_id: string;
-  provider: WifTargetProvider;
-  exchange_kind?: string;
-}): Promise<WifStage1InspectResponse> {
+export async function inspectWifStage1(
+  body: {
+    identity_id: string;
+    provider: WifTargetProvider;
+    exchange_kind?: string;
+  },
+  options?: { signal?: AbortSignal },
+): Promise<WifStage1InspectResponse> {
   const raw = await postJson<unknown, typeof body>(
     '/admin/v1/upstreams/wif/inspect-stage1',
     body,
+    options,
   );
   return WifStage1InspectResponseSchema.parse(raw);
 }

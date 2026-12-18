@@ -449,6 +449,8 @@ pub(super) async fn inspect_wif_stage1(
     {
         (false, Some(reason.to_owned()), None)
     } else {
+        const STAGE1_INSPECT_PROBE_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(1500);
         let probe_aud = probe_audience_for_inspect(identity, body.provider, exchange_kind);
         let stage1_transport = Arc::new(LocalPlatformTransport::new());
         match build_identity_probe_provider(
@@ -457,8 +459,13 @@ pub(super) async fn inspect_wif_stage1(
             probe_aud,
             stage1_transport,
         ) {
-            Ok(provider) => match provider.fetch_subject_token().await {
-                Ok(subject) => match subject.kind {
+            Ok(provider) => match tokio::time::timeout(
+                STAGE1_INSPECT_PROBE_TIMEOUT,
+                provider.fetch_subject_token(),
+            )
+            .await
+            {
+                Ok(Ok(subject)) => match subject.kind {
                     SubjectTokenKind::Jwt => match decode_unverified_jwt_claims(&subject.token) {
                         Ok(claims) => (true, None, Some(claims)),
                         Err(err) => (false, Some(err.to_string()), None),
@@ -467,7 +474,12 @@ pub(super) async fn inspect_wif_stage1(
                         (true, None, None)
                     }
                 },
-                Err(err) => (false, Some(err.to_string()), None),
+                Ok(Err(err)) => (false, Some(err.to_string()), None),
+                Err(_) => (
+                    false,
+                    Some("stage 1 live probe timed out after 1.5s".to_owned()),
+                    None,
+                ),
             },
             Err(err) => (false, Some(err.to_string()), None),
         }

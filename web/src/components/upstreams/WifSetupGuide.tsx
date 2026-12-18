@@ -135,29 +135,44 @@ export function WifSetupGuide({
         ? 'openai'
         : 'anthropic';
 
+  const activeData =
+    data &&
+    data.identity_id === identityId &&
+    data.provider === targetProvider &&
+    (!exchangeKind || data.exchange_kind === exchangeKind)
+      ? data
+      : null;
+
   useEffect(() => {
     if (!identityId) {
       setData(null);
       setError(null);
+      setLoading(false);
       onInspectChange?.(null);
       return;
     }
     let cancelled = false;
-    setLoading(true);
+    const controller = new AbortController();
+    setData(null);
     setError(null);
+    setLoading(true);
+    onInspectChange?.(null);
 
-    inspectWifStage1({
-      identity_id: identityId,
-      provider: targetProvider,
-      exchange_kind: exchangeKind,
-    })
+    inspectWifStage1(
+      {
+        identity_id: identityId,
+        provider: targetProvider,
+        exchange_kind: exchangeKind,
+      },
+      { signal: controller.signal },
+    )
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setData(res);
         onInspectChange?.(res);
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         setData(null);
         setError(
           err instanceof Error
@@ -172,6 +187,7 @@ export function WifSetupGuide({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [identityId, targetProvider, exchangeKind, onInspectChange]);
 
@@ -187,14 +203,14 @@ export function WifSetupGuide({
             <span className="font-mono text-text-muted">{identityId}</span>
           </div>
         </div>
-        {data ? (
+        {activeData ? (
           <a
-            href={data.console_url}
+            href={activeData.console_url}
             target="_blank"
             rel="noopener noreferrer"
             className={cx(buttonClassName('secondary', 'sm'), 'shrink-0')}
           >
-            {data.console_label}
+            {activeData.console_label}
             <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.75} />
           </a>
         ) : null}
@@ -202,43 +218,43 @@ export function WifSetupGuide({
 
       {error ? <Notice tone="danger">{error}</Notice> : null}
 
-      {loading && !data ? (
+      {identityId && (loading || (!activeData && !error)) ? (
         <Skeleton className="h-32 w-full" />
-      ) : data ? (
-        !data.compatible ? (
+      ) : activeData ? (
+        !activeData.compatible ? (
           <Notice tone="warning" role="alert">
             <div className="font-medium text-text">
-              {data.incompatibility_reason ??
+              {activeData.incompatibility_reason ??
                 'This identity is incompatible with the selected provider.'}
             </div>
-            {data.recommended_alternative ? (
+            {activeData.recommended_alternative ? (
               <div className="mt-1 text-caption text-text-muted">
-                {data.recommended_alternative}
+                {activeData.recommended_alternative}
               </div>
             ) : null}
           </Notice>
         ) : (
           <>
-            {!data.probe_ok && data.probe_error ? (
+            {!activeData.probe_ok && activeData.probe_error ? (
               <Notice tone="info">
-                Live Stage 1 claim lookup unavailable ({data.probe_error}).
-                Showing guidance from deployment configuration.
+                Live Stage 1 claim lookup unavailable ({activeData.probe_error}
+                ). Showing guidance from deployment configuration.
               </Notice>
             ) : null}
 
-            {data.warnings.map((warning) => (
+            {activeData.warnings.map((warning) => (
               <Notice key={warning} tone="warning">
                 {warning}
               </Notice>
             ))}
 
             <ol className="flex flex-col gap-3.5">
-              {data.registration_steps.map((step, index) => (
+              {activeData.registration_steps.map((step, index) => (
                 <li
                   key={step.title}
                   className="relative flex items-start gap-2.5"
                 >
-                  {index < data.registration_steps.length - 1 ? (
+                  {index < activeData.registration_steps.length - 1 ? (
                     <span
                       aria-hidden="true"
                       className="absolute left-[9px] top-5 -bottom-3.5 w-px bg-overlay-4"
