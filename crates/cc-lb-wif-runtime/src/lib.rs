@@ -639,6 +639,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gcp_metadata_rejection_is_not_a_terminal_exchange_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (base_url, handle) = spawn_http_test_server({
+            let requests = Arc::clone(&requests);
+            move |req| {
+                assert!(req.uri().path().ends_with("/token"));
+                if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"error":"unauthorized_client"}"#,
+                        )))
+                        .unwrap();
+                }
+                Response::new(Full::new(Bytes::from_static(
+                    br#"{"access_token":"metadata-token","expires_in":1800,"token_type":"Bearer"}"#,
+                )))
+            }
+        })
+        .await;
+        let provider = GcpMetadataSubjectProvider::new(
+            None,
+            "",
+            vec![],
+            GcpMetadataMode::DirectAccessToken,
+            Arc::new(LocalPlatformTransport::new()),
+        )
+        .unwrap()
+        .with_base_url(base_url);
+        let config = WifConfig::inline(
+            WifSubjectSource::GcpMetadata {
+                service_account: None,
+                audience: String::new(),
+            },
+            WifExchangeConfig::GoogleDirectMetadata {
+                service_account: None,
+                quota_project_id: None,
+                scopes: vec![],
+            },
+        );
+        let minter = TwoStageWifMinter::new(
+            UpstreamKind::VertexCredential,
+            config,
+            Arc::new(provider),
+            Arc::new(HardenedHttpsTransport::new()),
+        )
+        .expect("direct metadata minter");
+
+        let failure = minter
+            .mint_wif()
+            .await
+            .expect_err("metadata rejected request");
+        assert_eq!(failure.terminal_reason(), None);
+        let minted = minter.mint_wif().await.expect("metadata recovered");
+        assert_eq!(minted.secret.as_str(), "metadata-token");
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn gcp_metadata_project_id_fetches_and_validates() {
         let (ok_url, ok_handle) = spawn_http_test_server(|req| {
             assert_eq!(req.method(), Method::GET);

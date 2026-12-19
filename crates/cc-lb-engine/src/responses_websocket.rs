@@ -1165,9 +1165,9 @@ impl Lifecycle {
             .map(|record| record.revision)
     }
 
-    /// Records a durable API-key stop when a stored-secret API-key upstream
-    /// rejected a WebSocket handshake with explicit invalid-key or billing
-    /// evidence. `revision` is the credential revision the connection was
+    /// Records an API-key stop when a WebSocket handshake returns explicit
+    /// billing evidence, or rejects a stored key as invalid.
+    /// `revision` is the credential revision the connection was
     /// signed with; a rotated credential is never blocked by an older
     /// rejection. Returns whether the upstream is now blocked.
     pub fn record_websocket_api_key_stop(
@@ -1179,8 +1179,8 @@ impl Lifecycle {
         body: &[u8],
     ) -> bool {
         (400..500).contains(&status)
-            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |kind| {
-                cc_lb_control::api_key_stop::classify(kind, status, body)
+            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |record| {
+                cc_lb_control::api_key_stop::classify_for_upstream(record, status, body)
             })
     }
 
@@ -1195,8 +1195,8 @@ impl Lifecycle {
         value: &Value,
     ) -> bool {
         (400..500).contains(&status)
-            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |kind| {
-                cc_lb_control::api_key_stop::classify_value(kind, status, value)
+            && self.record_websocket_api_key_stop_with(upstream_id, revision, model, |record| {
+                cc_lb_control::api_key_stop::classify_value_for_upstream(record, status, value)
             })
     }
 
@@ -1206,7 +1206,7 @@ impl Lifecycle {
         revision: u64,
         model: &str,
         classify: impl FnOnce(
-            cc_lb_storage_api::UpstreamKind,
+            &cc_lb_storage_api::UpstreamRecord,
         ) -> Option<cc_lb_storage_api::ApiKeyStopReason>,
     ) -> bool {
         let view = self.dynamic_view().load();
@@ -1217,12 +1217,10 @@ impl Lifecycle {
         else {
             return false;
         };
-        if record.revision != revision
-            || record.credential_mode != cc_lb_domain::CredentialMode::StoredSecret
-        {
+        if record.revision != revision {
             return false;
         }
-        let Some(reason) = classify(record.kind) else {
+        let Some(reason) = classify(record) else {
             return false;
         };
         view.api_key_stops.record(record, reason, model);
@@ -8075,7 +8073,7 @@ pub(crate) mod tests {
                 None,
             ),
             (
-                "workload identity credential",
+                "workload identity invalid key",
                 UpstreamKind::OpenaiApiKey,
                 3,
                 CredentialMode::Wif,
@@ -8083,6 +8081,16 @@ pub(crate) mod tests {
                 401,
                 invalid_body,
                 None,
+            ),
+            (
+                "workload identity billing stop",
+                UpstreamKind::OpenaiApiKey,
+                3,
+                CredentialMode::Wif,
+                3,
+                429,
+                billing_body,
+                Some(ApiKeyStopReason::Billing),
             ),
         ];
         let records: Vec<_> = cases
@@ -8167,12 +8175,8 @@ pub(crate) mod tests {
         ];
         for (case, frame, connection_revision, expected, expect_cooldown) in cases {
             let fixture = DirectAccountingFixture::new().await;
-            let record = api_key_stop_upstream(
-                0,
-                UpstreamKind::OpenaiApiKey,
-                7,
-                CredentialMode::StoredSecret,
-            );
+            let record =
+                api_key_stop_upstream(0, UpstreamKind::OpenaiApiKey, 7, CredentialMode::Wif);
             install_api_key_stop_upstreams(&fixture.lifecycle, vec![record.clone()]);
             let mut gateway = terminal_fixture_gateway(&fixture, None);
             gateway.connection_lanes.insert(1, None);

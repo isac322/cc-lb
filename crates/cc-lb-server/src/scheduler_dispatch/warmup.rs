@@ -504,7 +504,8 @@ impl SchedulerDispatch {
             return Ok(JobOutcome::Skip);
         };
         let attempted_at_unix_secs = now_unix_secs_i64(&*self.clock)?;
-        if !upstream.warmup_enabled {
+        if !upstream.warmup_enabled || crate::vertex_status::wif_requires_reconfiguration(&upstream)
+        {
             let record = execute_warmup_attempt(WarmupAttemptExecution {
                 storage: self.storage.as_ref(),
                 upstream: &upstream,

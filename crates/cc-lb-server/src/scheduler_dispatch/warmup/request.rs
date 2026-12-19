@@ -78,6 +78,9 @@ impl SchedulerDispatch {
     }
 
     fn bundle_needs_refresh(&self, upstream: &UpstreamRecord) -> SchedulerResult<bool> {
+        if crate::vertex_status::wif_requires_reconfiguration(upstream) {
+            return Ok(false);
+        }
         let bundle = decrypt_bundle(upstream, self.aead.as_ref())?;
         Ok(bundle
             .expires_at_unix_secs
@@ -89,6 +92,9 @@ impl SchedulerDispatch {
         &self,
         upstream: &mut UpstreamRecord,
     ) -> SchedulerResult<bool> {
+        if crate::vertex_status::wif_requires_reconfiguration(upstream) {
+            return Ok(false);
+        }
         let Some(lazy_refresher) = self.lazy_refresher.as_ref() else {
             return Ok(false);
         };
@@ -110,6 +116,15 @@ impl SchedulerDispatch {
         upstream: &UpstreamRecord,
         lane: WarmupLane,
     ) -> WarmupDispatchAttempt {
+        if crate::vertex_status::wif_requires_reconfiguration(upstream) {
+            return WarmupDispatchAttempt {
+                dispatch_kind: WarmupDispatchKind::NotDispatched,
+                result: WarmupDispatchResult::PermanentFailure {
+                    reason: WarmupPermanentFailureReason::AuthFailed,
+                    error_detail: "WIF upstream requires reconfiguration".to_owned(),
+                },
+            };
+        }
         if upstream.warmup_dialect_plugin.is_some() {
             let outcome = match crate::warmup::dialect::dispatch_warmup_with_dialect(
                 crate::warmup::dialect::WarmupDialectDispatchParams {

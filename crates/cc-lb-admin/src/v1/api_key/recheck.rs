@@ -129,7 +129,7 @@ pub(crate) async fn recheck_upstream_api_key(
             record.base_url.as_ref(),
             record.workspace_id.as_deref(),
             record.vertex.as_ref(),
-            true,
+            Some(&record),
         )
         .await?;
         let persisted = if outcome.access.wif_principal.is_some() {
@@ -146,11 +146,34 @@ pub(crate) async fn recheck_upstream_api_key(
         };
         let post_commit_tracker = state.post_commit_tracker.clone();
         return complete_after_commit(&post_commit_tracker, async move {
-            if persisted && outcome.access.usage_report_state == Some(ApiKeyOrgCapability::Ok) {
+            let mut revision = record.revision;
+            let verified = outcome.wire.verdict == PreflightVerdict::Ok
+                && outcome.wire.capabilities.inference
+                    == cc_lb_control::anthropic_api_key::wire::WireInference::Ok;
+            if verified {
+                let store = crate::v1::upstreams::storage(&state)?;
+                // A recheck started before the rejection cannot clear it.
+                if cc_lb_storage_api::credential_failure_is_terminal_for_mode(
+                    record.kind,
+                    record.credential_mode,
+                    record.last_apply_error.as_deref(),
+                ) && store
+                    .clear_wif_credential_failure(record.id, revision)
+                    .await?
+                {
+                    revision += 1;
+                }
+                // A free preflight cannot establish that inference is funded.
+                store.expedite_api_key_probe(record.id, revision).await?;
+            }
+            if verified
+                && persisted
+                && outcome.access.usage_report_state == Some(ApiKeyOrgCapability::Ok)
+            {
                 enqueue_usage_poll(
                     &state,
                     record.id,
-                    record.revision,
+                    revision,
                     outcome.access.last_attempt_at_unix_secs,
                 )
                 .await;
@@ -167,7 +190,7 @@ pub(crate) async fn recheck_upstream_api_key(
                     .map(|remediation| remediation.code.as_str())
                     .collect(),
             };
-            audit_upstream_action(
+            let audit = audit_upstream_action(
                 &state,
                 &identity,
                 &payload,
@@ -175,11 +198,16 @@ pub(crate) async fn recheck_upstream_api_key(
                 Some(&record.name),
                 StatusCode::OK,
             )
-            .await?;
-            Ok(no_store(preflight_wire_response_with_detail(
+            .await;
+            let mut response = preflight_wire_response_with_detail(
                 outcome.wire,
                 outcome.access.last_error.as_deref(),
-            )))
+            );
+            if revision != record.revision {
+                crate::v1::add_dynamic_rebind_headers(&mut response, &state).await;
+            }
+            audit?;
+            Ok(no_store(response))
         })
         .await?;
     }

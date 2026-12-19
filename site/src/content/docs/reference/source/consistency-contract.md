@@ -37,6 +37,8 @@ The serving replica excludes an invalid or unfunded API key in memory before sel
 
 A recovery check claims a database lease for a billing stop. The result applies only to the same stop, lease and upstream revision. A late client success cannot clear the stop. Replacing the key clears its stored stop in the credential transaction. A successful manual authentication check can clear an invalid key or schedule an earlier billing check. Routing observes these changes through the shared cache after publication.
 
+For workload identity federation (WIF), a billing stop survives token renewal. The usage API reflects the stored stop after the asynchronous write and clears it after recovery. A definitive token exchange configuration rejection suspends routing and automatic checks until the operator replaces the credential or successfully rechecks it. An earlier check cannot restore a newer configuration.
+
 ## Admin mutations and audit records
 
 Code: `crates/cc-lb-admin/src/audit.rs`, `crates/cc-lb-admin/src/v1/`, `crates/cc-lb-admin/src/routes.rs`.

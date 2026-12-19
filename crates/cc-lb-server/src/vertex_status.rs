@@ -4,16 +4,31 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cc_lb_storage_api::{UpstreamStatusUpdate, UpstreamStore};
+use cc_lb_credential_runtime::{
+    CredentialMinter, FailurePolicy, MintError, MintedCredential, RefreshPolicy,
+};
+use cc_lb_domain::CredentialMode;
+use cc_lb_storage_api::{
+    StorageError, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
+    credential_failure_is_terminal_for_mode,
+};
 use cc_lb_upstream::{CoarseMintError, DynamicCredentialSource, MintedBearer};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 const STATUS_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Asynchronously persists terminal Vertex credential failures without making
-/// request signing wait on storage or allowing transient failures to clear a
-/// terminal latch.
+pub(crate) fn wif_requires_reconfiguration(record: &UpstreamRecord) -> bool {
+    record.credential_mode == CredentialMode::Wif
+        && credential_failure_is_terminal_for_mode(
+            record.kind,
+            record.credential_mode,
+            record.last_apply_error.as_deref(),
+        )
+}
+
+/// Persists terminal dynamic credential failures without making request
+/// signing wait on storage.
 #[derive(Clone)]
 pub(crate) struct VertexStatusSink {
     store: Arc<dyn UpstreamStore>,
@@ -22,18 +37,18 @@ pub(crate) struct VertexStatusSink {
 
 #[derive(Default)]
 struct VertexStatusWriteState {
-    in_flight: HashSet<Uuid>,
-    last_written: HashMap<Uuid, Instant>,
+    in_flight: HashSet<(Uuid, u64)>,
+    last_written: HashMap<Uuid, (u64, Instant)>,
 }
 
 struct InFlightGuard {
-    upstream_id: Uuid,
+    key: (Uuid, u64),
     state: Arc<Mutex<VertexStatusWriteState>>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.state.lock().in_flight.remove(&self.upstream_id);
+        self.state.lock().in_flight.remove(&self.key);
     }
 }
 
@@ -51,48 +66,138 @@ impl VertexStatusSink {
         expected_revision: u64,
         reason: &'static str,
     ) {
-        let now = Instant::now();
-        {
-            let mut state = self.state.lock();
-            if state.in_flight.contains(&upstream_id)
-                || state
-                    .last_written
-                    .get(&upstream_id)
-                    .is_some_and(|at| now.duration_since(*at) < STATUS_RETRY_INTERVAL)
-            {
-                return;
-            }
-            state.in_flight.insert(upstream_id);
+        if let Some(guard) = self.begin_write(upstream_id, expected_revision) {
+            let sink = self.clone();
+            tokio::spawn(async move { sink.write_terminal(guard, reason).await });
         }
-        let store = self.store.clone();
-        let state = Arc::clone(&self.state);
-        tokio::spawn(async move {
-            let _guard = InFlightGuard {
+    }
+
+    pub(crate) async fn report_wif_mint_error(&self, record: &UpstreamRecord, error: MintError) {
+        if let Some(reason) = error.terminal_reason_with(FailurePolicy::Wif)
+            && let Some(guard) = self.begin_write(record.id, record.revision)
+        {
+            self.write_terminal(guard, reason).await;
+        }
+    }
+
+    fn begin_write(&self, id: Uuid, revision: u64) -> Option<InFlightGuard> {
+        let key = (id, revision);
+        let mut state = self.state.lock();
+        if state
+            .last_written
+            .get(&id)
+            .is_some_and(|&(written_revision, at)| {
+                written_revision > revision
+                    || (written_revision == revision && at.elapsed() < STATUS_RETRY_INTERVAL)
+            })
+            || !state.in_flight.insert(key)
+        {
+            return None;
+        }
+        Some(InFlightGuard {
+            key,
+            state: self.state.clone(),
+        })
+    }
+
+    async fn write_terminal(&self, guard: InFlightGuard, reason: &'static str) {
+        let (upstream_id, expected_revision) = guard.key;
+        let result = self
+            .store
+            .set_status(
                 upstream_id,
-                state: Arc::clone(&state),
-            };
-            let result = store
-                .set_status(
-                    upstream_id,
-                    UpstreamStatusUpdate {
-                        last_apply_error: Some(Some(reason.to_owned())),
-                        expected_spec_revision: Some(expected_revision),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            match result {
-                Ok(()) => {
-                    state
-                        .lock()
-                        .last_written
-                        .insert(upstream_id, Instant::now());
-                }
-                Err(error) => {
-                    tracing::warn!(upstream_id = %upstream_id, %error, "vertex terminal credential status write failed");
-                }
+                UpstreamStatusUpdate {
+                    last_apply_error: Some(Some(reason.to_owned())),
+                    expected_spec_revision: Some(expected_revision),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Ok(()) => {
+                let mut state = self.state.lock();
+                let now = Instant::now();
+                state
+                    .last_written
+                    .entry(upstream_id)
+                    .and_modify(|at| {
+                        if at.0 <= expected_revision {
+                            *at = (expected_revision, now);
+                        }
+                    })
+                    .or_insert((expected_revision, now));
             }
-        });
+            Err(StorageError::Conflict { .. }) => {}
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream_id, %error, "terminal credential status write failed");
+            }
+        }
+        drop(guard);
+    }
+}
+
+/// The cache can mint in the background while returning an existing token.
+/// Report the mint result here instead of waiting for another caller to see it.
+pub(crate) struct ReportingWifMinter<M> {
+    minter: M,
+    sink: VertexStatusSink,
+    upstream_id: Uuid,
+    expected_revision: u64,
+}
+
+impl<M> ReportingWifMinter<M> {
+    pub(crate) fn new(
+        minter: M,
+        sink: VertexStatusSink,
+        upstream_id: Uuid,
+        expected_revision: u64,
+    ) -> Self {
+        Self {
+            minter,
+            sink,
+            upstream_id,
+            expected_revision,
+        }
+    }
+}
+
+impl<M: CredentialMinter> std::fmt::Debug for ReportingWifMinter<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.minter.fmt(f)
+    }
+}
+
+#[async_trait]
+impl<M: CredentialMinter> CredentialMinter for ReportingWifMinter<M> {
+    async fn mint(&self) -> Result<MintedCredential, MintError> {
+        let result = self.minter.mint().await;
+        if let Err(error) = result
+            && let Some(reason) = error.terminal_reason_with(FailurePolicy::Wif)
+        {
+            self.sink
+                .record_terminal(self.upstream_id, self.expected_revision, reason);
+        }
+        result
+    }
+
+    fn metric_provider(&self) -> &'static str {
+        self.minter.metric_provider()
+    }
+
+    fn metric_auth_kind(&self) -> &'static str {
+        self.minter.metric_auth_kind()
+    }
+
+    fn quota_project(&self) -> Option<&str> {
+        self.minter.quota_project()
+    }
+
+    fn failure_policy(&self) -> FailurePolicy {
+        self.minter.failure_policy()
+    }
+
+    fn refresh_policy(&self) -> RefreshPolicy {
+        self.minter.refresh_policy()
     }
 }
 
@@ -151,21 +256,29 @@ impl DynamicCredentialSource for ReportingCredentialSource {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use async_trait::async_trait;
+    use cc_lb_clock::{ClockHandle, TestClock};
+    use cc_lb_credential_runtime::{
+        CachedCredentialSource, CredentialMinter, FailurePolicy, MintError, MintedCredential,
+    };
     use cc_lb_storage_api::{
         StorageError, StorageResult, UpstreamCreate, UpstreamRecord, UpstreamStatusUpdate,
         UpstreamStore, UpstreamUpdate,
     };
+    use parking_lot::Mutex;
     use tokio::sync::Notify;
     use uuid::Uuid;
 
-    use super::VertexStatusSink;
+    use super::{ReportingWifMinter, VertexStatusSink};
 
+    #[derive(Default)]
     struct FlakyStatusStore {
         fail_writes: AtomicBool,
         calls: AtomicUsize,
         done_notify: Notify,
+        status: Mutex<Option<UpstreamStatusUpdate>>,
     }
 
     #[async_trait]
@@ -194,9 +307,12 @@ mod tests {
         ) -> StorageResult<UpstreamRecord> {
             unimplemented!()
         }
-        async fn set_status(&self, _id: Uuid, _status: UpstreamStatusUpdate) -> StorageResult<()> {
+        async fn set_status(&self, _id: Uuid, status: UpstreamStatusUpdate) -> StorageResult<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let fail = self.fail_writes.load(Ordering::SeqCst);
+            if !fail {
+                *self.status.lock() = Some(status);
+            }
             self.done_notify.notify_one();
             if fail {
                 Err(StorageError::Unavailable {
@@ -249,29 +365,86 @@ mod tests {
     async fn vertex_status_sink_only_sets_cooldown_after_successful_write() {
         let store = Arc::new(FlakyStatusStore {
             fail_writes: AtomicBool::new(true),
-            calls: AtomicUsize::new(0),
-            done_notify: Notify::new(),
+            ..Default::default()
         });
         let sink = VertexStatusSink::new(store.clone());
         let id = Uuid::new_v4();
 
-        let n1 = store.done_notify.notified();
-        sink.record_terminal(id, 1, "invalid_grant");
-        n1.await;
-        tokio::task::yield_now().await;
-        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
-
-        // Next call must NOT be debounced because the previous DB write failed.
+        let first = sink.begin_write(id, 1).unwrap();
+        sink.write_terminal(first, "invalid_grant").await;
         store.fail_writes.store(false, Ordering::SeqCst);
-        let n2 = store.done_notify.notified();
-        sink.record_terminal(id, 1, "invalid_grant");
-        n2.await;
-        tokio::task::yield_now().await;
-        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        let retry = sink
+            .begin_write(id, 1)
+            .expect("failed write can be retried");
+        sink.write_terminal(retry, "invalid_grant").await;
+        assert!(sink.begin_write(id, 1).is_none());
 
-        // After Ok(()), calls within 30s cooldown are suppressed.
-        sink.record_terminal(id, 1, "invalid_grant");
-        tokio::task::yield_now().await;
-        assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+        let after_recheck = sink
+            .begin_write(id, 3)
+            .expect("new revision has no cooldown");
+        sink.write_terminal(after_recheck, "invalid_grant").await;
+        assert_eq!(store.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            store.status.lock().as_ref().unwrap().expected_spec_revision,
+            Some(3)
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct SoftRefreshMinter(AtomicUsize);
+
+    #[async_trait]
+    impl CredentialMinter for SoftRefreshMinter {
+        async fn mint(&self) -> Result<MintedCredential, MintError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(MintedCredential {
+                    secret: zeroize::Zeroizing::new("synthetic-bearer".to_owned()),
+                    expires_at_unix: 1600,
+                    quota_project: None,
+                    anthropic_grant: None,
+                });
+            }
+            Err(MintError::UnauthorizedClient)
+        }
+
+        fn metric_provider(&self) -> &'static str {
+            "anthropic"
+        }
+
+        fn metric_auth_kind(&self) -> &'static str {
+            "wif"
+        }
+
+        fn failure_policy(&self) -> FailurePolicy {
+            FailurePolicy::Wif
+        }
+    }
+
+    #[tokio::test]
+    async fn wif_soft_refresh_persists_terminal_failure_without_a_followup_request() {
+        let store = Arc::new(FlakyStatusStore::default());
+        let clock = Arc::new(TestClock::new_at_secs(1000));
+        let clock_handle: ClockHandle = clock.clone();
+        let source = CachedCredentialSource::new(
+            Arc::new(ReportingWifMinter::new(
+                SoftRefreshMinter::default(),
+                VertexStatusSink::new(store.clone()),
+                Uuid::new_v4(),
+                12,
+            )),
+            clock_handle,
+        );
+        let initial = source.bearer().await.unwrap();
+        clock.advance_secs(400);
+        assert_eq!(source.bearer().await.unwrap().id(), initial.id());
+        tokio::time::timeout(Duration::from_secs(2), store.done_notify.notified())
+            .await
+            .expect("terminal status written by soft refresh");
+        let status = store.status.lock().take().unwrap();
+        assert_eq!(status.expected_spec_revision, Some(12));
+        assert_eq!(
+            status.last_apply_error.flatten().as_deref(),
+            Some("wif_reconfiguration_required")
+        );
     }
 }

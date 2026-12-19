@@ -298,6 +298,14 @@ impl UpstreamHealthStateStore for PostgresStorage {
         super::upstream_api_key_stop::record(self, stop).await
     }
 
+    async fn wif_billing_stop_since(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+    ) -> StorageResult<Option<u64>> {
+        super::upstream_api_key_stop::wif_billing_stop_since(self, id, expected_revision).await
+    }
+
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>> {
         super::upstream_api_key_stop::claim(self, token).await
     }

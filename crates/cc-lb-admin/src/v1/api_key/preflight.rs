@@ -203,7 +203,7 @@ async fn preflight(
             base_url.as_ref(),
             workspace_id,
             vertex.as_ref(),
-            false,
+            None,
         )
         .await?;
         return finish_preflight_audit_with_detail(state, identity, outcome, true).await;
@@ -656,7 +656,7 @@ pub(crate) async fn wif_provider_preflight(
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
-    collect_principal: bool,
+    stored: Option<&UpstreamRecord>,
 ) -> Result<PreflightOutcome, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
@@ -683,7 +683,8 @@ pub(crate) async fn wif_provider_preflight(
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
     let workspace_id = validate_wif_workspace_id(kind, workspace_id)?;
     let now = now_unix_secs(state);
-    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config).await {
+    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config, stored).await
+    {
         Ok(minted) => minted,
         Err(UpstreamError::BadRequest {
             error: "wif_preflight_failed",
@@ -713,7 +714,7 @@ pub(crate) async fn wif_provider_preflight(
         vertex,
     )
     .await?;
-    if collect_principal
+    if stored.is_some()
         && let Some(grant) = minted.anthropic_grant.as_ref()
         && let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             service_account_id,

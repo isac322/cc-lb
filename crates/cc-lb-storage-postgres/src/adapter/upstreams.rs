@@ -3,8 +3,8 @@ use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_clock::unix_secs;
 use cc_lb_storage_api::upstream::{
     CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamLinkRecord,
-    UpstreamLinkRelation, UpstreamStatusUpdate, UpstreamWifCreate, WifConfig,
-    canonical_wif_config_hash, credential_failure_is_terminal_for_mode,
+    UpstreamLinkRelation, UpstreamStatusUpdate, UpstreamWifCreate, WIF_RECONFIGURATION_REQUIRED,
+    WifConfig, canonical_wif_config_hash, credential_failure_is_terminal_for_mode,
     has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::{
@@ -113,6 +113,36 @@ impl UpstreamStore for PostgresStorage {
 
     async fn set_status(&self, id: Uuid, status: UpstreamStatusUpdate) -> StorageResult<()> {
         set_split_status(&self.pool, id, status).await
+    }
+
+    async fn clear_wif_credential_failure(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+    ) -> StorageResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        let changed = sqlx::query(
+            "UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, updated_at = NOW()
+              WHERE id = $1 AND spec_revision = $2 AND enabled AND deleted_at IS NULL
+                AND credential_mode = 'wif' AND EXISTS (
+                    SELECT 1 FROM upstream_status_v1 status
+                     WHERE status.upstream_id = upstream_spec_v1.id AND status.last_apply_error = $3
+                )",
+        )
+        .bind(id)
+        .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
+        .bind(WIF_RECONFIGURATION_REQUIRED)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        .rows_affected()
+            != 0;
+        if changed {
+            clear_split_apply_error_in_tx(&mut tx, id).await?;
+            notify(&mut tx, id).await?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(changed)
     }
 
     async fn store_oauth_tokens(
@@ -497,19 +527,27 @@ async fn set_split_wif_credential(
     options: cc_lb_storage_api::WifCredentialWriteOptions,
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
-    let kind_raw: Option<String> = sqlx::query_scalar(
-        "SELECT kind FROM upstream_spec_v1 WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL FOR UPDATE",
+    let previous = sqlx::query(
+        "SELECT spec.kind, spec.base_url, wif.config_hash, spec.vertex_project_id
+           FROM upstream_spec_v1 spec
+           LEFT JOIN upstream_wif_config_v1 wif ON wif.upstream_id = spec.id AND spec.credential_mode = 'wif'
+          WHERE spec.id = $1 AND spec.spec_revision = $2 AND spec.deleted_at IS NULL FOR UPDATE OF spec",
     )
     .bind(id)
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
-    let Some(kind_raw) = kind_raw else {
+    let Some(previous) = previous else {
         tx.rollback().await.map_err(map_sqlx_error)?;
         return Err(conflict("stale upstream revision"));
     };
-    let kind = parse_kind(kind_raw)?;
+    let kind = parse_kind(previous.try_get("kind").map_err(map_sqlx_error)?)?;
+    let previous_url: Option<String> = previous.try_get("base_url").map_err(map_sqlx_error)?;
+    let previous_hash: Option<String> = previous.try_get("config_hash").map_err(map_sqlx_error)?;
+    let previous_project: Option<String> = previous
+        .try_get("vertex_project_id")
+        .map_err(map_sqlx_error)?;
     wif_config
         .validate_for_kind(kind)
         .map_err(|err| StorageError::InvalidInput {
@@ -538,6 +576,9 @@ async fn set_split_wif_credential(
     } else {
         (false, None)
     };
+    let identity_changed = previous_hash.as_deref() != Some(config_hash.as_str())
+        || (update_base_url && next_base_url != previous_url)
+        || (update_vertex_project && next_vertex_project != previous_project);
     let next_quota_project = if kind == UpstreamKind::VertexCredential {
         match &wif_config.exchange {
             cc_lb_domain::WifExchangeConfig::GoogleSts {
@@ -652,7 +693,10 @@ async fn set_split_wif_credential(
         )
         .await?;
     }
-    clear_split_apply_error_in_tx(&mut tx, id).await?;
+    if identity_changed {
+        clear_split_apply_error_in_tx(&mut tx, id).await?;
+        clear_split_wif_billing_stop_in_tx(&mut tx, id).await?;
+    }
 
     notify(&mut tx, id).await?;
     commit_with_record(tx, id).await
@@ -919,15 +963,30 @@ async fn update_split_spec_in_tx(
         return Err(conflict("upstream not found"));
     };
     let base_url_changed = base_url_present && previous_base_url.as_deref() != base_url;
-    let previous_vertex: (Option<String>, Option<String>, Option<bool>, Option<String>) =
-        sqlx::query_as(
-            "SELECT vertex_project_id, vertex_location, vertex_express, vertex_api_version
-           FROM upstream_spec_v1
-          WHERE id = $1 AND deleted_at IS NULL",
-        )
-        .bind(id)
-        .fetch_one(&mut **tx)
-        .await
+    let current = sqlx::query(
+        "SELECT credential_mode, workspace_id, vertex_project_id, vertex_location, vertex_express,
+                vertex_api_version, vertex_quota_project_id
+           FROM upstream_spec_v1 WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let current_project: Option<String> = current
+        .try_get("vertex_project_id")
+        .map_err(map_sqlx_error)?;
+    let current_location: Option<String> =
+        current.try_get("vertex_location").map_err(map_sqlx_error)?;
+    let current_express: Option<bool> =
+        current.try_get("vertex_express").map_err(map_sqlx_error)?;
+    let current_version: Option<String> = current
+        .try_get("vertex_api_version")
+        .map_err(map_sqlx_error)?;
+    let current_mode: String = current.try_get("credential_mode").map_err(map_sqlx_error)?;
+    let current_workspace: Option<String> =
+        current.try_get("workspace_id").map_err(map_sqlx_error)?;
+    let current_quota_project: Option<String> = current
+        .try_get("vertex_quota_project_id")
         .map_err(map_sqlx_error)?;
     let workspace_id_present = update.workspace_id.is_some();
     let workspace_id = update.workspace_id.as_ref().and_then(Option::as_deref);
@@ -951,9 +1010,9 @@ async fn update_split_spec_in_tx(
             ),
         });
     let vertex_identity_changed = vertex_present
-        && (previous_vertex.0 != vertex_project_id
-            || previous_vertex.1 != vertex_location
-            || previous_vertex.2 != vertex_express);
+        && (current_project != vertex_project_id
+            || current_location != vertex_location
+            || current_express != vertex_express);
     let vertex_credential_type_present = update.vertex_credential_type.is_some();
     let vertex_credential_type = update
         .vertex_credential_type
@@ -1020,7 +1079,7 @@ async fn update_split_spec_in_tx(
     if row.is_none() {
         return Err(conflict("stale upstream revision"));
     }
-    let version_changed = vertex_present && previous_vertex.3.as_deref() != vertex_api_version;
+    let version_changed = vertex_present && current_version.as_deref() != vertex_api_version;
     if base_url_changed || vertex_identity_changed || version_changed {
         sqlx::query(
             "DELETE FROM upstream_api_key_stop_v1
@@ -1038,6 +1097,21 @@ async fn update_split_spec_in_tx(
             .execute(&mut **tx)
             .await
             .map_err(map_sqlx_error)?;
+    }
+    if current_mode == "wif" {
+        if api_key_changed || base_url_changed {
+            clear_split_apply_error_in_tx(tx, id).await?;
+        }
+        if api_key_changed
+            || base_url_changed
+            || vertex_identity_changed
+            || version_changed
+            || (workspace_id_present && current_workspace.as_deref() != workspace_id)
+            || (vertex_quota_project_id_present
+                && current_quota_project.as_deref() != vertex_quota_project_id)
+        {
+            clear_split_wif_billing_stop_in_tx(tx, id).await?;
+        }
     }
     Ok(base_url_changed || vertex_identity_changed)
 }
@@ -1245,6 +1319,20 @@ async fn read_split_oauth_token_generation(
         .transpose()
 }
 
+async fn clear_split_wif_billing_stop_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+) -> StorageResult<()> {
+    sqlx::query(
+        "DELETE FROM upstream_api_key_stop_v1 WHERE upstream_id = $1 AND reason = 'billing'",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
 async fn clear_split_apply_error_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
@@ -1348,7 +1436,7 @@ async fn set_split_status(
         ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
     }
     let row = sqlx::query(
-        "SELECT spec.kind, spec.credential_mode, status.last_apply_error, status.last_apply_at, status.last_warmup_at
+        "SELECT spec.kind, spec.credential_mode, spec.enabled, status.last_apply_error, status.last_apply_at, status.last_warmup_at
            FROM upstream_spec_v1 spec
            LEFT JOIN upstream_status_v1 status ON status.upstream_id = spec.id
           WHERE spec.id = $1",
@@ -1396,6 +1484,21 @@ async fn set_split_status(
         "last_warmup_at",
     )?;
 
+    let reports_wif_terminal = mode == Some(CredentialMode::Wif)
+        && patch.last_apply_error.as_ref().and_then(Option::as_deref)
+            == Some(WIF_RECONFIGURATION_REQUIRED);
+    if reports_wif_terminal {
+        let enabled: bool = row
+            .as_ref()
+            .expect("WIF spec exists")
+            .try_get("enabled")
+            .map_err(map_sqlx_error)?;
+        if patch.expected_spec_revision.is_none() || !enabled {
+            return Err(conflict(
+                "terminal WIF status requires an enabled upstream at the observed revision",
+            ));
+        }
+    }
     let previous_last_apply_error = last_apply_error.clone();
     if let Some(value) = patch.last_apply_error
         && (!kind.zip(mode).is_some_and(|(kind, mode)| {
@@ -1437,6 +1540,13 @@ async fn set_split_status(
     .await
     .map_err(map_sqlx_error)?;
     if apply_error_changed {
+        if reports_wif_terminal {
+            sqlx::query("UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, updated_at = NOW() WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        }
         notify(&mut tx, id).await?;
     }
     tx.commit().await.map_err(map_sqlx_error)?;

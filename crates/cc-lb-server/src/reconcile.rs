@@ -395,12 +395,12 @@ impl Reconciler {
 
 /// Hashes the current storage state; `reconcile_once` compares this with the
 /// resident view's hash, and `build_dynamic_view` samples it before reading
-/// any contents. Reconnect-required status writes bump no revision and emit no
-/// NOTIFY, so the upstream material folds that status in: a write that lands
-/// after a build's early sample leaves the resident hash stale and the next
-/// reconcile rebuilds. The material also folds the monotonic OAuth token
-/// generation, so a reconnect that clears the marker again cannot return the
-/// hash to a sample taken before the captured failure.
+/// any contents. Terminal credential status writes can leave the spec revision
+/// unchanged and emit no NOTIFY. Folding that status into the hash lets
+/// reconcile detect writes that land after the view's early sample.
+/// The material also folds the monotonic OAuth token
+/// generation; a verified WIF recheck advances the spec revision instead.
+/// Clearing a failure therefore cannot restore the pre-failure hash.
 #[cfg(test)]
 pub(crate) async fn collect_revision_hash(stores: &Stores) -> StorageResult<u64> {
     collect_revision_hash_for_scope(stores, DynamicViewPluginScope::All).await
@@ -588,9 +588,8 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
     // state, so a view built from contents captured between those writes
     // never matches the post-reconnect hash.
     let material = xxh3_64_with_seed(&record.oauth_token_generation.to_le_bytes(), material);
-    // A runtime refresh failure that requires an operator reconnect is a
-    // status write without NOTIFY; fold it in so the periodic reconcile
-    // rebuilds the view and routing stops picking the dead OAuth account.
+    // Fold in the terminal latch so reconcile sees it even if no notification
+    // or spec revision accompanies the write.
     let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal_for_mode(
         record.kind,
         record.credential_mode,

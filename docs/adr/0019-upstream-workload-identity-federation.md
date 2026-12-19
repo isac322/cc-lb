@@ -34,7 +34,7 @@ Split WIF into pure HTTP-less signing/protocol builders (`crates/cc-lb-wif`, run
   - `aws_sts`: IMDSv2-only (`PUT /latest/api/token`, no IMDSv1 fallback) / IRSA / ECS / env credentials -> `ring::hmac` + `sha2` SigV4 presigned `GetCallerIdentity` (`GoogleSts` only; rejected for Anthropic/OpenAI).
   - `azure_imds`: Azure IMDS (`169.254.169.254/metadata/identity/oauth2/token`, `Metadata: true`), paired with Entra App Registration URIs (`api://<APP_ID>`) via `expected_audience` / `audience_override` (including `GoogleSts.expected_audience` when GCP configures custom Allowed audiences).
   - `spiffe_socket`: `h2` + `UnixStream` minimal protobuf `FetchJWTSVID` over identity `socket_path` or `[upstream_wif.spiffe_socket_path]`.
-- **Stage 2 (`WifExchangeConfig` -> cached token)**: Single-flight coalesced `TwoStageWifMinter` with `SecretString` / `Zeroizing`, TTL refresh before expiry, and `FailurePolicy::ReplicaLocalBackoffOnly` (transient Stage 1/2 errors back off per replica without writing terminal latches to shared DB).
+- **Stage 2 (`WifExchangeConfig` -> cached token)**: `TwoStageWifMinter` coalesces concurrent exchanges and refreshes short-lived tokens before expiry. Transient failures back off per replica. An explicit rejection of the configured grant or scope uses the same persistent credential failure flow as a disconnected OAuth account. Billing refusals suspend the upstream until a leased inference check succeeds.
 
 ### 3. Security Guardrails
 

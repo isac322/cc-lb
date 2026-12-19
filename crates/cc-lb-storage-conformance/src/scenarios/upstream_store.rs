@@ -2221,7 +2221,7 @@ scenario!(
         let after = store.get_by_id(vertex.id).await?.expect("present");
         ensure!(
             after.last_apply_error.as_deref() == Some("transient_retry"),
-            "WIF apply errors must never latch terminal/sticky"
+            "an ambiguous WIF invalid_grant must not latch"
         );
         Ok(())
     }
