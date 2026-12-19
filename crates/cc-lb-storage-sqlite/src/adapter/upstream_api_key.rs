@@ -188,6 +188,36 @@ impl UpstreamApiKeyStore for SqliteStorage {
         }
     }
 
+    async fn mark_openai_org_reporting_credential_denied_for_org(
+        &self,
+        org_id: &str,
+        expected_revision: u64,
+        updated_at_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let changed = sqlx::query(
+            "UPDATE openai_org_reporting_credentials_v1
+                SET status = 'denied',
+                    revision = revision + 1,
+                    updated_at_unix_secs = ?1,
+                    poll_claim_lease_until_unix_secs = NULL
+              WHERE organization_id = ?2 AND status = 'configured' AND revision = ?3",
+        )
+        .bind(u64_to_i64(
+            updated_at_unix_secs,
+            "credential denied updated_at_unix_secs",
+        )?)
+        .bind(org_id)
+        .bind(u64_to_i64(expected_revision, "credential revision")?)
+        .execute(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        if changed.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(conflict("OpenAI org reporting credential revision changed"))
+        }
+    }
+
     async fn replace_openai_org_reporting_credential(
         &self,
         write: &OpenAiOrganizationReportingCredentialWrite,

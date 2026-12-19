@@ -1477,6 +1477,172 @@ async fn openai_wif_prefers_per_org_reporting_credential_over_singleton() {
 }
 
 #[tokio::test]
+async fn openai_scoped_org_never_falls_back_to_singleton_and_marks_org_denied_on_401() {
+    // 1. Missing per-org reporting key must fail closed rather than using singleton.
+    let fake_ok = OpenAiFake::spawn(false).await;
+    let fixture = Fixture::new_with_openai(fake_ok.url.clone(), fake_ok.url.clone()).await;
+    fixture.configure_openai_admin().await;
+
+    let org_id = "org-wifScopedNoKey";
+    let upstream = UpstreamStore::create_wif(
+        fixture.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif-scoped-missing".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_scope01".to_owned(),
+                    service_account_id: "user-scope01".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create OpenAI WIF upstream");
+    fixture
+        .storage
+        .set_upstream_openai_reporting_scope(
+            upstream.id,
+            Some(Some(org_id)),
+            Some(Some("proj_scoped")),
+            NOW,
+        )
+        .await
+        .expect("set openai_org_id");
+
+    fixture.tick().await;
+    assert!(
+        fake_ok.requests().is_empty(),
+        "scoped org must never fall back to deployment singleton when org key is absent"
+    );
+    let details_missing = fixture.details(upstream.id).await;
+    assert_eq!(
+        details_missing.provider_report_state,
+        Some(cc_lb_storage_api::ProviderReportState::NotConfigured)
+    );
+
+    // 2. Per-org credential returns 401 -> org row marked Denied; deployment singleton stays Configured.
+    let deny_router = Router::new()
+        .route(
+            "/v1/organization/usage/completions",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": "denied"})),
+                )
+            }),
+        )
+        .route(
+            "/v1/organization/costs",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": "denied"})),
+                )
+            }),
+        );
+    let deny_url = serve(deny_router).await;
+    let fixture_deny = Fixture::new_with_openai(deny_url.clone(), deny_url).await;
+    fixture_deny.configure_openai_admin().await;
+
+    let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
+    let ciphertext = fixture_deny
+        .aead
+        .encrypt(b"sk-admin-org-denied", &aad)
+        .expect("seal per-org credential");
+    fixture_deny
+        .storage
+        .upsert_openai_org_reporting_credential_for_org(
+            &cc_lb_storage_api::OpenAiOrgReportingCredentialUpsert {
+                organization_id: org_id.to_owned(),
+                label: Some("Scoped Org".to_owned()),
+                encrypted_secret_ciphertext: ciphertext,
+                redacted_hint: "sk-...nied".to_owned(),
+                status: OpenAiOrganizationReportingCredentialStatus::Configured,
+                updated_at_unix_secs: NOW,
+            },
+        )
+        .await
+        .expect("store per-org credential");
+    let denied_upstream = UpstreamStore::create_wif(
+        fixture_deny.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif-scoped-denied".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture_deny.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_scope02".to_owned(),
+                    service_account_id: "user-scope02".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create denied OpenAI WIF upstream");
+    fixture_deny
+        .storage
+        .set_upstream_openai_reporting_scope(
+            denied_upstream.id,
+            Some(Some(org_id)),
+            Some(Some("proj_scoped")),
+            NOW,
+        )
+        .await
+        .expect("set openai_org_id");
+
+    fixture_deny.tick().await;
+
+    let org_row = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("read org row")
+        .expect("org row exists");
+    assert_eq!(
+        org_row.status,
+        OpenAiOrganizationReportingCredentialStatus::Denied
+    );
+    let singleton = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential()
+        .await
+        .expect("read singleton")
+        .expect("singleton exists");
+    assert_eq!(
+        singleton.status,
+        OpenAiOrganizationReportingCredentialStatus::Configured,
+        "per-org 401 must not mark the deployment singleton Denied"
+    );
+
+    // 3. Subsequent tick with Denied per-org row must still fail closed (never fall back to singleton).
+    let details_denied = fixture_deny.details(denied_upstream.id).await;
+    assert_eq!(
+        details_denied.provider_report_state,
+        Some(cc_lb_storage_api::ProviderReportState::Denied)
+    );
+}
+
+#[tokio::test]
 async fn scheduler_rejects_retry_when_openai_reporting_scope_changes_before_claim() {
     let fake = OpenAiFake::spawn(false).await;
     let fixture = Fixture::new_with_openai(fake.url.clone(), fake.url.clone()).await;

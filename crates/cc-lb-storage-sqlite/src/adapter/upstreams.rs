@@ -829,11 +829,39 @@ async fn set_split_wif_credential(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-    sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ?")
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
+    // Preserve explicit OpenAI reporting scope (openai_org_id / project_id)
+    // across static-key -> WIF switch and WIF edits while dropping static key
+    // metadata and poll state.
+    sqlx::query(
+        "DELETE FROM upstream_api_key_details_v1
+          WHERE upstream_id = ?
+            AND NOT (openai_org_id IS NOT NULL OR (provider = 'openai' AND project_id IS NOT NULL))",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "UPDATE upstream_api_key_details_v1
+            SET key_hint = '',
+                verified = 0,
+                key_class = 'unknown',
+                api_key_id = NULL,
+                wif_principal_json = NULL,
+                usage_report_state = NULL,
+                provider_report_state = NULL,
+                provider_report_status_metadata_json = NULL,
+                usage_poll_failures = 0,
+                usage_next_poll_after_unix_secs = NULL,
+                usage_poll_claim_token = NULL,
+                usage_poll_claim_lease_until_unix_secs = NULL,
+                updated_at_unix_secs = CAST(strftime('%s', 'now') AS INTEGER)
+          WHERE upstream_id = ?",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
     sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
         .bind(id.to_string())
         .execute(&mut *tx)

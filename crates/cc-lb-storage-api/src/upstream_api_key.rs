@@ -510,6 +510,23 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         })
     }
 
+    /// Marks a per-organization OpenAI reporting credential denied after a
+    /// 401/403. The revision fence prevents an older poll from overwriting a
+    /// replacement credential for the same organization.
+    async fn mark_openai_org_reporting_credential_denied_for_org(
+        &self,
+        org_id: &str,
+        expected_revision: u64,
+        updated_at_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let _ = (org_id, expected_revision, updated_at_unix_secs);
+        Err(StorageError::Fatal {
+            message:
+                "mark_openai_org_reporting_credential_denied_for_org is not implemented for this storage backend"
+                    .to_owned(),
+        })
+    }
+
     /// Returns the encrypted deployment-scoped OpenAI organization reporting
     /// credential for internal consumers that already hold the deployment AEAD.
     /// Backends that do not yet implement the credential table return
