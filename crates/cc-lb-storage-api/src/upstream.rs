@@ -12,6 +12,10 @@ pub use cc_lb_domain::{
 use crate::StorageResult;
 
 pub use cc_lb_domain::UpstreamKind;
+
+/// A provider definitively rejected the configured WIF token exchange.
+pub const WIF_RECONFIGURATION_REQUIRED: &str = "wif_reconfiguration_required";
+
 /// Returns whether a credential failure reason is terminal for an upstream kind.
 pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) -> bool {
     credential_failure_is_terminal_for_mode(kind, kind.default_credential_mode(), reason)
@@ -19,14 +23,14 @@ pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) 
 
 /// Returns whether a credential failure reason is terminal for `(kind, credential_mode)`.
 ///
-/// Keyless WIF upstreams always use replica-local backoff and never latch permanent DB errors.
+/// For WIF, only a definitive token exchange configuration failure latches.
 pub fn credential_failure_is_terminal_for_mode(
     kind: UpstreamKind,
     credential_mode: CredentialMode,
     reason: Option<&str>,
 ) -> bool {
     if credential_mode == CredentialMode::Wif {
-        return false;
+        return reason == Some(WIF_RECONFIGURATION_REQUIRED);
     }
     match kind {
         UpstreamKind::VertexCredential => {
@@ -232,9 +236,9 @@ pub struct UpstreamUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpstreamStatusUpdate {
-    /// For OAuth records, terminal refresh failures cannot be replaced by
-    /// nonterminal errors or cleared through status updates.
-    /// Credential writes clear them.
+    /// Nonterminal status updates cannot overwrite sticky credential failures.
+    /// Credential replacement clears them. A WIF terminal update requires the
+    /// current spec revision and advances it when the upstream becomes terminal.
     pub last_apply_error: Option<Option<String>>,
     pub last_apply_at_unix_secs: Option<Option<u64>>,
     /// When `Some(value)`, write `value` to `upstream_status_v1.last_warmup_at`.
@@ -364,6 +368,19 @@ pub trait UpstreamStore: Send + Sync {
         update: UpstreamUpdate,
     ) -> StorageResult<UpstreamRecord>;
     async fn set_status(&self, id: Uuid, status: UpstreamStatusUpdate) -> StorageResult<()>;
+    /// Clears the sticky WIF auth failure after a verified exchange on the live,
+    /// enabled upstream at `expected_revision`. On success, advances the spec
+    /// revision by one and leaves any billing stop intact.
+    async fn clear_wif_credential_failure(
+        &self,
+        _id: Uuid,
+        _expected_revision: u64,
+    ) -> StorageResult<bool> {
+        Err(crate::StorageError::Fatal {
+            message: "clear_wif_credential_failure requires a WIF-aware storage implementation"
+                .to_owned(),
+        })
+    }
     async fn store_oauth_tokens(
         &self,
         id: Uuid,

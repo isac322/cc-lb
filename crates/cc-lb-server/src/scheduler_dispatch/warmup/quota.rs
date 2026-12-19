@@ -172,6 +172,7 @@ pub(super) fn warmup_preflight_reject(upstream: &UpstreamRecord) -> Option<Warmu
         upstream.kind,
         UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
     ) || !upstream.warmup_enabled
+        || crate::vertex_status::wif_requires_reconfiguration(upstream)
     {
         return Some(WarmupPreflightReject::Skip(
             WarmupSkipReason::UpstreamDisabled,

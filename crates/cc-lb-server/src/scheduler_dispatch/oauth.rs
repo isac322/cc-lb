@@ -312,6 +312,9 @@ impl SchedulerDispatch {
         else {
             return Ok(JobOutcome::Skip);
         };
+        if upstream.credential_mode == cc_lb_domain::CredentialMode::Wif {
+            return Ok(JobOutcome::Skip);
+        }
         let traceparent = job.traceparent.clone();
         if oauth_refresh_job_is_superseded(&job, &upstream, self.aead.as_ref()) {
             return self

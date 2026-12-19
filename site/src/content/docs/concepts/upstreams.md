@@ -84,7 +84,9 @@ A key created for one workspace is bound to it: Anthropic reports the workspace 
 
 `GET /admin/v1/upstreams/{id}/usage` returns either `real` figures from Anthropic's usage report or `estimated` figures from cc-lb's own request log. Reported usage needs an org-scoped key, a linked account whose org role can read usage reports, and a `base_url` of exactly `https://api.anthropic.com`. Bound keys, custom endpoints, and accounts without the role stay estimated, and the response's `fix.code` names the change that would unlock reported usage. A background job refreshes reported usage every five minutes by default; when reports stop arriving, the last report is kept and marked stale.
 
-Credits used are always an estimate at list price, because Anthropic reports tokens per key, not cost. Anthropic has no API for the credit balance, so cc-lb does not show one. When the upstream's latest request was refused for a billing reason (out of credits, a spend limit, the tier's monthly cap, or a payment problem), the month summary reports that billing stop. Any later request outcome that is not a billing refusal clears it, whether that request succeeded or failed for another reason.
+Credits used are an estimate at list price. Anthropic reports token counts and has no API for the credit balance. For stored keys, the month summary shows a billing refusal until the next request finishes with a different outcome.
+
+For workload identity federation (WIF), the summary shows the active billing stop even if another upstream served the request. A worker uses a fresh credential to check recovery with a small, potentially billable inference request. If the issuer rejects the configured grant or scope, cc-lb stops automatic requests. Fix the WIF settings or provider permissions and run **Re-check**.
 
 ### Endpoint and security
 

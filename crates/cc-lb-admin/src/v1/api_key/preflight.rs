@@ -203,10 +203,10 @@ async fn preflight(
             base_url.as_ref(),
             workspace_id,
             vertex.as_ref(),
-            false,
+            None,
         )
         .await?;
-        return finish_preflight_audit_with_detail(state, identity, outcome, true).await;
+        return finish_preflight_audit_with_detail(state, identity, outcome.provider, true).await;
     }
     if body
         .credential_mode
@@ -650,15 +650,46 @@ pub(crate) fn validate_wif_workspace_id(
     Ok(trimmed)
 }
 
-pub(crate) async fn wif_provider_preflight(
+pub(super) struct WifPreflight {
+    pub(super) provider: PreflightOutcome,
+    pub(super) exchanged: bool,
+}
+
+impl WifPreflight {
+    pub(super) async fn resume_after_recheck(
+        &self,
+        store: &dyn cc_lb_storage_api::Storage,
+        record: &UpstreamRecord,
+    ) -> Result<u64, UpstreamError> {
+        let mut revision = record.revision;
+        // The exchange proves the grant works. Inference can still be
+        // unfunded, so only the leased worker may lift a billing stop.
+        if self.exchanged {
+            if cc_lb_storage_api::credential_failure_is_terminal_for_mode(
+                record.kind,
+                record.credential_mode,
+                record.last_apply_error.as_deref(),
+            ) && store
+                .clear_wif_credential_failure(record.id, revision)
+                .await?
+            {
+                revision += 1;
+            }
+            store.expedite_api_key_probe(record.id, revision).await?;
+        }
+        Ok(revision)
+    }
+}
+
+pub(super) async fn wif_provider_preflight(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
-    collect_principal: bool,
-) -> Result<PreflightOutcome, UpstreamError> {
+    stored: Option<&UpstreamRecord>,
+) -> Result<WifPreflight, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
             field: "kind".to_owned(),
@@ -684,7 +715,8 @@ pub(crate) async fn wif_provider_preflight(
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
     let workspace_id = validate_wif_workspace_id(kind, workspace_id)?;
     let now = now_unix_secs(state);
-    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config).await {
+    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config, stored).await
+    {
         Ok(minted) => minted,
         Err(UpstreamError::BadRequest {
             error: "wif_preflight_failed",
@@ -700,7 +732,10 @@ pub(crate) async fn wif_provider_preflight(
                 },
             );
             outcome.access.last_error = Some(detail);
-            return Ok(outcome);
+            return Ok(WifPreflight {
+                provider: outcome,
+                exchanged: false,
+            });
         }
         Err(other) => return Err(other),
     };
@@ -714,7 +749,7 @@ pub(crate) async fn wif_provider_preflight(
         vertex,
     )
     .await?;
-    if collect_principal
+    if stored.is_some()
         && let Some(grant) = minted.anthropic_grant.as_ref()
         && let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             service_account_id,
@@ -761,7 +796,10 @@ pub(crate) async fn wif_provider_preflight(
         outcome.access.provider_report_state = Some(report_state);
         outcome.access.wif_principal = Some(principal);
     }
-    Ok(outcome)
+    Ok(WifPreflight {
+        provider: outcome,
+        exchanged: true,
+    })
 }
 
 pub(crate) async fn probe_wif_minted_outcome(
@@ -2390,6 +2428,111 @@ pub(crate) const fn verdict_label(verdict: PreflightVerdict) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn wif_exchange_repair_resumes_billing_checks_even_when_inference_is_denied() {
+        use cc_lb_storage_api::{
+            ApiKeyStop, ApiKeyStopReason, MetaStore, UpstreamHealthStateStore,
+            UpstreamStatusUpdate, UpstreamStore, UpstreamWifCreate, WIF_RECONFIGURATION_REQUIRED,
+        };
+        use uuid::Uuid;
+
+        let clock = std::sync::Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+        let db = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock)
+            .await
+            .unwrap();
+        db.initialize().await.unwrap();
+        for status in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
+            let id = Uuid::new_v4();
+            let kind = UpstreamKind::AnthropicApiKey;
+            let record = db
+                .create_wif(UpstreamWifCreate {
+                    id,
+                    name: id.to_string(),
+                    kind,
+                    base_url: None,
+                    warmup_enabled: false,
+                    warmup_dialect_plugin: None,
+                    workspace_id: None,
+                    vertex: None,
+                    vertex_quota_project_id: None,
+                    wif_config: WifConfig::for_identity(
+                        "qa",
+                        cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                            federation_rule_id: "fdrl_test".into(),
+                            organization_id: "org_test".into(),
+                            service_account_id: "svac_test".into(),
+                            workspace_id: None,
+                            expected_audience: "https://api.anthropic.com".into(),
+                        },
+                    ),
+                })
+                .await
+                .unwrap();
+            let generation = Uuid::new_v4();
+            assert!(
+                db.record_api_key_stop(&ApiKeyStop {
+                    upstream_id: id,
+                    revision: record.revision,
+                    reason: ApiKeyStopReason::Billing,
+                    model: "claude-test".into(),
+                    generation,
+                    failures: 0,
+                })
+                .await
+                .unwrap()
+            );
+            db.set_status(
+                id,
+                UpstreamStatusUpdate {
+                    expected_spec_revision: Some(record.revision),
+                    last_apply_error: Some(Some(WIF_RECONFIGURATION_REQUIRED.into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let blocked = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            let mut check = WifPreflight {
+                exchanged: false,
+                provider: provider_outcome_with_hint(
+                    None,
+                    1_800_000_000,
+                    kind,
+                    None,
+                    provider_status_result(status).unwrap(),
+                ),
+            };
+            check.resume_after_recheck(&db, &blocked).await.unwrap();
+            assert!(
+                db.claim_api_key_probe(Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                UpstreamStore::get_by_id(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_apply_error
+                    .as_deref(),
+                Some(WIF_RECONFIGURATION_REQUIRED)
+            );
+            check.exchanged = true;
+            check.resume_after_recheck(&db, &blocked).await.unwrap();
+            let restored = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            assert!(restored.last_apply_error.is_none(), "{status}");
+            let due = db
+                .claim_api_key_probe(Uuid::new_v4())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(due.generation, generation);
+            assert_eq!(due.revision, restored.revision);
+        }
+    }
 
     struct FixtureTokenTransport;
 

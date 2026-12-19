@@ -17,7 +17,7 @@ pub use cc_lb_credential_runtime::MintedCredential;
 use cc_lb_credential_runtime::{
     AnthropicGrant, CLOUD_PLATFORM_SCOPE, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES,
     MintError, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
-    TransportError, generate_iam_access_token, parse_google_token_response,
+    TransportError, generate_iam_access_token, parse_google_sts_token_response,
 };
 use cc_lb_domain::{
     OpenaiSubjectTokenType, UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource,
@@ -106,16 +106,32 @@ pub enum WifError {
     /// Stage 2 endpoint rejected the exchange request or returned an invalid payload.
     #[error("stage 2 token exchange failed ({0})")]
     Stage2(MintError),
+    /// Google IAM impersonation failed after exchanging the federated subject.
+    #[error("stage 2 IAM impersonation failed ({0})")]
+    Iam(#[from] MintError),
     /// Invalid provider / WIF configuration prevented minting.
     #[error("invalid WIF configuration: {0}")]
     Config(String),
 }
 
 impl WifError {
-    /// Maps any WIF failure into a coarse, non-terminal [`MintError`] (replicas back off locally).
+    /// Returns the reason to stop minting until the WIF configuration is rechecked.
+    pub const fn terminal_reason(&self) -> Option<&'static str> {
+        self.to_mint_error()
+            .terminal_reason_with(FailurePolicy::Wif)
+    }
+
+    /// Converts a WIF failure to the credential runtime's error type.
     pub const fn to_mint_error(&self) -> MintError {
         match self {
             Self::Stage2(mint) => *mint,
+            // OAuth codes from the IAM API are not rejections of the WIF exchange.
+            Self::Iam(
+                MintError::UnauthorizedClient
+                | MintError::UnsupportedGrantType
+                | MintError::InvalidScope,
+            ) => MintError::Transport,
+            Self::Iam(mint) => *mint,
             Self::Transport(
                 TransportError::Timeout
                 | TransportError::Network
@@ -371,22 +387,24 @@ fn parse_standard_oauth_exchange_response(
     if response.body.len() > MAX_WIF_TOKEN_BYTES {
         return Err(WifError::Stage2(MintError::ResponseTooLarge));
     }
-    if response.status == 401 {
-        return Err(WifError::Stage2(MintError::Unauthorized));
-    }
-    if response.status == 403 {
-        return Err(WifError::Stage2(MintError::PermissionDenied));
-    }
-    if response.status == 400 {
-        let error_code = serde_json::from_slice::<serde_json::Value>(&response.body)
+    if matches!(response.status, 400 | 401 | 403) {
+        let error = serde_json::from_slice::<serde_json::Value>(&response.body);
+        let code = error
+            .as_ref()
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
-        let mapped = match error_code.as_deref() {
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str);
+        let mapped = match code {
             Some("invalid_grant") => MintError::InvalidGrant,
             Some("invalid_client") => MintError::InvalidClient,
             Some("unauthorized_client") => MintError::UnauthorizedClient,
+            Some("unsupported_grant_type") => MintError::UnsupportedGrantType,
             Some("invalid_scope") => MintError::InvalidScope,
-            _ => MintError::Transport,
+            _ => match response.status {
+                401 => MintError::Unauthorized,
+                403 => MintError::PermissionDenied,
+                _ => MintError::Transport,
+            },
         };
         return Err(WifError::Stage2(mapped));
     }
@@ -650,14 +668,13 @@ pub async fn exchange_google_sts(
                 body: body.to_vec(),
             })
             .await?;
-        parse_google_token_response(
+        parse_google_sts_token_response(
             TokenResponse {
                 status: response.status,
                 headers: response.headers,
                 body: response.body,
             },
             clock(),
-            false,
         )
         .map_err(WifError::Stage2)
     };
@@ -675,10 +692,9 @@ pub async fn exchange_google_sts(
                 &scope_list,
                 quota_project_id,
                 clock(),
-                || async { exchange_sts().await.map_err(|e| e.to_mint_error()) },
+                exchange_sts,
             )
-            .await
-            .map_err(WifError::Stage2)?
+            .await?
         }
     };
     credential.quota_project = quota_project_id.map(str::to_owned);
@@ -943,7 +959,7 @@ impl CredentialMinter for TwoStageWifMinter {
     }
 
     fn failure_policy(&self) -> FailurePolicy {
-        FailurePolicy::ReplicaLocalBackoffOnly
+        FailurePolicy::Wif
     }
 
     fn refresh_policy(&self) -> RefreshPolicy {
@@ -1100,10 +1116,7 @@ mod tests {
         assert_eq!(grant.scopes, ["org:admin", "workspace:developer"]);
         assert_eq!(grant.workspace_id.as_deref(), Some("wrkspc_Test"));
         assert_eq!(minted.expires_at_unix, 1_700_000_900);
-        assert_eq!(
-            minter.failure_policy(),
-            FailurePolicy::ReplicaLocalBackoffOnly
-        );
+        assert_eq!(minter.failure_policy(), FailurePolicy::Wif);
         assert_eq!(minter.refresh_policy(), RefreshPolicy::PROPORTIONAL_DEFAULT);
         let reqs = transport.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reqs.len(), 1);
@@ -1162,6 +1175,152 @@ mod tests {
         assert_eq!(parsed["subject_token_type"], TOKEN_TYPE_JWT);
         assert_eq!(parsed["identity_provider_id"], "idp_abc");
         assert_eq!(parsed["service_account_id"], "sa_xyz");
+    }
+
+    #[test]
+    fn token_exchange_preserves_explicit_oauth_errors_without_latching_ambiguous_codes() {
+        let cases: [(&[u8], MintError, Option<&str>); 5] = [
+            (
+                br#"{"error":"unauthorized_client"}"#,
+                MintError::UnauthorizedClient,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"unsupported_grant_type"}"#,
+                MintError::UnsupportedGrantType,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"invalid_scope"}"#,
+                MintError::InvalidScope,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"invalid_client"}"#,
+                MintError::InvalidClient,
+                None,
+            ),
+            (
+                br#"{"error":"invalid_grant"}"#,
+                MintError::InvalidGrant,
+                None,
+            ),
+        ];
+
+        for status in [400, 401, 403] {
+            for (body, expected, reason) in cases {
+                let standard = parse_standard_oauth_exchange_response(
+                    Stage2Response {
+                        status,
+                        headers: vec![],
+                        body: body.to_vec(),
+                    },
+                    1_700_000_000,
+                    false,
+                )
+                .expect_err("Anthropic/OpenAI token rejection");
+                let google = parse_google_sts_token_response(
+                    TokenResponse {
+                        status,
+                        headers: vec![],
+                        body: body.to_vec(),
+                    },
+                    1_700_000_000,
+                )
+                .map_err(WifError::Stage2)
+                .expect_err("Google STS token rejection");
+                for error in [standard, google] {
+                    assert_eq!(error.to_mint_error(), expected, "HTTP {status}");
+                    assert_eq!(error.terminal_reason(), reason, "HTTP {status}");
+                }
+            }
+        }
+
+        let nested_code = br#"{"error":{"code":"unauthorized_client"}}"#.as_slice();
+        let exact_code = br#"{"error":"unauthorized_client"}"#.as_slice();
+        for (status, body, expected) in [
+            (401, nested_code, MintError::Unauthorized),
+            (403, nested_code, MintError::PermissionDenied),
+            (429, exact_code, MintError::Transport),
+            (500, exact_code, MintError::Transport),
+        ] {
+            let standard = parse_standard_oauth_exchange_response(
+                Stage2Response {
+                    status,
+                    headers: vec![],
+                    body: body.to_vec(),
+                },
+                1_700_000_000,
+                false,
+            )
+            .expect_err("non-OAuth rejection");
+            let google = parse_google_sts_token_response(
+                TokenResponse {
+                    status,
+                    headers: vec![],
+                    body: body.to_vec(),
+                },
+                1_700_000_000,
+            )
+            .map_err(WifError::Stage2)
+            .expect_err("non-OAuth rejection");
+            for error in [standard, google] {
+                assert_eq!(error.to_mint_error(), expected, "HTTP {status}");
+                assert_eq!(error.terminal_reason(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn iam_impersonation_errors_do_not_latch_but_sts_errors_do() {
+        let audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s";
+        let subject_provider = StaticSubjectProvider {
+            token: SubjectToken {
+                token: Zeroizing::new(fake_jwt_with_aud(&format!(r#""{audience}""#))),
+                kind: SubjectTokenKind::Jwt,
+                expires_at_unix_secs: None,
+            },
+        };
+        let reply = |status, body: &[u8]| {
+            Ok(Stage2Response {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            })
+        };
+        let clock: UnixClockFn = Arc::new(|| 1_700_000_000);
+        let exchange = |transport: Arc<dyn Stage2Transport>| {
+            exchange_google_sts(
+                transport,
+                &subject_provider,
+                audience,
+                None,
+                Some("runner@proj.iam.gserviceaccount.com"),
+                None,
+                &[],
+                &clock,
+            )
+        };
+
+        let transport = RecordingStage2Transport::new(vec![
+            reply(
+                200,
+                br#"{"access_token":"sts-token","token_type":"Bearer","expires_in":3600}"#,
+            ),
+            reply(400, br#"{"error":"invalid_scope"}"#),
+        ]);
+        let error = exchange(transport).await.expect_err("IAM error");
+        assert!(matches!(error, WifError::Iam(MintError::InvalidScope)));
+        assert_eq!(error.terminal_reason(), None);
+
+        let transport =
+            RecordingStage2Transport::new(vec![reply(403, br#"{"error":"invalid_scope"}"#)]);
+        let error = exchange(transport).await.expect_err("STS error");
+        assert!(matches!(error, WifError::Stage2(MintError::InvalidScope)));
+        assert_eq!(
+            error.terminal_reason(),
+            Some("wif_reconfiguration_required")
+        );
     }
 
     #[tokio::test]

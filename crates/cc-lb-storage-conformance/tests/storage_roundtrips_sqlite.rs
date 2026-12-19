@@ -832,6 +832,14 @@ upstream_api_key_stop_store_sqlite_test!(
     api_key_stop_survives_restart_sqlite,
     stops_survive_restart
 );
+upstream_api_key_stop_store_sqlite_test!(
+    wif_billing_stop_follows_identity_sqlite,
+    wif_billing_stop_follows_identity
+);
+upstream_api_key_stop_store_sqlite_test!(
+    wif_terminal_auth_suspends_automated_requests_sqlite,
+    wif_terminal_auth_suspends_automated_requests
+);
 
 macro_rules! upstream_api_key_store_sqlite_test {
     ($test_name:ident, $scenario:ident) => {

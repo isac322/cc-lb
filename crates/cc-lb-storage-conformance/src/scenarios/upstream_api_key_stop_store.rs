@@ -1,13 +1,16 @@
-//! Replicated API-key stop conformance: billing and invalid stops on API-key upstreams.
+//! Replicated stop conformance for stored API keys and WIF upstreams.
 //! Every scenario runs unchanged against SQLite and Postgres and needs no clock control:
 //! `RetryAfter(0)` and `expedite_api_key_probe` make a stop due "now".
 
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
+use cc_lb_domain::{WifExchangeConfig, WifSubjectSource};
+use cc_lb_storage_api::upstream::{UpstreamStatusUpdate, WIF_RECONFIGURATION_REQUIRED};
 use cc_lb_storage_api::{
-    ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, UpstreamCreate, UpstreamHealthStateStore,
-    UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamUpdate,
+    ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, UpstreamApiKeyStore, UpstreamCreate,
+    UpstreamHealthStateStore, UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamUpdate,
+    UpstreamWifCreate, WifConfig,
 };
 use uuid::Uuid;
 
@@ -24,6 +27,8 @@ where
     probe_claim_is_exclusive_and_outcomes_are_fenced(Arc::clone(&backend)).await?;
     probe_outcomes_reschedule_recover_and_invalidate(Arc::clone(&backend)).await?;
     expedite_and_clear_invalid_are_guarded(Arc::clone(&backend)).await?;
+    wif_billing_stop_follows_identity(Arc::clone(&backend)).await?;
+    wif_terminal_auth_suspends_automated_requests(Arc::clone(&backend)).await?;
     stops_survive_restart(backend).await
 }
 
@@ -242,6 +247,251 @@ scenario!(
         let retained = store.list_api_key_stops().await?;
         ensure!(retained.len() == 1 && retained[0].revision == changed.revision);
         ensure!(retained[0].reason == ApiKeyStopReason::Billing);
+        Ok(())
+    }
+);
+
+scenario!(wif_billing_stop_follows_identity, |storage| async move {
+    let store = storage.as_ref();
+    let upstream = create_wif_upstream(store, "wif-stop-identity").await?;
+    let stop_before = stop(&upstream, ApiKeyStopReason::Billing);
+    ensure!(
+        !store
+            .record_api_key_stop(&ApiKeyStop {
+                revision: upstream.revision + 1,
+                ..stop_before.clone()
+            })
+            .await?
+    );
+    ensure!(
+        !store
+            .record_api_key_stop(&stop(&upstream, ApiKeyStopReason::Invalid))
+            .await?
+    );
+    ensure!(store.record_api_key_stop(&stop_before).await?);
+    ensure!(
+        !store
+            .record_api_key_stop(&stop(&upstream, ApiKeyStopReason::Invalid))
+            .await?
+    );
+    let observed = store
+        .wif_billing_stop_since(upstream.id, upstream.revision)
+        .await?;
+    ensure!(observed.is_some_and(|secs| secs > 0));
+
+    let renamed = UpstreamStore::update(
+        store,
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            name: Some("wif-stop-identity-renamed".to_owned()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    ensure!(
+        store
+            .wif_billing_stop_since(upstream.id, renamed.revision)
+            .await?
+            == observed
+    );
+    ensure!(
+        store
+            .wif_billing_stop_since(upstream.id, upstream.revision)
+            .await?
+            .is_none()
+    );
+    ensure!(
+        store
+            .expedite_api_key_probe(upstream.id, renamed.revision)
+            .await?
+    );
+
+    let disabled = set_enabled(store, &renamed, false).await?;
+    ensure!(
+        store
+            .wif_billing_stop_since(upstream.id, disabled.revision)
+            .await?
+            .is_none()
+    );
+    ensure!(store.list_api_key_stops().await?.is_empty());
+    ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+    ensure!(
+        !store
+            .record_api_key_stop(&stop(&disabled, ApiKeyStopReason::Billing))
+            .await?
+    );
+
+    let enabled = set_enabled(store, &disabled, true).await?;
+    ensure!(
+        store
+            .wif_billing_stop_since(upstream.id, enabled.revision)
+            .await?
+            == observed
+    );
+    let lease = Uuid::new_v4();
+    let claimed = require_claim(store, lease).await?;
+    ensure!(claimed.revision == enabled.revision && claimed.generation == stop_before.generation);
+    ensure!(
+        !store
+            .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Invalid)
+            .await?
+    );
+
+    let rotated = store
+        .set_wif_credential(upstream.id, enabled.revision, wif_config("replacement"))
+        .await?;
+    ensure!(store.list_api_key_stops().await?.is_empty());
+    ensure!(
+        store
+            .wif_billing_stop_since(upstream.id, rotated.revision)
+            .await?
+            .is_none()
+    );
+    ensure!(!store.record_api_key_stop(&claimed).await?);
+    ensure!(
+        !store
+            .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Recovered)
+            .await?
+    );
+    ensure!(
+        store
+            .record_api_key_stop(&stop(&rotated, ApiKeyStopReason::Billing))
+            .await?
+    );
+
+    let moved = UpstreamStore::update(
+        store,
+        rotated.id,
+        rotated.revision,
+        UpstreamUpdate {
+            base_url: Some(Some("https://replacement.example.test".parse()?)),
+            ..Default::default()
+        },
+    )
+    .await?;
+    ensure!(
+        store
+            .wif_billing_stop_since(moved.id, moved.revision)
+            .await?
+            .is_none()
+    );
+    ensure!(store.list_api_key_stops().await?.is_empty());
+    Ok(())
+});
+
+scenario!(
+    wif_terminal_auth_suspends_automated_requests,
+    |storage| async move {
+        let store = storage.as_ref();
+        let mut upstream = create_wif_upstream(store, "wif-stop-auth").await?;
+        let id = upstream.id;
+        let terminal_status = |expected_spec_revision| UpstreamStatusUpdate {
+            expected_spec_revision,
+            last_apply_error: Some(Some(WIF_RECONFIGURATION_REQUIRED.to_owned())),
+            ..Default::default()
+        };
+        let now = 1_900_000_000;
+        let poll_count = |id| store.list_api_key_usage_poll_candidates(now, Some(id), 1);
+
+        ensure!(poll_count(id).await?.len() == 1);
+        ensure!(
+            store
+                .record_api_key_stop(&stop(&upstream, ApiKeyStopReason::Billing))
+                .await?
+        );
+        ensure!(store.expedite_api_key_probe(id, upstream.revision).await?);
+        ensure!(store.set_status(id, terminal_status(None)).await.is_err());
+        ensure!(
+            store
+                .set_status(id, terminal_status(Some(upstream.revision + 1)))
+                .await
+                .is_err()
+        );
+        store
+            .set_status(id, terminal_status(Some(upstream.revision)))
+            .await?;
+        let latched = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(latched.revision == upstream.revision + 1);
+        ensure!(
+            !store
+                .clear_wif_credential_failure(id, upstream.revision)
+                .await?
+        );
+        ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+        ensure!(poll_count(id).await?.is_empty());
+        ensure!(
+            !store
+                .claim_api_key_usage_poll(id, latched.revision, Uuid::new_v4(), now + 5, "", now)
+                .await?
+        );
+
+        store
+            .set_last_apply_error(id, Some("invalid_grant".to_owned()))
+            .await?;
+        store.set_last_apply_error(id, None).await?;
+        upstream = store
+            .set_wif_credential(id, latched.revision, wif_config("original"))
+            .await?;
+        ensure!(upstream.last_apply_error.as_deref() == Some(WIF_RECONFIGURATION_REQUIRED));
+        ensure!(
+            store
+                .wif_billing_stop_since(id, upstream.revision)
+                .await?
+                .is_some()
+        );
+
+        let disabled = set_enabled(store, &upstream, false).await?;
+        ensure!(
+            !store
+                .clear_wif_credential_failure(id, disabled.revision)
+                .await?
+        );
+        let enabled = set_enabled(store, &disabled, true).await?;
+        ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+        ensure!(
+            store
+                .clear_wif_credential_failure(id, enabled.revision)
+                .await?
+        );
+        upstream = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(upstream.revision == enabled.revision + 1 && upstream.last_apply_error.is_none());
+        ensure!(
+            !store
+                .clear_wif_credential_failure(id, upstream.revision)
+                .await?
+        );
+        ensure!(
+            store
+                .set_status(id, terminal_status(Some(enabled.revision)))
+                .await
+                .is_err()
+        );
+        ensure!(poll_count(id).await?.len() == 1);
+
+        let lease = Uuid::new_v4();
+        let claimed = require_claim(store, lease).await?;
+        ensure!(claimed.revision == upstream.revision);
+        ensure!(
+            store
+                .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Recovered)
+                .await?
+        );
+        ensure!(
+            store
+                .wif_billing_stop_since(id, upstream.revision)
+                .await?
+                .is_none()
+        );
+
+        store
+            .set_status(id, terminal_status(Some(upstream.revision)))
+            .await?;
+        let replacement = store
+            .set_wif_credential(id, upstream.revision + 1, wif_config("replacement"))
+            .await?;
+        ensure!(replacement.last_apply_error.is_none());
+        ensure!(poll_count(id).await?.len() == 1);
         Ok(())
     }
 );
@@ -625,6 +875,41 @@ fn api_key_create(name: &str) -> UpstreamCreate {
         vertex_quota_project_id: None,
         api_key_access: None,
     }
+}
+
+fn wif_config(source_name: &str) -> WifConfig {
+    WifConfig::inline(
+        WifSubjectSource::File {
+            path: format!("/var/run/secrets/tokens/{source_name}"),
+        },
+        WifExchangeConfig::AnthropicRfc7523 {
+            federation_rule_id: "fdrl_conformance".to_owned(),
+            organization_id: "org_conformance".to_owned(),
+            service_account_id: "svac_conformance".to_owned(),
+            workspace_id: None,
+            expected_audience: "https://api.anthropic.com".to_owned(),
+        },
+    )
+}
+
+async fn create_wif_upstream<S: UpstreamStore + ?Sized>(
+    store: &S,
+    name: &str,
+) -> Result<UpstreamRecord> {
+    Ok(store
+        .create_wif(UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            kind: UpstreamKind::AnthropicApiKey,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: wif_config("original"),
+        })
+        .await?)
 }
 
 async fn create_api_key_upstream<S>(store: &S, name: &str) -> Result<UpstreamRecord>

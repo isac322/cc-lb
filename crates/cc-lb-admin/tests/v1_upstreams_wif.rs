@@ -305,6 +305,83 @@ async fn create_wif_upstream_enforces_deployment_policy_base_url_and_split_prefl
 }
 
 #[tokio::test]
+async fn wif_rejection_survives_unverified_resubmission_and_failed_recheck() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("subject.jwt");
+    std::fs::write(&path, "eyJ.test.sig").unwrap();
+    let (app, storage, _data) = spawn_wif_harness(UpstreamWifConfig {
+        enabled: true,
+        allowed_file_roots: vec![dir.path().to_path_buf()],
+        ..Default::default()
+    })
+    .await;
+    let config = sample_anthropic_wif(&path);
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "wif-recheck",
+            "kind": "anthropic_api_key",
+            "credential_mode": "wif",
+            "wif_config": config,
+            "skip_preflight": true,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.id();
+    let reason = "wif_reconfiguration_required";
+    storage
+        .set_status(
+            id,
+            cc_lb_storage_api::UpstreamStatusUpdate {
+                last_apply_error: Some(Some(reason.to_owned())),
+                expected_spec_revision: created.body["spec_revision"].as_u64(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let route = format!("/admin/v1/upstreams/{id}");
+    let failed = send(&app, "POST", &format!("{route}/preflight"), None, None).await;
+    assert_eq!(
+        failed.body["error"],
+        "wif_preflight_unavailable_in_split_mode"
+    );
+    let rejected = send(&app, "GET", &route, None, None).await;
+    assert_eq!(rejected.body["status"]["last_apply_error"], reason);
+    let credential = format!("{route}/wif-credential");
+    let saved = send(
+        &app,
+        "PUT",
+        &credential,
+        Some(json!({"wif_config": config, "skip_preflight": true})),
+        Some(&rejected.etag()),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    let blocked = send(&app, "GET", &route, None, None).await;
+    assert_eq!(blocked.body["status"]["last_apply_error"], reason);
+
+    let mut replacement = config;
+    replacement["exchange"]["service_account_id"] = json!("svac_replacement");
+    let replaced = send(
+        &app,
+        "PUT",
+        &credential,
+        Some(json!({"wif_config": replacement, "skip_preflight": true})),
+        Some(&saved.etag()),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
+    let current = send(&app, "GET", &route, None, None).await;
+    assert_eq!(current.status, StatusCode::OK);
+    assert!(current.body["status"]["last_apply_error"].is_null());
+}
+
+#[tokio::test]
 async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_destination() {
     let harness = spawn_api_key_harness().await;
     let initial = harness
@@ -744,6 +821,50 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
             .to_string()
             .contains("claude-wif-test")
     );
+
+    // A billing rejection can fail over before the final request is logged.
+    // The leased recovery probe also produces no client event.
+    use cc_lb_storage_api::{
+        ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, UpstreamHealthStateStore,
+    };
+    let stop = ApiKeyStop {
+        upstream_id: anth_id,
+        revision,
+        reason: ApiKeyStopReason::Billing,
+        model: "claude-wif-test".to_owned(),
+        generation: uuid::Uuid::new_v4(),
+        failures: 0,
+    };
+    assert!(storage.record_api_key_stop(&stop).await.unwrap());
+    let usage_path = format!("/admin/v1/upstreams/{anth_id}/usage?range=7d");
+    let blocked = send(&app, "GET", &usage_path, None, None).await;
+    assert_eq!(blocked.status, StatusCode::OK);
+    assert_eq!(
+        blocked.body["month"]["billing_stop"]["kind"],
+        "billing_error"
+    );
+    assert_eq!(
+        blocked.body["month"]["billing_stop"]["observed_at_unix_secs"],
+        now
+    );
+    assert_eq!(blocked.body["month"]["tokens"], 20);
+    assert!(
+        storage
+            .expedite_api_key_probe(anth_id, revision)
+            .await
+            .unwrap()
+    );
+    let lease = uuid::Uuid::new_v4();
+    let claimed = storage.claim_api_key_probe(lease).await.unwrap().unwrap();
+    assert!(
+        storage
+            .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Recovered)
+            .await
+            .unwrap()
+    );
+    let recovered = send(&app, "GET", &usage_path, None, None).await;
+    assert_eq!(recovered.status, StatusCode::OK);
+    assert!(recovered.body["month"]["billing_stop"].is_null());
 
     // A later token without org:admin must switch back to local estimates.
     poll.last_success_at_unix_secs = None;

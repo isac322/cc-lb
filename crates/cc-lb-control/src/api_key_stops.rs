@@ -11,6 +11,8 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::api_key_stop::stop_applies;
+
 #[derive(Default)]
 pub struct ApiKeyStops {
     blocked: ArcSwap<HashMap<Uuid, ApiKeyStop>>,
@@ -39,10 +41,9 @@ impl ApiKeyStops {
     }
 
     pub fn is_blocked(&self, upstream: &UpstreamRecord) -> bool {
-        self.blocked
-            .load()
-            .get(&upstream.id)
-            .is_some_and(|stop| stop.revision == upstream.revision)
+        self.blocked.load().get(&upstream.id).is_some_and(|stop| {
+            stop.revision == upstream.revision && stop_applies(upstream, stop.reason)
+        })
     }
 
     pub fn has_billing_stops(&self) -> bool {
@@ -53,7 +54,7 @@ impl ApiKeyStops {
     }
 
     pub fn record(&self, upstream: &UpstreamRecord, reason: ApiKeyStopReason, model: &str) {
-        if upstream.credential_mode != cc_lb_storage_api::CredentialMode::StoredSecret {
+        if !stop_applies(upstream, reason) {
             return;
         }
         let mut pending = self.pending.lock();
@@ -123,6 +124,25 @@ impl ApiKeyStops {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wif_billing_blocks_but_invalid_key_does_not() {
+        let stops = ApiKeyStops::default();
+        let wif = UpstreamRecord {
+            credential_mode: cc_lb_storage_api::CredentialMode::Wif,
+            revision: 7,
+            ..Default::default()
+        };
+        stops.record(&wif, ApiKeyStopReason::Invalid, "model");
+        assert!(stops.pending().is_empty());
+        assert!(!stops.is_blocked(&wif));
+
+        stops.record(&wif, ApiKeyStopReason::Billing, "model");
+        let original = stops.pending().pop().unwrap();
+        stops.record(&wif, ApiKeyStopReason::Invalid, "model");
+        assert_eq!(stops.pending().as_slice(), std::slice::from_ref(&original));
+        assert!(stops.is_blocked(&wif));
+    }
 
     #[test]
     fn delayed_snapshot_and_ack_cannot_erase_a_newer_rejection() {

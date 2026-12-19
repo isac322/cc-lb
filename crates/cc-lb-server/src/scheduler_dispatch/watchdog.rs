@@ -119,7 +119,10 @@ enum WatchdogUpstreamFilter {
 
 impl WatchdogUpstreamFilter {
     fn matches(self, upstream: &UpstreamRecord, aead: &AeadService) -> bool {
-        if upstream.deleted_at_unix_secs.is_some() || upstream.oauth_credentials.is_none() {
+        if upstream.deleted_at_unix_secs.is_some()
+            || upstream.oauth_credentials.is_none()
+            || crate::vertex_status::wif_requires_reconfiguration(upstream)
+        {
             return false;
         }
         match self {

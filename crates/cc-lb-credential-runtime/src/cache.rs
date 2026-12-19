@@ -26,7 +26,7 @@ struct State {
     invalid_grants: u32,
     last_invalid_grant: u64,
     last_forced: u64,
-    terminal: Option<&'static str>,
+    terminal: Option<MintError>,
     next_id: u64,
 }
 
@@ -87,11 +87,13 @@ impl CachedCredentialSource {
     }
 
     pub fn terminal_reason(&self) -> Option<&'static str> {
+        let policy = self.inner.minter.failure_policy();
         self.inner
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .terminal
+            .and_then(|error| error.terminal_reason_with(policy))
     }
 
     pub fn quota_project(&self) -> Option<&str> {
@@ -113,42 +115,13 @@ impl CachedCredentialSource {
         true
     }
 
-    fn margins_for(&self, cached: &Cached) -> (u64, u64) {
-        self.inner.minter.refresh_policy().margins(cached.ttl_secs)
-    }
-
-    fn use_cached(&self, state: &State, now: u64) -> bool {
-        state.cached.as_ref().is_some_and(|v| {
-            let (hard, _) = self.margins_for(v);
-            v.token.expires_at_unix() > now.saturating_add(hard)
-        })
-    }
-
-    fn soft_refresh(&self, state: &State, now: u64) -> bool {
-        state.cached.as_ref().is_some_and(|v| {
-            let (hard, soft) = self.margins_for(v);
-            v.token.expires_at_unix() <= now.saturating_add(soft)
-                && v.token.expires_at_unix() > now.saturating_add(hard)
-        })
-    }
-
-    fn spawn_mint(&self) -> Arc<Notify> {
-        let notify = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.minting {
-                return Arc::clone(&state.notify);
-            }
-            state.minting = true;
-            // Keep one notification generation for the source. Waiters are
-            // registered while holding the state lock before they await it.
-            Arc::clone(&state.notify)
-        };
+    fn spawn_mint(&self, state: &mut State) {
+        state.minting = true;
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let result = inner.minter.mint().await;
             Self::finish_mint_inner(&inner, result);
         });
-        notify
     }
 
     fn finish_mint_inner(inner: &Inner, result: Result<MintedCredential, MintError>) {
@@ -205,28 +178,30 @@ impl CachedCredentialSource {
         let delay = (1u64 << state.failures.min(6)).min(60);
         let jitter = (delay / 5).max(1);
         state.next_retry = now + delay.saturating_sub(jitter) + (now % (jitter * 2 + 1));
-        let mut outcome = error.outcome_with(policy);
-        if let FailurePolicy::LatchTerminal {
-            invalid_grant_reason,
-            ..
-        } = policy
+        if matches!(policy, FailurePolicy::LatchTerminal { .. }) && error == MintError::InvalidGrant
         {
-            if matches!(error, MintError::InvalidGrant) {
-                state.invalid_grants = if now.saturating_sub(state.last_invalid_grant) >= 30 {
-                    state.invalid_grants.saturating_add(1)
-                } else {
-                    1
-                };
-                state.last_invalid_grant = now;
-                if state.invalid_grants >= 2 {
-                    state.terminal = Some(invalid_grant_reason);
-                    outcome = "terminal";
-                }
-            }
-            if let Some(reason) = error.terminal_reason_with(policy) {
-                state.terminal = Some(reason);
+            state.invalid_grants = if now.saturating_sub(state.last_invalid_grant) >= 30 {
+                state.invalid_grants.saturating_add(1)
+            } else {
+                1
+            };
+            state.last_invalid_grant = now;
+            if state.invalid_grants >= 2 {
+                state.terminal = Some(MintError::InvalidGrantTerminal);
             }
         }
+        if error.terminal_reason_with(policy).is_some() {
+            state.terminal = Some(match (policy, error) {
+                (FailurePolicy::LatchTerminal { .. }, MintError::InvalidGrantTerminal) => error,
+                (FailurePolicy::LatchTerminal { .. }, _) => MintError::InvalidClient,
+                _ => error,
+            });
+        }
+        let outcome = if state.terminal.is_some() {
+            "terminal"
+        } else {
+            "transient"
+        };
         Self::record_mint_metric_inner(inner, outcome);
     }
 
@@ -249,55 +224,37 @@ impl CachedCredentialSource {
     }
 
     pub async fn bearer(&self) -> Result<MintedBearer, MintError> {
-        let policy = self.inner.minter.failure_policy();
         loop {
             let now = unix_secs(self.inner.clock.now());
-            let (cached, soft_refresh, minting, backoff, terminal, wait) = {
-                let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                // `notify_waiters` does not retain a permit. Register and
-                // enable this waiter before releasing the state lock so a
-                // completion cannot be lost between observing `minting` and
-                // awaiting.
+            let wait = {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(error) = state.terminal {
+                    return Err(error);
+                }
+                let backoff = state.next_retry > now;
+                if let Some(cached) = &state.cached {
+                    let (hard, soft) = self.inner.minter.refresh_policy().margins(cached.ttl_secs);
+                    let ttl = cached.token.expires_at_unix().saturating_sub(now);
+                    if ttl > hard {
+                        let token = cached.token.clone();
+                        if ttl <= soft && !state.minting && !backoff {
+                            self.spawn_mint(&mut state);
+                        }
+                        return Ok(token);
+                    }
+                }
+                if backoff {
+                    return Err(MintError::Backoff);
+                }
+                // Register under the same lock used to complete the mint so
+                // notify_waiters cannot run before this waiter is registered.
                 let mut wait = Box::pin(state.notify.clone().notified_owned());
                 wait.as_mut().enable();
-                let cached = state
-                    .cached
-                    .as_ref()
-                    .filter(|_| self.use_cached(&state, now))
-                    .map(|v| v.token.clone());
-                let soft_refresh = cached.is_some() && self.soft_refresh(&state, now);
-                (
-                    cached,
-                    soft_refresh,
-                    state.minting,
-                    state.next_retry > now,
-                    state.terminal,
-                    wait,
-                )
+                if !state.minting {
+                    self.spawn_mint(&mut state);
+                }
+                wait
             };
-            if let Some(reason) = terminal {
-                if let FailurePolicy::LatchTerminal {
-                    invalid_grant_reason,
-                    ..
-                } = policy
-                    && reason == invalid_grant_reason
-                {
-                    return Err(MintError::InvalidGrantTerminal);
-                }
-                return Err(MintError::InvalidClient);
-            }
-            if let Some(token) = cached {
-                if soft_refresh && !minting && !backoff {
-                    self.spawn_mint();
-                }
-                return Ok(token);
-            }
-            if backoff {
-                return Err(MintError::Backoff);
-            }
-            if !minting {
-                self.spawn_mint();
-            }
             wait.await;
         }
     }
@@ -535,6 +492,128 @@ mod tests {
             ok.header().to_str().expect("utf8"),
             "Bearer recovered-after-iam-fix"
         );
+    }
+
+    #[tokio::test]
+    async fn wif_terminal_mint_does_not_retry_until_source_replacement() {
+        let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let minter = MockMinter::new(
+            vec![
+                Err(MintError::UnsupportedGrantType),
+                Ok(MintedCredential {
+                    secret: Zeroizing::new("replacement-token".to_owned()),
+                    expires_at_unix: 1_700_003_600,
+                    quota_project: None,
+                    anthropic_grant: None,
+                }),
+            ],
+            FailurePolicy::Wif,
+            RefreshPolicy::PROPORTIONAL_DEFAULT,
+        );
+        let source = CachedCredentialSource::new(minter.clone(), clock.clone());
+        let expected = CoarseMintError::Terminal {
+            reason: "wif_reconfiguration_required",
+        };
+        assert_eq!(source.credential().await.expect_err("terminal"), expected);
+        clock.advance_secs(120);
+        assert_eq!(
+            source.credential().await.expect_err("still terminal"),
+            expected
+        );
+        assert_eq!(minter.calls.load(Ordering::SeqCst), 1);
+
+        let replacement = CachedCredentialSource::new(minter, clock);
+        let bearer = replacement
+            .credential()
+            .await
+            .expect("replacement can mint");
+        assert_eq!(bearer.header(), "Bearer replacement-token");
+        assert_eq!(source.credential().await.expect_err("old source"), expected);
+    }
+
+    #[tokio::test]
+    async fn wif_terminal_soft_refresh_stops_serving_previous_bearer() {
+        let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let minter = MockMinter::new(
+            vec![
+                Ok(MintedCredential {
+                    secret: Zeroizing::new("original-token".to_owned()),
+                    expires_at_unix: 1_700_000_300,
+                    quota_project: None,
+                    anthropic_grant: None,
+                }),
+                Err(MintError::InvalidScope),
+            ],
+            FailurePolicy::Wif,
+            RefreshPolicy::PROPORTIONAL_DEFAULT,
+        );
+        let source = CachedCredentialSource::new(minter.clone(), clock.clone());
+        let first = source.bearer().await.expect("initial mint");
+        clock.advance_secs(210);
+
+        let mut refreshed = {
+            let state = source.inner.state.lock().expect("state");
+            Box::pin(state.notify.clone().notified_owned())
+        };
+        refreshed.as_mut().enable();
+        let cached = source.bearer().await.expect("bearer during soft refresh");
+        assert_eq!(cached.id(), first.id());
+        refreshed.await;
+
+        assert_eq!(
+            source.bearer().await.expect_err("latched refresh failure"),
+            MintError::InvalidScope
+        );
+        assert_eq!(
+            source.terminal_reason(),
+            Some("wif_reconfiguration_required")
+        );
+        assert_eq!(
+            source.credential().await.expect_err("not a stale bearer"),
+            CoarseMintError::Terminal {
+                reason: "wif_reconfiguration_required",
+            }
+        );
+        clock.advance_secs(120);
+        assert_eq!(
+            source.credential().await.expect_err("still terminal"),
+            CoarseMintError::Terminal {
+                reason: "wif_reconfiguration_required",
+            }
+        );
+        assert_eq!(minter.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn wif_ambiguous_exchange_failures_back_off_without_latching() {
+        let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let mut results = vec![
+            Err(MintError::InvalidGrant),
+            Err(MintError::InvalidGrant),
+            Err(MintError::InvalidClient),
+            Err(MintError::Unauthorized),
+            Err(MintError::PermissionDenied),
+            Err(MintError::Transport),
+        ];
+        let failures = results.len();
+        results.push(Ok(MintedCredential {
+            secret: Zeroizing::new("recovered-token".to_owned()),
+            expires_at_unix: 1_700_003_600,
+            quota_project: None,
+            anthropic_grant: None,
+        }));
+        let minter = MockMinter::new(results, FailurePolicy::Wif, RefreshPolicy::DEFAULT);
+        let source = CachedCredentialSource::new(minter.clone(), clock.clone());
+        for _ in 0..failures {
+            assert_eq!(
+                source.credential().await.expect_err("backoff"),
+                CoarseMintError::Backoff
+            );
+            clock.advance_secs(100);
+        }
+        let bearer = source.credential().await.expect("recovered");
+        assert_eq!(bearer.header(), "Bearer recovered-token");
+        assert_eq!(minter.calls.load(Ordering::SeqCst), failures + 1);
     }
 
     #[tokio::test]
