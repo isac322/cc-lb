@@ -987,6 +987,82 @@ pub(super) enum ErrorInspection<T> {
     Incomplete,
 }
 
+pub(super) async fn inspect_vertex_capacity_429(response: &mut Response<Body>) -> bool {
+    match collect_error_classified(response, false, |body| {
+        let value = sonic_rs::from_slice::<Value>(body).ok()?;
+        let error = value.get("error")?;
+        if error.get("status").and_then(Value::as_str) != Some("RESOURCE_EXHAUSTED")
+            || error
+                .get("code")
+                .is_some_and(|code| code.as_u64() != Some(429))
+            || error
+                .get("details")
+                .and_then(Value::as_array)
+                .is_some_and(|details| {
+                    details.iter().any(|detail| {
+                        detail.get("@type").and_then(Value::as_str)
+                            == Some("type.googleapis.com/google.rpc.QuotaFailure")
+                            || detail
+                                .get("reason")
+                                .and_then(Value::as_str)
+                                .is_some_and(|reason| {
+                                    vertex_capacity_excluded_reason(&reason.to_ascii_lowercase())
+                                })
+                    })
+                })
+        {
+            return None;
+        }
+        let message = error.get("message")?.as_str()?.to_ascii_lowercase();
+        (!vertex_capacity_excluded_reason(&message)
+            && [
+                "resource exhausted. please try again later",
+                "resource exhausted, please try again later",
+                "no available capacity",
+                "no capacity available",
+                "insufficient capacity",
+                "capacity exhausted",
+                "model is overloaded",
+            ]
+            .iter()
+            .any(|marker| message.contains(marker)))
+        .then_some(())
+    })
+    .await
+    {
+        ErrorInspection::Matched((), collected) => {
+            *response =
+                response_from_collected(collected, ProviderCapability::GeminiGenerateContent);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn vertex_capacity_excluded_reason(normalized: &str) -> bool {
+    [
+        "quota",
+        "billing",
+        "rate limit",
+        "rate_limit",
+        "rate-limit",
+        "resource limit",
+        "resource_limit",
+        "limit exceeded",
+        "limit_exceeded",
+        "too many requests",
+        "too_many_requests",
+        "provisioned throughput",
+        "provisioned_throughput",
+        "per minute",
+        "per_minute",
+        "per day",
+        "per_day",
+    ]
+    .iter()
+    .any(|reason| normalized.contains(reason))
+}
+
 pub(super) async fn collect_api_key_stop(
     response: &mut Response<Body>,
     record: &cc_lb_storage_api::UpstreamRecord,

@@ -471,6 +471,7 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
             "project_id": "demo-project",
             "location": "us-central1",
             "api_version": "v1beta1",
+            "priority_retry": true,
             "skip_preflight": true,
             "wif_config": {
                 "version": 1,
@@ -495,7 +496,25 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
         "{}",
         vertex_wif.body
     );
+    assert_eq!(vertex_wif.body["vertex"]["priority_retry"], true);
     let vertex_id = vertex_wif.body["id"].as_str().unwrap();
+    let uri = format!("/admin/v1/upstreams/{vertex_id}");
+
+    let mut etag = vertex_wif.etag();
+    for expected in [false, true] {
+        let patched = send(
+            &app,
+            "PATCH",
+            &uri,
+            Some(json!({"priority_retry": expected})),
+            Some(&etag),
+        )
+        .await;
+        assert_eq!(patched.status, StatusCode::OK, "{}", patched.body);
+        assert_eq!(patched.body["vertex"]["priority_retry"], expected);
+        assert_eq!(patched.body["credential_mode"], "wif");
+        etag = patched.etag();
+    }
 
     let reverted = send(
         &app,
@@ -512,11 +531,12 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
             "vertex_credential_type": "authorized_user",
             "skip_preflight": true
         })),
-        Some(&vertex_wif.etag()),
+        Some(&etag),
     )
     .await;
     assert_eq!(reverted.status, StatusCode::OK, "{}", reverted.body);
     assert_eq!(reverted.body["credential_mode"], "stored_secret");
+    assert_eq!(reverted.body["vertex"]["priority_retry"], true);
     assert_eq!(
         reverted.body["vertex"]["credential_type"],
         "authorized_user"
@@ -1833,7 +1853,8 @@ async fn vertex_credential_stored_secret_to_wif_transition_preserves_target_and_
             "vertex_credential_type": "service_account",
             "project_id": "project-9860b797-ff6a-42bc-bcc",
             "location": "global",
-            "api_version": "v1beta1"
+            "api_version": "v1beta1",
+            "priority_retry": true
         })),
         None,
     )
@@ -1922,6 +1943,7 @@ async fn vertex_credential_stored_secret_to_wif_transition_preserves_target_and_
         "project-9860b797-ff6a-42bc-bcc"
     );
     assert_eq!(switched.body["vertex"]["location"], "global");
+    assert_eq!(switched.body["vertex"]["priority_retry"], true);
     assert!(switched.body["vertex"]["credential_type"].is_null());
     assert_eq!(
         switched.body["vertex"]["quota_project_id"],

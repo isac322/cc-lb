@@ -807,6 +807,73 @@ async fn oauth_import_requires_the_credential_grant_in_enforce() {
 }
 
 #[tokio::test]
+async fn vertex_priority_retry_requires_upstream_spec_permission() {
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let spec_writer = fixture.human("priority-retry-spec-writer");
+    let credential_writer = fixture.human("priority-retry-credential-writer");
+    for (token, role, permissions) in [
+        (
+            &spec_writer,
+            "priority-retry-spec",
+            &["upstreams:create", "upstreams:update"][..],
+        ),
+        (
+            &credential_writer,
+            "priority-retry-credential",
+            &["upstream_credentials:update"][..],
+        ),
+    ] {
+        let role = fixture.create(None, role, permissions).await;
+        fixture
+            .assign(&fixture.session(Some(token)).await, &role, false)
+            .await;
+    }
+    fixture.enter_enforce(&manager).await;
+
+    let (status, _, shell) = fixture
+        .request(
+            Some(&spec_writer),
+            "POST",
+            "/admin/v1/upstreams",
+            None,
+            Some(json!({
+                "kind": "vertex_api_key",
+                "name": "priority-retry-rbac",
+                "express": true,
+                "priority_retry": false,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    assert_eq!(shell["vertex"]["priority_retry"], false);
+    let uri = format!("/admin/v1/upstreams/{}", text(&shell, "id"));
+    let revision = Some(num(&shell, "spec_revision"));
+    let (status, _, denied) = fixture
+        .request(
+            Some(&credential_writer),
+            "PATCH",
+            &uri,
+            revision,
+            Some(json!({"priority_retry": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+
+    let (status, _, updated) = fixture
+        .request(
+            Some(&spec_writer),
+            "PATCH",
+            &uri,
+            revision,
+            Some(json!({"priority_retry": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["vertex"]["priority_retry"], true);
+}
+
+#[tokio::test]
 async fn only_credential_writers_can_change_the_upstream_destination_in_enforce() {
     use wiremock::{
         Mock, MockServer, ResponseTemplate,

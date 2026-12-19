@@ -20,6 +20,7 @@ import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
 import { EndpointRow } from './EndpointRow';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { VertexPriorityRetryRow } from './VertexPriorityRetry';
 
 function legacySubjectSummary(wif: WifConfig): {
   id: string;
@@ -500,6 +501,9 @@ export function WifDetailSection({
           editing={endpointEditing}
           onEditingChange={onEndpointEditingChange}
         />
+        {upstream.kind === 'vertex_credential' ? (
+          <VertexPriorityRetryRow upstream={upstream} />
+        ) : null}
       </DetailRows>
     </DetailSection>
   );

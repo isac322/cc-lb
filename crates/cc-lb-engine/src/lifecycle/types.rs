@@ -416,6 +416,30 @@ pub(super) enum AttemptFailure {
     /// The OAuth compatibility layer rejected this request before dispatch.
     CompatReject(crate::openai_compat::CompatReject),
 }
+
+pub(super) struct VertexReplay {
+    pub(super) shaped: ShapedRequest,
+    pub(super) modified_body: Option<Value>,
+}
+
+/// Reuses the same shaped request if a Standard attempt needs a Priority retry.
+pub(super) enum VertexRetryShape<'a> {
+    None,
+    Capture(&'a mut Option<VertexReplay>),
+    Priority(Box<ShapedRequest>),
+}
+
+impl<'a> VertexRetryShape<'a> {
+    pub(super) fn capture_if(enabled: bool, out: &'a mut Option<VertexReplay>) -> Self {
+        if enabled {
+            *out = None;
+            Self::Capture(out)
+        } else {
+            Self::None
+        }
+    }
+}
+
 pub(super) struct AttemptResponse {
     pub(super) response: Response<Body>,
     pub(super) compat_response_plan: Option<CompatResponsePlan>,
@@ -718,6 +742,19 @@ pub trait LimitSubjectProvider: Send + Sync {
 }
 
 pub trait LimitCostEstimator: Send + Sync {
+    /// Quotes an automatic Vertex Priority upgrade only with explicit Priority rates.
+    ///
+    /// `estimate` uses the normal request bounds and must quote against the same
+    /// pricing data used to verify those rates. `None` denies the upgrade when a
+    /// spend limit applies but does not affect requests without a spend limit.
+    fn estimate_with_vertex_priority_rates(
+        &self,
+        _model: &str,
+        _estimate: &dyn Fn() -> Option<i64>,
+    ) -> Option<i64> {
+        None
+    }
+
     fn estimate_max(
         &self,
         model: &str,

@@ -220,7 +220,8 @@ pub struct UpstreamUpdate {
     /// OpenAI organization/project reporting scope written in the same
     /// revision-checked transaction as the spec update.
     pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
-    /// Vertex connection configuration; `Some(None)` clears it.
+    /// Vertex configuration, including retry policy. `None` preserves it;
+    /// `Some(None)` clears it.
     pub vertex: Option<Option<VertexUpstreamConfig>>,
     pub vertex_credential_type: Option<Option<VertexCredentialType>>,
     pub vertex_quota_project_id: Option<Option<String>>,

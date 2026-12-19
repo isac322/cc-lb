@@ -33,7 +33,7 @@ const CHANNEL: &str = "cclb_upstream_changed";
 
 macro_rules! split_upstream_columns {
     () => {
-        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, FALSE) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
+        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, FALSE) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, spec.vertex_priority_retry, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
     };
 }
 
@@ -334,9 +334,10 @@ async fn create_split(
         .vertex
         .as_ref()
         .map(|v| matches!(v.target, cc_lb_domain::VertexTarget::Express));
+    let vertex_priority_retry = create.vertex.as_ref().is_some_and(|v| v.priority_retry);
     if has_wif {
         sqlx::query(
-            "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10, $11, $12, $13, $14, 1, NOW(), NOW())",
+            "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, vertex_priority_retry, spec_revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, TRUE, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 1, NOW(), NOW())",
         )
         .bind(id)
         .bind(&create.name)
@@ -354,10 +355,17 @@ async fn create_split(
         .bind((create.kind == UpstreamKind::VertexCredential)
         .then_some(create.vertex_quota_project_id.as_deref())
         .flatten())
+        .bind(vertex_priority_retry)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
     } else {
+        if vertex_priority_retry {
+            return Err(StorageError::InvalidInput {
+                field: "priority_retry".to_owned(),
+                reason: "requires the current storage schema".to_owned(),
+            });
+        }
         sqlx::query(
             "INSERT INTO upstream_spec_v1 (id, name, kind, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES ($1, $2, $3, $4, TRUE, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, NOW(), NOW())",
         )
@@ -415,7 +423,7 @@ async fn create_split(
         commit_with_record(tx, id).await
     } else {
         let row = sqlx::query(
-            "SELECT spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, FALSE) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id
+            "SELECT spec.id, spec.name, spec.kind, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, FALSE) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, FALSE AS vertex_priority_retry
                FROM upstream_spec_v1 spec
                LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
                LEFT JOIN upstream_oauth_token_v1 token ON token.upstream_id = spec.id
@@ -449,7 +457,7 @@ async fn create_split_wif(
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
     let id = create.id;
     sqlx::query(
-        "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, spec_revision, created_at, updated_at) VALUES ($1, $2, $3, 'wif', $4, TRUE, $5, $6, $7, $8, $9, $10, $11, NULL, $12, 1, NOW(), NOW())",
+        "INSERT INTO upstream_spec_v1 (id, name, kind, credential_mode, base_url, enabled, warmup_enabled, warmup_dialect_plugin, workspace_id, vertex_project_id, vertex_location, vertex_api_version, vertex_express, vertex_credential_type, vertex_quota_project_id, vertex_priority_retry, spec_revision, created_at, updated_at) VALUES ($1, $2, $3, 'wif', $4, TRUE, $5, $6, $7, $8, $9, $10, $11, NULL, $12, $13, 1, NOW(), NOW())",
     )
     .bind(id)
     .bind(&create.name)
@@ -471,6 +479,7 @@ async fn create_split_wif(
     .bind((create.kind == UpstreamKind::VertexCredential)
         .then_some(create.vertex_quota_project_id.as_deref())
         .flatten())
+    .bind(create.vertex.as_ref().is_some_and(|v| v.priority_retry))
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -954,6 +963,10 @@ async fn update_split_spec_in_tx(
         && (previous_vertex.0 != vertex_project_id
             || previous_vertex.1 != vertex_location
             || previous_vertex.2 != vertex_express);
+    let vertex_priority_retry = update
+        .vertex
+        .as_ref()
+        .map(|config| config.as_ref().is_some_and(|v| v.priority_retry));
     let vertex_credential_type_present = update.vertex_credential_type.is_some();
     let vertex_credential_type = update
         .vertex_credential_type
@@ -980,6 +993,7 @@ async fn update_split_spec_in_tx(
                vertex_credential_type = CASE WHEN $19 THEN $20 ELSE vertex_credential_type END,
                vertex_quota_project_id = CASE WHEN $21 THEN $22 ELSE vertex_quota_project_id END,
                credential_mode = CASE WHEN $23 AND credential_mode = 'wif' THEN 'stored_secret' ELSE credential_mode END,
+               vertex_priority_retry = COALESCE($24, vertex_priority_retry),
                spec_revision = spec_revision + 1,
                updated_at = NOW()
          WHERE id = $1 AND spec_revision = $2 AND deleted_at IS NULL
@@ -1014,6 +1028,7 @@ async fn update_split_spec_in_tx(
     .bind(vertex_quota_project_id_present)
     .bind(vertex_quota_project_id)
     .bind(api_key_changed)
+    .bind(vertex_priority_retry)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -1650,10 +1665,14 @@ fn vertex_config_from_row(
         .ok_or_else(|| StorageError::Corrupted {
             message: "Vertex upstream has NULL express flag".to_owned(),
         })?;
+    let priority_retry = row
+        .try_get("vertex_priority_retry")
+        .map_err(map_sqlx_error)?;
     if express {
         return Ok(Some(cc_lb_domain::VertexUpstreamConfig {
             target: cc_lb_domain::VertexTarget::Express,
             api_version: version,
+            priority_retry,
         }));
     }
     let project_id = row
@@ -1669,6 +1688,7 @@ fn vertex_config_from_row(
                 location: location.into_boxed_str(),
             },
             api_version: version,
+            priority_retry,
         },
     ))
 }

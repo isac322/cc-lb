@@ -44,6 +44,7 @@ import {
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { EndpointRow } from './EndpointRow';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { VertexPriorityRetryRow } from './VertexPriorityRetry';
 
 /** `Service account key`, `All workspaces key`, … or null when unknown. */
 function keyKindLabel(access: ApiKeyAccess): string | null {
@@ -328,6 +329,7 @@ export function ApiKeyAccessSection({
             editing={editingEndpoint}
             onEditingChange={setEndpointEditing}
           />
+          {vertex ? <VertexPriorityRetryRow upstream={upstream} /> : null}
           {upstream.kind === 'xai_api_key' ? null : !anthropic ? (
             <ProviderAccessRows
               access={access}

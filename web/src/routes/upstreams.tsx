@@ -154,6 +154,7 @@ import {
   QuotaFreshnessCaption,
   upstreamHealth,
 } from '../components/upstreams/upstreamHealth';
+import { VertexPriorityRetryRow } from '../components/upstreams/VertexPriorityRetry';
 import { WifDetailSection } from '../components/upstreams/WifDetailSection';
 import { WarmupCardMinimal } from '../components/upstreams/warmup/WarmupCardMinimal';
 import {
@@ -3824,6 +3825,7 @@ export function DetailView({
                   editing={activeEditor === 'endpoint'}
                   onEditingChange={editorToggle('endpoint')}
                 />
+                <VertexPriorityRetryRow upstream={upstream} />
               </DetailRows>
             </DetailSection>
           ) : (

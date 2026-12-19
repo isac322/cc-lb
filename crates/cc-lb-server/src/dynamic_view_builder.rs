@@ -4770,6 +4770,7 @@ mod tests {
             storage.as_ref(),
             UpstreamCreate {
                 vertex: Some(cc_lb_domain::VertexUpstreamConfig {
+                    priority_retry: false,
                     target: cc_lb_domain::VertexTarget::Regional {
                         project_id: "project-123".into(),
                         location: "us-central1".into(),
@@ -5459,6 +5460,7 @@ mod tests {
             enabled: true,
             api_key_ciphertext: Some(ciphertext),
             vertex: Some(cc_lb_domain::VertexUpstreamConfig {
+                priority_retry: false,
                 target: cc_lb_domain::VertexTarget::Regional {
                     project_id: "project-123".into(),
                     location: "us-central1".into(),

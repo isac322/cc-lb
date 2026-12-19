@@ -137,6 +137,7 @@ async fn qa_adm_1_vertex_valid_create_types_return_metadata_only() {
         assert!(value.get("api_key_value").is_none());
         assert!(value.get("google_credential").is_none());
         assert!(value["vertex"].get("principal_hint").is_none());
+        assert_eq!(value["vertex"]["priority_retry"], false);
         if kind == "vertex_credential" {
             assert_eq!(value["vertex"]["credential_type"], "service_account");
         }
@@ -214,6 +215,131 @@ async fn qa_adm_2_vertex_invalid_combinations_do_not_persist() {
     }
     let (_, list, _) = request(&harness.app, "GET", "/admin/v1/upstreams", None, None).await;
     assert!(!list.to_string().contains("qa-adm-2"));
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_round_trips_without_credential_preflight() {
+    let harness = spawn_api_key_harness().await;
+    let provider = wiremock::MockServer::start().await;
+    let (status, created, headers) = request(
+        &harness.app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-priority-retry",
+            "kind": "vertex_api_key",
+            "express": true,
+            "priority_retry": true,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["vertex"]["priority_retry"], true);
+    let uri = format!("/admin/v1/upstreams/{}", created["id"].as_str().unwrap());
+    let (status, installed, headers) = request(
+        &harness.app,
+        "PUT",
+        &format!("{uri}/api-key"),
+        Some(json!({
+            "api_key_value": "AIza-fixture-priority",
+            "base_url": provider.uri(),
+            "skip_preflight": true,
+        })),
+        Some(headers["etag"].to_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["vertex"]["priority_retry"], true);
+
+    let (status, renamed, mut headers) = request(
+        &harness.app,
+        "PATCH",
+        &uri,
+        Some(json!({"name": "vertex-priority-retry-renamed"})),
+        Some(headers["etag"].to_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["vertex"]["priority_retry"], true);
+    for expected in [false, true] {
+        let (status, patched, response_headers) = request(
+            &harness.app,
+            "PATCH",
+            &uri,
+            Some(json!({"priority_retry": expected})),
+            Some(headers["etag"].to_str().unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["vertex"]["priority_retry"], expected);
+        assert_eq!(patched["vertex"]["express"], true);
+        headers = response_headers;
+
+        let (status, detail, _) = request(&harness.app, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        assert_eq!(detail["vertex"]["priority_retry"], expected);
+        let (status, inventory, _) =
+            request(&harness.app, "GET", "/admin/v1/upstreams", None, None).await;
+        assert_eq!(status, StatusCode::OK, "{inventory}");
+        let listed = inventory["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|upstream| upstream["id"] == created["id"])
+            .unwrap();
+        assert_eq!(listed["vertex"]["priority_retry"], expected);
+    }
+    assert!(provider.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn non_vertex_upstreams_reject_explicit_priority_retry_even_when_false() {
+    let harness = spawn_api_key_harness().await;
+    let app = &harness.app;
+    let (status, created, headers) = request(
+        app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({"name": "non-vertex", "kind": "anthropic_api_key"})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created.get("vertex").is_none());
+    let id = created["id"].as_str().unwrap();
+    let uri = format!("/admin/v1/upstreams/{id}");
+    for priority_retry in [false, true] {
+        let (status, body, _) = request(
+            app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(json!({
+                "name": "unexpected-priority-retry",
+                "kind": "anthropic_api_key",
+                "priority_retry": priority_retry,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], "priority_retry");
+
+        let (status, body, _) = request(
+            app,
+            "PATCH",
+            &uri,
+            Some(json!({"priority_retry": priority_retry})),
+            Some(headers["etag"].to_str().unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], "priority_retry");
+    }
+    let (status, detail, _) = request(app, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["spec_revision"], created["spec_revision"]);
+    assert!(detail.get("vertex").is_none());
 }
 
 #[tokio::test]

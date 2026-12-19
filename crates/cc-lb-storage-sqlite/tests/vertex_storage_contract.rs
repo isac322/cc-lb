@@ -3,7 +3,7 @@ use std::{error::Error, sync::Arc};
 use cc_lb_aead::AeadService;
 use cc_lb_storage_api::{
     MetaStore, StorageError, UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStatusUpdate,
-    UpstreamStore, UpstreamUpdate,
+    UpstreamStore, UpstreamUpdate, UpstreamWifCreate,
 };
 use cc_lb_storage_sqlite::{SqliteStorage, open_sqlite};
 use sqlx::migrate::Migrator;
@@ -32,6 +32,7 @@ async fn create_vertex(storage: &SqliteStorage, name: &str) -> TestResult<Upstre
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                priority_retry: false,
             }),
             vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
             vertex_quota_project_id: Some("quota-project-123".to_owned()),
@@ -187,6 +188,7 @@ async fn qa_sto_3_sqlite_vertex_check_rejects_invalid_rows_and_accepts_positive_
                         location: location.into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                    priority_retry: true,
                 }),
                 vertex_credential_type: None,
                 vertex_quota_project_id: None,
@@ -194,6 +196,7 @@ async fn qa_sto_3_sqlite_vertex_check_rejects_invalid_rows_and_accepts_positive_
             })
             .await?;
         assert_eq!(record.kind, UpstreamKind::VertexApiKey);
+        assert!(record.vertex.expect("Vertex config").priority_retry);
     }
     let invalid_sql = [
         "UPDATE upstream_spec_v1 SET vertex_api_version='v2' WHERE id=(SELECT id FROM upstream_spec_v1 LIMIT 1)",
@@ -256,6 +259,127 @@ async fn qa_sto_4_sqlite_vertex_record_round_trips_without_configuration_loss() 
 }
 
 #[tokio::test]
+async fn vertex_priority_retry_defaults_off_and_roundtrips_without_changing_credentials()
+-> TestResult {
+    let storage = open("sqlite::memory:").await?;
+    let mut conn = storage.pool().acquire().await?;
+    let migrator = sqlx::migrate!("./migrations");
+    migrator.run_direct(Some(155), &mut *conn, false).await?;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO upstream_spec_v1
+         (id, name, kind, credential_mode, enabled, warmup_enabled, spec_revision, owner_epoch,
+          created_at, updated_at, vertex_api_version, vertex_express)
+         VALUES (?, 'legacy-express', 'vertex_api_key', 'stored_secret', 1, 0, 4, 7, 1, 1, 'v1', 1)",
+    )
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "INSERT INTO upstream_api_key_secret_v1
+         (upstream_id, api_key_ciphertext, created_at, updated_at) VALUES (?, X'01', 1, 1)",
+    )
+    .bind(id.to_string())
+    .execute(&mut *conn)
+    .await?;
+    migrator.run_direct(None, &mut *conn, false).await?;
+    drop(conn);
+    let legacy = storage.get_by_id(id).await?.expect("migrated upstream");
+    assert!(
+        !legacy
+            .vertex
+            .as_ref()
+            .expect("Vertex config")
+            .priority_retry
+    );
+    assert_eq!(legacy.owner_epoch, 7);
+    assert_eq!(legacy.api_key_ciphertext, Some(vec![1]));
+
+    let wif = storage
+        .create_wif(UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "vertex-wif".to_owned(),
+            kind: UpstreamKind::VertexCredential,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: Some(cc_lb_domain::VertexUpstreamConfig {
+                target: cc_lb_domain::VertexTarget::Regional {
+                    project_id: "project-12345".into(),
+                    location: "global".into(),
+                },
+                api_version: cc_lb_domain::VertexApiVersion::V1,
+                priority_retry: true,
+            }),
+            vertex_quota_project_id: Some("demo-project".to_owned()),
+            wif_config: cc_lb_domain::WifConfig::inline(
+                cc_lb_domain::WifSubjectSource::GcpMetadata {
+                    service_account: None,
+                    audience: String::new(),
+                },
+                cc_lb_domain::WifExchangeConfig::GoogleDirectMetadata {
+                    service_account: None,
+                    quota_project_id: None,
+                    scopes: vec![],
+                },
+            ),
+        })
+        .await?;
+    assert!(wif.vertex.as_ref().expect("Vertex config").priority_retry);
+    assert!(wif.wif_config_hash.is_some());
+
+    let stored = create_vertex(&storage, "vertex-stored").await?;
+    for original in [legacy, wif, stored] {
+        let mut vertex = original.vertex.clone().expect("Vertex config");
+        let mut current = original.clone();
+        for enabled in [!vertex.priority_retry, vertex.priority_retry] {
+            vertex.priority_retry = enabled;
+            current = storage
+                .update(
+                    current.id,
+                    current.revision,
+                    UpstreamUpdate {
+                        vertex: Some(Some(vertex.clone())),
+                        ..UpstreamUpdate::default()
+                    },
+                )
+                .await?;
+            let loaded = storage
+                .get_by_id(current.id)
+                .await?
+                .expect("updated upstream");
+            assert_eq!(loaded.vertex.as_ref(), Some(&vertex));
+            assert_eq!(loaded.owner_epoch, original.owner_epoch);
+            assert_eq!(loaded.credential_mode, original.credential_mode);
+            assert_eq!(loaded.api_key_ciphertext, original.api_key_ciphertext);
+            assert_eq!(
+                loaded.vertex_credential_type,
+                original.vertex_credential_type
+            );
+            assert_eq!(
+                loaded.vertex_quota_project_id,
+                original.vertex_quota_project_id
+            );
+            assert_eq!(loaded.wif_config, original.wif_config);
+            assert_eq!(loaded.wif_config_hash, original.wif_config_hash);
+            current = storage
+                .update(
+                    loaded.id,
+                    loaded.revision,
+                    UpstreamUpdate {
+                        enabled: Some(!loaded.enabled),
+                        ..UpstreamUpdate::default()
+                    },
+                )
+                .await?;
+            assert_eq!(current.vertex.as_ref(), Some(&vertex));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> TestResult {
     let temp_dir = tempfile::tempdir()?;
     let database_url = format!(
@@ -276,6 +400,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    priority_retry: false,
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -293,6 +418,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "us-central1".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    priority_retry: false,
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -310,6 +436,7 @@ async fn qa_sto_5_sqlite_vertex_owner_epoch_matrix_and_stale_binding_fence() -> 
                         location: "europe-west4".into(),
                     },
                     api_version: cc_lb_domain::VertexApiVersion::V1,
+                    priority_retry: false,
                 })),
                 ..UpstreamUpdate::default()
             },
@@ -508,6 +635,7 @@ async fn qa_sec_5_sqlite_dump_contains_no_vertex_secret_plaintext() -> TestResul
                     location: "us-central1".into(),
                 },
                 api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
+                priority_retry: false,
             }),
             vertex_credential_type: Some(cc_lb_domain::VertexCredentialType::ServiceAccount),
             vertex_quota_project_id: Some("quota-project-123".to_owned()),

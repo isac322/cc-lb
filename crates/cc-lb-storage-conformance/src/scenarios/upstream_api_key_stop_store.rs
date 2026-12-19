@@ -167,6 +167,7 @@ scenario!(
         use cc_lb_storage_api::{VertexApiVersion, VertexTarget, VertexUpstreamConfig};
         let store = storage.as_ref();
         let mut config = VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1,
         };

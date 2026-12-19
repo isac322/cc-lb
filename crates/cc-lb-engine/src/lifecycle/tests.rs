@@ -997,6 +997,7 @@ fn qa_elig_1_vertex_matrix_limits_api_keys_to_generate_and_count() {
         vertex: Some(cc_lb_domain::VertexUpstreamConfig {
             target: cc_lb_domain::VertexTarget::Express,
             api_version: Default::default(),
+            priority_retry: false,
         }),
         ..Default::default()
     };
@@ -1004,6 +1005,7 @@ fn qa_elig_1_vertex_matrix_limits_api_keys_to_generate_and_count() {
     regional_key.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
         target: regional_target.clone(),
         api_version: Default::default(),
+        priority_retry: false,
     });
     let mut credential = regional_key.clone();
     credential.kind = K::VertexCredential;
@@ -1030,6 +1032,7 @@ fn qa_elig_2_vertex_excludes_embeddings_prediction_openai_and_files() {
                 location: "us-central1".into(),
             },
             api_version: Default::default(),
+            priority_retry: false,
         }),
         ..Default::default()
     };
@@ -1061,6 +1064,7 @@ fn qa_aff_5_vertex_express_is_not_eligible_for_cached_contents() {
         vertex: Some(cc_lb_domain::VertexUpstreamConfig {
             target: cc_lb_domain::VertexTarget::Express,
             api_version: Default::default(),
+            priority_retry: false,
         }),
         ..Default::default()
     };

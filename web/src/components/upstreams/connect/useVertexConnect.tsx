@@ -16,6 +16,7 @@ import {
 } from '../../../lib/queries';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
+import { VertexPriorityRetrySwitch } from '../VertexPriorityRetry';
 import { ChoiceCard, StepHeading } from './parts';
 
 type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
@@ -77,6 +78,7 @@ export function useVertexConnect({
     opened?.vertex?.location ?? 'global',
   );
   const [name, setName] = useState('');
+  const [priorityRetry, setPriorityRetry] = useState(false);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
 
@@ -244,6 +246,7 @@ export function useVertexConnect({
             (isCredential ? 'Vertex credential' : 'Vertex API key'),
           kind: isCredential ? 'vertex_credential' : 'vertex_api_key',
           ...target,
+          ...(priorityRetry ? { priority_retry: true } : {}),
           ...(isCredential ? { vertex_credential_type: credential?.type } : {}),
         });
         setSavedUpstream(upstream);
@@ -378,15 +381,22 @@ export function useVertexConnect({
           </dl>
         ) : null}
         {!opened ? (
-          <Field label="Upstream name">
-            <input
-              className={INPUT_CLASS}
-              value={name}
-              readOnly={lockedSpec || busy}
-              autoFocus
-              onChange={(event) => setName(event.target.value)}
+          <>
+            <Field label="Upstream name">
+              <input
+                className={INPUT_CLASS}
+                value={name}
+                readOnly={lockedSpec || busy}
+                autoFocus
+                onChange={(event) => setName(event.target.value)}
+              />
+            </Field>
+            <VertexPriorityRetrySwitch
+              checked={priorityRetry}
+              disabled={lockedSpec || busy}
+              onChange={setPriorityRetry}
             />
-          </Field>
+          </>
         ) : null}
         {savedUpstream && savedUpstream !== opened && requestError ? (
           <p className="text-body-sm text-text-muted">

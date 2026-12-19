@@ -1209,6 +1209,40 @@ fn default_fallback_populates_empty_catalog() {
 }
 
 #[test]
+fn vertex_priority_retry_requires_stable_explicit_pricing() {
+    use cc_lb_engine::LimitCostEstimator;
+
+    let base = pricing_limit_cost_estimator(BTreeMap::new());
+    let model = TIER_PRICING_TEST_MODEL;
+    assert_eq!(
+        base.estimate_with_vertex_priority_rates(model, &|| Some(1)),
+        None
+    );
+
+    let estimator = pricing_limit_cost_estimator(BTreeMap::from([(
+        "priority".to_owned(),
+        cc_lb_pricing::TierRate {
+            input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(3),
+            output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(12),
+        },
+    )]));
+    let quote = || estimator.estimate_max(model, 1_000_000, 0, Some("priority"));
+    assert_eq!(
+        estimator.estimate_with_vertex_priority_rates(model, &quote),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        estimator.estimate_with_vertex_priority_rates(model, &|| {
+            estimator
+                .catalog
+                .install_snapshot((*base.catalog.current()).clone());
+            quote()
+        }),
+        None
+    );
+}
+
+#[test]
 fn pricing_limit_cost_estimator_uses_requested_priority_tier() {
     // Given an estimator with a distinct priority price.
     let estimator = pricing_limit_cost_estimator(BTreeMap::from([(

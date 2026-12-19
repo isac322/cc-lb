@@ -49,6 +49,7 @@ import {
 } from '../../ui/primitives';
 import { Select } from '../../ui/Select';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
+import { VertexPriorityRetrySwitch } from '../VertexPriorityRetry';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,
@@ -280,6 +281,7 @@ export function useWifConnect({
       : defaultWifName(effectiveProvider, geminiTargetKind),
   );
   const [projectId, setProjectId] = useState(replace?.vertex?.project_id ?? '');
+  const [priorityRetry, setPriorityRetry] = useState(false);
   const [location, setLocation] = useState(
     replace?.vertex?.location ?? 'global',
   );
@@ -802,6 +804,7 @@ export function useWifConnect({
               project_id: projectId.trim(),
               location: location.trim() || 'global',
               express: false,
+              ...(priorityRetry ? { priority_retry: true } : {}),
             }
           : {}),
         ...(effectiveKind === 'openai_api_key'
@@ -1278,22 +1281,31 @@ export function useWifConnect({
   const activeIndex =
     setupMode === 'ai' ? 0 : manualStep === 'register' ? 0 : 1;
 
-  const nameField = isSwitchToWif ? null : (
-    <Field label="Name">
-      <input
-        ref={nameInputRef}
-        aria-label="Upstream name"
-        aria-invalid={nameConflict ? true : undefined}
-        data-testid="wif-name-input"
-        className={cx(
-          INPUT_CLASS,
-          nameConflict && 'border-danger focus-visible:outline-danger',
-        )}
-        value={name}
-        disabled={busy}
-        onChange={(e) => setName(e.target.value)}
-      />
-    </Field>
+  const nameAndRouting = isSwitchToWif ? null : (
+    <>
+      <Field label="Name">
+        <input
+          ref={nameInputRef}
+          aria-label="Upstream name"
+          aria-invalid={nameConflict ? true : undefined}
+          data-testid="wif-name-input"
+          className={cx(
+            INPUT_CLASS,
+            nameConflict && 'border-danger focus-visible:outline-danger',
+          )}
+          value={name}
+          disabled={busy}
+          onChange={(e) => setName(e.target.value)}
+        />
+      </Field>
+      {effectiveKind === 'vertex_credential' ? (
+        <VertexPriorityRetrySwitch
+          checked={priorityRetry}
+          disabled={busy}
+          onChange={setPriorityRetry}
+        />
+      ) : null}
+    </>
   );
 
   const submitLabel = busy
@@ -1713,7 +1725,7 @@ export function useWifConnect({
             </div>
           ) : null}
 
-          {parsedHandoff ? nameField : null}
+          {parsedHandoff ? nameAndRouting : null}
         </>
       ) : manualStep === 'register' ? (
         <>
@@ -1916,7 +1928,7 @@ export function useWifConnect({
             enforcePreflight
           />
 
-          {nameField}
+          {nameAndRouting}
         </>
       )}
     </div>

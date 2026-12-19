@@ -694,6 +694,49 @@ describe('Vertex admin web QA', () => {
     });
   }
 
+  test.each([
+    ['vertex_api_key', 'stored_secret', false, 'Access'],
+    ['vertex_api_key', 'stored_secret', true, 'Access'],
+    ['vertex_credential', 'stored_secret', false, 'Credential'],
+    ['vertex_credential', 'wif', false, 'Workload identity (WIF)'],
+  ] as const)(
+    'shows the saved Priority setting for %s (%s, express: %s)',
+    (kind, credential_mode, express, region) => {
+      renderPane(
+        vertex({
+          kind,
+          credential_mode,
+          vertex: {
+            express,
+            project_id: express ? null : 'fixture-project',
+            location: express ? null : 'global',
+            credential_type:
+              kind === 'vertex_credential' &&
+              credential_mode === 'stored_secret'
+                ? 'service_account'
+                : null,
+            quota_project_id: null,
+            priority_retry: true,
+          },
+        }),
+      );
+      const section = screen.getByRole('region', {
+        name: (name) => name.startsWith(region),
+      });
+      const control = within(section).getByRole('switch', {
+        name: 'Retry at Priority',
+      }) as HTMLInputElement;
+      expect(control.checked).toBe(true);
+    },
+  );
+
+  test('does not offer Vertex Priority retry for a Gemini Direct key', () => {
+    renderPane(keyUpstream(null, { kind: 'gemini_api_key' }));
+    expect(
+      screen.queryByRole('switch', { name: 'Retry at Priority' }),
+    ).toBeNull();
+  });
+
   test('QA-WEB-5 shows Express limited mode only for Express Vertex keys', () => {
     renderPane(
       vertex({

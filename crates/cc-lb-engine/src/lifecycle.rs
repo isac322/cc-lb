@@ -86,12 +86,12 @@ use self::types::{
     ConcurrentAttemptInputs, FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo,
     MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
     RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
-    aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
-    body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
-    gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
-    merge_fanout_directives, multipart_request_model, multipart_xai_image_body_value,
-    next_request_id, principal_kind_lite, push_buffered_data, raw_passthrough_request,
-    record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
+    VertexReplay, VertexRetryShape, aggregate_fanout_usage_counts, apply_prompt_cache_timings,
+    bind_upstream_affinity_keys, body_cap_for_path, canonical_model_for_capability,
+    db_principal_kind_as_str, duration_to_ms, gemini_model_from_path, header_snapshot_from,
+    header_to_string, lifecycle_request_model, merge_fanout_directives, multipart_request_model,
+    multipart_xai_image_body_value, next_request_id, principal_kind_lite, push_buffered_data,
+    raw_passthrough_request, record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
     response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
     signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
     unsupported_operation_response,
@@ -2725,6 +2725,7 @@ impl Lifecycle {
                 authn_success,
                 pricing_context,
                 None,
+                false,
                 || {
                     let mut req = body_view.limit_request(
                         &ctx.canonical_model_id,
@@ -2865,6 +2866,7 @@ impl Lifecycle {
                 record,
                 &limit_request,
                 pricing_context,
+                false,
             );
         match limit_engine.resize_reservation_estimates_by_id(
             &view.principal_view,
@@ -6927,6 +6929,7 @@ impl Lifecycle {
         let mut routed_owner_epoch;
         let mut hybrid_unknown_retried = false;
         let mut same_upstream_hybrid_retry = false;
+        let mut vertex_priority_retry_used = false;
         let mut reuse_signer: Option<Arc<dyn Signer>> = None;
         let mut precomputed_usage: Option<UsageCounts> = None;
         let mut overload_already_recorded;
@@ -7056,7 +7059,8 @@ impl Lifecycle {
                         }),
                     )
                 };
-                (request != limit.request
+                (reserved.is_none()
+                    || request != limit.request
                     || multiplier != limit.fanout_multiplier
                     || tier != limit.service_tier
                     || pricing_context != limit.pricing_context)
@@ -7080,6 +7084,7 @@ impl Lifecycle {
                         success,
                         pricing_context,
                         verified_admission_model.as_deref(),
+                        false,
                         || {
                             replacement_request.unwrap_or_else(|| {
                                 body_view.limit_request(
@@ -7138,35 +7143,11 @@ impl Lifecycle {
                         return Ok(response);
                     }
                 };
-                let limit_reserve_ms = duration_to_ms(limit_reserve_start.elapsed());
-                let reservation_id = active_limit
-                    .as_ref()
-                    .and_then(|limit| limit.reservation.as_ref())
-                    .map(|reservation| reservation.id().to_owned())
-                    .unwrap_or_default();
-                if let Some(o) = observer.as_ref() {
-                    if let Some(engine) = self.limit_engine.as_ref()
-                        && !reservation_id.is_empty()
-                    {
-                        o.attach_limit_reservation(Arc::clone(engine), reservation_id.clone());
-                    }
-                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
-                        event_id: o.event_id().to_owned(),
-                        decision: cc_lb_lifecycle::LimitDecisionKind::Reserved {
-                            reservation_id,
-                            amount: active_limit.as_ref().map_or(0, |limit| {
-                                limit.request.max_tokens.unwrap_or(0).max(0) as u64
-                            }),
-                            limit_reserve_ms: Some(limit_reserve_ms),
-                        },
-                    });
-                }
-                reserved = active_limit
-                    .as_mut()
-                    .and_then(|limit| limit.reservation.take())
-                    .map(|reservation| {
-                        AttemptIntent::from_reservation(reservation).into_reserved()
-                    });
+                reserved = self.attach_admitted_limit(
+                    active_limit.as_mut(),
+                    observer.as_ref(),
+                    limit_reserve_start,
+                );
             }
             let mut signer = if let Some(existing_signer) = reuse_signer.take() {
                 existing_signer
@@ -7229,6 +7210,20 @@ impl Lifecycle {
             };
             cache_metadata.cache_breakpoints = routed.cache_bundle.request_breakpoints.clone();
             cache_metadata.cache_prefix_hash = routed.cache_bundle.cache_prefix_hash.clone();
+
+            let mut vertex_replay_shape = None;
+            let capture_vertex_shape = !vertex_priority_retry_used
+                && request_capability == ProviderCapability::GeminiGenerateContent
+                && matches!(
+                    routed.record.kind,
+                    StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential
+                )
+                && routed
+                    .record
+                    .vertex
+                    .as_ref()
+                    .is_some_and(|vertex| vertex.priority_retry)
+                && body_view.value().is_some_and(untiered_vertex_generate_body);
 
             let (dispatch_started, dispatch_unix_secs) = *first_dispatch
                 .get_or_insert_with(|| (Instant::now(), unix_now_ms(&*self.clock) / 1000));
@@ -7325,6 +7320,10 @@ impl Lifecycle {
                         &mut keepalive_shaped_body,
                         &cache_metadata,
                         &keepalive_request_started,
+                        VertexRetryShape::capture_if(
+                            capture_vertex_shape,
+                            &mut vertex_replay_shape,
+                        ),
                     )
                     .await
                 {
@@ -7529,6 +7528,10 @@ impl Lifecycle {
                             &mut keepalive_shaped_body,
                             &cache_metadata,
                             &keepalive_request_started,
+                            VertexRetryShape::capture_if(
+                                capture_vertex_shape,
+                                &mut vertex_replay_shape,
+                            ),
                         )
                         .await
                     {
@@ -7716,6 +7719,127 @@ impl Lifecycle {
                     attempt_rl_epoch,
                     None,
                 );
+            }
+
+            if response.status() == StatusCode::TOO_MANY_REQUESTS
+                && let Some(replay) = vertex_replay_shape
+                && streaming::inspect_vertex_capacity_429(&mut response).await
+            {
+                vertex_priority_retry_used = true;
+                // The rejected Standard attempt did not consume usage. Release its
+                // hold before pricing and admitting Priority against the same limits.
+                drop(reserved.take());
+                if let Some(o) = observer.as_ref() {
+                    o.clear_limit_reservation();
+                }
+                let limit_reserve_start = Instant::now();
+                match self
+                    .reserve_limit(
+                        &principal_view,
+                        &ctx,
+                        &principal,
+                        routed.record,
+                        success,
+                        pricing_context,
+                        verified_admission_model.as_deref(),
+                        true,
+                        || {
+                            let capability = Some(request_capability);
+                            let image_rates = use_image_rates_for_admission(capability, &ctx.path);
+                            let mut request =
+                                if let Some(shaped_body) = replay.modified_body.as_ref() {
+                                    // Cache breakpoints were computed against the source body and
+                                    // cannot bound the transformed request.
+                                    LimitRequest::from_value(
+                                        Some(shaped_body),
+                                        &ctx.canonical_model_id,
+                                        capability,
+                                        &[],
+                                        image_rates,
+                                    )
+                                } else {
+                                    active_limit.as_ref().map_or_else(
+                                        || {
+                                            body_view.limit_request(
+                                                &ctx.canonical_model_id,
+                                                capability,
+                                                &routed.cache_bundle.cache_breakpoints,
+                                                image_rates,
+                                            )
+                                        },
+                                        |limit| limit.request.clone(),
+                                    )
+                                };
+                            request.service_tier = Some("priority".to_owned());
+                            request
+                        },
+                    )
+                    .await
+                {
+                    Ok(mut priority_limit) => {
+                        let priority_reserved = self.attach_admitted_limit(
+                            priority_limit.as_mut(),
+                            observer.as_ref(),
+                            limit_reserve_start,
+                        );
+                        announce_attempt(
+                            observer.as_ref(),
+                            &mut attempt_num,
+                            routed.route.upstream_id,
+                            &mut attempt_timings,
+                            Some(dispatch_started),
+                        );
+                        let retry = self
+                            .run_upstream_attempt(
+                                auth,
+                                priority_reserved.as_ref(),
+                                &ctx,
+                                body_view.value(),
+                                &principal,
+                                &routed,
+                                signer.clone(),
+                                observer.as_ref(),
+                                &mut attempt_timings,
+                                &mut keepalive_shaped_body,
+                                &cache_metadata,
+                                &keepalive_request_started,
+                                VertexRetryShape::Priority(Box::new(replay.shaped)),
+                            )
+                            .await;
+                        match retry {
+                            Ok(attempt) if attempt.response.status().is_success() => {
+                                active_limit = priority_limit;
+                                reserved = priority_reserved;
+                                compat_response_plan = attempt.compat_response_plan;
+                                openai_oauth_sent_service_tier =
+                                    attempt.openai_oauth_sent_service_tier;
+                                response_transform_directive = attempt.response_transform_directive;
+                                response = attempt.response;
+                            }
+                            result => {
+                                // A transport error after a possible send cannot establish
+                                // that the Priority request was unbilled. Don't replay it on a peer.
+                                if matches!(
+                                    result,
+                                    Err(AttemptFailure::Dispatch(DispatchError::Transport { .. }))
+                                ) {
+                                    failover.enabled = false;
+                                }
+                                if let Some(o) = observer.as_ref() {
+                                    o.clear_limit_reservation();
+                                }
+                            }
+                        }
+                    }
+                    Err(rejection) => {
+                        tracing::debug!(
+                            reason = rejection.info.error_code,
+                            "Vertex Priority retry not admitted"
+                        );
+                    }
+                }
+                // A rejected or unsuccessful retry falls through with the original
+                // 429 and original body, including when existing failover picks a peer.
             }
 
             let http_rate_limited = response.status() == StatusCode::TOO_MANY_REQUESTS;
@@ -8025,6 +8149,7 @@ impl Lifecycle {
                                             &mut keepalive_shaped_body,
                                             &cache_metadata,
                                             &keepalive_request_started,
+                                            VertexRetryShape::None,
                                         )
                                         .await
                                     {
@@ -8484,6 +8609,7 @@ impl Lifecycle {
                         &mut keepalive_shaped_body,
                         &cache_metadata,
                         &keepalive_request_started,
+                        VertexRetryShape::None,
                     )
                     .await
                 {
@@ -8667,12 +8793,47 @@ impl Lifecycle {
         Ok(response)
     }
 
+    fn attach_admitted_limit(
+        &self,
+        active_limit: Option<&mut ActiveLimit>,
+        observer: Option<&LifecycleContext>,
+        limit_reserve_start: Instant,
+    ) -> Option<Reserved> {
+        let limit_reserve_ms = duration_to_ms(limit_reserve_start.elapsed());
+        if let Some(o) = observer {
+            let reservation_id = active_limit
+                .as_ref()
+                .and_then(|limit| limit.reservation.as_ref())
+                .map(|reservation| reservation.id().to_owned())
+                .unwrap_or_default();
+            if let Some(engine) = self.limit_engine.as_ref()
+                && !reservation_id.is_empty()
+            {
+                o.attach_limit_reservation(Arc::clone(engine), reservation_id.clone());
+            }
+            o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
+                event_id: o.event_id().to_owned(),
+                decision: cc_lb_lifecycle::LimitDecisionKind::Reserved {
+                    reservation_id,
+                    amount: active_limit.as_ref().map_or(0, |limit| {
+                        limit.request.max_tokens.unwrap_or(0).max(0) as u64
+                    }),
+                    limit_reserve_ms: Some(limit_reserve_ms),
+                },
+            });
+        }
+        active_limit
+            .and_then(|limit| limit.reservation.take())
+            .map(|reservation| AttemptIntent::from_reservation(reservation).into_reserved())
+    }
+
     fn compute_limit_reservation_inputs(
         &self,
         ctx: &RequestContext,
         upstream_record: &UpstreamRecord,
         limit_request: &LimitRequest,
         pricing_context: cc_lb_pricing::PricingContext,
+        vertex_priority_retry: bool,
     ) -> (i64, Option<String>, i64, Option<i64>) {
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
@@ -8714,7 +8875,7 @@ impl Lifecycle {
             // Video generation and TTS have no upfront cost catalog; fail closed under CostUsd limits.
             None
         } else if limit_request.model.is_empty() {
-            Some(0)
+            (!vertex_priority_retry).then_some(0)
         } else if capability == Some(ProviderCapability::XaiImages) {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 estimator.estimate_xai_image_generation(
@@ -8731,35 +8892,42 @@ impl Lifecycle {
             None
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
-                if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
-                    estimator.estimate_max_body_bounded_cache_for_context(
-                        &limit_request.model,
-                        max_input_estimate.max(0) as u64,
-                        limit_request.max_tokens.unwrap_or(0).max(0) as u64,
-                        limit_request.use_image_rates,
-                        sent_service_tier.as_deref(),
-                        pricing_context,
-                    )
-                } else if let Some(input) = local_cache_input {
-                    estimator.estimate_max_with_local_cache_and_images_for_context(
-                        &limit_request.model,
-                        input,
-                        limit_request.max_tokens.unwrap_or(0).max(0) as u64,
-                        limit_request.use_image_rates,
-                        sent_service_tier.as_deref(),
-                        pricing_context,
-                    )
+                let estimate = || {
+                    if local_cache_input.is_none() && limit_request.body_bounded_cache_hint {
+                        estimator.estimate_max_body_bounded_cache_for_context(
+                            &limit_request.model,
+                            max_input_estimate.max(0) as u64,
+                            limit_request.max_tokens.unwrap_or(0).max(0) as u64,
+                            limit_request.use_image_rates,
+                            sent_service_tier.as_deref(),
+                            pricing_context,
+                        )
+                    } else if let Some(input) = local_cache_input {
+                        estimator.estimate_max_with_local_cache_and_images_for_context(
+                            &limit_request.model,
+                            input,
+                            limit_request.max_tokens.unwrap_or(0).max(0) as u64,
+                            limit_request.use_image_rates,
+                            sent_service_tier.as_deref(),
+                            pricing_context,
+                        )
+                    } else {
+                        estimator.estimate_max_with_cache_and_images_for_context(
+                            &limit_request.model,
+                            max_input_estimate as u64,
+                            limit_request.max_tokens.unwrap_or(0).max(0) as u64,
+                            limit_request.estimated_cache_tokens,
+                            limit_request.can_cross_cache_cliff,
+                            limit_request.use_image_rates,
+                            sent_service_tier.as_deref(),
+                            pricing_context,
+                        )
+                    }
+                };
+                if vertex_priority_retry {
+                    estimator.estimate_with_vertex_priority_rates(&limit_request.model, &estimate)
                 } else {
-                    estimator.estimate_max_with_cache_and_images_for_context(
-                        &limit_request.model,
-                        max_input_estimate as u64,
-                        limit_request.max_tokens.unwrap_or(0).max(0) as u64,
-                        limit_request.estimated_cache_tokens,
-                        limit_request.can_cross_cache_cliff,
-                        limit_request.use_image_rates,
-                        sent_service_tier.as_deref(),
-                        pricing_context,
-                    )
+                    estimate()
                 }
             })
         };
@@ -8863,6 +9031,7 @@ impl Lifecycle {
         authn_success: &AuthnSuccess,
         pricing_context: cc_lb_pricing::PricingContext,
         verified_admission_model: Option<&str>,
+        vertex_priority_retry: bool,
         make_limit_request: impl FnOnce() -> LimitRequest,
     ) -> Result<Option<ActiveLimit>, LimitRejectionErr> {
         let (Some(limit_engine), Some(subject_provider)) = (
@@ -8886,6 +9055,7 @@ impl Lifecycle {
                 upstream_record,
                 &limit_request,
                 pricing_context,
+                vertex_priority_retry,
             );
 
         // The HTTP caller supplies the same view snapshot used for the check.
@@ -10505,6 +10675,7 @@ impl Lifecycle {
                 shaped_body,
                 cache_metadata,
                 dispatched_at,
+                VertexRetryShape::None,
             )));
         }
         let results = Self::join_local(futures).await;
@@ -10535,6 +10706,7 @@ impl Lifecycle {
         keepalive_request_started: &Arc<
             tokio::sync::OnceCell<(Instant, Option<crate::cache_keepalive::RequestStartOrder>)>,
         >,
+        vertex_retry_shape: VertexRetryShape<'_>,
     ) -> Result<AttemptResponse, AttemptFailure> {
         let attempt_scope = match reserved {
             Some(reserved) => reserved.begin_attempt(),
@@ -10557,6 +10729,7 @@ impl Lifecycle {
                 shaped_body_out,
                 cache_metadata,
                 keepalive_request_started,
+                vertex_retry_shape,
             )
             .await?;
         let response = &attempt_result.response;
@@ -10844,6 +11017,7 @@ impl Lifecycle {
         keepalive_request_started: &Arc<
             tokio::sync::OnceCell<(Instant, Option<crate::cache_keepalive::RequestStartOrder>)>,
         >,
+        vertex_retry_shape: VertexRetryShape<'_>,
     ) -> Result<AttemptResponse, AttemptFailure> {
         tracing::Span::current().record(
             "cc_lb.upstream.id",
@@ -10986,7 +11160,18 @@ impl Lifecycle {
         } else {
             &route.upstream
         };
+        let (replay, capture) = match vertex_retry_shape {
+            VertexRetryShape::None => (None, None),
+            VertexRetryShape::Capture(out) => (None, Some(out)),
+            VertexRetryShape::Priority(mut shaped) => {
+                shaped.set_vertex_priority_retry();
+                (Some(*shaped), None)
+            }
+        };
         let mut shaped = match tracing::info_span!("proxy.shape").in_scope(|| {
+            if let Some(replay) = replay {
+                return Ok(replay);
+            }
             if realtime_hangup {
                 return shape_request(
                     &RawPassthroughDialect {
@@ -11012,6 +11197,39 @@ impl Lifecycle {
             }
         };
         shaped.set_upstream_id(route.upstream_id);
+        if let Some(out) = capture
+            && cc_lb_vertex_rewrite::ingress_path(shaped.url().path()).is_ok_and(
+                |(route, model)| {
+                    matches!(
+                        route,
+                        cc_lb_vertex_rewrite::VertexRoute::Generate
+                            | cc_lb_vertex_rewrite::VertexRoute::Stream
+                    ) && model.is_some_and(|model| {
+                        canonical_model_for_capability(
+                            Some(ProviderCapability::GeminiGenerateContent),
+                            model,
+                        ) == ctx.canonical_model_id
+                    })
+                },
+            )
+        {
+            // Reuse the exact dialect output. Do not override a tier supplied
+            // by a dialect or upgrade a request routed to an unquoted model.
+            let body = shaped.body();
+            if body.as_ptr() == ctx.body_bytes.as_ptr() && body.len() == ctx.body_bytes.len() {
+                *out = Some(VertexReplay {
+                    shaped: shaped.clone(),
+                    modified_body: None,
+                });
+            } else if let Ok(value) = sonic_rs::from_slice::<Value>(body)
+                && untiered_vertex_generate_body(&value)
+            {
+                *out = Some(VertexReplay {
+                    shaped: shaped.clone(),
+                    modified_body: Some(value),
+                });
+            }
+        }
         let response_transform_directive = shaped.response_transform_directive();
         timings.shape_ms = Some(duration_to_ms(shape_start.elapsed()));
         if let Some(shape_ms) = timings.shape_ms {
@@ -14555,6 +14773,22 @@ fn record_api_key_stop(
     let reason = streaming::classify_collected_api_key_stop(record, collected)?;
     view.api_key_stops.record(record, reason, model);
     Some(reason)
+}
+
+fn untiered_vertex_generate_body(value: &Value) -> bool {
+    fn has_explicit_tier(value: &Value) -> bool {
+        value.get("serviceTier").is_some() || value.get("service_tier").is_some()
+    }
+    value.is_object()
+        && !has_explicit_tier(value)
+        && [
+            "generationConfig",
+            "generation_config",
+            "generateContentRequest",
+            "generate_content_request",
+        ]
+        .into_iter()
+        .all(|key| !value.get(key).is_some_and(has_explicit_tier))
 }
 
 fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {

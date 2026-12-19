@@ -380,6 +380,7 @@ pub(crate) fn vertex_config(
     let config = VertexUpstreamConfig {
         target,
         api_version: api_version.unwrap_or_default(),
+        priority_retry: false,
     };
     config
         .validate(kind == UpstreamKind::VertexCredential)

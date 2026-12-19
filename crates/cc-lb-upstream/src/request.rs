@@ -29,6 +29,7 @@ pub struct ShapedRequest {
     headers: HeaderMap,
     body: Bytes,
     upstream_id: Option<uuid::Uuid>,
+    vertex_priority_retry: bool,
     gemini_envelope_hook: Option<Arc<dyn GeminiEnvelopeHook>>,
     response_transform_directive: ResponseTransformDirective,
     _seal: crate::private::Seal,
@@ -85,6 +86,16 @@ impl ShapedRequest {
         self.upstream_id
     }
 
+    /// Marks this attempt after the engine admits a higher-priced Vertex retry.
+    pub fn set_vertex_priority_retry(&mut self) {
+        self.vertex_priority_retry = true;
+    }
+
+    /// Whether the Vertex signer should request Priority for this attempt.
+    pub fn vertex_priority_retry(&self) -> bool {
+        self.vertex_priority_retry
+    }
+
     /// Attaches a prebound final Code Assist envelope hook.
     ///
     /// Signers for other providers ignore this capability.
@@ -129,6 +140,7 @@ impl ShapedRequestBuilder {
             headers,
             body,
             upstream_id: None,
+            vertex_priority_retry: false,
             gemini_envelope_hook: None,
             response_transform_directive: ResponseTransformDirective::Default,
             _seal: crate::private::Seal,

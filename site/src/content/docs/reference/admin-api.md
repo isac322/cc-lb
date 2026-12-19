@@ -58,6 +58,7 @@ Use these fields on `POST /admin/v1/upstreams` to create a Vertex upstream:
 | `project_id` | string | Regional Google Cloud project identifier or number. |
 | `location` | string | Regional Vertex location. |
 | `express` | boolean | Selects the Vertex Express API-key target. |
+| `priority_retry` | boolean | Allow one same-upstream Priority PayGo retry on a generation capacity 429. Off by default. Higher rates may apply. |
 | `api_version` | `"v1"` \| `"v1beta1"` | Vertex API path version. |
 | `vertex_credential_type` | string | Required for `vertex_credential`: `service_account`, `authorized_user`, or `impersonated_service_account`. |
 
@@ -65,6 +66,9 @@ Regional targets require `project_id` and `location`. An Express target must
 use `vertex_api_key` and omit both regional fields. Ordinary upstream updates
 can edit regional target fields and `api_version`, but cannot switch the
 target between Express and regional or install credentials.
+
+Set `priority_retry` on create or `PATCH /admin/v1/upstreams/{id}` for any
+Vertex credential mode. Omitting it on update preserves the current value.
 
 Install a `vertex_api_key` credential via `PUT /admin/v1/upstreams/{id}/api-key`.
 For `vertex_credential`, use `PUT /admin/v1/upstreams/{id}/google-credential`
@@ -82,6 +86,7 @@ write can change the stored type with the credential. Use
     "location": "us-central1",
     "api_version": "v1",
     "express": false,
+    "priority_retry": false,
     "credential_type": "service_account",
     "quota_project_id": null
   }

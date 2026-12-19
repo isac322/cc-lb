@@ -287,6 +287,7 @@ async fn qa_url_1_public_signer_routes_url_and_strips_client_credentials() {
         "vertex-upstream",
         UpstreamKind::VertexApiKey,
         VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Regional {
                 project_id: "demo-project".into(),
                 location: "us-central1".into(),

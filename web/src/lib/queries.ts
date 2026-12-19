@@ -1260,6 +1260,7 @@ export interface CreateUpstreamRequest {
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
+  priority_retry?: boolean;
   api_version?: 'v1' | 'v1beta1';
   vertex_credential_type?: VertexCredentialType;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
@@ -1359,6 +1360,48 @@ export function useUpdateUpstream({
       // Workspace and project edits change the usage read by the card.
       qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) });
       qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
+    },
+  });
+}
+
+export function useUpdateVertexPriorityRetry() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      spec_revision,
+      priority_retry,
+    }: {
+      id: string;
+      spec_revision: number;
+      priority_retry: boolean;
+    }) =>
+      patchJson<Upstream, { priority_retry: boolean }>(
+        `/admin/v1/upstreams/${id}`,
+        { priority_retry },
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: (updated) => {
+      qc.setQueryData<UpstreamListResp>(qk.upstreams, (inventory) => {
+        if (!inventory || !updated.vertex) return inventory;
+        const priority_retry = updated.vertex.priority_retry;
+        return {
+          ...inventory,
+          upstreams: inventory.upstreams.map((item) =>
+            item.id === updated.id &&
+            item.vertex &&
+            item.spec_revision < updated.spec_revision
+              ? {
+                  ...item,
+                  spec_revision: updated.spec_revision,
+                  vertex: { ...item.vertex, priority_retry },
+                }
+              : item,
+          ),
+        };
+      });
+      void qc.invalidateQueries({ queryKey: qk.upstreams });
     },
   });
 }

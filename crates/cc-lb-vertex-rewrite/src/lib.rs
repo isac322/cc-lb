@@ -921,6 +921,7 @@ mod tests {
 
     fn regional() -> VertexUpstreamConfig {
         VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Regional {
                 project_id: "demo-project".into(),
                 location: "us-central1".into(),
@@ -1081,6 +1082,7 @@ mod tests {
     #[test]
     fn qa_url_5_origin_is_rebuilt_from_validated_target() {
         let cfg = VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Regional {
                 project_id: "demo-project".into(),
                 location: "eu".into(),
@@ -1139,6 +1141,7 @@ mod tests {
     #[test]
     fn qa_live_3_express_target_builds_a_supported_live_resource() {
         let cfg = VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1Beta1,
         };

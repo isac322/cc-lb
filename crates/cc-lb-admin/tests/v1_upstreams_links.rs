@@ -52,6 +52,7 @@ async fn create_api_upstream(
             location: "global".into(),
         },
         api_version: VertexApiVersion::V1Beta1,
+        priority_retry: false,
     });
     let vertex_credential_type = (kind == UpstreamKind::VertexCredential)
         .then_some(cc_lb_storage_api::VertexCredentialType::ServiceAccount);

@@ -1674,6 +1674,10 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     project_id: 'runbear',
     location: 'global',
   });
+  const cloudRetry = within(cloud.dialog).getByRole('switch', {
+    name: 'Retry at Priority',
+  }) as HTMLInputElement;
+  expect(cloudRetry.checked).toBe(false);
   fireEvent.click(
     within(cloud.dialog).getByRole('button', { name: 'Add upstream' }),
   );
@@ -1711,6 +1715,14 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     express: true,
   });
   fireEvent.click(
+    within(express.dialog).getByRole('switch', { name: 'Retry at Priority' }),
+  );
+  expect(
+    within(express.dialog).getByText(
+      'Higher Priority rates apply to the retry.',
+    ),
+  ).toBeDefined();
+  fireEvent.click(
     within(express.dialog).getByRole('button', { name: 'Add upstream' }),
   );
   await vi.waitFor(() => expect(express.onCreated).toHaveBeenCalledTimes(1));
@@ -1718,6 +1730,7 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     name: 'Vertex API key',
     kind: 'vertex_api_key',
     express: true,
+    priority_retry: true,
   });
   expect(keyWriteCalls()[1]?.body).toEqual({
     api_key_value: 'AIza-express-key',
@@ -1798,6 +1811,9 @@ test('Vertex connects by creating the typed spec then installing credentials', a
       'cc-lb checks the credential before installing it.',
     ),
   ).toBeDefined();
+  fireEvent.click(
+    within(dialog).getByRole('switch', { name: 'Retry at Priority' }),
+  );
   fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
   await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(installed));
   expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
@@ -1805,6 +1821,7 @@ test('Vertex connects by creating the typed spec then installing credentials', a
     kind: 'vertex_credential',
     project_id: 'fixture-project',
     location: 'global',
+    priority_retry: true,
     vertex_credential_type: 'authorized_user',
   });
   const install = calls.find((call) => call.path === credentialPath);
@@ -2572,6 +2589,9 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   fireEvent.change(within(dialog).getByLabelText('Project ID'), {
     target: { value: 'demo-proj-1' },
   });
+  await user.click(
+    within(dialog).getByRole('switch', { name: 'Retry at Priority' }),
+  );
 
   await user.click(within(dialog).getByTestId('wif-connect-submit'));
   await vi.waitFor(() => {
@@ -2586,6 +2606,7 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
       scopes: ['https://www.googleapis.com/auth/cloud-platform'],
     },
   });
+  expect(preflightBodies.at(-1)?.priority_retry).toBe(true);
   cleanup();
 });
 
@@ -2726,6 +2747,9 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   expect(
     within(dialog).getByText(/Live 3-stage verification is unavailable/),
   ).toBeTruthy();
+  expect(
+    within(dialog).queryByRole('switch', { name: 'Retry at Priority' }),
+  ).toBeNull();
 
   // Attempting to submit before required Stage 2 IDs are filled surfaces validation error.
   fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
@@ -2752,6 +2776,7 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
 });
 
 test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves quota_project_id, keeps single primary CTA, and submits with locked revision', async () => {
+  const catalogReady = Promise.withResolvers<void>();
   const preflightBodies: Array<Record<string, unknown>> = [];
   const putRequests: Array<{
     headers: Headers;
@@ -2766,6 +2791,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
           ? (JSON.parse(init.body) as Record<string, unknown>)
           : {};
       if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        await catalogReady.promise;
         return new Response(
           JSON.stringify({
             kinds: [],
@@ -2774,7 +2800,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
               preflight_supported: true,
               identities: [
                 {
-                  id: 'gke-runbear-local-metadata',
+                  id: 'gke-demo-metadata',
                   label: 'GKE Metadata',
                   kind: 'gcp_metadata',
                   allowed_providers: [],
@@ -2815,17 +2841,17 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
           JSON.stringify(
             upstream({
               id: 'u-vertex-1',
-              name: 'runbear0001@gmail.com · Vertex',
+              name: 'demo@example.com · Vertex',
               kind: 'vertex_credential',
               credential_mode: 'wif',
               spec_revision: 4,
               vertex: {
-                project_id: 'project-9860b797-ff6a-42bc-bcc',
+                project_id: 'demo-vertex-project',
                 location: 'global',
                 api_version: 'v1beta1',
                 express: false,
                 credential_type: null,
-                quota_project_id: 'project-9860b797-ff6a-42bc-bcc',
+                quota_project_id: 'demo-quota-project',
               },
               wif_config: body.wif_config as Upstream['wif_config'],
             }),
@@ -2843,17 +2869,18 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   });
   const baseUpstream = upstream({
     id: 'u-vertex-1',
-    name: 'runbear0001@gmail.com · Vertex',
+    name: 'demo@example.com · Vertex',
     kind: 'vertex_credential',
     credential_mode: 'stored_secret',
     spec_revision: 3,
     vertex: {
-      project_id: 'project-9860b797-ff6a-42bc-bcc',
+      project_id: 'demo-vertex-project',
       location: 'global',
       api_version: 'v1beta1',
       express: false,
       credential_type: 'service_account',
       quota_project_id: 'existing-billing-qp',
+      priority_retry: true,
     },
   });
 
@@ -2868,11 +2895,19 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   );
 
   const dialog = await screen.findByRole('dialog');
-  // Switch to WIF opens in unified AI mode; jump to manual bind fields.
+  catalogReady.resolve();
   fireEvent.click(await within(dialog).findByTestId('wif-enter-manually'));
-  const quotaInput = (await within(dialog).findByLabelText(
+  // Both the initial STS form and the hydrated direct-metadata form have a
+  // quota project field. The selected exchange, not that field, proves ready.
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Google exchange' })
+        .textContent,
+    ).toContain('GCP Metadata direct access token');
+  });
+  const quotaInput = within(dialog).getByLabelText(
     'Quota project ID',
-  )) as HTMLInputElement;
+  ) as HTMLInputElement;
   expect(quotaInput.value).toBe('existing-billing-qp');
   // Single compatible identity hides the selector inside wif-replace too.
   expect(
@@ -2884,7 +2919,7 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   expect(submitBtn.className).toContain('bg-accent');
 
   fireEvent.change(quotaInput, {
-    target: { value: 'project-9860b797-ff6a-42bc-bcc' },
+    target: { value: 'demo-quota-project' },
   });
   fireEvent.click(submitBtn);
   await vi.waitFor(() => {
@@ -2894,6 +2929,14 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   expect(putRequests[0]?.headers.get('if-match')).toBe('W/"3"');
   expect(putRequests[0]?.body.skip_preflight).toBe(false);
   expect(putRequests[0]?.body.allow_unverified).toBe(false);
+  expect(putRequests[0]?.body.wif_config).toMatchObject({
+    identity_id: 'gke-demo-metadata',
+    exchange: {
+      kind: 'google_direct_metadata',
+      quota_project_id: 'demo-quota-project',
+    },
+  });
+  expect(putRequests[0]?.body).not.toHaveProperty('priority_retry');
   cleanup();
 });
 

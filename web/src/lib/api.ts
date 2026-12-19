@@ -1511,6 +1511,8 @@ export const VertexResponseSchema = z.object({
   location: z.string().nullable(),
   api_version: z.enum(['v1', 'v1beta1']).optional(),
   express: z.boolean(),
+  // Older servers omit this field; the editor treats omission as off.
+  priority_retry: z.boolean().optional(),
   credential_type: VertexCredentialTypeSchema.nullable(),
   quota_project_id: z.string().nullable(),
 });

@@ -4,13 +4,20 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use axum::body::Body;
 use bytes::Bytes;
-use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder};
+use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+use cc_lb_control::api_keys::limit_engine::LimitEngine;
+use cc_lb_control::api_keys::principal_view::PrincipalView;
+use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, RequestEventBus};
 use cc_lb_domain::{VertexTarget, VertexUpstreamConfig};
 use cc_lb_engine::{
-    ApiKeyAwareSignerFactory, DispatchError, Lifecycle, LifecycleConfig, UpstreamDispatch,
+    ApiKeyAwareSignerFactory, DispatchError, Lifecycle, LifecycleConfig, LimitCostEstimator,
+    UpstreamDispatch,
 };
+use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind, UpstreamRecord};
-use cc_lb_storage_api::{MetaStore, UpstreamAffinityStore, UpstreamStore};
+use cc_lb_storage_api::{
+    KeyStatus, MetaStore, StoredApiKeyRecord, UpstreamAffinityStore, UpstreamStore,
+};
 use cc_lb_storage_sqlite::open_sqlite;
 use cc_lb_upstream::{
     RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
@@ -22,12 +29,15 @@ use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
-use crate::common::{TestAuthn, TestState, collect_body, managed_api_key};
+use crate::common::{
+    TestAuthn, TestState, collect_body, managed_api_key, managed_key_id, with_static_limit_subject,
+};
 
 #[derive(Clone)]
 enum Reply {
     Json(StatusCode, &'static [u8]),
     Bytes(StatusCode, HeaderMap, Bytes),
+    TransportTimeout,
 }
 
 #[derive(Default)]
@@ -57,6 +67,11 @@ impl UpstreamDispatch for Dispatch {
                 *response.status_mut() = status;
                 *response.headers_mut() = headers;
                 response
+            }
+            Reply::TransportTimeout => {
+                return Err(DispatchError::Transport {
+                    source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                });
             }
         };
         Ok(response)
@@ -95,9 +110,15 @@ struct PassSigner {
 impl Signer for PassSigner {
     async fn sign(
         &self,
-        shaped: ShapedRequest,
+        mut shaped: ShapedRequest,
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
+        if shaped.vertex_priority_retry() {
+            shaped.headers_mut().insert(
+                "x-vertex-ai-llm-shared-request-type",
+                HeaderValue::from_static("priority"),
+            );
+        }
         Ok(SignedRequest::from_shaped(shaped, capability))
     }
 
@@ -130,13 +151,27 @@ fn record(id: u128, kind: UpstreamKind, regional: bool) -> UpstreamRecord {
                 VertexTarget::Express
             },
             api_version: Default::default(),
+            priority_retry: false,
         }),
         ..UpstreamRecord::default()
     }
 }
 
 fn lifecycle(records: Vec<UpstreamRecord>, dispatch: Arc<Dispatch>, refresh: bool) -> Lifecycle {
-    let authn = TestAuthn::new(TestState::default());
+    lifecycle_with_authn(
+        records,
+        dispatch,
+        refresh,
+        TestAuthn::new(TestState::default()),
+    )
+}
+
+fn lifecycle_with_authn(
+    records: Vec<UpstreamRecord>,
+    dispatch: Arc<Dispatch>,
+    refresh: bool,
+    authn: TestAuthn,
+) -> Lifecycle {
     let view = DynamicViewBuilder::new(0)
         .signer_factory(Arc::new(Factory { refresh }))
         .principal_view(authn.principal_view.clone())
@@ -206,7 +241,7 @@ async fn qa_elig_2_vertex_only_pool_rejects_unsupported_routes_before_signing() 
 }
 
 #[tokio::test]
-async fn qa_aff_1_and_2_vertex_cached_content_response_is_projected_and_reusable() {
+async fn qa_aff_1_and_2_vertex_priority_retry_keeps_projected_cached_content_owner() {
     let temp_dir = tempfile::tempdir().expect("create sqlite tempdir");
     let database_url = format!(
         "sqlite://{}",
@@ -221,7 +256,7 @@ async fn qa_aff_1_and_2_vertex_cached_content_response_is_projected_and_reusable
         .initialize()
         .await
         .expect("initialize affinity storage");
-    let source = record(2, UpstreamKind::VertexCredential, true);
+    let source = priority_retry_record(2, UpstreamKind::VertexCredential, true);
     let upstream = storage
         .create(UpstreamCreate {
             id: source.id,
@@ -246,11 +281,21 @@ async fn qa_aff_1_and_2_vertex_cached_content_response_is_projected_and_reusable
                 StatusCode::OK,
                 br#"{"name":"projects/project-123456/locations/us-central1/cachedContents/cache-1","model":"projects/project-123456/locations/us-central1/publishers/google/models/gemini-2.5-flash","expireTime":"2030-01-01T00:00:00Z"}"#,
             ),
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
             Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
         ])),
         ..Dispatch::default()
     });
-    let lifecycle = lifecycle_with_store(vec![upstream], dispatch.clone(), false, storage);
+    let owner = upstream.id;
+    let lifecycle = lifecycle_with_store(
+        vec![
+            upstream,
+            priority_retry_record(3, UpstreamKind::VertexApiKey, false),
+        ],
+        dispatch.clone(),
+        false,
+        storage,
+    );
     let (status, _headers, body) = send(
         &lifecycle,
         gemini_request(
@@ -274,6 +319,15 @@ async fn qa_aff_1_and_2_vertex_cached_content_response_is_projected_and_reusable
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let requests = dispatch.requests.lock().expect("request lock");
+    let [create, standard, priority] = requests.as_slice() else {
+        panic!("expected cache creation and two generation attempts");
+    };
+    assert_eq!(create.upstream_id(), Some(owner));
+    assert_eq!(standard.upstream_id(), Some(owner));
+    assert_eq!(priority.upstream_id(), Some(owner));
+    assert_eq!(priority.body(), standard.body());
+    assert_eq!(priority.headers()[PRIORITY_HEADER], "priority");
 }
 
 #[tokio::test]
@@ -591,6 +645,430 @@ async fn qa_aff_4_missing_owner_rejects_cached_content_without_failover() {
     assert!(dispatch.requests.lock().expect("request lock").is_empty());
 }
 
+const VERTEX_CAPACITY: &[u8] = br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted. Please try again later. Please refer to https://cloud.google.com/vertex-ai/generative-ai/docs/error-code-429 for more details."}}"#;
+const GENERATE: &str = "/v1beta/models/gemini-2.5-flash:generateContent";
+const STREAM_GENERATE: &str = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse";
+const PRIORITY_HEADER: &str = "x-vertex-ai-llm-shared-request-type";
+const GEMINI_BODY: &[u8] = br#"{ "contents": [{"role":"user","parts":[{"text":"hello"}]}] }"#;
+
+fn priority_retry_record(id: u128, kind: UpstreamKind, regional: bool) -> UpstreamRecord {
+    let mut upstream = record(id, kind, regional);
+    upstream
+        .vertex
+        .as_mut()
+        .expect("Vertex config")
+        .priority_retry = true;
+    upstream
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_succeeds_on_same_owner_before_cooldown() {
+    for (kind, regional) in [
+        (UpstreamKind::VertexApiKey, false),
+        (UpstreamKind::VertexCredential, true),
+    ] {
+        for (path, traffic_type, expected_tier) in [
+            (GENERATE, None, None),
+            (GENERATE, Some("ON_DEMAND_PRIORITY"), Some("priority")),
+            (GENERATE, Some("ON_DEMAND"), Some("standard")),
+            (
+                STREAM_GENERATE,
+                Some("ON_DEMAND_PRIORITY"),
+                Some("priority"),
+            ),
+        ] {
+            let response_json = if let Some(traffic_type) = traffic_type {
+                format!(
+                    r#"{{"candidates":[],"usageMetadata":{{"promptTokenCount":5,"candidatesTokenCount":2,"trafficType":"{traffic_type}"}}}}"#
+                )
+            } else {
+                r#"{"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#.to_owned()
+            };
+            let mut headers = HeaderMap::new();
+            let client_body = if path == STREAM_GENERATE {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+                Bytes::from(format!("data: {response_json}\n\n"))
+            } else {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                Bytes::from(response_json)
+            };
+            let dispatch = Arc::new(Dispatch {
+                replies: Mutex::new(VecDeque::from([
+                    Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
+                    Reply::Bytes(StatusCode::OK, headers, client_body.clone()),
+                ])),
+                ..Dispatch::default()
+            });
+            let upstream = priority_retry_record(30, kind, regional);
+            let id = upstream.id;
+            let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+            let mut events = bus.subscribe_lifecycle();
+            let lifecycle = lifecycle(vec![upstream], dispatch.clone(), false).with_event_bus(bus);
+            let (status, _, body) =
+                send(&lifecycle, gemini_request(Method::POST, path, GEMINI_BODY)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, client_body);
+            assert!(!lifecycle.upstream_availability().is_rate_limited(id));
+            let requests = dispatch.requests.lock().expect("request lock");
+            let [standard, priority] = requests.as_slice() else {
+                panic!("expected one retry, got {} dispatches", requests.len());
+            };
+            assert_eq!(standard.upstream_id(), Some(id));
+            assert_eq!(priority.upstream_id(), Some(id));
+            assert_eq!(standard.url(), priority.url());
+            assert_eq!(standard.body(), priority.body());
+            assert!(standard.headers().get(PRIORITY_HEADER).is_none());
+            assert_eq!(priority.headers()[PRIORITY_HEADER], "priority");
+            if path == GENERATE {
+                let mut observed = None;
+                while let Ok(event) = events.try_recv() {
+                    if let cc_lb_lifecycle::LifecycleEvent::UsageObserved { usage, .. } = event {
+                        observed = Some(usage.service_tier);
+                    }
+                }
+                assert_eq!(
+                    observed.expect("generation usage recorded").as_deref(),
+                    expected_tier
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_preserves_original_error_and_does_not_retry_a_second_owner() {
+    const PEER_429: &[u8] = br#"{"error":{"status":"RESOURCE_EXHAUSTED","message":"Insufficient capacity for the model."}}"#;
+    for with_peer in [false, true] {
+        let mut upstreams = vec![priority_retry_record(31, UpstreamKind::VertexApiKey, true)];
+        let mut replies = VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
+            Reply::Json(
+                StatusCode::FORBIDDEN,
+                br#"{"error":{"message":"priority rejected"}}"#,
+            ),
+        ]);
+        if with_peer {
+            upstreams.push(priority_retry_record(32, UpstreamKind::VertexApiKey, false));
+            replies.push_back(Reply::Json(StatusCode::TOO_MANY_REQUESTS, PEER_429));
+        }
+        let dispatch = Arc::new(Dispatch {
+            replies: Mutex::new(replies),
+            ..Dispatch::default()
+        });
+        let lifecycle = lifecycle(upstreams, dispatch.clone(), false);
+        let (status, _, body) = send(
+            &lifecycle,
+            gemini_request(Method::POST, GENERATE, GEMINI_BODY),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body.as_ref(),
+            if with_peer { PEER_429 } else { VERTEX_CAPACITY }
+        );
+        let requests = dispatch.requests.lock().expect("request lock");
+        assert_eq!(requests.len(), if with_peer { 3 } else { 2 });
+        assert_eq!(requests[0].upstream_id(), requests[1].upstream_id());
+        assert!(requests[0].headers().get(PRIORITY_HEADER).is_none());
+        assert_eq!(requests[1].headers()[PRIORITY_HEADER], "priority");
+        if with_peer {
+            assert_ne!(requests[0].upstream_id(), requests[2].upstream_id());
+            assert!(requests[2].headers().get(PRIORITY_HEADER).is_none());
+            assert_eq!(requests[2].body(), requests[0].body());
+        }
+    }
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_follows_existing_standard_credential_refresh() {
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":{"message":"expired"}}"#,
+            ),
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
+            Reply::Json(StatusCode::OK, br#"{"candidates":[]}"#),
+        ])),
+        ..Dispatch::default()
+    });
+    let lifecycle = lifecycle(
+        vec![priority_retry_record(
+            38,
+            UpstreamKind::VertexCredential,
+            true,
+        )],
+        dispatch.clone(),
+        true,
+    );
+    let (status, _, _) = send(
+        &lifecycle,
+        gemini_request(Method::POST, GENERATE, GEMINI_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let requests = dispatch.requests.lock().expect("request lock");
+    let [expired, refreshed, priority] = requests.as_slice() else {
+        panic!("expected one authentication refresh and one Priority retry");
+    };
+    assert_eq!(expired.upstream_id(), priority.upstream_id());
+    assert_eq!(refreshed.upstream_id(), priority.upstream_id());
+    assert!(expired.headers().get(PRIORITY_HEADER).is_none());
+    assert!(refreshed.headers().get(PRIORITY_HEADER).is_none());
+    assert_eq!(priority.headers()[PRIORITY_HEADER], "priority");
+    assert_eq!(refreshed.body(), priority.body());
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_transport_timeout_does_not_dispatch_to_a_peer() {
+    let dispatch = Arc::new(Dispatch {
+        replies: Mutex::new(VecDeque::from([
+            Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
+            Reply::TransportTimeout,
+        ])),
+        ..Dispatch::default()
+    });
+    let lifecycle = lifecycle(
+        vec![
+            priority_retry_record(34, UpstreamKind::VertexApiKey, true),
+            priority_retry_record(35, UpstreamKind::VertexApiKey, false),
+        ],
+        dispatch.clone(),
+        false,
+    );
+    let (status, _, body) = send(
+        &lifecycle,
+        gemini_request(Method::POST, GENERATE, GEMINI_BODY),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body.as_ref(), VERTEX_CAPACITY);
+    let requests = dispatch.requests.lock().expect("request lock");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].upstream_id(), requests[1].upstream_id());
+    assert_eq!(requests[1].headers()[PRIORITY_HEADER], "priority");
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_failover() {
+    struct TierEstimator {
+        has_priority_rates: bool,
+    }
+
+    impl LimitCostEstimator for TierEstimator {
+        fn estimate_max(
+            &self,
+            _model: &str,
+            _input: u64,
+            _output: u64,
+            tier: Option<&str>,
+        ) -> Option<i64> {
+            Some(if tier == Some("priority") { 120 } else { 60 })
+        }
+
+        fn estimate_max_with_local_cache(
+            &self,
+            model: &str,
+            input: cc_lb_pricing::LocalCacheInputEstimate,
+            output: u64,
+            tier: Option<&str>,
+        ) -> Option<i64> {
+            self.estimate_max(model, input.uncached_input_tokens, output, tier)
+        }
+
+        fn estimate_with_vertex_priority_rates(
+            &self,
+            model: &str,
+            estimate: &dyn Fn() -> Option<i64>,
+        ) -> Option<i64> {
+            assert_eq!(model, "gemini-2.5-flash");
+            self.has_priority_rates.then(estimate).flatten()
+        }
+    }
+
+    for (cap, has_priority_rates, failover) in [
+        (100, true, false),  // Priority alone exceeds the spend cap.
+        (150, false, false), // A fallback price cannot admit Priority.
+        (150, true, false),  // The old Standard hold must be released before admission.
+        (150, true, true),   // Failed Priority refunds; the same-priced peer must reserve anew.
+    ] {
+        let priority_admitted = cap >= 120 && has_priority_rates;
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut events = bus.subscribe_lifecycle();
+        let principal = Arc::new(PrincipalView::for_tests(
+            "principal-test",
+            true,
+            vec!["*".to_owned()],
+            vec![
+                Limit {
+                    kind: LimitKind::CostUsd,
+                    window_secs: 60,
+                    cap_micros: cap,
+                },
+                Limit {
+                    kind: LimitKind::Requests,
+                    window_secs: 60,
+                    cap_micros: 1,
+                },
+                Limit {
+                    kind: LimitKind::Concurrent,
+                    window_secs: 0,
+                    cap_micros: 1,
+                },
+            ],
+            Default::default(),
+        ));
+        let mut upstreams = vec![priority_retry_record(36, UpstreamKind::VertexApiKey, true)];
+        let mut replies =
+            VecDeque::from([Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY)]);
+        if failover {
+            upstreams.push(priority_retry_record(37, UpstreamKind::VertexApiKey, false));
+            replies.push_back(Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY));
+        }
+        if priority_admitted {
+            replies.push_back(Reply::Json(
+                StatusCode::OK,
+                br#"{"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#,
+            ));
+        }
+        let dispatch = Arc::new(Dispatch {
+            replies: Mutex::new(replies),
+            ..Dispatch::default()
+        });
+        let lifecycle = with_static_limit_subject(
+            lifecycle_with_authn(
+                upstreams,
+                dispatch.clone(),
+                false,
+                TestAuthn::with_principal_view(TestState::default(), principal),
+            ),
+            LimitEngine::new(
+                Arc::new(KeyConcurrencyManager::new()),
+                Arc::new(cc_lb_clock::SystemClock),
+            ),
+            "principal-test".to_owned(),
+            managed_key_id().to_owned(),
+            StoredApiKeyRecord {
+                key_hash_b64: managed_key_id().to_owned(),
+                status: KeyStatus::Active,
+                ..StoredApiKeyRecord::default()
+            },
+        )
+        .with_event_bus(bus)
+        .with_limit_cost_estimator(Arc::new(TierEstimator { has_priority_rates }));
+        let (status, _, body) = send(
+            &lifecycle,
+            gemini_request(
+                Method::POST,
+                GENERATE,
+                br#"{"contents":[],"generationConfig":{"maxOutputTokens":10}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if priority_admitted {
+                StatusCode::OK
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+        if !priority_admitted {
+            assert_eq!(body.as_ref(), VERTEX_CAPACITY);
+        }
+        let requests = dispatch.requests.lock().expect("request lock");
+        let expected_attempts = if failover {
+            3
+        } else if priority_admitted {
+            2
+        } else {
+            1
+        };
+        assert_eq!(requests.len(), expected_attempts);
+        let mut reservations = std::collections::HashSet::new();
+        while let Ok(event) = events.try_recv() {
+            if let cc_lb_lifecycle::LifecycleEvent::LimitDecision {
+                decision: cc_lb_lifecycle::LimitDecisionKind::Reserved { reservation_id, .. },
+                ..
+            } = event
+            {
+                assert!(!reservation_id.is_empty());
+                reservations.insert(reservation_id);
+            }
+        }
+        assert_eq!(reservations.len(), expected_attempts);
+    }
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_requires_opt_in_untiered_generate_and_capacity() {
+    for (kind, enabled, path, body, error) in [
+        (UpstreamKind::VertexApiKey, false, GENERATE, GEMINI_BODY, VERTEX_CAPACITY),
+        (UpstreamKind::GeminiApiKey, true, GENERATE, GEMINI_BODY, VERTEX_CAPACITY),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE,
+            br#"{"contents":[],"generationConfig":{"serviceTier":"flex"}}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexCredential, true, GENERATE,
+            br#"{"contents":[],"generation_config":{"service_tier":"standard"}}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true,
+            "/v1beta/models/gemini-2.5-flash:countTokens",
+            GEMINI_BODY, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE,
+            br#"{"contents":[],"serviceTier":"flex"}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE,
+            br#"{"contents":[],"service_tier":"priority"}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE,
+            br#"{"contents":[],"serviceTier":"standard"}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE,
+            br#"{"generate_content_request":{"contents":[],"serviceTier":"flex"}}"#, VERTEX_CAPACITY,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE, GEMINI_BODY,
+            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"You exceeded your quota, please try again later."}}"#,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE, GEMINI_BODY,
+            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted. Please try again later.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure"}]}}"#,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE, GEMINI_BODY,
+            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted. Please try again later.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}"#,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE, GEMINI_BODY,
+            br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource exhausted."}}"#,
+        ),
+        (
+            UpstreamKind::VertexApiKey, true, GENERATE, GEMINI_BODY,
+            br#"{"error":{"code":429,"status":"UNAVAILABLE","message":"Insufficient capacity."}}"#,
+        ),
+    ] {
+        let mut upstream = record(33, kind, true);
+        upstream.vertex.as_mut().expect("test config").priority_retry = enabled;
+        let dispatch = Arc::new(Dispatch {
+            replies: Mutex::new(VecDeque::from([Reply::Json(StatusCode::TOO_MANY_REQUESTS, error)])),
+            ..Dispatch::default()
+        });
+        let lifecycle = lifecycle(vec![upstream], dispatch.clone(), false);
+        let (status, _, body) = send(&lifecycle, gemini_request(Method::POST, path, body)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(body.as_ref(), error);
+        assert_eq!(dispatch.requests.lock().expect("request lock").len(), 1);
+    }
+}
+
 #[tokio::test]
 async fn qa_err_3_hintless_vertex_429_excludes_only_its_regional_scope() {
     let dispatch = Arc::new(Dispatch {
@@ -607,6 +1085,7 @@ async fn qa_err_3_hintless_vertex_429_excludes_only_its_regional_scope() {
             location: "us-central1".to_owned().into(),
         },
         api_version: Default::default(),
+        priority_retry: false,
     });
     let lifecycle = lifecycle(
         vec![record(17, UpstreamKind::VertexApiKey, true), alternate],
@@ -643,11 +1122,13 @@ async fn qa_err_4_vertex_429_scope_exclusions_accumulate_before_express() {
             location: "europe-west4".to_owned().into(),
         },
         api_version: Default::default(),
+        priority_retry: false,
     });
     let mut express = record(22, UpstreamKind::VertexApiKey, false);
     express.vertex = Some(VertexUpstreamConfig {
         target: VertexTarget::Express,
         api_version: Default::default(),
+        priority_retry: false,
     });
     let lifecycle = lifecycle(
         vec![

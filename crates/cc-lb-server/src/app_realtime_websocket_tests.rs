@@ -117,6 +117,7 @@ fn vertex_live_upstream(
     let mut record = websocket_upstream(id, name, Url::parse(base_url).unwrap());
     record.kind = kind;
     record.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
+        priority_retry: false,
         target,
         api_version: cc_lb_domain::VertexApiVersion::V1Beta1,
     });

@@ -76,6 +76,9 @@ pub struct VertexUpstreamConfig {
     /// API version used for requests.
     #[serde(default)]
     pub api_version: VertexApiVersion,
+    /// Allows one Priority retry after a Standard Gemini capacity rejection.
+    #[serde(default)]
+    pub priority_retry: bool,
 }
 
 impl VertexUpstreamConfig {
@@ -181,6 +184,13 @@ mod tests {
     };
 
     #[test]
+    fn legacy_vertex_config_does_not_enable_priority_retry() {
+        let config: VertexUpstreamConfig =
+            serde_json::from_str(r#"{"target":"Express","api_version":"v1"}"#).unwrap();
+        assert!(!config.priority_retry);
+    }
+
+    #[test]
     fn qa_sto_3_vertex_validators_accept_positive_location_list_and_reject_hostile_values() {
         for location in ["global", "us", "eu", "us-central1", "europe-west4"] {
             assert_eq!(validate_location(location), Ok(()), "{location}");
@@ -211,6 +221,7 @@ mod tests {
         let express = VertexUpstreamConfig {
             target: VertexTarget::Express,
             api_version: VertexApiVersion::V1Beta1,
+            priority_retry: false,
         };
         assert_eq!(
             express.validate(false),
@@ -227,6 +238,7 @@ mod tests {
                 location: "global".into(),
             },
             api_version: VertexApiVersion::V1,
+            priority_retry: false,
         };
         assert_eq!(regional.validate(true), Ok(()));
         let _ = VertexCredentialType::ServiceAccount;

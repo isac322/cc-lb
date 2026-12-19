@@ -436,9 +436,18 @@ Native Gemini generation requests accept both `service_tier` and `serviceTier`
 for routing and cost reservations; `service_tier` takes precedence when both
 appear. A blank selected tier is absent from Gemini metadata; a non-blank
 tier keeps its original bytes. The original request bytes are forwarded unchanged. Completed-request
-costs use the observed `usageMetadata.serviceTier` or `service_tier`, including
+costs use the observed `usageMetadata.serviceTier`, `service_tier` or Vertex `trafficType`, including
 wrapped `response.usageMetadata`; the requested tier never substitutes for a
 missing response tier.
+
+On a Vertex AI upstream, enable **Retry at Priority** to let cc-lb retry a
+generation or streaming generation request once on the same upstream when
+Google returns HTTP 429 `RESOURCE_EXHAUSTED` for capacity before output starts.
+This option defaults to off for both new and existing upstreams. It applies
+to API keys, stored Google credentials and workload identity federation.
+The retry uses Priority PayGo, which can cost more. Requests that specify
+a service tier keep that choice. The retry must pass the higher cost limit
+check. Google can serve the retry at Standard rates or return another 429.
 
 Request history recognizes both `generationConfig.thinkingConfig.thinkingLevel`
 and the native SDK spelling `generationConfig.thinkingConfig.thinking_level` as
@@ -1587,4 +1596,6 @@ This section lists common failures and their diagnosis steps.
 
 The two supported Vertex kinds are `vertex_api_key` (Express or regional project-bound key) and `vertex_credential` (regional service-account, authorized-user, or impersonated-service-account JSON). Vertex preserves Gemini-shaped ingress. Express and regional API-key targets support generate, stream, and countTokens only: Google rejects API keys for cached-content creation, the publisher model catalog, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; project access still controls whether a listed model works. Explicit cached-content billing remains Vertex-controlled, and cc-lb does not promise cache discounts or expose billing receipts. Use least-privilege service accounts. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, and external-account files remain unsupported. Vertex is excluded from subscription quota, warmup, and keepalive. Upgrade every replica before creating Vertex rows. The admin DELETE endpoint soft-deletes rows, so before downgrading use an approved database maintenance procedure to hard-delete every soft-deleted Vertex row from `upstream_spec_v1` (after checking references; foreign-key child rows cascade where configured), then verify no Vertex rows remain before starting the old binary. See [`vertex-ai-qa.md`](vertex-ai-qa.md).
 
-Creating or updating a Vertex upstream runs a preflight that sends one free `countTokens` request with the stored key or a freshly minted token. It proves authentication, project access, and API enablement. It sends no billed generation request, so a billing problem can pass preflight and surface on the first generation request. Service-account JSON may carry its private key as PKCS#8 (`BEGIN PRIVATE KEY`, the form Google issues) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).
+Vertex credential and destination checks send one free `countTokens` request with the stored key or a freshly minted token. This verifies authentication, project access, and API enablement. Billing problems can still surface on the first generation request. Service-account JSON may carry its private key as PKCS#8 (`BEGIN PRIVATE KEY`, the form Google issues) or PKCS#1 (`BEGIN RSA PRIVATE KEY`).
+
+Set `priority_retry` on `POST /admin/v1/upstreams` or `PATCH /admin/v1/upstreams/{id}`. The response includes `vertex.priority_retry`. Changing this setting alone skips credential checks. If a spending limit applies, the retry requires an explicit Priority price for the model and enough remaining budget.

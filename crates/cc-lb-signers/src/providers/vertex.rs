@@ -100,23 +100,32 @@ impl RequestRewriter for VertexRequestRewriter {
         let query = route_query(shaped.url(), route);
         let url = build_url(&self.cfg, self.base_url.as_ref(), route, model, &query)
             .map_err(|_| signing_error("invalid Vertex route"))?;
-        let mut derived_headers = Vec::new();
+        let mut request_type = None;
         if let Some(rewritten) = rewrite_request_body_for_route(shaped.body(), &self.cfg, route)
             .map_err(|_| signing_error("invalid Vertex request body"))?
         {
-            if let Some(request_type) = rewritten.shared_request_type {
-                derived_headers.push((
-                    "x-vertex-ai-llm-shared-request-type",
-                    HeaderValue::from_static(request_type),
-                ));
-            }
+            request_type = rewritten.shared_request_type;
             if rewritten.body.as_ref() != shaped.body().as_ref() {
                 shaped.set_body(rewritten.body);
                 shaped.headers_mut().remove("content-length");
             }
         }
+        if shaped.vertex_priority_retry()
+            && self.cfg.priority_retry
+            && matches!(route, VertexRoute::Generate | VertexRoute::Stream)
+        {
+            request_type.get_or_insert("priority");
+        }
         shaped.set_url(url);
-        Ok(derived_headers)
+        Ok(request_type
+            .map(|tier| {
+                (
+                    "x-vertex-ai-llm-shared-request-type",
+                    HeaderValue::from_static(tier),
+                )
+            })
+            .into_iter()
+            .collect())
     }
 }
 
@@ -212,6 +221,7 @@ mod tests {
 
     fn regional() -> VertexUpstreamConfig {
         VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Regional {
                 project_id: "demo-project".into(),
                 location: "us-central1".into(),

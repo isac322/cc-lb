@@ -790,6 +790,7 @@ mod tests {
         let aead = aead();
         let mut record = record(&aead, UpstreamKind::VertexApiKey, Some(base));
         record.vertex = Some(VertexUpstreamConfig {
+            priority_retry: false,
             target: VertexTarget::Regional {
                 project_id: "probe-project".into(),
                 location: "us-central1".into(),

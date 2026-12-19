@@ -92,15 +92,32 @@ impl ProxyHarness {
         access: Option<ApiKeyAccessWrite>,
         base_url: Url,
     ) -> UpstreamRecord {
+        self.key_upstream(name, workspace_id, access, base_url, None)
+            .await
+    }
+
+    async fn key_upstream(
+        &self,
+        name: &str,
+        workspace_id: Option<&str>,
+        access: Option<ApiKeyAccessWrite>,
+        base_url: Url,
+        vertex: Option<cc_lb_domain::VertexUpstreamConfig>,
+    ) -> UpstreamRecord {
+        let kind = if vertex.is_some() {
+            UpstreamKind::VertexApiKey
+        } else {
+            UpstreamKind::AnthropicApiKey
+        };
         let record = UpstreamStore::create(
             self.storage.as_ref(),
             UpstreamCreate {
-                vertex: None,
+                vertex,
                 vertex_credential_type: None,
                 vertex_quota_project_id: None,
                 id: Uuid::new_v4(),
                 name: name.to_owned(),
-                kind: UpstreamKind::AnthropicApiKey,
+                kind,
                 base_url: Some(base_url),
                 api_key_ciphertext: None,
                 oauth_tokens: None,
@@ -314,6 +331,10 @@ impl Proxy {
         let request = builder
             .body(Bytes::from_static(body))
             .expect("request builds");
+        self.send_request(request).await
+    }
+
+    async fn send_request(&mut self, request: Request<Bytes>) -> (StatusCode, Bytes) {
         let auth = self
             .lifecycle
             .authenticate(request.headers())
@@ -364,6 +385,83 @@ async fn spawn_fake(config: AppConfig) -> SocketAddr {
     let addr = listener.local_addr().expect("fake addr");
     tokio::spawn(async move { axum::serve(listener, app(config)).await });
     addr
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_keeps_the_signed_request_and_bills_the_observed_tier() {
+    use axum::{Json, Router, http::HeaderMap, response::IntoResponse};
+    use cc_lb_domain::{VertexApiVersion, VertexTarget, VertexUpstreamConfig};
+    use serde_json::json;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let provider =
+        Router::new().fallback(move |uri: http::Uri, headers: HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let priority = headers.contains_key("x-vertex-ai-llm-shared-request-type");
+                tx.send((uri, headers, body)).unwrap();
+                if !priority {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        Json(json!({"error": {
+                            "code": 429, "status": "RESOURCE_EXHAUSTED",
+                            "message": "Resource exhausted. Please try again later."
+                        }})),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "candidates": [{"content":{"role":"model","parts":[{"text":"ok"}]}}],
+                    "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":1,
+                        "totalTokenCount":13,"trafficType":"ON_DEMAND_PRIORITY"}
+                }))
+                .into_response()
+            }
+        });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, provider).await });
+    let harness = ProxyHarness::new().await;
+    let upstream = harness
+        .key_upstream(
+            "vertex",
+            None,
+            None,
+            Url::parse(&url).unwrap(),
+            Some(VertexUpstreamConfig {
+                target: VertexTarget::Express,
+                api_version: VertexApiVersion::V1,
+                priority_retry: true,
+            }),
+        )
+        .await;
+    let mut proxy = harness
+        .proxy(&[&upstream])
+        .await
+        .recording(harness.storage.clone());
+    // The HTTP router strips the provider mount before invoking Lifecycle.
+    let request = Request::post("/v1beta/models/gemini-4-neon:generateContent")
+        .header("x-goog-api-key", &proxy.managed_key)
+        .header("content-type", "application/json")
+        .body(Bytes::from_static(
+            br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#,
+        ))
+        .unwrap();
+    let (status, body) = proxy.send_request(request).await;
+    server.abort();
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let (url, first, input) = rx.try_recv().unwrap();
+    let (retry_url, retry, retry_input) = rx.try_recv().unwrap();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(url, retry_url);
+    assert_eq!(input, retry_input);
+    assert_eq!(first["x-goog-api-key"], KEY);
+    assert_eq!(retry["x-goog-api-key"], KEY);
+    assert!(!first.contains_key("x-vertex-ai-llm-shared-request-type"));
+    assert_eq!(retry["x-vertex-ai-llm-shared-request-type"], "priority");
+    let rows = stored_request_events(&harness.storage).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].service_tier.as_deref(), Some("priority"));
 }
 
 fn messages(recorder: &RequestRecorder) -> Vec<RecordedRequest> {

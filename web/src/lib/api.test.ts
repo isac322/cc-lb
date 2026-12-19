@@ -382,6 +382,15 @@ describe('Vertex admin API compatibility', () => {
     expect(UpstreamSchema.parse(base).vertex?.credential_type).toBe(
       'authorized_user',
     );
+    expect(UpstreamSchema.parse(base).vertex?.priority_retry).toBeUndefined();
+    for (const priority_retry of [true, false]) {
+      expect(
+        UpstreamSchema.parse({
+          ...base,
+          vertex: { ...base.vertex, priority_retry },
+        }).vertex?.priority_retry,
+      ).toBe(priority_retry);
+    }
     expect(
       apiKeyAccessOf(UpstreamSchema.parse({ ...base, kind: 'vertex_api_key' })),
     ).toBe(API_KEY_ACCESS_NOT_CHECKED);

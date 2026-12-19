@@ -325,6 +325,7 @@ struct UpstreamCreateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    priority_retry: Option<bool>,
     vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
@@ -348,6 +349,7 @@ struct UpstreamUpdateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    priority_retry: Option<bool>,
     project_id: Option<String>,
     enabled: Option<bool>,
     warmup_enabled: Option<bool>,
@@ -455,6 +457,7 @@ struct VertexResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     api_version: Option<VertexApiVersion>,
     express: bool,
+    priority_retry: bool,
     credential_type: Option<VertexCredentialType>,
     quota_project_id: Option<String>,
 }
@@ -1018,12 +1021,19 @@ fn validate_vertex_fields(
     location: Option<&str>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    priority_retry: Option<bool>,
 ) -> Result<Option<VertexUpstreamConfig>, UpstreamError> {
     let has_vertex_fields = location.is_some() || express.is_some() || api_version.is_some();
     if !matches!(
         kind,
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
     ) {
+        if priority_retry.is_some() {
+            return Err(UpstreamError::InvalidInput {
+                field: "priority_retry".to_owned(),
+                reason: "priority_retry applies only to Vertex upstreams".to_owned(),
+            });
+        }
         if has_vertex_fields {
             return Err(UpstreamError::InvalidInput {
                 field: "vertex".to_owned(),
@@ -1032,7 +1042,9 @@ fn validate_vertex_fields(
         }
         return Ok(None);
     }
-    vertex_config(kind, project_id, location, express, api_version).map(Some)
+    let mut config = vertex_config(kind, project_id, location, express, api_version)?;
+    config.priority_retry = priority_retry.unwrap_or_default();
+    Ok(Some(config))
 }
 
 async fn validate_warmup_plugin(
@@ -1133,6 +1145,7 @@ async fn create_upstream(
         body.location.as_deref(),
         body.express,
         body.api_version,
+        body.priority_retry,
     )?;
     validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
     let openai_org_id = match body.openai_org_id.as_deref().map(str::trim) {
@@ -2758,6 +2771,8 @@ async fn update_upstream(
         body.workspace_id.as_deref(),
         body.clear_workspace_id,
     )?;
+    let vertex_destination_supplied =
+        body.project_id.is_some() || body.location.is_some() || body.api_version.is_some();
     let vertex = if let Some(config) = current.vertex.as_ref() {
         let current_express = matches!(config.target, VertexTarget::Express);
         if body
@@ -2776,13 +2791,14 @@ async fn update_upstream(
                 location,
             } => (Some(project_id.as_ref()), Some(location.as_ref())),
         };
-        Some(vertex_config(
+        validate_vertex_fields(
             current.kind,
             body.project_id.as_deref().or(project_id),
             body.location.as_deref().or(location),
             Some(current_express),
             body.api_version.or(Some(config.api_version)),
-        )?)
+            body.priority_retry.or(Some(config.priority_retry)),
+        )?
     } else {
         validate_vertex_fields(
             current.kind,
@@ -2790,6 +2806,7 @@ async fn update_upstream(
             body.location.as_deref(),
             body.express,
             body.api_version,
+            body.priority_retry,
         )?
     };
     let supports_warmup = !WarmupLane::lanes_for_kind(current.kind).is_empty();
@@ -2816,9 +2833,7 @@ async fn update_upstream(
     let api_key = match current.kind {
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
             if !body.skip_preflight
-                && (body.project_id.is_some()
-                    || body.location.is_some()
-                    || body.api_version.is_some())
+                && vertex_destination_supplied
                 && let Some(config) = vertex.as_ref()
             {
                 vertex_check =
@@ -4335,6 +4350,7 @@ pub(super) fn upstream_response(
             location,
             api_version: Some(config.api_version),
             express,
+            priority_retry: config.priority_retry,
             credential_type: record.vertex_credential_type,
             quota_project_id: record.vertex_quota_project_id.clone(),
         }
@@ -4674,6 +4690,9 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     }
     if body.api_version.is_some() {
         fields.push("api_version");
+    }
+    if body.priority_retry.is_some() {
+        fields.push("priority_retry");
     }
     if body.project_id.is_some() {
         fields.push("project_id");

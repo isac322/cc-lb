@@ -437,9 +437,18 @@ Native Gemini generation requests accept both `service_tier` and `serviceTier`
 for routing and cost reservations; `service_tier` takes precedence when both
 appear. A blank selected tier is absent from Gemini metadata; a non-blank
 tier keeps its original bytes. The original request bytes are forwarded unchanged. Completed-request
-costs use the observed `usageMetadata.serviceTier` or `service_tier`, including
+costs use the observed `usageMetadata.serviceTier`, `service_tier` or Vertex `trafficType`, including
 wrapped `response.usageMetadata`; the requested tier never substitutes for a
 missing response tier.
+
+On a Vertex AI upstream, enable **Retry at Priority** to let cc-lb retry a
+generation or streaming generation request once on the same upstream when
+Google returns HTTP 429 `RESOURCE_EXHAUSTED` for capacity before output starts.
+This option defaults to off for both new and existing upstreams. It applies
+to API keys, stored Google credentials and workload identity federation.
+The retry uses Priority PayGo, which can cost more. Requests that specify
+a service tier keep that choice. The retry must pass the higher cost limit
+check. Google can serve the retry at Standard rates or return another 429.
 
 Request history recognizes both `generationConfig.thinkingConfig.thinkingLevel`
 and the native SDK spelling `generationConfig.thinkingConfig.thinking_level` as

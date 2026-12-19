@@ -1460,6 +1460,7 @@ mod tests {
                 location: "global".into(),
             },
             api_version: VertexApiVersion::V1Beta1,
+            priority_retry: false,
         };
         let minted = MintedCredential {
             secret: Zeroizing::new("ya29.stage1".to_owned()),

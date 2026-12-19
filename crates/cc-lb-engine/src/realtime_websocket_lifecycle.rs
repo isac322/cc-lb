@@ -543,6 +543,7 @@ impl Lifecycle {
                     auth.success(),
                     pricing_context,
                     None,
+                    false,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
                         let capability = classify_provider_capability(
