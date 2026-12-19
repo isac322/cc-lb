@@ -1128,11 +1128,14 @@ export function WizardBody({
   steps,
   activeIndex,
   stepKey,
+  statusSlot,
   children,
 }: {
   steps: ReadonlyArray<{ title: string; hint: string }>;
   activeIndex: number;
   stepKey: string | number;
+  /** Optional status strip pinned above the desktop footer (0px when omitted). */
+  statusSlot?: ReactNode;
   children: ReactNode;
 }) {
   const paneRef = useRef<HTMLDivElement>(null);
@@ -1162,6 +1165,14 @@ export function WizardBody({
             {children}
           </div>
         </div>
+        {statusSlot ? (
+          <div
+            data-slot="wizard-status-slot"
+            className="shrink-0 max-h-32 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
+          >
+            {statusSlot}
+          </div>
+        ) : null}
       </div>
     </>
   );

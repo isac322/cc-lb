@@ -1685,19 +1685,41 @@ export type WifPreflightStageResult = z.infer<
   typeof WifPreflightStageResultSchema
 >;
 
+export const WifPreflightStagesSchema = z.object({
+  stage1: WifPreflightStageResultSchema,
+  stage2: WifPreflightStageResultSchema,
+  stage3: WifPreflightStageResultSchema,
+});
+export type WifPreflightStagesData = z.infer<typeof WifPreflightStagesSchema>;
+
 export const WifCandidatePreflightResponseSchema = z.object({
   verdict: z.enum(['ok', 'failed']),
   detail: z.string(),
   checked_at: z.number().int().nonnegative(),
-  stages: z.object({
-    stage1: WifPreflightStageResultSchema,
-    stage2: WifPreflightStageResultSchema,
-    stage3: WifPreflightStageResultSchema,
-  }),
+  stages: WifPreflightStagesSchema,
 });
 export type WifCandidatePreflightResponse = z.infer<
   typeof WifCandidatePreflightResponseSchema
 >;
+
+export function apiErrorWifStages(
+  error: unknown,
+): WifPreflightStagesData | null {
+  if (
+    !(error instanceof ApiError) ||
+    !error.body ||
+    typeof error.body !== 'object'
+  ) {
+    return null;
+  }
+  const body = error.body as Record<string, unknown>;
+  const source =
+    body.error && typeof body.error === 'object'
+      ? (body.error as Record<string, unknown>)
+      : body;
+  const parsed = WifPreflightStagesSchema.safeParse(source.stages);
+  return parsed.success ? parsed.data : null;
+}
 
 export async function inspectWifStage1(
   body: {

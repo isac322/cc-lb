@@ -2231,7 +2231,9 @@ test('bordered Back button is present on API-key guide, WIF, and Vertex mode/inp
   cleanup();
 });
 
-test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight passes and submits identity_id', async () => {
+test('Manual 2-step WIF connect flow submits single POST with identity_id and verify-on-submit (no separate preflight button)', async () => {
+  const createdBodies: Record<string, unknown>[] = [];
+  let preflightCalled = false;
   const fetchMock = vi.fn(
     async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input.toString();
@@ -2302,32 +2304,11 @@ test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight pass
         );
       }
       if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
-        return new Response(
-          JSON.stringify({
-            verdict: 'ok',
-            detail: 'All 3 WIF verification stages succeeded',
-            checked_at: 1700000000,
-            stages: {
-              stage1: {
-                status: 'passed',
-                detail: 'Acquired Stage 1 proof',
-                summary: 'sub: system:serviceaccount:cc-lb:proxy',
-              },
-              stage2: {
-                status: 'passed',
-                detail: 'Federated upstream token minted',
-              },
-              stage3: {
-                status: 'passed',
-                detail:
-                  'Upstream inference probe accepted minted bearer credential',
-              },
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+        preflightCalled = true;
+        return new Response(JSON.stringify({}), { status: 500 });
       }
       if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        createdBodies.push(body);
         return new Response(
           JSON.stringify({
             id: 'u-wif-1',
@@ -2374,21 +2355,24 @@ test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight pass
 
   const dialog = await screen.findByRole('dialog');
   await within(dialog).findByRole('heading', {
+    name: 'Connect Anthropic WIF',
+  });
+  fireEvent.click(within(dialog).getByRole('radio', { name: 'Manual' }));
+  await within(dialog).findByRole('heading', {
     name: 'Register trust in Anthropic',
   });
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
 
-  const nextToVerify = within(dialog).getByTestId('wif-wizard-next');
+  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
   await vi.waitFor(() => {
-    expect((nextToVerify as HTMLButtonElement).disabled).toBe(false);
+    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
   });
-  fireEvent.click(nextToVerify);
+  fireEvent.click(nextToBind);
 
   await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs & verify',
+    name: 'Bind Anthropic IDs & save',
   });
-  const nextToConfirm = within(dialog).getByTestId('wif-wizard-next');
-  expect((nextToConfirm as HTMLButtonElement).disabled).toBe(true);
+  expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
   fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
     target: { value: 'fdrl_01' },
@@ -2400,19 +2384,14 @@ test('3-step WIF connect wizard gates Next: Confirm until 3-stage preflight pass
     target: { value: 'svac_01' },
   });
 
-  fireEvent.click(within(dialog).getByTestId('wif-verify-btn'));
-  await within(dialog).findByTestId('wif-preflight-stages');
-  await vi.waitFor(() => {
-    expect((nextToConfirm as HTMLButtonElement).disabled).toBe(false);
-  });
-
-  fireEvent.click(nextToConfirm);
-  await within(dialog).findByText('WIF trust & exchange verified');
   fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
 
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
+  expect(preflightCalled).toBe(false);
+  expect(createdBodies[0]?.skip_preflight).toBe(false);
+  expect(createdBodies[0]?.allow_unverified).toBe(false);
   expect(onCreated.mock.calls[0]?.[0]?.wif_config?.identity_id).toBe(
     'k8s-prod',
   );
@@ -2500,6 +2479,16 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        preflightBodies.push(body);
+        return new Response(
+          JSON.stringify({
+            error: 'wif_preflight_failed',
+            detail: 'Probe check reached',
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
       if (url.endsWith('/admin/v1/upstreams/wif/preflight')) {
         preflightBodies.push(body);
         return new Response(
@@ -2538,11 +2527,12 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   );
 
   const dialog = await screen.findByRole('dialog');
+  const user = userEvent.setup();
+  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByRole('heading', {
     name: 'Register trust in Gemini',
   });
 
-  const user = userEvent.setup();
   // Wait for initial `aws-ec2` identity to finish settling before switching.
   await within(dialog).findByText('Using');
   await vi.waitFor(() => {
@@ -2563,11 +2553,11 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   });
   await user.click(directOption);
 
+  // Single compatible identity (`gke-main`) hides the Workload identity dropdown.
   await vi.waitFor(() => {
     expect(
-      within(dialog).getByRole('combobox', { name: 'Workload identity' })
-        .textContent,
-    ).toContain('gke-main');
+      within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
+    ).toBeNull();
   });
 
   await vi.waitFor(() => {
@@ -2583,8 +2573,10 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
     target: { value: 'demo-proj-1' },
   });
 
-  await user.click(within(dialog).getByTestId('wif-verify-btn'));
-  await within(dialog).findByTestId('wif-preflight-stages');
+  await user.click(within(dialog).getByTestId('wif-connect-submit'));
+  await vi.waitFor(() => {
+    expect(preflightBodies.length).toBeGreaterThan(0);
+  });
 
   expect(preflightBodies.at(-1)?.wif_config).toEqual({
     version: 1,
@@ -2719,6 +2711,7 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   );
 
   const dialog = await screen.findByRole('dialog');
+  fireEvent.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
   const nextToBind = within(dialog).getByTestId('wif-wizard-next');
   await vi.waitFor(() => {
@@ -2727,15 +2720,15 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   fireEvent.click(nextToBind);
 
   await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs',
+    name: 'Bind Anthropic IDs & save',
   });
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
   expect(
     within(dialog).getByText(/Live 3-stage verification is unavailable/),
   ).toBeTruthy();
 
-  // Attempting to advance before required Stage 2 IDs are filled surfaces validation error.
-  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
+  // Attempting to submit before required Stage 2 IDs are filled surfaces validation error.
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
   await within(dialog).findByRole('alert');
 
   fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
@@ -2748,8 +2741,6 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
     target: { value: 'svac_split_01' },
   });
 
-  fireEvent.click(within(dialog).getByTestId('wif-wizard-next'));
-  await within(dialog).findByText('Ready to save WIF upstream');
   fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
 
   await vi.waitFor(() => {
@@ -2881,33 +2872,381 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
     'Quota project ID',
   )) as HTMLInputElement;
   expect(quotaInput.value).toBe('existing-billing-qp');
+  // Single compatible identity hides the selector inside wif-replace too.
+  expect(
+    within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
+  ).toBeNull();
+  expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
-  const verifyBtn = within(dialog).getByTestId('wif-verify-btn');
   const submitBtn = within(dialog).getByTestId('wif-connect-submit');
-  // DESIGN.md: Switch to WIF keeps Verify exchange as secondary so Save/Switch remains the sole primary button.
-  expect(verifyBtn.className).not.toContain('bg-accent');
   expect(submitBtn.className).toContain('bg-accent');
 
   fireEvent.change(quotaInput, {
     target: { value: 'project-9860b797-ff6a-42bc-bcc' },
   });
-  fireEvent.click(verifyBtn);
-  await within(dialog).findByTestId('wif-preflight-stages');
-
-  expect(preflightBodies[0]).toMatchObject({
-    kind: 'vertex_credential',
-    project_id: 'project-9860b797-ff6a-42bc-bcc',
-    location: 'global',
-    express: false,
-    api_version: 'v1beta1',
-  });
-  expect(preflightBodies[0]?.vertex).toBeUndefined();
-
   fireEvent.click(submitBtn);
   await vi.waitFor(() => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+  expect(preflightBodies).toHaveLength(0);
   expect(putRequests[0]?.headers.get('if-match')).toBe('W/"3"');
   expect(putRequests[0]?.body.skip_preflight).toBe(false);
+  expect(putRequests[0]?.body.allow_unverified).toBe(false);
+  cleanup();
+});
+
+test('With AI agent mode hides single-identity dropdown, shows org:admin toggle only for Anthropic, and collapses valid JSON paste into parsed bar', async () => {
+  const createdBodies: Record<string, unknown>[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            kinds: [],
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'default sa',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['anthropic', 'openai', 'vertex'],
+                  supports_google_direct: true,
+                  issuer_url: 'https://accounts.google.com',
+                  jwks_public_hint: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'gke-main',
+            provider: body.provider,
+            exchange_kind: body.exchange_kind ?? 'anthropic_rfc7523',
+            compatible: true,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            claims: {
+              iss: 'https://accounts.google.com',
+              sub: '115578305323101920801',
+            },
+            default_audience: 'https://api.anthropic.com',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        createdBodies.push(body);
+        return new Response(
+          JSON.stringify(
+            upstream({
+              id: 'u-ai-1',
+              name: String(body.name ?? 'Anthropic WIF'),
+              kind: 'anthropic_api_key',
+              credential_mode: 'wif',
+              wif_config: body.wif_config as Upstream['wif_config'],
+            }),
+          ),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const { unmount } = render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'gke-main',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByTestId('wif-copy-prompt');
+  expect(within(dialog).queryByText('Prompt options')).toBeNull();
+  expect(
+    within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
+  ).toBeNull();
+  expect(
+    within(dialog).getByText('Include org:admin for reported usage'),
+  ).toBeTruthy();
+
+  fireEvent.change(within(dialog).getByTestId('wif-handoff-input'), {
+    target: {
+      value: JSON.stringify({
+        schema: 'cc-lb.wif.handoff.v1',
+        provider: 'anthropic',
+        exchange_kind: 'anthropic_rfc7523',
+        identity_id: 'gke-main',
+        federation_rule_id: 'fdrl_ai_001',
+        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+        service_account_id: 'svac_ai_001',
+        workspace_id: 'wrkspc_01abc',
+      }),
+    },
+  });
+
+  const parsedBar = await within(dialog).findByTestId('wif-parsed-bar');
+  expect(parsedBar.textContent).toContain('fdrl_ai_001');
+  expect(parsedBar.textContent).toContain('svac_ai_001');
+
+  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(createdBodies[0]?.skip_preflight).toBe(false);
+  expect(createdBodies[0]?.allow_unverified).toBe(false);
+  unmount();
+
+  // OpenAI must not show the Anthropic org:admin toggle.
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'gke-main',
+          initialProvider: 'openai',
+        }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+  const openaiDialog = await screen.findByRole('dialog');
+  await within(openaiDialog).findByTestId('wif-copy-prompt');
+  expect(
+    within(openaiDialog).queryByText('Include org:admin for reported usage'),
+  ).toBeNull();
+  cleanup();
+});
+
+test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unverified pause-once arm/reset', async () => {
+  const attempts: Array<Record<string, unknown>> = [];
+  let responseMode: 'conflict' | 'stage_fail' | 'unverified' | 'ok' =
+    'conflict';
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body =
+        typeof init?.body === 'string'
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            kinds: [],
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'default sa',
+                  available: true,
+                  allowed_providers: [],
+                  compatible_providers: ['anthropic'],
+                  supports_google_direct: false,
+                  issuer_url: 'https://accounts.google.com',
+                  jwks_public_hint: true,
+                  upstream_count: 0,
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams/wif/inspect-stage1')) {
+        return new Response(
+          JSON.stringify({
+            identity_id: 'gke-main',
+            provider: 'anthropic',
+            exchange_kind: 'anthropic_rfc7523',
+            compatible: true,
+            console_url: 'https://platform.claude.com/keys/workload-identity',
+            console_label: 'Open Console',
+            probe_ok: true,
+            issuer_reachability: 'public',
+            claims: { iss: 'https://accounts.google.com' },
+            default_audience: 'https://api.anthropic.com',
+            requires_custom_audience: false,
+            warnings: [],
+            registration_steps: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/admin/v1/upstreams') && init?.method === 'POST') {
+        attempts.push(body);
+        if (responseMode === 'conflict') {
+          return new Response(
+            JSON.stringify({
+              error: 'upstream_name_conflict',
+              detail: 'An upstream named "Anthropic WIF" already exists.',
+            }),
+            { status: 409, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (responseMode === 'stage_fail') {
+          return new Response(
+            JSON.stringify({
+              error: 'wif_preflight_failed',
+              detail: 'Audience mismatch at Stage 2',
+              stages: {
+                stage1: { status: 'passed', detail: 'Stage 1 ok' },
+                stage2: { status: 'failed', detail: 'Audience mismatch' },
+                stage3: { status: 'skipped', detail: 'Skipped' },
+              },
+            }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (responseMode === 'unverified' && !body.allow_unverified) {
+          return new Response(
+            JSON.stringify({
+              error: 'wif_stage3_unverified',
+              detail: 'Stage 3 probe returned 404.',
+              stages: {
+                stage1: { status: 'passed', detail: 'Stage 1 ok' },
+                stage2: { status: 'passed', detail: 'Stage 2 ok' },
+                stage3: { status: 'unverified', detail: '404 model not found' },
+              },
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify(
+            upstream({
+              id: 'u-vos-1',
+              name: String(body.name ?? 'Anthropic WIF'),
+              kind: 'anthropic_api_key',
+              credential_mode: 'wif',
+              wif_config: body.wif_config as Upstream['wif_config'],
+            }),
+          ),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const onCreated = vi.fn();
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{
+          mode: 'create',
+          initialWifIdentityId: 'gke-main',
+          initialProvider: 'anthropic',
+        }}
+        onClose={() => {}}
+        onCreated={onCreated}
+      />
+    </QueryClientProvider>,
+  );
+
+  const dialog = await screen.findByRole('dialog');
+  await within(dialog).findByTestId('wif-handoff-input');
+  fireEvent.change(within(dialog).getByTestId('wif-handoff-input'), {
+    target: {
+      value: JSON.stringify({
+        schema: 'cc-lb.wif.handoff.v1',
+        provider: 'anthropic',
+        exchange_kind: 'anthropic_rfc7523',
+        identity_id: 'gke-main',
+        federation_rule_id: 'fdrl_vos_01',
+        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+        service_account_id: 'svac_vos_01',
+      }),
+    },
+  });
+  await within(dialog).findByTestId('wif-parsed-bar');
+
+  // 1) 409 name conflict focuses Name input
+  const submitBtn = within(dialog).getByTestId('wif-connect-submit');
+  fireEvent.click(submitBtn);
+  const conflictAlert = await within(dialog).findByRole('alert');
+  expect(conflictAlert.textContent).toContain('already exists');
+  const nameInput = within(dialog).getByTestId('wif-name-input');
+  expect(document.activeElement).toBe(nameInput);
+  expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+
+  // 2) 400 stage failure renders WifPreflightStages in statusSlot
+  responseMode = 'stage_fail';
+  fireEvent.change(nameInput, { target: { value: 'Unique WIF' } });
+  fireEvent.click(submitBtn);
+  const stagesEl = await within(dialog).findByTestId('wif-preflight-stages');
+  expect(stagesEl.textContent).toContain('Audience mismatch');
+
+  // 3) 422 unverified pauses once and arms allow_unverified
+  responseMode = 'unverified';
+  fireEvent.click(submitBtn);
+  await vi.waitFor(() => {
+    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
+  });
+
+  // Editing any field clears armed allow_unverified back to Add WIF upstream
+  fireEvent.change(nameInput, { target: { value: 'Unique WIF 2' } });
+  await vi.waitFor(() => {
+    expect(submitBtn.textContent).toBe('Add WIF upstream');
+  });
+
+  // Re-submit hits 422 again -> arm -> second click sends allow_unverified: true
+  fireEvent.click(submitBtn);
+  await vi.waitFor(() => {
+    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
+  });
+  fireEvent.click(submitBtn);
+  await vi.waitFor(() => {
+    expect(onCreated).toHaveBeenCalledTimes(1);
+  });
+  expect(attempts.at(-1)?.allow_unverified).toBe(true);
   cleanup();
 });

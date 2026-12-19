@@ -321,6 +321,8 @@ struct UpstreamCreateBody {
     wif_config: Option<cc_lb_domain::WifConfig>,
     base_url: Option<String>,
     skip_preflight: Option<bool>,
+    #[serde(default)]
+    allow_unverified: bool,
     #[serde(flatten)]
     forbidden: CredentialFields,
 }
@@ -533,6 +535,14 @@ pub(crate) enum UpstreamError {
         error: &'static str,
         detail: String,
     },
+    WifPreflightFailed {
+        detail: String,
+        stages: Box<super::wif::WifPreflightStages>,
+    },
+    WifStage3Unverified {
+        detail: String,
+        stages: Box<super::wif::WifPreflightStages>,
+    },
     MissingIfMatch,
     StaleRevision {
         current_revision: u64,
@@ -607,7 +617,10 @@ impl UpstreamError {
         match self {
             Self::StorageUnavailable => StatusCode::NOT_IMPLEMENTED,
             Self::NotFound => StatusCode::NOT_FOUND,
-            Self::BadRequest { .. } | Self::InvalidInput { .. } => StatusCode::BAD_REQUEST,
+            Self::BadRequest { .. }
+            | Self::InvalidInput { .. }
+            | Self::WifPreflightFailed { .. } => StatusCode::BAD_REQUEST,
+            Self::WifStage3Unverified { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::MissingIfMatch => StatusCode::PRECONDITION_REQUIRED,
             Self::StaleRevision { .. }
             | Self::NameConflict { .. }
@@ -645,6 +658,8 @@ impl UpstreamError {
             Self::StorageUnavailable => "storage_unavailable",
             Self::NotFound => "upstream_not_found",
             Self::BadRequest { error, .. } => error,
+            Self::WifPreflightFailed { .. } => "wif_preflight_failed",
+            Self::WifStage3Unverified { .. } => "wif_stage3_unverified",
             Self::MissingIfMatch => "if_match_required",
             Self::StaleRevision { .. } => "stale_revision",
             Self::InvalidInput { .. } => "invalid_input",
@@ -690,6 +705,24 @@ impl IntoResponse for UpstreamError {
             Self::BadRequest { error, detail } => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "error": error, "detail": detail })),
+            )
+                .into_response(),
+            Self::WifPreflightFailed { detail, stages } => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "wif_preflight_failed",
+                    "detail": detail,
+                    "stages": stages,
+                })),
+            )
+                .into_response(),
+            Self::WifStage3Unverified { detail, stages } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": "wif_stage3_unverified",
+                    "detail": detail,
+                    "stages": stages,
+                })),
             )
                 .into_response(),
             Self::MissingIfMatch => (
@@ -1076,6 +1109,7 @@ async fn create_upstream(
                 warmup_dialect_plugin: body.warmup_dialect_plugin,
                 wif_config,
                 skip_preflight: body.skip_preflight.unwrap_or(false),
+                allow_unverified: body.allow_unverified,
             },
         )
         .await;

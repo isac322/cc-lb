@@ -1252,6 +1252,7 @@ export interface CreateUpstreamRequest {
   wif_config?: WifConfig;
   base_url?: string | null;
   skip_preflight?: boolean;
+  allow_unverified?: boolean;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
@@ -1451,6 +1452,7 @@ export interface InstallUpstreamWifCredentialRequest {
   base_url?: string;
   clear_base_url?: boolean;
   skip_preflight?: boolean;
+  allow_unverified?: boolean;
 }
 
 export function useInstallUpstreamWifCredential() {

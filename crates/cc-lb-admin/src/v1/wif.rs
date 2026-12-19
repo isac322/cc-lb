@@ -131,6 +131,8 @@ pub(super) struct PutWifCredentialBody {
     pub(super) clear_base_url: bool,
     #[serde(default)]
     pub(super) skip_preflight: bool,
+    #[serde(default)]
+    pub(super) allow_unverified: bool,
 }
 
 pub(super) struct CreateWifParams {
@@ -143,6 +145,7 @@ pub(super) struct CreateWifParams {
     pub(super) warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     pub(super) wif_config: WifConfig,
     pub(super) skip_preflight: bool,
+    pub(super) allow_unverified: bool,
 }
 
 const ALL_UPSTREAM_KINDS: [UpstreamKind; 10] = [
@@ -320,6 +323,12 @@ pub(super) fn validate_wif_base_url_for_state(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WifPreflightOptions {
+    pub(super) skip_preflight: bool,
+    pub(super) allow_unverified: bool,
+}
+
 pub(super) async fn validate_and_preflight_wif(
     state: &AdminState,
     kind: UpstreamKind,
@@ -327,7 +336,7 @@ pub(super) async fn validate_and_preflight_wif(
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
-    skip_preflight: bool,
+    options: WifPreflightOptions,
 ) -> Result<(), UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
@@ -355,8 +364,17 @@ pub(super) async fn validate_and_preflight_wif(
         probe_stage2,
     )
     .map_err(map_runtime_error)?;
-    if !skip_preflight {
-        run_wif_live_preflight(state, kind, wif_config, base_url, workspace_id, vertex).await?;
+    if !options.skip_preflight {
+        run_wif_live_preflight(
+            state,
+            kind,
+            wif_config,
+            base_url,
+            workspace_id,
+            vertex,
+            options.allow_unverified,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -547,7 +565,7 @@ pub(super) struct WifCandidatePreflightRequest {
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum StageCheckStatus {
+pub(crate) enum StageCheckStatus {
     Passed,
     Failed,
     Skipped,
@@ -555,18 +573,18 @@ enum StageCheckStatus {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-struct WifPreflightStageResult {
-    status: StageCheckStatus,
-    detail: String,
+pub(crate) struct WifPreflightStageResult {
+    pub(crate) status: StageCheckStatus,
+    pub(crate) detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    summary: Option<String>,
+    pub(crate) summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-struct WifPreflightStages {
-    stage1: WifPreflightStageResult,
-    stage2: WifPreflightStageResult,
-    stage3: WifPreflightStageResult,
+pub(crate) struct WifPreflightStages {
+    pub(crate) stage1: WifPreflightStageResult,
+    pub(crate) stage2: WifPreflightStageResult,
+    pub(crate) stage3: WifPreflightStageResult,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -592,6 +610,172 @@ pub(super) async fn wif_candidate_preflight(
     };
     let result = execute_wif_candidate_preflight(&state, body).await;
     no_store(result.into_response())
+}
+
+async fn execute_wif_three_stage_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+) -> Result<WifCandidatePreflightResponse, UpstreamError> {
+    let checked_at = cc_lb_clock::unix_secs(state.clock.now());
+    if state.lifecycle.is_none() {
+        return Ok(WifCandidatePreflightResponse {
+            verdict: "failed",
+            detail: "Split admin-server mode cannot execute live Stage 1 probes".to_owned(),
+            checked_at,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Failed,
+                    detail: "WIF live preflight requires proxy runtime lifecycle ports (unavailable in split admin-server mode)".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail: "Skipped after Stage 1 check could not run".to_owned(),
+                    summary: None,
+                },
+                stage3: WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail: "Skipped after Stage 1 check could not run".to_owned(),
+                    summary: None,
+                },
+            },
+        });
+    }
+
+    let stage1_transport = Arc::new(LocalPlatformTransport::new());
+    let stage2_transport: Arc<dyn Stage2Transport> = Arc::new(HardenedHttpsTransport::new());
+    let minter = build_two_stage_minter(
+        kind,
+        wif_config,
+        &state.config.upstream_wif,
+        stage1_transport,
+        stage2_transport,
+    )
+    .map_err(map_runtime_error)?;
+
+    // Stage 1: acquire runtime workload identity proof
+    let subject = match minter.fetch_stage1_subject().await {
+        Ok(subject) => subject,
+        Err(err) => {
+            let detail = err.to_string();
+            return Ok(WifCandidatePreflightResponse {
+                verdict: "failed",
+                detail: detail.clone(),
+                checked_at,
+                stages: WifPreflightStages {
+                    stage1: WifPreflightStageResult {
+                        status: StageCheckStatus::Failed,
+                        detail,
+                        summary: None,
+                    },
+                    stage2: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
+                        summary: None,
+                    },
+                    stage3: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
+                        summary: None,
+                    },
+                },
+            });
+        }
+    };
+
+    let stage1_summary = match subject.kind {
+        SubjectTokenKind::Jwt => decode_unverified_jwt_claims(&subject.token).ok().map(|c| {
+            format!(
+                "iss: {} · sub: {}",
+                c.iss.as_deref().unwrap_or("unknown"),
+                c.sub.as_deref().unwrap_or("unknown")
+            )
+        }),
+        SubjectTokenKind::AwsSigV4Json => {
+            Some("AWS SigV4 GetCallerIdentity envelope signed".to_owned())
+        }
+        SubjectTokenKind::GcpAccessToken => Some("GCP metadata access token fetched".to_owned()),
+    };
+    let stage1_res = WifPreflightStageResult {
+        status: StageCheckStatus::Passed,
+        detail: "Acquired Stage 1 workload proof".to_owned(),
+        summary: stage1_summary,
+    };
+
+    // Stage 2: exchange proof with upstream federation endpoint
+    let minted = match minter.exchange_stage2_subject(&subject).await {
+        Ok(minted) => minted,
+        Err(err) => {
+            let detail = err.to_string();
+            return Ok(WifCandidatePreflightResponse {
+                verdict: "failed",
+                detail: detail.clone(),
+                checked_at,
+                stages: WifPreflightStages {
+                    stage1: stage1_res,
+                    stage2: WifPreflightStageResult {
+                        status: StageCheckStatus::Failed,
+                        detail,
+                        summary: None,
+                    },
+                    stage3: WifPreflightStageResult {
+                        status: StageCheckStatus::Skipped,
+                        detail: "Skipped because Stage 2 token exchange failed".to_owned(),
+                        summary: None,
+                    },
+                },
+            });
+        }
+    };
+
+    let is_direct = matches!(
+        wif_config.exchange,
+        WifExchangeConfig::GoogleDirectMetadata { .. }
+    );
+    let stage2_res = WifPreflightStageResult {
+        status: StageCheckStatus::Passed,
+        detail: if is_direct {
+            "Direct metadata token validated (STS hop bypassed)".to_owned()
+        } else {
+            "Federated upstream token minted".to_owned()
+        },
+        summary: Some(format!("Expires at unix {}", minted.expires_at_unix)),
+    };
+
+    // Stage 3: verify upstream inference endpoint accepts the minted bearer credential
+    let outcome = if kind == UpstreamKind::VertexCredential && vertex.is_none() {
+        None
+    } else {
+        Some(
+            probe_wif_minted_outcome(
+                state,
+                kind,
+                minted.secret.as_str(),
+                minted.quota_project.as_deref(),
+                base_url,
+                workspace_id,
+                vertex,
+            )
+            .await?,
+        )
+    };
+
+    let (stage3_res, verdict, overall_detail) = stage3_preflight_outcome(outcome);
+
+    Ok(WifCandidatePreflightResponse {
+        verdict,
+        detail: overall_detail,
+        checked_at,
+        stages: WifPreflightStages {
+            stage1: stage1_res,
+            stage2: stage2_res,
+            stage3: stage3_res,
+        },
+    })
 }
 
 async fn execute_wif_candidate_preflight(
@@ -643,166 +827,16 @@ async fn execute_wif_candidate_preflight(
     resolve_wif_config(body.kind, &body.wif_config, &state.config.upstream_wif)
         .map_err(map_runtime_error)?;
 
-    let checked_at = cc_lb_clock::unix_secs(state.clock.now());
-    if state.lifecycle.is_none() {
-        return Ok(Json(WifCandidatePreflightResponse {
-            verdict: "failed",
-            detail: "Split admin-server mode cannot execute live Stage 1 probes".to_owned(),
-            checked_at,
-            stages: WifPreflightStages {
-                stage1: WifPreflightStageResult {
-                    status: StageCheckStatus::Failed,
-                    detail: "WIF live preflight requires proxy runtime lifecycle ports (unavailable in split admin-server mode)".to_owned(),
-                    summary: None,
-                },
-                stage2: WifPreflightStageResult {
-                    status: StageCheckStatus::Skipped,
-                    detail: "Skipped after Stage 1 check could not run".to_owned(),
-                    summary: None,
-                },
-                stage3: WifPreflightStageResult {
-                    status: StageCheckStatus::Skipped,
-                    detail: "Skipped after Stage 1 check could not run".to_owned(),
-                    summary: None,
-                },
-            },
-        })
-        .into_response());
-    }
-
-    let stage1_transport = Arc::new(LocalPlatformTransport::new());
-    let stage2_transport: Arc<dyn Stage2Transport> = Arc::new(HardenedHttpsTransport::new());
-    let minter = build_two_stage_minter(
+    let response = execute_wif_three_stage_preflight(
+        state,
         body.kind,
         &body.wif_config,
-        &state.config.upstream_wif,
-        stage1_transport,
-        stage2_transport,
+        parsed_base_url.as_ref(),
+        workspace_id,
+        vertex.as_ref(),
     )
-    .map_err(map_runtime_error)?;
-
-    // Stage 1: acquire runtime workload identity proof
-    let subject = match minter.fetch_stage1_subject().await {
-        Ok(subject) => subject,
-        Err(err) => {
-            let detail = err.to_string();
-            return Ok(Json(WifCandidatePreflightResponse {
-                verdict: "failed",
-                detail: detail.clone(),
-                checked_at,
-                stages: WifPreflightStages {
-                    stage1: WifPreflightStageResult {
-                        status: StageCheckStatus::Failed,
-                        detail,
-                        summary: None,
-                    },
-                    stage2: WifPreflightStageResult {
-                        status: StageCheckStatus::Skipped,
-                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
-                        summary: None,
-                    },
-                    stage3: WifPreflightStageResult {
-                        status: StageCheckStatus::Skipped,
-                        detail: "Skipped because Stage 1 proof acquisition failed".to_owned(),
-                        summary: None,
-                    },
-                },
-            })
-            .into_response());
-        }
-    };
-
-    let stage1_summary = match subject.kind {
-        SubjectTokenKind::Jwt => decode_unverified_jwt_claims(&subject.token).ok().map(|c| {
-            format!(
-                "iss: {} · sub: {}",
-                c.iss.as_deref().unwrap_or("unknown"),
-                c.sub.as_deref().unwrap_or("unknown")
-            )
-        }),
-        SubjectTokenKind::AwsSigV4Json => {
-            Some("AWS SigV4 GetCallerIdentity envelope signed".to_owned())
-        }
-        SubjectTokenKind::GcpAccessToken => Some("GCP metadata access token fetched".to_owned()),
-    };
-    let stage1_res = WifPreflightStageResult {
-        status: StageCheckStatus::Passed,
-        detail: "Acquired Stage 1 workload proof".to_owned(),
-        summary: stage1_summary,
-    };
-
-    // Stage 2: exchange proof with upstream federation endpoint
-    let minted = match minter.exchange_stage2_subject(&subject).await {
-        Ok(minted) => minted,
-        Err(err) => {
-            let detail = err.to_string();
-            return Ok(Json(WifCandidatePreflightResponse {
-                verdict: "failed",
-                detail: detail.clone(),
-                checked_at,
-                stages: WifPreflightStages {
-                    stage1: stage1_res,
-                    stage2: WifPreflightStageResult {
-                        status: StageCheckStatus::Failed,
-                        detail,
-                        summary: None,
-                    },
-                    stage3: WifPreflightStageResult {
-                        status: StageCheckStatus::Skipped,
-                        detail: "Skipped because Stage 2 token exchange failed".to_owned(),
-                        summary: None,
-                    },
-                },
-            })
-            .into_response());
-        }
-    };
-
-    let is_direct = matches!(
-        body.wif_config.exchange,
-        WifExchangeConfig::GoogleDirectMetadata { .. }
-    );
-    let stage2_res = WifPreflightStageResult {
-        status: StageCheckStatus::Passed,
-        detail: if is_direct {
-            "Direct metadata token validated (STS hop bypassed)".to_owned()
-        } else {
-            "Federated upstream token minted".to_owned()
-        },
-        summary: Some(format!("Expires at unix {}", minted.expires_at_unix)),
-    };
-
-    // Stage 3: verify upstream inference endpoint accepts the minted bearer credential
-    let outcome = if body.kind == UpstreamKind::VertexCredential && vertex.is_none() {
-        None
-    } else {
-        Some(
-            probe_wif_minted_outcome(
-                state,
-                body.kind,
-                minted.secret.as_str(),
-                minted.quota_project.as_deref(),
-                parsed_base_url.as_ref(),
-                workspace_id,
-                vertex.as_ref(),
-            )
-            .await?,
-        )
-    };
-
-    let (stage3_res, verdict, overall_detail) = stage3_preflight_outcome(outcome);
-
-    Ok(Json(WifCandidatePreflightResponse {
-        verdict,
-        detail: overall_detail,
-        checked_at,
-        stages: WifPreflightStages {
-            stage1: stage1_res,
-            stage2: stage2_res,
-            stage3: stage3_res,
-        },
-    })
-    .into_response())
+    .await?;
+    Ok(Json(response).into_response())
 }
 
 fn stage3_preflight_outcome(
@@ -912,6 +946,25 @@ pub(super) async fn mint_wif_for_preflight(
         })
 }
 
+fn finalize_wif_stage3_for_submit(
+    result: WifCandidatePreflightResponse,
+    allow_unverified: bool,
+) -> Result<(), UpstreamError> {
+    if result.verdict != "ok" {
+        return Err(UpstreamError::WifPreflightFailed {
+            detail: result.detail,
+            stages: Box::new(result.stages),
+        });
+    }
+    if result.stages.stage3.status == StageCheckStatus::Unverified && !allow_unverified {
+        return Err(UpstreamError::WifStage3Unverified {
+            detail: result.stages.stage3.detail.clone(),
+            stages: Box::new(result.stages),
+        });
+    }
+    Ok(())
+}
+
 pub(super) async fn run_wif_live_preflight(
     state: &AdminState,
     kind: UpstreamKind,
@@ -919,43 +972,19 @@ pub(super) async fn run_wif_live_preflight(
     base_url: Option<&Url>,
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
+    allow_unverified: bool,
 ) -> Result<(), UpstreamError> {
-    let minted = mint_wif_for_preflight(state, kind, wif_config).await?;
-    verify_wif_stage3(state, kind, &minted, base_url, workspace_id, vertex).await
-}
-
-async fn verify_wif_stage3(
-    state: &AdminState,
-    kind: UpstreamKind,
-    minted: &cc_lb_wif::MintedCredential,
-    base_url: Option<&Url>,
-    workspace_id: Option<&str>,
-    vertex: Option<&VertexUpstreamConfig>,
-) -> Result<(), UpstreamError> {
-    if kind == UpstreamKind::VertexCredential && vertex.is_none() {
-        return Ok(());
-    }
-    let outcome = probe_wif_minted_outcome(
-        state,
-        kind,
-        minted.secret.as_str(),
-        minted.quota_project.as_deref(),
-        base_url,
-        workspace_id,
-        vertex,
-    )
-    .await?;
-    if outcome.wire.verdict != PreflightVerdict::Ok {
-        let detail = outcome
-            .access
-            .last_error
-            .unwrap_or_else(|| format!("Upstream probe ended with {:?}", outcome.wire.verdict));
+    if state.lifecycle.is_none() {
         return Err(UpstreamError::BadRequest {
-            error: "wif_preflight_failed",
-            detail,
+            error: "wif_preflight_unavailable_in_split_mode",
+            detail: "WIF live preflight cannot run in split admin-server mode; re-submit with skip_preflight: true"
+                .to_owned(),
         });
     }
-    Ok(())
+    let result =
+        execute_wif_three_stage_preflight(state, kind, wif_config, base_url, workspace_id, vertex)
+            .await?;
+    finalize_wif_stage3_for_submit(result, allow_unverified)
 }
 
 fn parse_optional_create_base_url(
@@ -974,6 +1003,13 @@ pub(super) async fn create_wif_upstream(
     params: CreateWifParams,
 ) -> Result<Response, UpstreamError> {
     let storage = storage_arc(&state)?;
+    let trimmed_name = params.name.trim();
+    if let Some(existing) = UpstreamStore::get_by_name(storage.as_ref(), trimmed_name).await? {
+        return Err(UpstreamError::NameConflict {
+            name: trimmed_name.to_owned(),
+            existing_id: existing.id,
+        });
+    }
     let base_url = parse_optional_create_base_url(params.kind, params.base_url.as_deref())?;
     validate_and_preflight_wif(
         &state,
@@ -982,7 +1018,10 @@ pub(super) async fn create_wif_upstream(
         base_url.as_ref(),
         params.workspace_id.as_deref(),
         params.vertex.as_ref(),
-        params.skip_preflight,
+        WifPreflightOptions {
+            skip_preflight: params.skip_preflight,
+            allow_unverified: params.allow_unverified,
+        },
     )
     .await?;
 
@@ -1122,7 +1161,10 @@ async fn install_upstream_wif_credential(
         effective_base_url,
         current.workspace_id.as_deref(),
         current.vertex.as_ref(),
-        body.skip_preflight,
+        WifPreflightOptions {
+            skip_preflight: body.skip_preflight,
+            allow_unverified: body.allow_unverified,
+        },
     )
     .await?;
 
@@ -1292,20 +1334,6 @@ mod tests {
             anthropic_grant: None,
         };
 
-        verify_wif_stage3(
-            &state,
-            UpstreamKind::VertexCredential,
-            &minted,
-            Some(&base_url),
-            None,
-            Some(&vertex),
-        )
-        .await
-        .expect("200 OK must pass stage 3");
-        assert_eq!(
-            last_quota.lock().unwrap().as_deref(),
-            Some("project-9860b797-ff6a-42bc-bcc")
-        );
         let ok_outcome = probe_wif_minted_outcome(
             &state,
             UpstreamKind::VertexCredential,
@@ -1317,29 +1345,35 @@ mod tests {
         )
         .await
         .expect("200 probe outcome");
+        assert_eq!(
+            last_quota.lock().unwrap().as_deref(),
+            Some("project-9860b797-ff6a-42bc-bcc")
+        );
         let (ok_stage3, ok_verdict, ok_detail) = stage3_preflight_outcome(Some(ok_outcome));
         assert_eq!(ok_stage3.status, StageCheckStatus::Passed);
         assert_eq!(ok_verdict, "ok");
         assert_eq!(ok_detail, "All 3 WIF verification stages succeeded");
+        let ok_resp = WifCandidatePreflightResponse {
+            verdict: ok_verdict,
+            detail: ok_detail,
+            checked_at: 1,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage3: ok_stage3,
+            },
+        };
+        finalize_wif_stage3_for_submit(ok_resp, false).expect("200 OK must pass stage 3");
 
         status.store(403, Ordering::Relaxed);
-        let err = verify_wif_stage3(
-            &state,
-            UpstreamKind::VertexCredential,
-            &minted,
-            Some(&base_url),
-            None,
-            Some(&vertex),
-        )
-        .await
-        .expect_err("403 must fail stage 3 preflight");
-        assert!(matches!(
-            err,
-            UpstreamError::BadRequest {
-                error: "wif_preflight_failed",
-                ..
-            }
-        ));
         let denied_outcome = probe_wif_minted_outcome(
             &state,
             UpstreamKind::VertexCredential,
@@ -1351,9 +1385,32 @@ mod tests {
         )
         .await
         .expect("403 probe outcome");
-        let (denied_stage3, denied_verdict, _) = stage3_preflight_outcome(Some(denied_outcome));
+        let (denied_stage3, denied_verdict, denied_detail) =
+            stage3_preflight_outcome(Some(denied_outcome));
         assert_eq!(denied_stage3.status, StageCheckStatus::Failed);
         assert_eq!(denied_verdict, "failed");
+        let denied_resp = WifCandidatePreflightResponse {
+            verdict: denied_verdict,
+            detail: denied_detail,
+            checked_at: 1,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage3: denied_stage3,
+            },
+        };
+        let err = finalize_wif_stage3_for_submit(denied_resp, false)
+            .expect_err("403 must fail stage 3 preflight");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.error_code(), "wif_preflight_failed");
 
         status.store(404, Ordering::Relaxed);
         let outcome = probe_wif_minted_outcome(
@@ -1370,6 +1427,61 @@ mod tests {
         let (stage3, verdict, _) = stage3_preflight_outcome(Some(outcome));
         assert_eq!(stage3.status, StageCheckStatus::Unverified);
         assert_eq!(verdict, "ok");
+
+        // Verify structured stages + 422 wif_stage3_unverified + allow_unverified=true pass-through
+        let unverified_resp = WifCandidatePreflightResponse {
+            verdict: "ok",
+            detail: "Stage 1 & Stage 2 verified (Stage 3 unverified)".to_owned(),
+            checked_at: 1,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage3,
+            },
+        };
+        let pause_err = finalize_wif_stage3_for_submit(unverified_resp.clone(), false)
+            .expect_err("unverified must pause by default");
+        assert_eq!(pause_err.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(pause_err.error_code(), "wif_stage3_unverified");
+        let pause_http = pause_err.into_response();
+        assert_eq!(pause_http.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        finalize_wif_stage3_for_submit(unverified_resp, true)
+            .expect("allow_unverified=true must permit submit");
+
+        let failed_resp = WifCandidatePreflightResponse {
+            verdict: "failed",
+            detail: "Audience mismatch".to_owned(),
+            checked_at: 1,
+            stages: WifPreflightStages {
+                stage1: WifPreflightStageResult {
+                    status: StageCheckStatus::Passed,
+                    detail: "ok".to_owned(),
+                    summary: None,
+                },
+                stage2: WifPreflightStageResult {
+                    status: StageCheckStatus::Failed,
+                    detail: "Audience mismatch".to_owned(),
+                    summary: None,
+                },
+                stage3: WifPreflightStageResult {
+                    status: StageCheckStatus::Skipped,
+                    detail: "skipped".to_owned(),
+                    summary: None,
+                },
+            },
+        };
+        let fail_err = finalize_wif_stage3_for_submit(failed_resp, true)
+            .expect_err("stage2 failure must reject even when allow_unverified=true");
+        assert_eq!(fail_err.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(fail_err.error_code(), "wif_preflight_failed");
 
         server.abort();
     }

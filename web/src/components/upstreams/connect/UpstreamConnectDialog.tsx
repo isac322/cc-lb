@@ -188,6 +188,7 @@ function WifReplaceDialogBody({
         steps={wif.rail}
         activeIndex={wif.activeIndex}
         stepKey={wif.activeIndex}
+        statusSlot={wif.statusSlot}
       >
         {wif.body}
       </WizardBody>
@@ -677,6 +678,7 @@ function ConnectDialogBody({
           steps={rail}
           activeIndex={stepIndex}
           stepKey={wizardStepKey}
+          statusSlot={step === 'wif' ? wif.statusSlot : undefined}
         >
           {step === 'provider' ? (
             <ProviderStep
