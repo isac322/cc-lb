@@ -259,7 +259,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
                           FROM upstream_spec_v1 spec
                          WHERE spec.id = upstream_api_key_details_v1.upstream_id
                            AND spec.kind = 'openai_api_key'
-                           AND spec.credential_mode IN ('stored_secret', 'wif')
+                           AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND openai_org_id IS NOT NULL))
                     )",
             )
             .bind(u64_to_i64(
@@ -369,7 +369,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled \
-               AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND spec.kind IN ('anthropic_api_key', 'openai_api_key'))) \
+               AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND (spec.kind = 'anthropic_api_key' OR (spec.kind = 'openai_api_key' AND d.openai_org_id IS NOT NULL)))) \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND ($1::uuid IS NULL OR spec.id = $1) \
                AND ( \
@@ -444,7 +444,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
                      OR (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                                  WHERE spec.id = upstream_api_key_details_v1.upstream_id \
                                    AND (spec.credential_mode = 'stored_secret' \
-                                        OR (spec.credential_mode = 'wif' AND spec.kind = 'openai_api_key')) \
+                                        OR (spec.credential_mode = 'wif' AND spec.kind = 'openai_api_key' AND upstream_api_key_details_v1.openai_org_id IS NOT NULL)) \
                                    AND spec.kind IN ('openai_api_key', 'gemini_api_key')) \
                          AND (upstream_api_key_details_v1.provider_report_state IS NULL \
                               OR upstream_api_key_details_v1.provider_report_state IN ('reported', 'unavailable', 'failed', 'stale'))) \
