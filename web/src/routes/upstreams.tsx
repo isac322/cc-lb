@@ -12,6 +12,7 @@ import {
   Coins,
   ExternalLink,
   KeyRound,
+  Link2,
   Plus,
   PowerOff,
   RefreshCw,
@@ -134,6 +135,7 @@ import {
   selectQuotaDetailState,
   selectVisibleGraphWindows,
 } from '../components/upstreams/quotaWindowVisibility';
+import { UpstreamLinksSection } from '../components/upstreams/UpstreamLinksSection';
 import { UpstreamPlanCaption } from '../components/upstreams/UpstreamPlanCaption';
 import {
   countReconnectNudges,
@@ -200,6 +202,7 @@ import {
 import {
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
+  useCreateUpstreamLink,
   useCreditHistory,
   useDeleteUpstream,
   usePrincipalNameMap,
@@ -833,6 +836,7 @@ function UpstreamsPage() {
   const mayCreate =
     can('upstreams:create') || can('upstream_credentials:update');
   const mayReconnect = can('upstream_credentials:update');
+  const createUpstreamLink = useCreateUpstreamLink();
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
   const { selectedId, action, wifIdentity, wifProvider } = search;
@@ -931,6 +935,7 @@ function UpstreamsPage() {
           upstream.id,
           upstreamKindLabel(upstream.kind, upstream.credential_mode),
           plan,
+          ...(upstream.links ?? []).map((link) => link.peer_name),
         ];
       },
       alwaysShowToolbar: true,
@@ -1331,6 +1336,20 @@ function UpstreamsPage() {
                     </span>
                   </>
                 ) : null}
+                {upstream.links && upstream.links.length > 0 ? (
+                  <span className="inline-flex min-w-0 items-center gap-1 text-text-faint">
+                    <Link2 className="size-3 shrink-0" aria-hidden="true" />
+                    <span className="truncate">
+                      {upstream.links.length === 1
+                        ? upstream.links[0]?.direction === 'outgoing'
+                          ? `Credits: ${upstream.links[0].peer_name}`
+                          : `From ${upstream.links[0]?.peer_name}`
+                        : upstream.links[0]?.direction === 'outgoing'
+                          ? `${upstream.links.length} credit upstreams`
+                          : `${upstream.links.length} subscriptions`}
+                    </span>
+                  </span>
+                ) : null}
               </>
             ),
             captionTrailingBelow:
@@ -1476,6 +1495,15 @@ function UpstreamsPage() {
             upstream={selected}
             reconnectNudge={selectedRow?.nudge}
             onBack={() => select(undefined)}
+            onSelectUpstream={(id) => select(id)}
+            onCreateAndLinkWif={(source) =>
+              setConnectTarget({
+                mode: 'create',
+                initialProvider: providerOf(source.kind),
+                initialCredentialMode: 'wif',
+                linkFromUpstream: { id: source.id, name: source.name },
+              })
+            }
             onConnect={() =>
               setConnectTarget({ mode: 'reconnect', upstream: selected })
             }
@@ -1509,7 +1537,31 @@ function UpstreamsPage() {
             : null
         }
         onClose={() => setConnectTarget(null)}
-        onCreated={(created) => select(created.id)}
+        onCreated={async (created) => {
+          const linkSource =
+            connectTarget?.mode === 'create'
+              ? connectTarget.linkFromUpstream
+              : undefined;
+          if (linkSource) {
+            try {
+              await createUpstreamLink.mutateAsync({
+                sourceId: linkSource.id,
+                body: {
+                  target_upstream_id: created.id,
+                  relation: 'subscription_credits',
+                },
+              });
+              toast.success(`Linked to ${linkSource.name}`);
+            } catch (err) {
+              toast.error(
+                err instanceof Error
+                  ? `Created ${created.name}, but linking failed: ${err.message}`
+                  : `Created ${created.name}, but linking failed.`,
+              );
+            }
+          }
+          select(created.id);
+        }}
       />
     </SplitFrame>
   );
@@ -1767,14 +1819,20 @@ export function DetailView({
   reconnectNudge = null,
   onBack,
   onConnect,
+  onSelectUpstream,
+  onCreateAndLinkWif,
 }: {
   upstream: Upstream;
   reconnectNudge?: OAuthReconnectNudge | null;
   onBack: () => void;
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
+  onSelectUpstream?: (id: string) => void;
+  onCreateAndLinkWif?: (source: Upstream) => void;
 }) {
   const can = useOrdinaryPermission();
+  const canCreate =
+    can('upstreams:create') || can('upstream_credentials:update');
   const canEdit = can('upstreams:update');
   const canDelete = can('upstreams:delete');
   const canReplace = can('upstream_credentials:update');
@@ -3153,6 +3211,9 @@ export function DetailView({
                     ? vertexBillingUrl(upstream.vertex?.project_id)
                     : undefined
                 }
+                creditGrant={apiUsageQ.data?.credit_grant ?? null}
+                upstreamId={upstream.id}
+                canEditBudget={canEdit}
                 setupProgress={
                   usageScopeMissing ? (
                     <UsageReportSetupProgress upstream={upstream} />
@@ -3531,6 +3592,20 @@ export function DetailView({
                     : null}
                 </>
               )}
+              <UpstreamLinksSection
+                upstream={upstream}
+                allUpstreams={allUpstreams.data?.upstreams ?? []}
+                canUpdate={canEdit}
+                canCreate={canCreate}
+                onSelectUpstream={(id) =>
+                  onSelectUpstream
+                    ? onSelectUpstream(id)
+                    : void navigate({
+                        search: (prev) => ({ ...prev, selectedId: id }),
+                      })
+                }
+                onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
+              />
               {capabilities.warmup ? (
                 <WarmupCardMinimal
                   upstream={upstream}
@@ -3664,6 +3739,22 @@ export function DetailView({
               }
               usageReportsStopped={usageReportsStopped}
               usageAttribution={keyUsage?.attribution}
+            />
+          )}
+          {isSubscription ? null : (
+            <UpstreamLinksSection
+              upstream={upstream}
+              allUpstreams={allUpstreams.data?.upstreams ?? []}
+              canUpdate={canEdit}
+              canCreate={canCreate}
+              onSelectUpstream={(id) =>
+                onSelectUpstream
+                  ? onSelectUpstream(id)
+                  : void navigate({
+                      search: (prev) => ({ ...prev, selectedId: id }),
+                    })
+              }
+              onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
             />
           )}
         </DetailSectionGrid>

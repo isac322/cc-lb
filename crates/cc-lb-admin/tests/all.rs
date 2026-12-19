@@ -112,6 +112,10 @@ mod v1_upstreams;
 mod v1_upstreams_api_key_read;
 #[path = "v1_upstreams_api_key_write.rs"]
 mod v1_upstreams_api_key_write;
+#[path = "v1_upstreams_credit_grants.rs"]
+mod v1_upstreams_credit_grants;
+#[path = "v1_upstreams_links.rs"]
+mod v1_upstreams_links;
 #[path = "v1_upstreams_vertex.rs"]
 mod v1_upstreams_vertex;
 #[path = "v1_upstreams_wif.rs"]

@@ -374,6 +374,7 @@ pub struct UpstreamApiKeyDetailsRecord {
     /// Redacted, bounded metadata; never provider credentials or auth headers.
     pub provider_report_status_metadata: Option<String>,
     pub wif_principal: Option<WifPrincipal>,
+    pub openai_org_id: Option<String>,
     pub last_error: Option<String>,
     pub checked_at_unix_secs: Option<u64>,
     pub last_attempt_at_unix_secs: Option<u64>,
@@ -407,6 +408,29 @@ pub struct UpstreamApiUsageBucketQuery {
     pub bucket_width_secs: u32,
     pub start_unix_secs: u64,
     pub end_unix_secs: u64,
+}
+
+/// Optional operator-entered credit grant budget envelope for an API/Vertex/WIF upstream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamCreditGrantRecord {
+    pub upstream_id: Uuid,
+    pub total_amount_usd_micros: u64,
+    pub baseline_spent_usd_micros: u64,
+    pub tracking_start_unix_secs: u64,
+    pub expires_at_unix_secs: Option<u64>,
+    pub label: Option<String>,
+    pub updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamCreditGrantWrite {
+    pub upstream_id: Uuid,
+    pub total_amount_usd_micros: u64,
+    pub baseline_spent_usd_micros: u64,
+    pub tracking_start_unix_secs: u64,
+    pub expires_at_unix_secs: Option<u64>,
+    pub label: Option<String>,
+    pub updated_at_unix_secs: u64,
 }
 
 /// Latest finalized proxied-request outcome for an upstream.
@@ -541,6 +565,25 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         access: &ApiKeyAccessWrite,
     ) -> StorageResult<()>;
 
+    /// Associates or clears the OpenAI organization ID and/or configured
+    /// project ID on an upstream's API-key details row so per-org reporting
+    /// credentials and OpenAI WIF usage polling can select the owning
+    /// organization and project scope.
+    async fn set_upstream_openai_reporting_scope(
+        &self,
+        upstream_id: Uuid,
+        openai_org_id: Option<Option<&str>>,
+        project_id: Option<Option<&str>>,
+        now_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let _ = (upstream_id, openai_org_id, project_id, now_unix_secs);
+        Err(StorageError::Fatal {
+            message:
+                "set_upstream_openai_reporting_scope is not implemented for this storage backend"
+                    .to_owned(),
+        })
+    }
+
     /// Unreachable re-check: writes `last_error`, `remediation_json`, and
     /// `last_attempt_at_unix_secs` only.
     async fn record_api_key_probe_failure(
@@ -621,6 +664,83 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         upstream_id: Uuid,
         since_unix_ms: u64,
     ) -> StorageResult<Option<UpstreamRequestOutcome>>;
+
+    async fn get_upstream_credit_grant(
+        &self,
+        _upstream_id: Uuid,
+    ) -> StorageResult<Option<UpstreamCreditGrantRecord>> {
+        Err(StorageError::Fatal {
+            message: "get_upstream_credit_grant is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn upsert_upstream_credit_grant(
+        &self,
+        _write: &UpstreamCreditGrantWrite,
+    ) -> StorageResult<UpstreamCreditGrantRecord> {
+        Err(StorageError::Fatal {
+            message: "upsert_upstream_credit_grant is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn delete_upstream_credit_grant(&self, _upstream_id: Uuid) -> StorageResult<bool> {
+        Err(StorageError::Fatal {
+            message: "delete_upstream_credit_grant is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn list_openai_org_reporting_credentials(
+        &self,
+    ) -> StorageResult<Vec<crate::OpenAiOrgReportingCredentialEntry>> {
+        Err(StorageError::Fatal {
+            message:
+                "list_openai_org_reporting_credentials is not implemented for this storage backend"
+                    .to_owned(),
+        })
+    }
+
+    async fn get_openai_org_reporting_credential_for_org(
+        &self,
+        _org_id: &str,
+    ) -> StorageResult<Option<crate::OpenAiOrgReportingCredentialEntry>> {
+        Err(StorageError::Fatal {
+            message: "get_openai_org_reporting_credential_for_org is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn get_openai_org_reporting_credential_ciphertext_for_org(
+        &self,
+        _org_id: &str,
+    ) -> StorageResult<Option<crate::OpenAiOrgReportingCredentialCiphertextEntry>> {
+        Err(StorageError::Fatal {
+            message: "get_openai_org_reporting_credential_ciphertext_for_org is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn upsert_openai_org_reporting_credential_for_org(
+        &self,
+        _write: &crate::OpenAiOrgReportingCredentialUpsert,
+    ) -> StorageResult<crate::OpenAiOrgReportingCredentialEntry> {
+        Err(StorageError::Fatal {
+            message: "upsert_openai_org_reporting_credential_for_org is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
+
+    async fn delete_openai_org_reporting_credential_for_org(
+        &self,
+        _org_id: &str,
+    ) -> StorageResult<bool> {
+        Err(StorageError::Fatal {
+            message: "delete_openai_org_reporting_credential_for_org is not implemented for this storage backend"
+                .to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]

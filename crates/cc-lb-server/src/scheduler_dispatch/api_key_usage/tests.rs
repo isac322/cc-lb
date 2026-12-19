@@ -1394,6 +1394,176 @@ async fn openai_no_cursor_windows_complete_in_one_cycle() {
 }
 
 #[tokio::test]
+async fn openai_wif_prefers_per_org_reporting_credential_over_singleton() {
+    let fake = OpenAiFake::spawn(false).await;
+    let fixture = Fixture::new_with_openai(fake.url.clone(), fake.url.clone()).await;
+    fixture.configure_openai_admin().await;
+
+    let org_id = "org-wifPersonal01";
+    let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
+    let ciphertext = fixture
+        .aead
+        .encrypt(b"sk-admin-per-org-key", &aad)
+        .expect("seal per-org credential");
+    fixture
+        .storage
+        .upsert_openai_org_reporting_credential_for_org(
+            &cc_lb_storage_api::OpenAiOrgReportingCredentialUpsert {
+                organization_id: org_id.to_owned(),
+                label: Some("Personal".to_owned()),
+                encrypted_secret_ciphertext: ciphertext,
+                redacted_hint: "sk-...key".to_owned(),
+                status: OpenAiOrganizationReportingCredentialStatus::Configured,
+                updated_at_unix_secs: NOW,
+            },
+        )
+        .await
+        .expect("store per-org credential");
+
+    let upstream = UpstreamStore::create_wif(
+        fixture.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_demo01".to_owned(),
+                    service_account_id: "user-demo01".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create OpenAI WIF upstream");
+    fixture
+        .storage
+        .set_upstream_openai_reporting_scope(
+            upstream.id,
+            Some(Some(org_id)),
+            Some(Some("proj_openai")),
+            NOW,
+        )
+        .await
+        .expect("associate openai_org_id and project_id");
+
+    fixture.tick().await;
+
+    let details = fixture.details(upstream.id).await;
+    let requests = fake.requests();
+    assert!(
+        !requests.is_empty(),
+        "expected OpenAI usage/cost requests; details={details:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|(_, _, auth)| auth == "Bearer sk-admin-per-org-key"),
+        "expected per-org credential, got: {requests:?}"
+    );
+    assert_eq!(
+        details.provider_report_state,
+        Some(cc_lb_storage_api::ProviderReportState::Reported)
+    );
+}
+
+#[tokio::test]
+async fn scheduler_rejects_retry_when_openai_reporting_scope_changes_before_claim() {
+    let fake = OpenAiFake::spawn(false).await;
+    let fixture = Fixture::new_with_openai(fake.url.clone(), fake.url.clone()).await;
+
+    let org_old = "org-wifOld0001";
+    let org_new = "org-wifNew0002";
+    let upstream = UpstreamStore::create_wif(
+        fixture.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif-scope-race".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_race01".to_owned(),
+                    service_account_id: "user-race01".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create OpenAI WIF upstream");
+    let updated_old = UpstreamStore::update(
+        fixture.storage.as_ref(),
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            openai_reporting_scope: Some(cc_lb_storage_api::OpenAiReportingScopeUpdate {
+                openai_org_id: Some(Some(org_old.to_owned())),
+                project_id: Some(Some("proj_old".to_owned())),
+            }),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .expect("set initial reporting scope");
+
+    // Read candidate BEFORE the concurrent scope update.
+    let stale_candidates = fixture
+        .storage
+        .list_api_key_usage_poll_candidates(NOW, Some(upstream.id), 1)
+        .await
+        .expect("list candidate");
+    assert_eq!(stale_candidates.len(), 1);
+
+    // Concurrent scope change advances spec_revision and updates openai_org_id / project_id.
+    UpstreamStore::update(
+        fixture.storage.as_ref(),
+        upstream.id,
+        updated_old.revision,
+        UpstreamUpdate {
+            openai_reporting_scope: Some(cc_lb_storage_api::OpenAiReportingScopeUpdate {
+                openai_org_id: Some(Some(org_new.to_owned())),
+                project_id: Some(Some("proj_new".to_owned())),
+            }),
+            ..UpstreamUpdate::default()
+        },
+    )
+    .await
+    .expect("update reporting scope");
+
+    let times = PollTimes {
+        now: NOW,
+        tick: NOW,
+        interval: 300,
+    };
+    let label = fixture
+        .dispatch()
+        .poll_api_key_candidate(stale_candidates.into_iter().next().unwrap(), times)
+        .await;
+    assert_eq!(label, PollLabel::Conflict);
+    assert!(
+        fake.requests().is_empty(),
+        "stale candidate must not poll using old reporting scope"
+    );
+}
+
+#[tokio::test]
 async fn openai_cursor_stops_on_empty_repeat_and_page_bound() {
     for (mode, expected_requests) in [
         (CursorMode::Empty, 1),

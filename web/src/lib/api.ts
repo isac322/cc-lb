@@ -1289,6 +1289,32 @@ export interface UpstreamWorkspacesResponse {
   workspaces: AnthropicWorkspace[];
 }
 
+export const CreditGrantUsageSchema = z.object({
+  total_amount_usd_micros: z.number().int().positive(),
+  baseline_spent_usd_micros: z.number().int().nonnegative(),
+  observed_spend_usd_micros: z.number().int().nonnegative(),
+  estimated_remaining_usd_micros: z.number().int().nonnegative(),
+  tracking_start_unix_secs: z.number().int().nonnegative(),
+  expires_at_unix_secs: z.number().int().nonnegative().nullable().optional(),
+  label: z.string().nullable().optional(),
+  superseded_by_billing_stop: z.boolean(),
+  updated_at_unix_secs: z.number().int().nonnegative(),
+});
+export type CreditGrantUsage = z.infer<typeof CreditGrantUsageSchema>;
+
+export const OpenAiOrgReportingCredentialEntrySchema = z.object({
+  organization_id: z.string(),
+  label: z.string().nullable().optional(),
+  redacted_hint: z.string(),
+  status: z.enum(['configured', 'denied', 'unavailable', 'failed']),
+  revision: z.number().int().positive(),
+  created_at_unix_secs: z.number().int().nonnegative(),
+  updated_at_unix_secs: z.number().int().nonnegative(),
+});
+export type OpenAiOrgReportingCredentialEntry = z.infer<
+  typeof OpenAiOrgReportingCredentialEntrySchema
+>;
+
 /**
  * `GET /admin/v1/upstreams/{id}/usage?range=&step=` (plan §7): the usage
  * card's series for one API-key upstream.
@@ -1301,6 +1327,7 @@ export interface UpstreamKeyUsageResponse extends DashboardUsageResponse {
   provider_report_state?: ProviderReportState | null;
   project_id?: string | null;
   report_hint?: string;
+  credit_grant?: CreditGrantUsage | null;
   /**
    * `api_key`: everything the key did, including traffic outside cc-lb.
    * `workspace`: the key could not be matched (`key_id_unresolved`), so the
@@ -1685,19 +1712,41 @@ export type WifPreflightStageResult = z.infer<
   typeof WifPreflightStageResultSchema
 >;
 
+export const WifPreflightStagesSchema = z.object({
+  stage1: WifPreflightStageResultSchema,
+  stage2: WifPreflightStageResultSchema,
+  stage3: WifPreflightStageResultSchema,
+});
+export type WifPreflightStagesData = z.infer<typeof WifPreflightStagesSchema>;
+
 export const WifCandidatePreflightResponseSchema = z.object({
   verdict: z.enum(['ok', 'failed']),
   detail: z.string(),
   checked_at: z.number().int().nonnegative(),
-  stages: z.object({
-    stage1: WifPreflightStageResultSchema,
-    stage2: WifPreflightStageResultSchema,
-    stage3: WifPreflightStageResultSchema,
-  }),
+  stages: WifPreflightStagesSchema,
 });
 export type WifCandidatePreflightResponse = z.infer<
   typeof WifCandidatePreflightResponseSchema
 >;
+
+export function apiErrorWifStages(
+  error: unknown,
+): WifPreflightStagesData | null {
+  if (
+    !(error instanceof ApiError) ||
+    !error.body ||
+    typeof error.body !== 'object'
+  ) {
+    return null;
+  }
+  const body = error.body as Record<string, unknown>;
+  const source =
+    body.error && typeof body.error === 'object'
+      ? (body.error as Record<string, unknown>)
+      : body;
+  const parsed = WifPreflightStagesSchema.safeParse(source.stages);
+  return parsed.success ? parsed.data : null;
+}
 
 export async function inspectWifStage1(
   body: {
@@ -1790,6 +1839,25 @@ const WifPrincipalSchema = z.object({
   checked_at_unix_secs: z.number(),
 });
 
+export const UpstreamLinkRelationSchema = z.enum(['subscription_credits']);
+export type UpstreamLinkRelation = z.infer<typeof UpstreamLinkRelationSchema>;
+
+export const UpstreamLinkDirectionSchema = z.enum(['outgoing', 'incoming']);
+export type UpstreamLinkDirection = z.infer<typeof UpstreamLinkDirectionSchema>;
+
+export const UpstreamLinkSchema = z.object({
+  peer_id: z.string(),
+  peer_name: z.string(),
+  peer_kind: UpstreamKindSchema,
+  peer_credential_mode: CredentialModeSchema,
+  peer_enabled: z.boolean(),
+  direction: UpstreamLinkDirectionSchema,
+  relation: UpstreamLinkRelationSchema,
+  note: z.string().nullable().optional(),
+  created_at_unix_secs: z.number().int().nonnegative(),
+});
+export type UpstreamLink = z.infer<typeof UpstreamLinkSchema>;
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -1805,6 +1873,7 @@ export const UpstreamSchema = z.object({
 
   wif_config: WifConfigSchema.nullable().optional(),
   wif_principal: WifPrincipalSchema.optional(),
+  links: z.array(UpstreamLinkSchema).optional(),
 
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),

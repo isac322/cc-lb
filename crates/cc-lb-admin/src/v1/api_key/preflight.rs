@@ -1702,6 +1702,7 @@ mod preserve_provider_metadata_tests {
             provider_report_state: Some(ProviderReportState::Reported),
             provider_report_status_metadata: Some("old-report".to_owned()),
             wif_principal: None,
+            openai_org_id: None,
             last_error: None,
             checked_at_unix_secs: Some(1),
             last_attempt_at_unix_secs: Some(1),

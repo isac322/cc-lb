@@ -175,6 +175,16 @@ pub struct UpstreamWifCreate {
     pub wif_config: WifConfig,
 }
 
+/// Atomic update to an OpenAI upstream's reporting organization/project scope,
+/// applied inside the revision-checked [`UpstreamUpdate`] transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAiReportingScopeUpdate {
+    /// `None` preserves; `Some(None)` clears; `Some(Some(org_id))` sets.
+    pub openai_org_id: Option<Option<String>>,
+    /// `None` preserves; `Some(None)` clears; `Some(Some(project_id))` sets.
+    pub project_id: Option<Option<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpstreamUpdate {
     pub name: Option<String>,
@@ -193,6 +203,9 @@ pub struct UpstreamUpdate {
     /// Capability/access snapshot written in the same transaction as the spec
     /// update. `None` leaves the details row untouched.
     pub api_key_access: Option<crate::upstream_api_key::ApiKeyAccessWrite>,
+    /// OpenAI organization/project reporting scope written in the same
+    /// revision-checked transaction as the spec update.
+    pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
     /// Vertex connection configuration; `Some(None)` clears it.
     pub vertex: Option<Option<VertexUpstreamConfig>>,
     pub vertex_credential_type: Option<Option<VertexCredentialType>>,
@@ -216,6 +229,47 @@ pub struct UpstreamStatusUpdate {
     /// token generation still equals `value`; a mismatch is a conflict.
     pub expected_oauth_token_generation: Option<u64>,
     pub expected_spec_revision: Option<u64>,
+}
+
+/// Relation kind for directional links between two peer upstreams (`upstream_links_v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamLinkRelation {
+    SubscriptionCredits,
+}
+
+impl UpstreamLinkRelation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SubscriptionCredits => "subscription_credits",
+        }
+    }
+}
+
+impl std::fmt::Display for UpstreamLinkRelation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for UpstreamLinkRelation {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "subscription_credits" => Ok(Self::SubscriptionCredits),
+            other => Err(format!("unknown upstream link relation `{other}`")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamLinkRecord {
+    pub source_upstream_id: Uuid,
+    pub target_upstream_id: Uuid,
+    pub relation: UpstreamLinkRelation,
+    pub note: Option<String>,
+    pub created_at_unix_secs: u64,
 }
 
 /// Ownership and generation predicate guarding [`UpstreamStore::complete_refresh_fenced`].
@@ -333,6 +387,37 @@ pub trait UpstreamStore: Send + Sync {
         id: Uuid,
         expected_revision: u64,
     ) -> StorageResult<Option<UpstreamRecord>>;
+    async fn list_links_for_upstreams(
+        &self,
+        _ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamLinkRecord>> {
+        Err(crate::StorageError::Fatal {
+            message: "list_links_for_upstreams requires a link-aware storage implementation"
+                .to_owned(),
+        })
+    }
+    async fn upsert_link(
+        &self,
+        _source_upstream_id: Uuid,
+        _target_upstream_id: Uuid,
+        _relation: UpstreamLinkRelation,
+        _note: Option<String>,
+        _created_at_unix_secs: u64,
+    ) -> StorageResult<UpstreamLinkRecord> {
+        Err(crate::StorageError::Fatal {
+            message: "upsert_link requires a link-aware storage implementation".to_owned(),
+        })
+    }
+    async fn delete_link(
+        &self,
+        _source_upstream_id: Uuid,
+        _target_upstream_id: Uuid,
+        _relation: UpstreamLinkRelation,
+    ) -> StorageResult<bool> {
+        Err(crate::StorageError::Fatal {
+            message: "delete_link requires a link-aware storage implementation".to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]

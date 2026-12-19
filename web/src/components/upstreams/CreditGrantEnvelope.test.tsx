@@ -1,0 +1,162 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, expect, test, vi } from 'vitest';
+import type { CreditGrantUsage, KeyUsageMonth } from '../../lib/api';
+import { ApiUsageCard } from './ApiUsageCard';
+import { CreditStrip } from './CreditStrip';
+
+const SAMPLE_MONTH: KeyUsageMonth = {
+  start_unix_secs: 1_790_812_800,
+  end_unix_secs: 1_793_491_200,
+  tokens: 120_000,
+  cost_usd_micros: 12_500_000,
+  billing_stop: null,
+};
+
+const SAMPLE_GRANT: CreditGrantUsage = {
+  total_amount_usd_micros: 200_000_000,
+  baseline_spent_usd_micros: 50_000_000,
+  observed_spend_usd_micros: 12_500_000,
+  estimated_remaining_usd_micros: 137_500_000,
+  tracking_start_unix_secs: 1_790_812_800,
+  expires_at_unix_secs: 1_796_083_200,
+  label: 'Monthly grant',
+  superseded_by_billing_stop: false,
+  updated_at_unix_secs: 1_792_065_600,
+};
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+test('CreditStrip shows est. remaining without % left when creditGrant is set and billing stop overrides it', () => {
+  const { rerender } = render(
+    <CreditStrip
+      provider="anthropic"
+      month={SAMPLE_MONTH}
+      provenance={{
+        source: 'reported',
+        stale: false,
+        stopped: false,
+        last_reported_unix_secs: 1_792_065_000,
+        pending_first_report: false,
+        attribution: 'workspace',
+        workspace: 'prod',
+        verified: true,
+        key_class: 'org_scoped',
+        fix: null,
+      }}
+      creditGrant={SAMPLE_GRANT}
+      isLoading={false}
+    />,
+  );
+  const rem = screen.getByTestId('credit-grant-remaining');
+  expect(rem.textContent).toContain('$137.50 est. remaining');
+  expect(rem.textContent).not.toContain('%');
+
+  rerender(
+    <CreditStrip
+      provider="anthropic"
+      month={{
+        ...SAMPLE_MONTH,
+        billing_stop: {
+          kind: 'credits_exhausted',
+          observed_at_unix_secs: 1_792_065_000,
+        },
+      }}
+      provenance={{
+        source: 'reported',
+        stale: false,
+        stopped: false,
+        last_reported_unix_secs: 1_792_065_000,
+        pending_first_report: false,
+        attribution: 'workspace',
+        workspace: 'prod',
+        verified: true,
+        key_class: 'org_scoped',
+        fix: null,
+      }}
+      creditGrant={SAMPLE_GRANT}
+      isLoading={false}
+    />,
+  );
+  expect(screen.queryByTestId('credit-grant-remaining')).toBeNull();
+  expect(screen.getByText('Out of credits')).toBeTruthy();
+});
+
+test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor (PUT/DELETE)', async () => {
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body =
+        typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (method === 'PUT' && url.endsWith('/credit-grant')) {
+        return new Response(JSON.stringify(SAMPLE_GRANT), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (method === 'DELETE' && url.endsWith('/credit-grant')) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={qc}>
+      <ApiUsageCard
+        provider="gemini"
+        data={undefined}
+        isLoading={false}
+        range="24h"
+        onRangeChange={() => {}}
+        metric="cost"
+        onMetricChange={() => {}}
+        month={SAMPLE_MONTH}
+        creditGrant={SAMPLE_GRANT}
+        upstreamId="u-vertex-1"
+        canEditBudget
+        vertexBillingHref="https://console.cloud.google.com/billing"
+      />
+    </QueryClientProvider>,
+  );
+
+  expect(screen.getByTestId('credit-grant-remaining').textContent).toContain(
+    '$137.50 est. remaining',
+  );
+  expect(
+    screen.getByTestId('credit-grant-remaining').textContent,
+  ).not.toContain('%');
+  expect(screen.getByText('Google Cloud credits and billing')).toBeTruthy();
+
+  fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+  fireEvent.change(screen.getByLabelText('Grant total (USD)'), {
+    target: { value: '300' },
+  });
+  fireEvent.click(screen.getByTestId('save-credit-budget-btn'));
+
+  await vi.waitFor(() => {
+    const put = calls.find(
+      (c) =>
+        c.method === 'PUT' &&
+        c.url.endsWith('/admin/v1/upstreams/u-vertex-1/credit-grant'),
+    );
+    expect(put).toBeTruthy();
+    expect(put?.body).toEqual({
+      total_amount_usd_micros: 300_000_000,
+      baseline_spent_usd_micros: 50_000_000,
+      label: 'Monthly grant',
+      tracking_start_unix_secs: SAMPLE_GRANT.tracking_start_unix_secs,
+      expires_at_unix_secs: SAMPLE_GRANT.expires_at_unix_secs,
+    });
+  });
+});

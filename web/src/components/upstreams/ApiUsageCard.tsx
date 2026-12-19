@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo } from 'react';
+import { type ReactNode, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -8,14 +8,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { toast } from 'sonner';
 import type {
+  CreditGrantUsage,
   DashboardUsageResponse,
   KeyUsageMonth,
   KeyUsageProvenance,
   ProviderReportState,
 } from '../../lib/api';
 import { getWindowColor } from '../../lib/colors';
-import { fmtUsd, splitNum, sumTokens } from '../../lib/format';
+import { fmtUsd, fmtUsdCents, splitNum, sumTokens } from '../../lib/format';
 import {
   isIndeterminatePricing,
   type PricingCounts,
@@ -23,6 +25,10 @@ import {
   sumBucketPricing,
 } from '../../lib/pricingCompleteness';
 import type { ProviderFamily } from '../../lib/providers';
+import {
+  useDeleteUpstreamCreditGrant,
+  useUpsertUpstreamCreditGrant,
+} from '../../lib/queries';
 import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
 import {
   CHART_AXIS,
@@ -35,12 +41,16 @@ import { DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
   Badge,
+  Button,
   buttonClassName,
   EmptyState,
+  Field,
+  INPUT_CLASS,
+  Notice,
   SegmentedControl,
   Skeleton,
 } from '../ui/primitives';
-import { CreditStrip } from './CreditStrip';
+import { CreditStrip, formatCreditGrantSub } from './CreditStrip';
 import { QUIET_LINK_CLASS } from './connect/parts';
 
 // Model families reuse the quota series tokens so the same model reads in
@@ -122,7 +132,185 @@ type Props = {
   setupProgress?: ReactNode;
   /** The matching header action (`FinishUsageReportSetup`). */
   setupAction?: ReactNode;
+  /** Optional operator-entered credit grant envelope. */
+  creditGrant?: CreditGrantUsage | null;
+  upstreamId?: string;
+  canEditBudget?: boolean;
 };
+
+function CreditBudgetEditor({
+  upstreamId,
+  creditGrant,
+}: {
+  upstreamId: string;
+  creditGrant: CreditGrantUsage | null;
+}) {
+  const upsertGrant = useUpsertUpstreamCreditGrant();
+  const deleteGrant = useDeleteUpstreamCreditGrant();
+  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [budgetTotal, setBudgetTotal] = useState('');
+  const [budgetBaseline, setBudgetBaseline] = useState('');
+  const [budgetLabel, setBudgetLabel] = useState('');
+  const [budgetError, setBudgetError] = useState<string | null>(null);
+
+  const openBudgetEditor = () => {
+    setBudgetTotal(
+      creditGrant
+        ? String(creditGrant.total_amount_usd_micros / 1_000_000)
+        : '',
+    );
+    setBudgetBaseline(
+      creditGrant && creditGrant.baseline_spent_usd_micros > 0
+        ? String(creditGrant.baseline_spent_usd_micros / 1_000_000)
+        : '',
+    );
+    setBudgetLabel(creditGrant?.label ?? '');
+    setBudgetError(null);
+    setBudgetOpen(true);
+  };
+
+  const saveBudget = async () => {
+    const totalUsd = Number(budgetTotal.trim());
+    if (!Number.isFinite(totalUsd) || totalUsd <= 0) {
+      setBudgetError('Enter a positive USD credit grant total.');
+      return;
+    }
+    const baselineUsd = budgetBaseline.trim()
+      ? Number(budgetBaseline.trim())
+      : 0;
+    if (!Number.isFinite(baselineUsd) || baselineUsd < 0) {
+      setBudgetError('Baseline spent must be zero or positive.');
+      return;
+    }
+    setBudgetError(null);
+    try {
+      await upsertGrant.mutateAsync({
+        id: upstreamId,
+        body: {
+          total_amount_usd_micros: Math.round(totalUsd * 1_000_000),
+          baseline_spent_usd_micros: Math.round(baselineUsd * 1_000_000),
+          label: budgetLabel.trim() || null,
+          ...(creditGrant
+            ? {
+                tracking_start_unix_secs: creditGrant.tracking_start_unix_secs,
+                expires_at_unix_secs: creditGrant.expires_at_unix_secs ?? null,
+              }
+            : {}),
+        },
+      });
+      toast.success('Credit budget saved');
+      setBudgetOpen(false);
+    } catch (err) {
+      setBudgetError(
+        err instanceof Error ? err.message : 'Could not save credit budget.',
+      );
+    }
+  };
+
+  const clearBudget = async () => {
+    setBudgetError(null);
+    try {
+      await deleteGrant.mutateAsync(upstreamId);
+      toast.success('Credit budget removed');
+      setBudgetOpen(false);
+    } catch (err) {
+      setBudgetError(
+        err instanceof Error ? err.message : 'Could not remove credit budget.',
+      );
+    }
+  };
+
+  if (!budgetOpen) {
+    return (
+      <div>
+        <Button
+          size="sm"
+          variant="ghost"
+          data-testid="edit-credit-budget-btn"
+          onClick={openBudgetEditor}
+        >
+          {creditGrant ? 'Edit budget' : 'Set credit budget'}
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="flex flex-col gap-3 rounded-sm border border-subtle bg-bg-sub p-3"
+      data-testid="credit-budget-editor"
+    >
+      {budgetError ? (
+        <Notice tone="danger" role="alert">
+          {budgetError}
+        </Notice>
+      ) : null}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Field label="Grant total (USD)">
+          <input
+            aria-label="Grant total (USD)"
+            type="number"
+            min="0"
+            step="0.01"
+            className={INPUT_CLASS}
+            value={budgetTotal}
+            onChange={(e) => setBudgetTotal(e.target.value)}
+          />
+        </Field>
+        <Field label="Already spent (USD)">
+          <input
+            aria-label="Already spent (USD)"
+            type="number"
+            min="0"
+            step="0.01"
+            className={INPUT_CLASS}
+            value={budgetBaseline}
+            placeholder="0"
+            onChange={(e) => setBudgetBaseline(e.target.value)}
+          />
+        </Field>
+        <Field label="Label (optional)">
+          <input
+            aria-label="Credit grant label"
+            className={INPUT_CLASS}
+            value={budgetLabel}
+            placeholder="Monthly credit"
+            onChange={(e) => setBudgetLabel(e.target.value)}
+          />
+        </Field>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {creditGrant ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="mr-auto"
+            disabled={upsertGrant.isPending || deleteGrant.isPending}
+            onClick={() => void clearBudget()}
+          >
+            Clear
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          disabled={upsertGrant.isPending || deleteGrant.isPending}
+          onClick={() => setBudgetOpen(false)}
+        >
+          Cancel
+        </Button>
+        <Button
+          size="sm"
+          variant="primary"
+          loading={upsertGrant.isPending}
+          data-testid="save-credit-budget-btn"
+          onClick={() => void saveBudget()}
+        >
+          Save budget
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 export function ApiUsageCard({
   provider,
@@ -140,6 +328,9 @@ export function ApiUsageCard({
   vertexBillingHref,
   setupProgress,
   setupAction,
+  creditGrant = null,
+  upstreamId,
+  canEditBudget = false,
 }: Props) {
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
@@ -372,7 +563,13 @@ export function ApiUsageCard({
             {monthLoading && !month ? (
               <Skeleton className="h-5 w-40" />
             ) : (
-              <dl className="grid grid-cols-2 gap-4">
+              <dl
+                className={
+                  creditGrant && !creditGrant.superseded_by_billing_stop
+                    ? 'grid grid-cols-2 gap-4 @md:grid-cols-3'
+                    : 'grid grid-cols-2 gap-4'
+                }
+              >
                 <div>
                   <dt className="text-caption text-text-faint">Tokens used</dt>
                   <dd className="text-body font-medium tabular-nums">
@@ -397,6 +594,28 @@ export function ApiUsageCard({
                     </dd>
                   ) : null}
                 </div>
+                {creditGrant && !creditGrant.superseded_by_billing_stop ? (
+                  <div className="col-span-2 border-t border-border-row pt-3 @md:col-span-1 @md:border-l @md:border-t-0 @md:border-subtle @md:pl-4 @md:pt-0">
+                    <dt className="text-caption text-text-faint">
+                      Est. remaining
+                    </dt>
+                    <dd
+                      className="text-body font-medium tabular-nums text-text"
+                      data-testid="credit-grant-remaining"
+                    >
+                      {fmtUsdCents(creditGrant.estimated_remaining_usd_micros)}{' '}
+                      est. remaining
+                    </dd>
+                    <dd className="text-caption text-text-muted">
+                      {formatCreditGrantSub(
+                        creditGrant,
+                        provenance?.source === 'reported'
+                          ? 'Reported'
+                          : 'Estimated',
+                      )}
+                    </dd>
+                  </div>
+                ) : null}
               </dl>
             )}
             {monthError ? (
@@ -429,10 +648,17 @@ export function ApiUsageCard({
             provider={provider}
             month={month}
             provenance={provenance}
+            creditGrant={creditGrant}
             isLoading={monthLoading}
             loadError={monthError}
           />
         )}
+        {canEditBudget && upstreamId ? (
+          <CreditBudgetEditor
+            upstreamId={upstreamId}
+            creditGrant={creditGrant}
+          />
+        ) : null}
         <div className="flex flex-col gap-3 border-t border-border-row pt-4">
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <div className="flex flex-wrap items-center gap-2">

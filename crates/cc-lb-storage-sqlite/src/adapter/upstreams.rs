@@ -2,10 +2,10 @@ use async_trait::async_trait;
 use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_clock::{Clock, unix_secs};
 use cc_lb_storage_api::upstream::{
-    CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamStatusUpdate,
-    UpstreamWarmupDialectPlugin, UpstreamWifCreate, WifConfig, canonical_wif_config_hash,
-    canonical_wif_config_json, credential_failure_is_terminal_for_mode,
-    has_sticky_credential_failure_for_mode,
+    CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamLinkRecord,
+    UpstreamLinkRelation, UpstreamStatusUpdate, UpstreamWarmupDialectPlugin, UpstreamWifCreate,
+    WifConfig, canonical_wif_config_hash, canonical_wif_config_json,
+    credential_failure_is_terminal_for_mode, has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID;
 use cc_lb_storage_api::{
@@ -16,7 +16,9 @@ use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
 use url::Url;
 use uuid::Uuid;
 
-use super::upstream_api_key::{reset_api_key_poll_state_in_tx, write_api_key_access_in_tx};
+use super::upstream_api_key::{
+    reset_api_key_poll_state_in_tx, set_openai_reporting_scope_in_tx, write_api_key_access_in_tx,
+};
 use super::upstream_subscription_quota::reset_current_oauth_quota_in_tx;
 use crate::{SqliteStorage, map_sqlx_error};
 
@@ -168,6 +170,14 @@ impl UpstreamStore for SqliteStorage {
         if row.is_none() {
             return Err(conflict("stale upstream revision"));
         }
+        sqlx::query(
+            "DELETE FROM upstream_links_v1 WHERE source_upstream_id = ? OR target_upstream_id = ?",
+        )
+        .bind(id.to_string())
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlite_error)?;
         tx.commit().await.map_err(map_sqlx_error)
     }
 
@@ -202,6 +212,134 @@ impl UpstreamStore for SqliteStorage {
         let record = get_split_by_id_in_tx(&mut tx, id).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(record)
+    }
+
+    async fn list_links_for_upstreams(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamLinkRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut qb = sqlx::QueryBuilder::<Sqlite>::new(
+            "SELECT l.source_upstream_id, l.target_upstream_id, l.relation, l.note, l.created_at_unix_secs \
+             FROM upstream_links_v1 l \
+             JOIN upstream_spec_v1 src ON src.id = l.source_upstream_id \
+             JOIN upstream_spec_v1 dst ON dst.id = l.target_upstream_id \
+             WHERE src.deleted_at IS NULL AND dst.deleted_at IS NULL AND (l.source_upstream_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.to_string());
+        }
+        sep.push_unseparated(") OR l.target_upstream_id IN (");
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(id.to_string());
+        }
+        sep.push_unseparated(
+            ")) ORDER BY l.created_at_unix_secs ASC, l.source_upstream_id ASC, l.target_upstream_id ASC",
+        );
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlite_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source_raw: String = row.try_get("source_upstream_id").map_err(map_sqlx_error)?;
+            let target_raw: String = row.try_get("target_upstream_id").map_err(map_sqlx_error)?;
+            let relation_raw: String = row.try_get("relation").map_err(map_sqlx_error)?;
+            let note: Option<String> = row.try_get("note").map_err(map_sqlx_error)?;
+            let created_raw: i64 = row
+                .try_get("created_at_unix_secs")
+                .map_err(map_sqlx_error)?;
+            out.push(UpstreamLinkRecord {
+                source_upstream_id: Uuid::parse_str(&source_raw).map_err(|e| {
+                    StorageError::Corrupted {
+                        message: format!("invalid source_upstream_id `{source_raw}`: {e}"),
+                    }
+                })?,
+                target_upstream_id: Uuid::parse_str(&target_raw).map_err(|e| {
+                    StorageError::Corrupted {
+                        message: format!("invalid target_upstream_id `{target_raw}`: {e}"),
+                    }
+                })?,
+                relation: relation_raw
+                    .parse::<UpstreamLinkRelation>()
+                    .map_err(|message| StorageError::Corrupted { message })?,
+                note,
+                created_at_unix_secs: i64_to_u64(created_raw, "upstream link created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn upsert_link(
+        &self,
+        source_upstream_id: Uuid,
+        target_upstream_id: Uuid,
+        relation: UpstreamLinkRelation,
+        note: Option<String>,
+        created_at_unix_secs: u64,
+    ) -> StorageResult<UpstreamLinkRecord> {
+        if source_upstream_id == target_upstream_id {
+            return Err(StorageError::InvalidInput {
+                field: "target_upstream_id".to_owned(),
+                reason: "cannot link an upstream to itself".to_owned(),
+            });
+        }
+        let mut tx = self.begin_immediate().await?;
+        let created_i64 = u64_to_i64(created_at_unix_secs, "upstream link created_at")?;
+        let row = sqlx::query(
+            "INSERT INTO upstream_links_v1 \
+                 (source_upstream_id, target_upstream_id, relation, note, created_at_unix_secs) \
+             VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (source_upstream_id, target_upstream_id, relation) \
+             DO UPDATE SET note = excluded.note \
+             RETURNING note, created_at_unix_secs",
+        )
+        .bind(source_upstream_id.to_string())
+        .bind(target_upstream_id.to_string())
+        .bind(relation.as_str())
+        .bind(note)
+        .bind(created_i64)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlite_error)?;
+        let stored_note: Option<String> = row.try_get("note").map_err(map_sqlx_error)?;
+        let stored_created: i64 = row
+            .try_get("created_at_unix_secs")
+            .map_err(map_sqlx_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(UpstreamLinkRecord {
+            source_upstream_id,
+            target_upstream_id,
+            relation,
+            note: stored_note,
+            created_at_unix_secs: i64_to_u64(stored_created, "upstream link created_at")?,
+        })
+    }
+
+    async fn delete_link(
+        &self,
+        source_upstream_id: Uuid,
+        target_upstream_id: Uuid,
+        relation: UpstreamLinkRelation,
+    ) -> StorageResult<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let result = sqlx::query(
+            "DELETE FROM upstream_links_v1 \
+             WHERE source_upstream_id = ? AND target_upstream_id = ? AND relation = ?",
+        )
+        .bind(source_upstream_id.to_string())
+        .bind(target_upstream_id.to_string())
+        .bind(relation.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlite_error)?;
+        tx.commit().await.map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -450,6 +588,7 @@ async fn update_split(
         || update.vertex.is_some()
         || update.vertex_credential_type.is_some()
         || update.vertex_quota_project_id.is_some()
+        || update.openai_reporting_scope.is_some()
         || api_key_changed
         || oauth_changed;
     let oauth_generation_changed = update.oauth_token_generation.is_some();
@@ -457,6 +596,7 @@ async fn update_split(
     let oauth_tokens = update.oauth_tokens.take();
     let oauth_token_generation = update.oauth_token_generation.take();
     let api_key_access = update.api_key_access.take();
+    let openai_reporting_scope = update.openai_reporting_scope.take();
     let reset_api_key_poll_state = std::mem::take(&mut update.reset_api_key_poll_state);
     // Spec, api-key, OAuth credentials, generation, and details updates share
     // one transaction so a partial update can never commit independently.
@@ -533,8 +673,25 @@ async fn update_split(
         reset_api_key_poll_state,
     )
     .await?;
-    let identity_changed =
-        api_key_changed || oauth_changed || oauth_generation_changed || access_identity_changed;
+    let scope_changed = if let Some(scope) = openai_reporting_scope.as_ref() {
+        let now = now_unix_secs_u64(storage.clock())?;
+        set_openai_reporting_scope_in_tx(
+            &mut tx,
+            id,
+            scope.openai_org_id.as_ref().map(|v| v.as_deref()),
+            scope.project_id.as_ref().map(|v| v.as_deref()),
+            now,
+        )
+        .await?;
+        true
+    } else {
+        false
+    };
+    let identity_changed = api_key_changed
+        || oauth_changed
+        || oauth_generation_changed
+        || access_identity_changed
+        || scope_changed;
     if spec_owner_changed || identity_changed {
         bump_split_owner_epoch_in_tx(&mut tx, id).await?;
     }
