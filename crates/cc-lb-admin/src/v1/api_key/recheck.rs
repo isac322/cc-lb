@@ -122,7 +122,7 @@ pub(crate) async fn recheck_upstream_api_key(
             .ok_or_else(|| UpstreamError::Internal {
                 detail: "WIF upstream missing wif_config".to_owned(),
             })?;
-        let outcome = wif_provider_preflight(
+        let check = wif_provider_preflight(
             &state,
             record.kind,
             wif_config,
@@ -132,9 +132,9 @@ pub(crate) async fn recheck_upstream_api_key(
             Some(&record),
         )
         .await?;
-        let persisted = if outcome.access.wif_principal.is_some() {
+        let persisted = if check.provider.access.wif_principal.is_some() {
             match storage
-                .write_api_key_access(record.id, record.revision, &outcome.access)
+                .write_api_key_access(record.id, record.revision, &check.provider.access)
                 .await
             {
                 Ok(()) => true,
@@ -146,27 +146,10 @@ pub(crate) async fn recheck_upstream_api_key(
         };
         let post_commit_tracker = state.post_commit_tracker.clone();
         return complete_after_commit(&post_commit_tracker, async move {
-            let mut revision = record.revision;
-            let verified = outcome.wire.verdict == PreflightVerdict::Ok
-                && outcome.wire.capabilities.inference
-                    == cc_lb_control::anthropic_api_key::wire::WireInference::Ok;
-            if verified {
-                let store = crate::v1::upstreams::storage(&state)?;
-                // A recheck started before the rejection cannot clear it.
-                if cc_lb_storage_api::credential_failure_is_terminal_for_mode(
-                    record.kind,
-                    record.credential_mode,
-                    record.last_apply_error.as_deref(),
-                ) && store
-                    .clear_wif_credential_failure(record.id, revision)
-                    .await?
-                {
-                    revision += 1;
-                }
-                // A free preflight cannot establish that inference is funded.
-                store.expedite_api_key_probe(record.id, revision).await?;
-            }
-            if verified
+            let store = crate::v1::upstreams::storage(&state)?;
+            let revision = check.resume_after_recheck(store, &record).await?;
+            let outcome = check.provider;
+            if check.exchanged
                 && persisted
                 && outcome.access.usage_report_state == Some(ApiKeyOrgCapability::Ok)
             {
