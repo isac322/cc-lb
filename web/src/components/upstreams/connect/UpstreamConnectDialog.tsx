@@ -97,8 +97,8 @@ export function UpstreamConnectDialog({
 }: {
   target: UpstreamConnectTarget | null;
   onClose: () => void;
-  /** Called with the new upstream so the caller can select it. */
-  onCreated: (upstream: Upstream) => void;
+  /** Called with the new upstream so the caller can select it (and finish linking). */
+  onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
   // `null` is the closed state: nothing mounts, so each opening starts from a
   // clean slate (and a fresh sign-in session) in the keyed child.
@@ -191,6 +191,7 @@ function WifReplaceDialogBody({
         activeIndex={wif.activeIndex}
         stepKey={wif.activeIndex}
         statusSlot={wif.statusSlot}
+        hideRail={wif.rail.length <= 1}
       >
         {wif.body}
       </WizardBody>
@@ -205,6 +206,7 @@ function LegacyReplaceKeyDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
+  const fromWif = upstream.credential_mode === 'wif';
   const apiKey = useApiKeyConnect({
     replace: upstream,
     onCancel: onClose,
@@ -216,11 +218,17 @@ function LegacyReplaceKeyDialogBody({
       onOpenChange={(next) => {
         if (!next && !apiKey.busy) onClose();
       }}
-      title={`Replace key for ${upstream.name}`}
+      title={
+        fromWif
+          ? `Switch ${upstream.name} to API key`
+          : `Replace key for ${upstream.name}`
+      }
       description={
-        apiKeyUsable(upstream.api_key_access ?? null)
-          ? 'The current key keeps working until you save.'
-          : 'Requests use the new key once you save.'
+        fromWif
+          ? 'Saving removes the WIF configuration and stores the API key.'
+          : apiKeyUsable(upstream.api_key_access ?? null)
+            ? 'The current key keeps working until you save.'
+            : 'Requests use the new key once you save.'
       }
       size="lg"
       layout="wizard"
@@ -232,6 +240,12 @@ function LegacyReplaceKeyDialogBody({
         activeIndex={apiKey.activeIndex}
         stepKey={apiKey.rail[apiKey.activeIndex]?.title ?? apiKey.activeIndex}
       >
+        {fromWif ? (
+          <Notice tone="warning" className="mb-4" role="status">
+            Switching to a stored API key removes this upstream&apos;s workload
+            identity (WIF) configuration once saved.
+          </Notice>
+        ) : null}
         {apiKey.body}
       </WizardBody>
     </Modal>
@@ -246,8 +260,9 @@ function VertexReplaceDialogBody({
   onClose: () => void;
 }) {
   const can = useOrdinaryPermission();
+  const fromWif = upstream.credential_mode === 'wif';
   const canEditTarget =
-    upstream.vertex?.express === false && can('upstreams:update');
+    !fromWif && upstream.vertex?.express === false && can('upstreams:update');
   const vertex = useVertexConnect({
     replace: upstream,
     onCancel: onClose,
@@ -260,18 +275,22 @@ function VertexReplaceDialogBody({
         if (!next && !vertex.busy) onClose();
       }}
       title={
-        canEditTarget
-          ? `Edit connection for ${upstream.name}`
-          : upstream.kind === 'vertex_credential'
-            ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
-            : `Replace key for ${upstream.name}`
+        fromWif
+          ? `Switch ${upstream.name} to Google credential`
+          : canEditTarget
+            ? `Edit connection for ${upstream.name}`
+            : upstream.kind === 'vertex_credential'
+              ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
+              : `Replace key for ${upstream.name}`
       }
       description={
-        canEditTarget
-          ? undefined
-          : upstream.kind === 'vertex_credential' && !upstream.api_key_access
-            ? 'Requests use this credential once it is installed.'
-            : 'The current connection keeps working until you save.'
+        fromWif
+          ? 'Upload a Google credential JSON file. Saving removes the WIF configuration.'
+          : canEditTarget
+            ? undefined
+            : upstream.kind === 'vertex_credential' && !upstream.api_key_access
+              ? 'Requests use this credential once it is installed.'
+              : 'The current connection keeps working until you save.'
       }
       size="lg"
       layout="wizard"
@@ -283,6 +302,12 @@ function VertexReplaceDialogBody({
         activeIndex={vertex.activeIndex}
         stepKey={vertex.activeIndex}
       >
+        {fromWif ? (
+          <Notice tone="warning" className="mb-4" role="status">
+            Switching to a stored Google credential removes this upstream&apos;s
+            workload identity (WIF) configuration once saved.
+          </Notice>
+        ) : null}
         {vertex.body}
       </WizardBody>
     </Modal>
@@ -299,7 +324,7 @@ function ConnectDialogBody({
     { mode: 'replace' } | { mode: 'wif-replace' }
   >;
   onClose: () => void;
-  onCreated: (upstream: Upstream) => void;
+  onCreated: (upstream: Upstream) => void | Promise<void>;
 }) {
   const upstream = target.mode === 'reconnect' ? target.upstream : null;
   const isCreate = upstream === null;
@@ -309,6 +334,8 @@ function ConnectDialogBody({
     target.mode === 'create' ? target.initialProvider : undefined;
   const initialCredentialMode =
     target.mode === 'create' ? target.initialCredentialMode : undefined;
+  const linkFromUpstream =
+    target.mode === 'create' ? target.linkFromUpstream : undefined;
   const directWifStart = Boolean(
     initialProvider &&
       (initialWifIdentityId || initialCredentialMode === 'wif'),
@@ -334,7 +361,7 @@ function ConnectDialogBody({
   const [kind, setKind] = useState<UpstreamKind>(() =>
     upstream
       ? upstream.kind
-      : directWifStart && initialProvider
+      : (directWifStart || initialWifIdentityId) && initialProvider
         ? (wifUpstreamKindForProvider(initialProvider) ?? 'anthropic_api_key')
         : 'anthropic_oauth',
   );
@@ -344,7 +371,7 @@ function ConnectDialogBody({
         (upstreamAuthMode(upstream.kind) === 'subscription'
           ? 'oauth'
           : 'stored_secret'))
-      : directWifStart
+      : directWifStart || initialWifIdentityId
         ? 'wif'
         : 'oauth',
   );
@@ -382,8 +409,8 @@ function ConnectDialogBody({
       setSessionWanted(true);
       setStep('signin');
     },
-    onDone: (created) => {
-      onCreated(created);
+    onDone: async (created) => {
+      await onCreated(created);
       onClose();
     },
   });
@@ -391,8 +418,8 @@ function ConnectDialogBody({
     replace: null,
     onCancel: () => requestClose(),
     onBackToKind: () => setStep('kind'),
-    onDone: (created) => {
-      onCreated(created);
+    onDone: async (created) => {
+      await onCreated(created);
       onClose();
     },
   });
@@ -402,11 +429,12 @@ function ConnectDialogBody({
     initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
     onCancel: () => requestClose(),
-    onBackToKind: directWifStart
-      ? undefined
-      : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
-    onDone: (created) => {
-      onCreated(created);
+    onBackToKind:
+      directWifStart && !linkFromUpstream
+        ? undefined
+        : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
+    onDone: async (created) => {
+      await onCreated(created);
       onClose();
     },
   });
@@ -568,7 +596,7 @@ function ConnectDialogBody({
         ...(customBase ? { base_url: customBase } : {}),
       });
       toast.success(`${created.name} added`);
-      onCreated(created);
+      await onCreated(created);
       onClose();
     } catch {
       // The shared MutationCache owns the error toast; stay on the step.
@@ -686,7 +714,17 @@ function ConnectDialogBody({
           activeIndex={stepIndex}
           stepKey={wizardStepKey}
           statusSlot={step === 'wif' ? wif.statusSlot : undefined}
+          hideRail={step === 'wif' && rail.length <= 1}
         >
+          {linkFromUpstream ? (
+            <Notice tone="info" className="mb-4" role="status">
+              Will link to{' '}
+              <span className="font-medium text-text">
+                {linkFromUpstream.name}
+              </span>{' '}
+              once created.
+            </Notice>
+          ) : null}
           {step === 'provider' ? (
             <ProviderStep
               provider={provider}
@@ -1078,19 +1116,19 @@ function KindStep({
       subscription: 'Claude Pro/Max',
       apiKey: 'Anthropic Console',
       googleCloud: 'Not available for Anthropic',
-      wif: 'Exchange projected/K8s/GCP proofs via RFC 7523',
+      wif: 'K8s, cloud metadata, Azure, or SPIFFE via RFC 7523',
     },
     openai: {
       subscription: 'ChatGPT Plus/Pro/Team via Codex',
       apiKey: 'OpenAI Platform',
       googleCloud: 'Not available for OpenAI',
-      wif: 'Exchange workload proofs via RFC 8693',
+      wif: 'K8s, cloud metadata, Azure, or SPIFFE via RFC 8693',
     },
     gemini: {
       subscription: 'Google AI Pro/Ultra via Gemini/Antigravity',
       apiKey: 'Google AI Studio',
       googleCloud: 'Vertex AI Cloud and Express',
-      wif: 'Vertex AI via Google STS or GCP metadata',
+      wif: 'Vertex AI or Gemini Direct via Google STS or metadata',
     },
     xai: {
       subscription: 'Grok subscription sign-in',

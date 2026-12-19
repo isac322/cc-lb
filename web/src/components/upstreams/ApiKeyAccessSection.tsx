@@ -294,12 +294,8 @@ export function ApiKeyAccessSection({
   return (
     <DetailSection
       span="full"
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span>Access</span>
-          <span role="status">{status}</span>
-        </span>
-      }
+      title="Access"
+      titleAddon={<span role="status">{status}</span>}
       description={accessSummary(access, anthropic ? undefined : providerLabel)}
       data-testid="api-key-access"
       action={headerActions}

@@ -1264,6 +1264,7 @@ export interface CreateUpstreamRequest {
   vertex_credential_type?: VertexCredentialType;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
   workspace_id?: string | null;
+  openai_org_id?: string | null;
 }
 
 /**
@@ -1304,6 +1305,9 @@ export interface UpdateUpstreamRequest {
    */
   workspace_id?: string | null;
   clear_workspace_id?: boolean;
+  openai_org_id?: string | null;
+  clear_openai_org_id?: boolean;
+  clear_project_id?: boolean;
   skip_preflight?: boolean;
 }
 
@@ -1455,6 +1459,10 @@ export interface InstallUpstreamWifCredentialRequest {
   wif_config: WifConfig;
   base_url?: string;
   clear_base_url?: boolean;
+  openai_org_id?: string;
+  clear_openai_org_id?: boolean;
+  project_id?: string;
+  clear_project_id?: boolean;
   skip_preflight?: boolean;
   allow_unverified?: boolean;
 }
@@ -1477,10 +1485,12 @@ export function useInstallUpstreamWifCredential() {
         body,
         { ifMatch: spec_revision },
       ),
-    onSuccess: async () => {
+    onSuccess: async (_, vars) => {
       await Promise.all([
         qc.invalidateQueries({ queryKey: qk.upstreams }),
         qc.invalidateQueries({ queryKey: qk.status }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) }),
       ]);
     },
   });

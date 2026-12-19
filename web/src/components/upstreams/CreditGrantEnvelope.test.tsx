@@ -159,4 +159,139 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
       expires_at_unix_secs: SAMPLE_GRANT.expires_at_unix_secs,
     });
   });
+  expect(screen.getByTestId('credit-grant-meter')).toBeTruthy();
+
+  // Clear expiry date -> sends expires_at_unix_secs: null
+  fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+  fireEvent.change(screen.getByLabelText('Expires (UTC)'), {
+    target: { value: '' },
+  });
+  fireEvent.click(screen.getByTestId('save-credit-budget-btn'));
+  await vi.waitFor(() => {
+    const puts = calls.filter(
+      (c) =>
+        c.method === 'PUT' &&
+        c.url.endsWith('/admin/v1/upstreams/u-vertex-1/credit-grant'),
+    );
+    expect(puts.length).toBe(2);
+    expect(
+      (puts[1]?.body as { expires_at_unix_secs: unknown } | undefined)
+        ?.expires_at_unix_secs,
+    ).toBeNull();
+  });
+});
+
+test('ApiUsageCard hides Get reported usage when not_applicable and opens OpenAI org key drawer when estimated', async () => {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body =
+        typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+      if (
+        method === 'PUT' &&
+        url.includes('/openai/organization-credentials/')
+      ) {
+        return new Response(
+          JSON.stringify({
+            organization_id: 'org-test1234',
+            label: null,
+            redacted_hint: 'sk-...key',
+            status: 'configured',
+            revision: 1,
+            created_at_unix_secs: 1,
+            updated_at_unix_secs: 1,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const { rerender } = render(
+    <QueryClientProvider client={qc}>
+      <ApiUsageCard
+        provider="openai"
+        data={undefined}
+        isLoading={false}
+        range="24h"
+        onRangeChange={() => {}}
+        metric="cost"
+        onMetricChange={() => {}}
+        provenance={{
+          provider: 'openai',
+          source: 'not_applicable',
+          provider_report_state: 'not_applicable',
+          stale: false,
+          stopped: false,
+          last_reported_unix_secs: null,
+          pending_first_report: false,
+          attribution: 'api_key',
+          workspace: null,
+          verified: true,
+          key_class: 'unknown',
+          fix: null,
+        }}
+        usageModeShown
+        openaiOrgId="org-test1234"
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTestId('openai-get-reported-usage-btn')).toBeNull();
+
+  rerender(
+    <QueryClientProvider client={qc}>
+      <ApiUsageCard
+        provider="openai"
+        data={undefined}
+        isLoading={false}
+        range="24h"
+        onRangeChange={() => {}}
+        metric="cost"
+        onMetricChange={() => {}}
+        provenance={{
+          provider: 'openai',
+          source: 'estimated',
+          provider_report_state: 'not_configured',
+          stale: false,
+          stopped: false,
+          last_reported_unix_secs: null,
+          pending_first_report: false,
+          attribution: 'api_key',
+          workspace: null,
+          verified: true,
+          key_class: 'unknown',
+          fix: null,
+        }}
+        usageModeShown
+        openaiOrgId="org-test1234"
+      />
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(screen.getByTestId('openai-get-reported-usage-btn'));
+  expect(screen.getByTestId('openai-org-key-drawer')).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('OpenAI admin API key'), {
+    target: { value: 'sk-admin-test-secret-key' },
+  });
+  fireEvent.click(screen.getByTestId('openai-org-key-drawer-save'));
+
+  await vi.waitFor(() => {
+    expect(
+      calls.some(
+        (c) =>
+          c.method === 'PUT' &&
+          c.url.endsWith(
+            '/admin/v1/openai/organization-credentials/org-test1234',
+          ),
+      ),
+    ).toBe(true);
+  });
 });

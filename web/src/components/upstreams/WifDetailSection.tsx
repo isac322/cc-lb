@@ -1,17 +1,25 @@
 import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { useState } from 'react';
 import { toast } from 'sonner';
 import type { Upstream, WifConfig, WifDeploymentIdentity } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { isMissingCredentialError } from '../../lib/providers';
-import { useRecheckApiKey, useUpstreamCatalog } from '../../lib/queries';
+import {
+  useRecheckApiKey,
+  useUpdateUpstream,
+  useUpstreamCatalog,
+} from '../../lib/queries';
 import {
   DetailFact,
   DetailFacts,
+  DetailRow,
   DetailRows,
   DetailSection,
 } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
-import { Badge, Button, StatusBadge } from '../ui/primitives';
+import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
 import { EndpointRow } from './EndpointRow';
+import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
 
 function legacySubjectSummary(wif: WifConfig): {
   id: string;
@@ -119,6 +127,14 @@ export function WifDetailSection({
   const identities: readonly WifDeploymentIdentity[] =
     catalogQ?.data?.wif_runtime.identities ?? [];
 
+  const can = useOrdinaryPermission();
+  const canEditScope = can('upstreams:update');
+  const updateUpstream = useUpdateUpstream({ inlineError: true });
+  const [scopeEditing, setScopeEditing] = useState(false);
+  const [orgDraft, setOrgDraft] = useState('');
+  const [projDraft, setProjDraft] = useState('');
+  const [scopeError, setScopeError] = useState<string | null>(null);
+
   const wif = upstream.wif_config;
   const rawApplyError =
     applyErrorOverride ?? upstream.status.last_apply_error ?? null;
@@ -133,6 +149,57 @@ export function WifDetailSection({
   const stage2 = wif ? exchangeSummary(wif) : null;
   const principal = upstream.wif_principal;
   const recheck = useRecheckApiKey();
+
+  const effectiveOpenaiOrg =
+    upstream.openai_org_id ?? upstream.api_key_access?.openai_org_id ?? null;
+  const effectiveOpenaiProject =
+    upstream.openai_project_id ?? upstream.api_key_access?.project_id ?? null;
+  const configuredAnthropicWorkspace =
+    wif?.exchange.kind === 'anthropic_rfc7523'
+      ? (wif.exchange.workspace_id ?? null)
+      : null;
+
+  const openScopeEditor = () => {
+    setOrgDraft(effectiveOpenaiOrg ?? '');
+    setProjDraft(effectiveOpenaiProject ?? '');
+    setScopeError(null);
+    setScopeEditing(true);
+  };
+
+  const saveScope = async () => {
+    const nextOrg = orgDraft.trim();
+    const nextProj = projDraft.trim();
+    const body = {
+      ...(nextOrg
+        ? { openai_org_id: nextOrg }
+        : effectiveOpenaiOrg
+          ? { clear_openai_org_id: true }
+          : {}),
+      ...(nextProj
+        ? { project_id: nextProj }
+        : effectiveOpenaiProject
+          ? { clear_project_id: true }
+          : {}),
+    };
+    setScopeError(null);
+    try {
+      await updateUpstream.mutateAsync({
+        id: upstream.id,
+        spec_revision: upstream.spec_revision,
+        body,
+      });
+      toast.success('OpenAI reporting scope saved');
+      setScopeEditing(false);
+    } catch (err) {
+      setScopeError(
+        isStaleRevision(err)
+          ? STALE_EDITOR_MESSAGE
+          : err instanceof Error
+            ? err.message
+            : 'Could not save OpenAI reporting scope.',
+      );
+    }
+  };
 
   const handleRecheck = async () => {
     try {
@@ -160,16 +227,14 @@ export function WifDetailSection({
   return (
     <DetailSection
       span="full"
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5">
-            Workload identity (WIF)
-            <HelpIcon
-              tone="help"
-              label="Two-stage Workload Identity Federation"
-              text="The upstream binds a deployment-level Stage 1 identity (configured in cc-lb.toml / Helm) to this Stage 2 provider exchange. Stage 1 tokens are minted dynamically with this upstream's required audience."
-            />
-          </span>
+      title="Workload identity (WIF)"
+      titleAddon={
+        <>
+          <HelpIcon
+            tone="help"
+            label="Two-stage Workload Identity Federation"
+            text="The upstream binds a deployment-level Stage 1 identity (configured in cc-lb.toml / Helm) to this Stage 2 provider exchange. Stage 1 tokens are minted dynamically with this upstream's required audience."
+          />
           <span role="status">
             <StatusBadge
               tone={missingCred ? 'warn' : applyError ? 'danger' : 'ok'}
@@ -182,7 +247,7 @@ export function WifDetailSection({
               }
             />
           </span>
-        </span>
+        </>
       }
       action={
         canEdit ||
@@ -305,6 +370,13 @@ export function WifDetailSection({
             ) : null}
           </>
         ) : null}
+        {!principal?.workspace && configuredAnthropicWorkspace ? (
+          <DetailFact label="Workspace">
+            <span className="font-mono text-data break-all">
+              {configuredAnthropicWorkspace}
+            </span>
+          </DetailFact>
+        ) : null}
         <DetailFact label="Token audience">
           {stage2 ? (
             <span className="font-mono text-data break-all">
@@ -342,6 +414,86 @@ export function WifDetailSection({
         <DetailFact label="Last error">{applyError ?? '—'}</DetailFact>
       </DetailFacts>
       <DetailRows className="mt-3">
+        {upstream.kind === 'openai_api_key' ? (
+          scopeEditing && canEditScope ? (
+            <DetailRow label="OpenAI reporting scope">
+              <div className="flex w-full flex-col gap-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    aria-label="OpenAI organization ID"
+                    className={INPUT_SM_CLASS}
+                    placeholder="org-..."
+                    spellCheck={false}
+                    value={orgDraft}
+                    disabled={updateUpstream.isPending}
+                    onChange={(e) => setOrgDraft(e.target.value)}
+                  />
+                  <input
+                    aria-label="OpenAI project ID"
+                    className={INPUT_SM_CLASS}
+                    placeholder="proj_..."
+                    spellCheck={false}
+                    value={projDraft}
+                    disabled={updateUpstream.isPending}
+                    onChange={(e) => setProjDraft(e.target.value)}
+                  />
+                </div>
+                {scopeError ? (
+                  <p role="alert" className="text-caption text-danger-text">
+                    {scopeError}
+                  </p>
+                ) : null}
+                <div className="flex items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={updateUpstream.isPending}
+                    data-testid="wif-openai-scope-save"
+                    onClick={() => void saveScope()}
+                  >
+                    Save
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={updateUpstream.isPending}
+                    onClick={() => setScopeEditing(false)}
+                  >
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            </DetailRow>
+          ) : (
+            <DetailRow
+              label="OpenAI reporting scope"
+              action={
+                canEditScope ? (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    data-testid="wif-openai-scope-edit"
+                    onClick={openScopeEditor}
+                  >
+                    {effectiveOpenaiOrg || effectiveOpenaiProject
+                      ? 'Edit'
+                      : 'Set'}
+                  </Button>
+                ) : undefined
+              }
+            >
+              {effectiveOpenaiOrg || effectiveOpenaiProject ? (
+                <span className="font-mono text-data break-all">
+                  {[effectiveOpenaiOrg, effectiveOpenaiProject]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              ) : (
+                <span className="text-text-faint">Not set</span>
+              )}
+            </DetailRow>
+          )
+        ) : null}
         <EndpointRow
           upstream={upstream}
           kind="credential"

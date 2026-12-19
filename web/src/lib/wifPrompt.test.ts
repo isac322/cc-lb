@@ -288,3 +288,98 @@ describe('Google split-mode placeholder guard', () => {
     expect(awsPrompt).toContain('<AWS_ROLE_NAME>');
   });
 });
+
+describe('29-gap audit regressions (credit_grant, openai_org_id, dates, azure, cc-lb prefix)', () => {
+  test('validates calendar round-trip dates and accepts 5-key credit_grant', () => {
+    const ok = validateWifHandoffPaste(
+      JSON.stringify({
+        schema: 'cc-lb.wif.handoff.v1',
+        provider: 'openai',
+        exchange_kind: 'openai_rfc8693',
+        identity_id: 'gke-prod',
+        identity_provider_id: 'idp_demo01',
+        service_account_id: 'user-demo01',
+        subject_token_type: 'jwt',
+        openai_org_id: 'org-Personal1234',
+        credit_grant: {
+          total_amount_usd: 200,
+          baseline_spent_usd: 15,
+          tracking_start: '2026-12-01',
+          expires_at: '2027-01-31',
+          label: 'Pro 200 credit',
+        },
+      }),
+      'openai_rfc8693',
+      'gke-prod',
+    );
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.data.openai_org_id).toBe('org-Personal1234');
+      expect(ok.data.credit_grant?.total_amount_usd).toBe(200);
+      expect(ok.data.credit_grant?.expires_at).toBe('2027-01-31');
+    }
+
+    const badDate = validateWifHandoffPaste(
+      JSON.stringify({
+        schema: 'cc-lb.wif.handoff.v1',
+        provider: 'openai',
+        exchange_kind: 'openai_rfc8693',
+        identity_id: 'gke-prod',
+        identity_provider_id: 'idp_demo01',
+        service_account_id: 'user-demo01',
+        subject_token_type: 'jwt',
+        credit_grant: {
+          total_amount_usd: 200,
+          tracking_start: '2026-02-30',
+        },
+      }),
+      'openai_rfc8693',
+      'gke-prod',
+    );
+    expect(badDate.ok).toBe(false);
+
+    const badOrg = validateWifHandoffPaste(
+      JSON.stringify({
+        schema: 'cc-lb.wif.handoff.v1',
+        provider: 'openai',
+        exchange_kind: 'openai_rfc8693',
+        identity_id: 'gke-prod',
+        identity_provider_id: 'idp_demo01',
+        service_account_id: 'user-demo01',
+        subject_token_type: 'jwt',
+        openai_org_id: 'not-an-org',
+      }),
+      'openai_rfc8693',
+      'gke-prod',
+    );
+    expect(badOrg.ok).toBe(false);
+  });
+
+  test('avoids double cc-lb- prefix and uses JWKS_PATH for private file identities', () => {
+    const prompt = buildWifAgentPrompt({
+      provider: 'anthropic',
+      exchangeKind: 'anthropic_rfc7523',
+      identity: {
+        id: 'cc-lb-prod',
+        kind: 'file',
+        issuerUrl: 'https://issuer.internal',
+        reachability: 'private',
+      },
+    });
+    expect(prompt).not.toContain('cc-lb-cc-lb-');
+    expect(prompt).toContain('JWKS_PATH');
+    expect(prompt).not.toContain('$TMP_JWKS');
+
+    const azurePrompt = buildWifAgentPrompt({
+      provider: 'anthropic',
+      exchangeKind: 'anthropic_rfc7523',
+      identity: {
+        id: 'azure-imds',
+        kind: 'azure_imds',
+        issuerUrl: 'https://sts.windows.net/tenant-1/',
+        reachability: 'public',
+      },
+    });
+    expect(azurePrompt).toContain('api://<AZURE_APP_ID>');
+  });
+});

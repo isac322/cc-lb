@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { ChevronDown, Download, Plus } from 'lucide-react';
+import { ChevronDown, Download, Plus, Trash2 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
@@ -11,10 +11,14 @@ import {
   Button,
   Card,
   CardBody,
+  ConfirmDialog,
   cx,
   Field,
+  INPUT_CLASS,
+  Notice,
   Section,
   Skeleton,
+  StatusBadge,
 } from '../components/ui/primitives';
 import { RelativeTime } from '../components/ui/RelativeTime';
 import { Select } from '../components/ui/Select';
@@ -34,6 +38,9 @@ import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
 import {
   useConfigHistory,
+  useDeleteOpenAiOrgReportingCredential,
+  useOpenAiOrgReportingCredentials,
+  useUpsertOpenAiOrgReportingCredential,
   useUpstreamCatalog,
   useUpstreams,
 } from '../lib/queries';
@@ -284,6 +291,8 @@ function SettingsPage() {
       />
 
       <WorkloadIdentitiesSection />
+
+      <OpenAiOrgReportingSection />
 
       {isPermissionDenied(configHistory.error) ? null : (
         <ConfigHistorySection history={configHistory} collapsible />
@@ -574,14 +583,12 @@ function WorkloadIdentitiesSection() {
 
   return (
     <Section
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          Workload identities
-          <HelpIcon
-            label="Deployment workload identities"
-            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
-          />
-        </span>
+      title="Workload identities"
+      titleAddon={
+        <HelpIcon
+          label="Deployment workload identities"
+          text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
+        />
       }
     >
       {isPermissionDenied(catalogQ?.error) ? (
@@ -667,7 +674,13 @@ function WorkloadIdentitiesSection() {
                         <Button
                           size="sm"
                           iconLeft={<Plus className="size-3.5" />}
-                          disabled={!canCreate}
+                          disabled={!canCreate || !item.available}
+                          title={
+                            !item.available
+                              ? (item.restriction_reason ??
+                                'Unavailable in this deployment')
+                              : undefined
+                          }
                           data-testid={`wif-add-upstream-${item.id}`}
                           onClick={() =>
                             openAddUpstreamForIdentity(item.id, targetPool)
@@ -684,6 +697,274 @@ function WorkloadIdentitiesSection() {
           </div>
         </Card>
       )}
+    </Section>
+  );
+}
+
+function OpenAiOrgReportingSection() {
+  const can = useOrdinaryPermission();
+  const canRead = can('openai_org_credential:read');
+  const canUpdate = can('openai_org_credential:update');
+  const credsQ = useOpenAiOrgReportingCredentials(canRead);
+  const upsert = useUpsertOpenAiOrgReportingCredential();
+  const remove = useDeleteOpenAiOrgReportingCredential();
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [orgId, setOrgId] = useState('');
+  const [label, setLabel] = useState('');
+  const [adminKey, setAdminKey] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
+  if (!canRead) return null;
+
+  const entries = credsQ?.data?.credentials ?? [];
+
+  const openEditor = (existingOrgId = '', existingLabel = '') => {
+    setOrgId(existingOrgId);
+    setLabel(existingLabel);
+    setAdminKey('');
+    setFormError(null);
+    setFormOpen(true);
+  };
+
+  const submit = async () => {
+    const trimmedOrg = orgId.trim();
+    const trimmedKey = adminKey.trim();
+    if (!trimmedOrg) {
+      setFormError('Enter an OpenAI organization ID (org-...).');
+      return;
+    }
+    if (!trimmedKey) {
+      setFormError('Enter an OpenAI organization admin key (sk-admin-...).');
+      return;
+    }
+    setFormError(null);
+    try {
+      await upsert.mutateAsync({
+        orgId: trimmedOrg,
+        administrator_key: trimmedKey,
+        ...(label.trim() ? { label: label.trim() } : {}),
+      });
+      toast.success(`Saved reporting key for ${trimmedOrg}`);
+      setFormOpen(false);
+      setAdminKey('');
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save OpenAI reporting credential.',
+      );
+    }
+  };
+
+  const statusBadge = (status: string) => {
+    switch (status) {
+      case 'configured':
+        return <StatusBadge tone="ok" label="Configured" />;
+      case 'denied':
+        return <StatusBadge tone="danger" label="Denied" />;
+      case 'unavailable':
+        return <StatusBadge tone="warn" label="Unavailable" />;
+      default:
+        return <StatusBadge tone="danger" label="Failed" />;
+    }
+  };
+
+  return (
+    <Section
+      title="OpenAI organization reporting"
+      titleAddon={
+        <HelpIcon
+          label="About OpenAI organization reporting"
+          text="Per-organization OpenAI admin keys (sk-admin-...) used to poll reported usage and costs. Stored encrypted and scoped strictly to upstreams configured with the matching organization ID."
+        />
+      }
+      action={
+        canUpdate && !formOpen ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            iconLeft={<Plus className="size-3.5" />}
+            data-testid="openai-org-cred-add"
+            onClick={() => openEditor()}
+          >
+            Add org key
+          </Button>
+        ) : undefined
+      }
+    >
+      {isPermissionDenied(credsQ?.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : credsQ?.isLoading ? (
+        <Skeleton className="h-20 w-full max-w-3xl" />
+      ) : (
+        <div className="flex flex-col gap-3">
+          {formOpen && canUpdate ? (
+            <Card>
+              <CardBody className="flex flex-col gap-3">
+                {formError ? (
+                  <Notice tone="danger" role="alert">
+                    {formError}
+                  </Notice>
+                ) : null}
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <Field label="Organization ID">
+                    <input
+                      aria-label="OpenAI organization ID"
+                      className={INPUT_CLASS}
+                      placeholder="org-..."
+                      spellCheck={false}
+                      value={orgId}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setOrgId(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Label (optional)">
+                    <input
+                      aria-label="OpenAI organization label"
+                      className={INPUT_CLASS}
+                      placeholder="Personal"
+                      value={label}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setLabel(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Admin API key">
+                    <input
+                      aria-label="OpenAI organization admin key"
+                      type="password"
+                      className={INPUT_CLASS}
+                      placeholder="sk-admin-..."
+                      autoComplete="off"
+                      value={adminKey}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setAdminKey(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    size="sm"
+                    disabled={upsert.isPending}
+                    onClick={() => setFormOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={upsert.isPending}
+                    data-testid="openai-org-cred-save"
+                    onClick={() => void submit()}
+                  >
+                    Save key
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
+          ) : null}
+
+          {entries.length === 0 ? (
+            <p className="text-body text-text-muted">
+              No per-organization OpenAI reporting keys configured.
+            </p>
+          ) : (
+            <Card className="overflow-hidden">
+              <div className="overflow-x-auto">
+                <Table>
+                  <TableHead sticky={false}>
+                    <tr>
+                      <TableHeadCell>Organization</TableHeadCell>
+                      <TableHeadCell>Label</TableHeadCell>
+                      <TableHeadCell>Key</TableHeadCell>
+                      <TableHeadCell>Status</TableHeadCell>
+                      <TableHeadCell className="text-right">
+                        <span className="sr-only">Actions</span>
+                      </TableHeadCell>
+                    </tr>
+                  </TableHead>
+                  <tbody>
+                    {entries.map((entry) => (
+                      <TableRow key={entry.organization_id} dense>
+                        <TableCell className="font-mono text-data whitespace-nowrap">
+                          {entry.organization_id}
+                        </TableCell>
+                        <TableCell>{entry.label || '—'}</TableCell>
+                        <TableCell className="font-mono text-data text-text-muted whitespace-nowrap">
+                          {entry.redacted_hint}
+                        </TableCell>
+                        <TableCell>{statusBadge(entry.status)}</TableCell>
+                        <TableCell className="text-right whitespace-nowrap">
+                          {canUpdate ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  openEditor(
+                                    entry.organization_id,
+                                    entry.label ?? '',
+                                  )
+                                }
+                              >
+                                Replace
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                iconLeft={<Trash2 className="size-3.5" />}
+                                aria-label={`Remove ${entry.organization_id}`}
+                                onClick={() =>
+                                  setDeleteTarget(entry.organization_id)
+                                }
+                              >
+                                Remove
+                              </Button>
+                            </div>
+                          ) : null}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </tbody>
+                </Table>
+              </div>
+            </Card>
+          )}
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Remove OpenAI reporting key?"
+        description={
+          deleteTarget
+            ? `Upstreams scoped to ${deleteTarget} will stop polling reported OpenAI usage until a new key is saved.`
+            : undefined
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() => {
+          const target = deleteTarget;
+          if (!target) return;
+          void remove
+            .mutateAsync(target)
+            .then(() => {
+              toast.success(`Removed reporting key for ${target}`);
+              setDeleteTarget(null);
+            })
+            .catch((err) => {
+              toast.error(
+                err instanceof Error
+                  ? err.message
+                  : 'Could not remove OpenAI reporting key.',
+              );
+            });
+        }}
+      />
     </Section>
   );
 }

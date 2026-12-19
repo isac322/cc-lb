@@ -852,7 +852,7 @@ describe('Vertex admin web QA', () => {
       }),
     );
     const link = screen.getByRole('link', {
-      name: /Open Google Cloud credits/,
+      name: /Google Cloud credits and billing/,
     });
     expect(link.getAttribute('href')).toBe(
       'https://console.cloud.google.com/billing/credits?project=project-123',

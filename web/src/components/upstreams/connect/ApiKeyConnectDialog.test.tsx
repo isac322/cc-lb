@@ -2868,6 +2868,8 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   );
 
   const dialog = await screen.findByRole('dialog');
+  // Switch to WIF opens in unified AI mode; jump to manual bind fields.
+  fireEvent.click(await within(dialog).findByTestId('wif-enter-manually'));
   const quotaInput = (await within(dialog).findByLabelText(
     'Quota project ID',
   )) as HTMLInputElement;
@@ -3248,5 +3250,97 @@ test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unv
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
   expect(attempts.at(-1)?.allow_unverified).toBe(true);
+  cleanup();
+});
+
+test('Edit WIF hides single-step wizard rail, shows bound identity summary, and Switch WIF -> API key shows warning notice', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'metadata default SA',
+                  allowed_providers: ['anthropic'],
+                  compatible_providers: ['anthropic'],
+                  supports_google_direct: false,
+                  available: true,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const wifUpstream = upstream({
+    id: 'u-wif-edit-1',
+    name: 'Anthropic WIF',
+    kind: 'anthropic_api_key',
+    credential_mode: 'wif',
+    wif_config: {
+      version: 1,
+      identity_id: 'gke-main',
+      exchange: {
+        kind: 'anthropic_rfc7523',
+        federation_rule_id: 'fdrl_01',
+        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+        service_account_id: 'svac_01',
+      },
+    },
+  });
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const { rerender } = render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{ mode: 'wif-replace', upstream: wifUpstream }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const editDialog = await screen.findByRole('dialog');
+  expect(editDialog.querySelector('[data-slot="wizard-rail"]')).toBeNull();
+  expect(within(editDialog).getByText(/gke-main/)).toBeTruthy();
+
+  rerender(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{ mode: 'replace', upstream: wifUpstream }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const revertDialog = await screen.findByRole('dialog');
+  expect(
+    within(revertDialog).getByText(/Switch Anthropic WIF to API key/),
+  ).toBeTruthy();
+  expect(
+    within(revertDialog).getByText(
+      /removes this upstream's workload identity \(WIF\) configuration/,
+    ),
+  ).toBeTruthy();
   cleanup();
 });

@@ -5,6 +5,7 @@ import { WifDetailSection } from '../WifDetailSection';
 
 vi.mock('../../../lib/queries', () => ({
   useRecheckApiKey: () => ({ isPending: false }),
+  useUpdateUpstream: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useUpstreamCatalog: () => ({}),
 }));
 vi.mock('../EndpointRow', () => ({ EndpointRow: () => null }));
