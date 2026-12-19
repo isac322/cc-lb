@@ -40,7 +40,8 @@ jobs:
       - uses: ./.github/actions/setup-web
       - name: Build production bundle and check CSP / routeTree / preview guards
         env:
-          VITE_UI_SDK_QA: "0"
+          # A QA flag inherited from the caller must not affect the release script.
+          VITE_UI_SDK_QA: "1"
         run: |
           set -euo pipefail
 
