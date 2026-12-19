@@ -1,5 +1,6 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { expect, test, type Locator, type Page, uiSdkFor } from './ui-sdk';
+import { catalogWithoutWif } from './upstreamCatalog';
 
 type Provider = 'anthropic' | 'openai' | 'gemini';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
@@ -107,6 +108,8 @@ async function installFixtures(page: Page, current: CurrentCase) {
         ...ENROLLED_SESSION_POLICY,
       });
     }
+    if (pathname === '/admin/v1/upstreams/catalog' && method === 'GET')
+      return json(200, catalogWithoutWif);
     if (pathname === '/admin/v1/upstreams' && method === 'GET')
       return json(200, { upstreams: [upstream(current.provider)] });
     if (pathname === '/admin/v1/principals' && method === 'GET')

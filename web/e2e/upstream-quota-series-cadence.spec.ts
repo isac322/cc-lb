@@ -1,5 +1,6 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { expect, type Page, test, uiSdkFor } from './ui-sdk';
+import { catalogWithoutWif } from './upstreamCatalog';
 
 const UPSTREAM_ID = 'oauth-cadence';
 const INITIAL_TIME = new Date('2026-06-18T00:00:01.000Z');
@@ -96,6 +97,9 @@ async function installAppFixtures(
         auth_mode: 'static_token',
         ...ENROLLED_SESSION_POLICY,
       });
+    }
+    if (pathname === '/admin/v1/upstreams/catalog' && method === 'GET') {
+      return json(200, catalogWithoutWif);
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {
       return json(200, { upstreams: [upstream] });
@@ -430,7 +434,13 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
       RANGE_SECS,
     );
 
-    await page.clock.runFor(60_000);
+    // Let the browser consume the first response before advancing the next
+    // interval. An in-flight query deduplicates the second poll.
+    fixtures.showEmptySeries();
+    await page.clock.runFor(30_000);
+    await expect(quotaSection.getByText('No data in range')).toBeVisible();
+    fixtures.showSeriesData();
+    await page.clock.runFor(30_000);
 
     await expect
       .poll(() =>
