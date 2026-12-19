@@ -1165,6 +1165,11 @@ OpenAI OAuth Responses traffic uses
 base retains its path prefix before `/responses`. The downstream query is
 preserved on the signed request. Other provider URL construction is unchanged.
 
+For public `/v1/responses` requests on OpenAI OAuth upstreams, cc-lb omits
+`type: "message"` on `system` inputs. This also applies to WebSocket turns,
+compaction and input-token counting. Each instruction keeps its role, content
+and position, including after tool results.
+
 #### Gemini OAuth
 
 Use `kind: "gemini_oauth"` for both Gemini CLI enterprise grants and Gemini subscriptions. New subscription sign-ins and reconnects use the Antigravity OAuth client. The operator MUST configure both `[oauth.antigravity]` `client_id` and `client_secret`; cc-lb does not embed or default those credentials. If either key is absent, sign-in and refresh return `oauth_client_not_configured` with the missing configuration path. Google retired Gemini CLI consumer login on June 18, 2026; see the [transition announcement](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity/).

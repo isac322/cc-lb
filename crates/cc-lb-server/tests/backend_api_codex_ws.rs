@@ -147,6 +147,35 @@ fn large_oauth_websocket_create(extra_fields: &str) -> String {
 }
 
 #[tokio::test]
+async fn oauth_responses_websocket_preserves_system_role_and_native_events() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let fake = openai_oauth_public_media::spawn().await;
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    openai_oauth_public_media::setup(&server, &fake, &Client::new()).await;
+    let mut socket = connect_oauth_fixture_websocket(&server, "/openai/v1/responses").await;
+    let frame = json!({
+        "type":"response.create", "model":"gpt-test", "store":false,
+        "input":[{"type":"message","role":"system","content":"Be brief."}]
+    });
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_text(&mut socket).await,
+        r#"{"type":"response.created","response":{"id":"resp_tok","object":"response","status":"in_progress"}}"#
+    );
+    let records = fake.state.0.lock().unwrap();
+    let (_, _, _, bytes) = records.iter().find(|r| r.1 == "WS").unwrap();
+    let sent: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(
+        sent["input"],
+        json!([{"role":"system","content":"Be brief."}])
+    );
+    assert_eq!(sent["type"], "response.create");
+}
+
+#[tokio::test]
 async fn oauth_responses_websocket_large_create_preserves_or_normalizes_wire() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let fake = openai_oauth_public_media::spawn().await;

@@ -163,7 +163,8 @@ async fn wait_for_malformed_event(server: &common::InProcessServer) -> (i64, Opt
 }
 
 fn request_body() -> Vec<u8> {
-    br#"{"model":"gpt-5","input":"zstd-regression","stream":true}"#.to_vec()
+    // API-key upstreams accept the explicit system message type on both paths.
+    br#"{"model":"gpt-5","input":[{"type":"message","role":"system","content":"Be brief."},{"role":"user","content":"zstd-regression"}],"stream":true}"#.to_vec()
 }
 
 async fn send_responses(

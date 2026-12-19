@@ -228,7 +228,10 @@ async fn openai_oauth_public_media_and_realtime_contract() {
             s.proxy_addr
         ))
         .bearer_auth(key)
-        .json(&json!({"model":"gpt-test","input":"hello"}))
+        .json(&json!({"model":"gpt-test","input":[
+            {"type":"message","role":"system","content":"Be brief."},
+            {"role":"user","content":"hello"}
+        ]}))
         .send()
         .await
         .unwrap();
@@ -312,7 +315,16 @@ async fn openai_oauth_public_media_and_realtime_contract() {
         .unwrap();
     assert_eq!(r.status(), 204);
     let rec = f.state.0.lock().unwrap();
-    assert!(rec.iter().any(|x| x.0 == "/backend-api/codex/responses"));
+    let (_, _, _, bytes) = rec
+        .iter()
+        .find(|x| x.0 == "/backend-api/codex/responses")
+        .unwrap();
+    let count: Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(
+        count["input"][0],
+        json!({"role":"system","content":"Be brief."})
+    );
+    assert_eq!(count["generate"], false);
     assert!(
         rec.iter()
             .any(|x| x.0 == "/backend-api/codex/realtime/calls")

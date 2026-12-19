@@ -4522,9 +4522,8 @@ impl Lifecycle {
                 .with_param(error.param)
         })?;
         let store_missing = body.get("store").is_none_or(Value::is_null);
-        let public_shape =
-            normalized.body.is_some() || normalized.echo_metadata.is_some() || store_missing;
-        if !public_shape && body.get("stream_id").is_none() {
+        let public_shape = normalized.normalize_response || store_missing;
+        if normalized.body.is_none() && !store_missing && body.get("stream_id").is_none() {
             return Ok((frame.clone(), false, None));
         }
         let mut out = normalized.body.unwrap_or_else(|| body.into_owned());

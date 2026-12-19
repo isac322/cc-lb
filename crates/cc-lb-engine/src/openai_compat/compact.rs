@@ -16,18 +16,22 @@ pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::Compat
             out.insert(key.to_owned(), value.clone());
         }
     }
-    if let Some(input) = body.get("input") {
-        let input = if let Some(text) = input.as_str() {
-            json!([{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}])
-        } else {
-            input.clone()
-        };
-        let mut items = input.as_array().cloned().unwrap_or_default();
-        items.push(json!({"type":"compaction_trigger"}));
-        out.insert("input".into(), Value::Array(items));
-    } else {
-        out.insert("input".into(), json!([{"type":"compaction_trigger"}]));
-    }
+    let mut items = match body.get("input") {
+        Some(Value::String(text)) => {
+            vec![
+                json!({"type":"message","role":"user","content":[{"type":"input_text","text":text}]}),
+            ]
+        }
+        Some(Value::Array(input)) => {
+            let mut items = Vec::with_capacity(input.len() + 1);
+            items.extend_from_slice(input);
+            super::request::omit_system_message_types(&mut items);
+            items
+        }
+        _ => Vec::new(),
+    };
+    items.push(json!({"type":"compaction_trigger"}));
+    out.insert("input".into(), Value::Array(items));
     out.insert("store".into(), Value::Bool(false));
     out.insert("stream".into(), Value::Bool(true));
     Ok(Value::Object(out))
@@ -91,6 +95,16 @@ mod tests {
         assert_eq!(v["store"], false);
         assert_eq!(v["stream"], true);
     }
+    #[test]
+    fn compact_preserves_system_instructions_before_the_trigger() {
+        let request = json!({"input":[{"type":"message","role":"system","content":"Be brief."}]});
+        let sent = compact_request_to_responses(&request).unwrap();
+        assert_eq!(
+            sent["input"],
+            json!([{"role":"system","content":"Be brief."},{"type":"compaction_trigger"}])
+        );
+    }
+
     #[test]
     fn previous_response_is_rejected() {
         let e = compact_request_to_responses(&json!({"model":"m","previous_response_id":"r"}))
