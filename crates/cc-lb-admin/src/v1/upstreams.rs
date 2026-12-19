@@ -330,6 +330,8 @@ struct UpstreamCreateBody {
     warmup_enabled: Option<bool>,
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
     workspace_id: Option<String>,
+    #[serde(default)]
+    openai_org_id: Option<String>,
     credential_mode: Option<cc_lb_domain::CredentialMode>,
     wif_config: Option<cc_lb_domain::WifConfig>,
     base_url: Option<String>,
@@ -354,6 +356,10 @@ struct UpstreamUpdateBody {
     workspace_id: Option<String>,
     #[serde(default)]
     clear_workspace_id: bool,
+    #[serde(default)]
+    openai_org_id: Option<String>,
+    #[serde(default)]
+    clear_openai_org_id: bool,
     /// Store a workspace or project change without probing.
     #[serde(default)]
     skip_preflight: bool,
@@ -511,6 +517,8 @@ pub(super) struct UpstreamResponse {
     /// Recognizable fragment of the stored key; never the key itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     key_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openai_org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vertex: Option<VertexResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1125,6 +1133,19 @@ async fn create_upstream(
         body.api_version,
     )?;
     validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
+    let openai_org_id = match body.openai_org_id.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if kind != UpstreamKind::OpenaiApiKey {
+                return Err(UpstreamError::InvalidInput {
+                    field: "openai_org_id".to_owned(),
+                    reason: "openai_org_id applies only to openai_api_key upstreams".to_owned(),
+                });
+            }
+            super::api_key::reporting::validate_openai_org_id(raw)?;
+            Some(raw.to_owned())
+        }
+        _ => None,
+    };
     let supports_warmup = !WarmupLane::lanes_for_kind(kind).is_empty();
     if !supports_warmup
         && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
@@ -1137,12 +1158,17 @@ async fn create_upstream(
     validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
 
     if is_wif_create {
-        if vertex.is_none() && body.project_id.is_some() {
+        if vertex.is_none() && body.project_id.is_some() && kind != UpstreamKind::OpenaiApiKey {
             return Err(UpstreamError::BadRequest {
                 error: "unexpected_project_id",
                 detail: format!("{} does not accept project_id", kind.as_str()),
             });
         }
+        let openai_project_id = if kind == UpstreamKind::OpenaiApiKey {
+            configured_project_id(kind, body.project_id.as_deref())?
+        } else {
+            None
+        };
         let wif_config = body.wif_config.ok_or_else(|| UpstreamError::InvalidInput {
             field: "wif_config".to_owned(),
             reason: "WIF upstream creation requires wif_config".to_owned(),
@@ -1155,6 +1181,8 @@ async fn create_upstream(
                 kind,
                 base_url: body.base_url,
                 workspace_id: body.workspace_id,
+                openai_org_id,
+                project_id: openai_project_id,
                 vertex,
                 warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
                 warmup_dialect_plugin: body.warmup_dialect_plugin,
@@ -1217,6 +1245,16 @@ async fn create_upstream(
         Err(error) => return Err(error.into()),
     };
     let storage = storage_arc(&state)?;
+    if let Some(org_id) = openai_org_id.as_deref() {
+        storage
+            .set_upstream_openai_reporting_scope(
+                record.id,
+                Some(Some(org_id)),
+                None,
+                cc_lb_clock::unix_secs(state.clock.now()),
+            )
+            .await?;
+    }
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
         let payload = AuditPayload::UpstreamCreate {
@@ -1302,7 +1340,10 @@ async fn list_upstreams(
         .iter()
         .filter(|record| {
             (record.credential_mode != cc_lb_domain::CredentialMode::Wif
-                || record.kind == UpstreamKind::AnthropicApiKey)
+                || matches!(
+                    record.kind,
+                    UpstreamKind::AnthropicApiKey | UpstreamKind::OpenaiApiKey
+                ))
                 && matches!(
                     record.kind,
                     UpstreamKind::AnthropicApiKey
@@ -1325,8 +1366,7 @@ async fn list_upstreams(
         .iter()
         .map(|record| (record.id, record))
         .collect::<HashMap<_, _>>();
-    let mut links_by_upstream =
-        hydrate_links_map(storage(&state)?, &page_ids, &by_id).await?;
+    let mut links_by_upstream = hydrate_links_map(storage(&state)?, &page_ids, &by_id).await?;
     let projection_now = projection
         .filter(|Extension(GrantedProjection(permission))| *permission == UPSTREAM_ACCOUNT_READ)
         .map(|_| cc_lb_clock::unix_secs(state.clock.now()));
@@ -2790,7 +2830,7 @@ async fn update_upstream(
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::XaiApiKey => {
             if current.credential_mode == cc_lb_domain::CredentialMode::Wif {
-                if body.project_id.is_some() {
+                if body.project_id.is_some() && current.kind != UpstreamKind::OpenaiApiKey {
                     return Err(UpstreamError::BadRequest {
                         error: "unexpected_project_id",
                         detail: format!(
@@ -2860,6 +2900,49 @@ async fn update_upstream(
     };
 
     let fields_changed = changed_fields(&body);
+    let openai_org_id_update = if body.clear_openai_org_id && body.openai_org_id.is_some() {
+        return Err(UpstreamError::BadRequest {
+            error: "conflicting_openai_org_id",
+            detail: "provide either openai_org_id or clear_openai_org_id, not both".to_owned(),
+        });
+    } else if body.clear_openai_org_id {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "openai_org_id".to_owned(),
+                reason: "openai_org_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        Some(None)
+    } else if let Some(raw) = body.openai_org_id.as_deref().map(str::trim) {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "openai_org_id".to_owned(),
+                reason: "openai_org_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        super::api_key::reporting::validate_openai_org_id(raw)?;
+        Some(Some(raw.to_owned()))
+    } else {
+        None
+    };
+    let openai_wif_project_update = if current.kind == UpstreamKind::OpenaiApiKey
+        && current.credential_mode == cc_lb_domain::CredentialMode::Wif
+        && body.project_id.is_some()
+    {
+        configured_project_id(current.kind, body.project_id.as_deref())?.map(Some)
+    } else {
+        None
+    };
+    if openai_org_id_update.is_some() || openai_wif_project_update.is_some() {
+        storage
+            .set_upstream_openai_reporting_scope(
+                current.id,
+                openai_org_id_update.as_ref().map(|v| v.as_deref()),
+                openai_wif_project_update.as_ref().map(|v| v.as_deref()),
+                cc_lb_clock::unix_secs(state.clock.now()),
+            )
+            .await?;
+    }
     write_upstream(
         state,
         identity,
@@ -4036,7 +4119,8 @@ async fn api_key_details(
     storage: &dyn Storage,
     record: &UpstreamRecord,
 ) -> Result<Option<UpstreamApiKeyDetailsRecord>, UpstreamError> {
-    if record.credential_mode == cc_lb_domain::CredentialMode::Wif
+    if (record.credential_mode == cc_lb_domain::CredentialMode::Wif
+        && record.kind != UpstreamKind::OpenaiApiKey)
         || !matches!(
             record.kind,
             UpstreamKind::AnthropicApiKey
@@ -4275,6 +4359,7 @@ pub(super) fn upstream_response(
         subscription_plan: None,
         api_key_access,
         key_hint,
+        openai_org_id: details.and_then(|d| d.openai_org_id.clone()),
         vertex,
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
@@ -4481,12 +4566,13 @@ async fn delete_upstream_link(
         .await?
         .ok_or(UpstreamError::NotFound)?;
     let relation = match query.relation.as_deref() {
-        Some(raw) => raw
-            .parse::<UpstreamLinkRelation>()
-            .map_err(|reason| UpstreamError::InvalidInput {
-                field: "relation".to_owned(),
-                reason,
-            })?,
+        Some(raw) => {
+            raw.parse::<UpstreamLinkRelation>()
+                .map_err(|reason| UpstreamError::InvalidInput {
+                    field: "relation".to_owned(),
+                    reason,
+                })?
+        }
         None => UpstreamLinkRelation::SubscriptionCredits,
     };
     let store = storage(&state)?;
@@ -4585,6 +4671,9 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     }
     if body.project_id.is_some() {
         fields.push("project_id");
+    }
+    if body.openai_org_id.is_some() || body.clear_openai_org_id {
+        fields.push("openai_org_id");
     }
     if body.enabled.is_some() {
         fields.push("enabled");

@@ -433,8 +433,25 @@ ${JSON.stringify(contract, null, 2)}
       ? `> **Incompatible Stage 1 identity**: \`google_direct_metadata\` requires a \`gcp_metadata\` identity.\n\n`
       : '';
 
+  const guardValues = ['$PROJECT_ID'];
+  if (effectiveQuotaProject) {
+    guardValues.push(bashDoubleQuoteEscape(effectiveQuotaProject));
+  }
+  if (isDirect) {
+    guardValues.push(bashDoubleQuoteEscape(gsaEmail || '<RUNTIME_GSA_EMAIL>'));
+  } else if (identity.kind === 'aws_sts') {
+    guardValues.push(
+      bashDoubleQuoteEscape(awsAccountId),
+      bashDoubleQuoteEscape(awsRoleName),
+    );
+  } else {
+    guardValues.push(
+      bashDoubleQuoteEscape(issuerUrl),
+      bashDoubleQuoteEscape(sub),
+    );
+  }
   const placeholderGuard = splitMode
-    ? `\ncase "$PROJECT_ID${effectiveQuotaProject ? `:${bashDoubleQuoteEscape(effectiveQuotaProject)}` : ''}:${bashDoubleQuoteEscape(gsaEmail)}:${bashDoubleQuoteEscape(issuerUrl)}:${bashDoubleQuoteEscape(sub)}:${bashDoubleQuoteEscape(awsAccountId)}:${bashDoubleQuoteEscape(awsRoleName)}" in\n  *"<"* ) echo "ERROR: Unresolved <...> placeholder. Ask operator for runtime claims first." >&2; exit 1 ;;\nesac\n`
+    ? `\ncase "${guardValues.join(':')}" in\n  *"<"* ) echo "ERROR: Unresolved <...> placeholder. Ask operator for runtime claims first." >&2; exit 1 ;;\nesac\n`
     : '';
 
   const billingCheck = `BILLING_ENABLED="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || echo 'UNKNOWN')"

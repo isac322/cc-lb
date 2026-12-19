@@ -1,8 +1,8 @@
 use axum::http::StatusCode;
 use cc_lb_storage_api::{
-    ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyUsagePollOutcome,
-    OAuthTokensCreate, Provider, ProviderProjectSource, ProviderReportState, UpstreamApiKeyStore,
-    UpstreamCreate, UpstreamKind, UpstreamStore,
+    ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyUsagePollOutcome, OAuthTokensCreate,
+    Provider, ProviderProjectSource, ProviderReportState, UpstreamApiKeyStore, UpstreamCreate,
+    UpstreamKind, UpstreamStore,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -208,7 +208,12 @@ async fn credit_grant_crud_usage_math_billing_stop_and_reported_repoll_regressio
     assert_eq!(put_org.body["label"], "Personal Org");
 
     let list_org = harness
-        .request("GET", "/admin/v1/openai/organization-credentials", None, None)
+        .request(
+            "GET",
+            "/admin/v1/openai/organization-credentials",
+            None,
+            None,
+        )
         .await;
     assert_eq!(list_org.status, StatusCode::OK, "{}", list_org.body);
     assert_eq!(list_org.body["credentials"].as_array().unwrap().len(), 1);
@@ -232,4 +237,293 @@ async fn credit_grant_crud_usage_math_billing_stop_and_reported_repoll_regressio
         )
         .await;
     assert_eq!(del_org_again.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn credit_grant_edit_preserves_tracking_start_and_expiry_and_includes_partial_start_bucket() {
+    let harness = spawn_api_key_harness().await;
+    let now = HARNESS_NOW_UNIX_SECS;
+
+    let openai_id = Uuid::new_v4();
+    let openai = UpstreamStore::create(
+        harness.storage.as_ref(),
+        UpstreamCreate {
+            id: openai_id,
+            name: "OpenAI Partial Bucket".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: None,
+            api_key_ciphertext: Some(vec![1, 2, 3, 4]),
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            api_key_access: Some(ApiKeyAccessWrite {
+                verified: true,
+                key_class: ApiKeyClass::OrgScoped,
+                key_hint: "sk-...part".to_owned(),
+                api_key_id: None,
+                needs_workspace: false,
+                capabilities: ApiKeyCapabilities::not_checked(),
+                remediation: Vec::new(),
+                usage_report_state: None,
+                provider: Some(Provider::Openai),
+                project_id: Some("proj_part".to_owned()),
+                project_source: Some(ProviderProjectSource::Configured),
+                provider_report_state: Some(ProviderReportState::Reported),
+                provider_report_status_metadata: None,
+                wif_principal: None,
+                last_error: None,
+                checked_at_unix_secs: Some(now - 600),
+                last_attempt_at_unix_secs: now - 600,
+            }),
+        },
+    )
+    .await
+    .expect("create openai upstream");
+
+    let day_start = now / 86_400 * 86_400;
+    let mid_day_start = day_start + 3_600 * 6 + 123;
+    let expiry = now + 86_400 * 30;
+
+    UpstreamApiKeyStore::write_api_key_usage_poll_outcome(
+        harness.storage.as_ref(),
+        openai_id,
+        openai.revision,
+        &ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: now - 60,
+            usage_report_state: None,
+            provider: Some(Provider::Openai),
+            provider_report_state: Some(ProviderReportState::Reported),
+            provider_report_status_metadata: None,
+            wif_principal: None,
+            access_revision_seen: 1,
+            consecutive_failures: 0,
+            next_poll_after_unix_secs: Some(now + 600),
+            last_success_at_unix_secs: Some(now - 60),
+            legacy_key_hint: None,
+            claim_token: None,
+            buckets: vec![cc_lb_storage_api::UpstreamApiUsageBucketWrite {
+                attribution: cc_lb_storage_api::ApiUsageAttribution::Workspace,
+                subject_id: "proj_part".to_owned(),
+                bucket_width_secs: 86_400,
+                bucket_start_unix_secs: day_start,
+                model: "gpt-5".to_owned(),
+                uncached_input_tokens: 1_000,
+                cache_creation_5m_input_tokens: 0,
+                cache_creation_1h_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 500,
+                list_cost_micros: 12_000_000,
+            }],
+        },
+    )
+    .await
+    .expect("seed day bucket");
+
+    // Create grant with mid-day tracking start and explicit expiry.
+    let created = harness
+        .request(
+            "PUT",
+            &format!("/admin/v1/upstreams/{openai_id}/credit-grant"),
+            Some(json!({
+                "total_amount_usd_micros": 100_000_000,
+                "baseline_spent_usd_micros": 10_000_000,
+                "tracking_start_unix_secs": mid_day_start,
+                "expires_at_unix_secs": expiry,
+                "label": "Initial",
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
+
+    // Label-only edit omits tracking_start_unix_secs and expires_at_unix_secs -> both preserved.
+    let edited = harness
+        .request(
+            "PUT",
+            &format!("/admin/v1/upstreams/{openai_id}/credit-grant"),
+            Some(json!({
+                "total_amount_usd_micros": 100_000_000,
+                "baseline_spent_usd_micros": 10_000_000,
+                "label": "Renamed",
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+    assert_eq!(edited.body["tracking_start_unix_secs"], mid_day_start);
+    assert_eq!(edited.body["expires_at_unix_secs"], expiry);
+    assert_eq!(edited.body["label"], "Renamed");
+
+    // Partial starting day bucket MUST be included in observed_spend_usd_micros.
+    let usage = harness
+        .request(
+            "GET",
+            &format!("/admin/v1/upstreams/{openai_id}/usage?range=24h"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(usage.status, StatusCode::OK, "{}", usage.body);
+    assert_eq!(
+        usage.body["credit_grant"]["observed_spend_usd_micros"],
+        12_000_000
+    );
+    assert_eq!(
+        usage.body["credit_grant"]["estimated_remaining_usd_micros"],
+        78_000_000
+    );
+
+    // Explicit null clears expires_at_unix_secs while still preserving tracking_start_unix_secs.
+    let cleared = harness
+        .request(
+            "PUT",
+            &format!("/admin/v1/upstreams/{openai_id}/credit-grant"),
+            Some(json!({
+                "total_amount_usd_micros": 100_000_000,
+                "baseline_spent_usd_micros": 10_000_000,
+                "expires_at_unix_secs": null,
+                "label": "No expiry",
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert_eq!(cleared.body["tracking_start_unix_secs"], mid_day_start);
+    assert!(cleared.body["expires_at_unix_secs"].is_null());
+}
+
+#[tokio::test]
+async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
+    let harness = spawn_api_key_harness().await;
+    let now = HARNESS_NOW_UNIX_SECS;
+
+    let wif_with_org_id = Uuid::new_v4();
+    let wif_with_org = UpstreamStore::create_wif(
+        harness.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: wif_with_org_id,
+            name: "OpenAI WIF Org".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_test01".to_owned(),
+                    service_account_id: "user-test01".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create wif with org");
+
+    let wif_without_org_id = Uuid::new_v4();
+    UpstreamStore::create_wif(
+        harness.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: wif_without_org_id,
+            name: "OpenAI WIF NoOrg".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_test02".to_owned(),
+                    service_account_id: "user-test02".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create wif without org");
+
+    let rev_str = format!("W/\"{}\"", wif_with_org.revision);
+    // Invalid org id rejected on PATCH.
+    let bad_patch = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({ "openai_org_id": "invalid" })),
+            Some(rev_str.as_str()),
+        )
+        .await;
+    assert_eq!(bad_patch.status, StatusCode::BAD_REQUEST);
+
+    // Valid org id + project_id persisted and exposed on top-level openai_org_id.
+    let ok_patch = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({
+                "openai_org_id": "org-personal1234",
+                "project_id": "proj_wiforg",
+            })),
+            Some(rev_str.as_str()),
+        )
+        .await;
+    assert_eq!(ok_patch.status, StatusCode::OK, "{}", ok_patch.body);
+    assert_eq!(ok_patch.body["openai_org_id"], "org-personal1234");
+    assert!(ok_patch.body["api_key_access"].is_null());
+    let rev_after_set = format!("W/\"{}\"", ok_patch.body["spec_revision"].as_u64().unwrap());
+
+    // Only the OpenAI WIF upstream WITH openai_org_id is eligible to poll.
+    let cands_with = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+        harness.storage.as_ref(),
+        now,
+        Some(wif_with_org_id),
+        10,
+    )
+    .await
+    .expect("list candidates with org");
+    assert_eq!(cands_with.len(), 1);
+
+    let cands_without = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+        harness.storage.as_ref(),
+        now,
+        Some(wif_without_org_id),
+        10,
+    )
+    .await
+    .expect("list candidates without org");
+    assert!(cands_without.is_empty());
+
+    // Clearing org id removes eligibility again.
+    let cleared = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({ "clear_openai_org_id": true })),
+            Some(rev_after_set.as_str()),
+        )
+        .await;
+    assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);
+    assert!(cleared.body["openai_org_id"].is_null());
+
+    let cands_cleared = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+        harness.storage.as_ref(),
+        now,
+        Some(wif_with_org_id),
+        10,
+    )
+    .await
+    .expect("list candidates after clear");
+    assert!(cands_cleared.is_empty());
 }

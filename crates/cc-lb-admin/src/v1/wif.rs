@@ -140,6 +140,8 @@ pub(super) struct CreateWifParams {
     pub(super) kind: UpstreamKind,
     pub(super) base_url: Option<String>,
     pub(super) workspace_id: Option<String>,
+    pub(super) openai_org_id: Option<String>,
+    pub(super) project_id: Option<String>,
     pub(super) vertex: Option<VertexUpstreamConfig>,
     pub(super) warmup_enabled: bool,
     pub(super) warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
@@ -1064,6 +1066,17 @@ pub(super) async fn create_wif_upstream(
             }
             Err(error) => return Err(error.into()),
         };
+
+        if params.openai_org_id.is_some() || params.project_id.is_some() {
+            storage
+                .set_upstream_openai_reporting_scope(
+                    record.id,
+                    params.openai_org_id.as_deref().map(Some),
+                    params.project_id.as_deref().map(Some),
+                    cc_lb_clock::unix_secs(state.clock.now()),
+                )
+                .await?;
+        }
 
         let payload = AuditPayload::UpstreamCreate {
             upstream_id: record.id.to_string(),

@@ -2045,7 +2045,14 @@ async fn wif_create_prechecks_duplicate_name_before_live_preflight() {
             }
         }
     });
-    let first = send(&app, "POST", "/admin/v1/upstreams", Some(body.clone()), None).await;
+    let first = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(body.clone()),
+        None,
+    )
+    .await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
 
     // Duplicate name with skip_preflight=false in split mode must fail fast with 409 NameConflict

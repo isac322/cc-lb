@@ -145,12 +145,18 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   fireEvent.click(screen.getByTestId('save-credit-budget-btn'));
 
   await vi.waitFor(() => {
-    expect(
-      calls.some(
-        (c) =>
-          c.method === 'PUT' &&
-          c.url.endsWith('/admin/v1/upstreams/u-vertex-1/credit-grant'),
-      ),
-    ).toBe(true);
+    const put = calls.find(
+      (c) =>
+        c.method === 'PUT' &&
+        c.url.endsWith('/admin/v1/upstreams/u-vertex-1/credit-grant'),
+    );
+    expect(put).toBeTruthy();
+    expect(put?.body).toEqual({
+      total_amount_usd_micros: 300_000_000,
+      baseline_spent_usd_micros: 50_000_000,
+      label: 'Monthly grant',
+      tracking_start_unix_secs: SAMPLE_GRANT.tracking_start_unix_secs,
+      expires_at_unix_secs: SAMPLE_GRANT.expires_at_unix_secs,
+    });
   });
 });

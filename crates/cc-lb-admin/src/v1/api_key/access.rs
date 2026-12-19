@@ -29,6 +29,8 @@ pub(crate) struct ApiKeyAccessResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) openai_org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project_source: Option<ProviderProjectSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) provider_report_state: Option<ProviderReportState>,
@@ -80,6 +82,7 @@ pub(crate) fn api_key_access_response(
             .and_then(|_| details.remediation.first().copied()),
         provider: details.provider,
         project_id: details.project_id.clone(),
+        openai_org_id: details.openai_org_id.clone(),
         project_source: details.project_source,
         provider_report_state: details.provider_report_state,
         provider_report_status_metadata: details.provider_report_status_metadata.clone(),

@@ -70,6 +70,15 @@ struct CreditGrantUsageResponse {
     updated_at_unix_secs: u64,
 }
 
+fn deserialize_optional_nullable_u64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PutCreditGrantBody {
@@ -77,7 +86,8 @@ pub(crate) struct PutCreditGrantBody {
     #[serde(default)]
     baseline_spent_usd_micros: u64,
     tracking_start_unix_secs: Option<u64>,
-    expires_at_unix_secs: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
+    expires_at_unix_secs: Option<Option<u64>>,
     label: Option<String>,
 }
 
@@ -376,27 +386,45 @@ pub(crate) async fn get_upstream_usage(
             let grant_end = now_unix_secs.saturating_add(1).max(grant_start);
             let observed_spend_usd_micros = match &provenance.subject {
                 Some(subject) => {
+                    let day_aligned = grant_start / DAY_SECS * DAY_SECS;
+                    let hour_aligned = grant_start / 3_600 * 3_600;
                     let hourly_from_poll = (record.kind == UpstreamKind::AnthropicApiKey)
                         .then_some(last_reported_unix_secs.unwrap_or(now_unix_secs));
+                    let (query_start, effective_hourly_from_poll) = match hourly_from_poll {
+                        Some(poll) => {
+                            let cutover =
+                                (poll / DAY_SECS * DAY_SECS).clamp(day_aligned, grant_end);
+                            if day_aligned < cutover {
+                                (day_aligned, Some(poll))
+                            } else {
+                                (hour_aligned, Some(hour_aligned))
+                            }
+                        }
+                        None => (day_aligned, None),
+                    };
                     reported_month(
                         storage,
                         record.id,
                         subject,
-                        grant_start,
+                        query_start,
                         grant_end,
-                        hourly_from_poll,
+                        effective_hourly_from_poll,
                     )
                     .await?
                     .cost_usd_micros
                 }
-                None => estimated_month(storage, record.id, grant_start, grant_end)
-                    .await?
-                    .cost_usd_micros,
+                None => {
+                    let estimated_start = grant_start / 3_600 * 3_600;
+                    estimated_month(storage, record.id, estimated_start, grant_end)
+                        .await?
+                        .cost_usd_micros
+                }
             };
             let spent = grant
                 .baseline_spent_usd_micros
                 .saturating_add(observed_spend_usd_micros);
-            let estimated_remaining_usd_micros = grant.total_amount_usd_micros.saturating_sub(spent);
+            let estimated_remaining_usd_micros =
+                grant.total_amount_usd_micros.saturating_sub(spent);
             Some(CreditGrantUsageResponse {
                 total_amount_usd_micros: grant.total_amount_usd_micros,
                 baseline_spent_usd_micros: grant.baseline_spent_usd_micros,
@@ -464,12 +492,21 @@ pub(crate) async fn put_upstream_credit_grant(
         });
     }
     let now = cc_lb_clock::unix_secs(state.clock.now());
+    let existing = storage.get_upstream_credit_grant(record.id).await?;
+    let tracking_start_unix_secs = body
+        .tracking_start_unix_secs
+        .or_else(|| existing.as_ref().map(|g| g.tracking_start_unix_secs))
+        .unwrap_or(now);
+    let expires_at_unix_secs = match body.expires_at_unix_secs {
+        Some(explicit) => explicit,
+        None => existing.as_ref().and_then(|g| g.expires_at_unix_secs),
+    };
     let write = UpstreamCreditGrantWrite {
         upstream_id: record.id,
         total_amount_usd_micros: body.total_amount_usd_micros,
         baseline_spent_usd_micros: body.baseline_spent_usd_micros,
-        tracking_start_unix_secs: body.tracking_start_unix_secs.unwrap_or(now),
-        expires_at_unix_secs: body.expires_at_unix_secs,
+        tracking_start_unix_secs,
+        expires_at_unix_secs,
         label,
         updated_at_unix_secs: now,
     };
@@ -598,10 +635,11 @@ fn derive_wif_provenance(
 /// persisted a report and a stable subject to query. Failed or unavailable
 /// organization reports deliberately keep the request-log estimate.
 fn derive_openai_provenance(
-    _record: &UpstreamRecord,
+    record: &UpstreamRecord,
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> Provenance {
-    let Some(details) = details.filter(|details| details.verified) else {
+    let is_wif = record.credential_mode == cc_lb_domain::CredentialMode::Wif;
+    let Some(details) = details.filter(|details| details.verified || is_wif) else {
         return Provenance::estimated(None);
     };
     let stale = match details.provider_report_state {

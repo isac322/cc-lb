@@ -241,3 +241,50 @@ describe('validateWifHandoffPaste', () => {
     expect(bad.ok).toBe(false);
   });
 });
+
+describe('Google split-mode placeholder guard', () => {
+  test('omits unrelated AWS placeholders for k8s and gcp_metadata identities', () => {
+    const k8sPrompt = buildWifAgentPrompt({
+      provider: 'vertex',
+      exchangeKind: 'google_sts',
+      splitMode: true,
+      identity: {
+        id: 'k8s-prod',
+        kind: 'k8s_token_request',
+        issuerUrl: 'https://k8s.example.com',
+        subject: 'system:serviceaccount:cc-lb:proxy',
+      },
+    });
+    expect(k8sPrompt).toContain('Unresolved <...> placeholder');
+    expect(k8sPrompt).not.toContain('<AWS_12_DIGIT_ACCOUNT_ID>');
+    expect(k8sPrompt).not.toContain('<AWS_ROLE_NAME>');
+
+    const gcpDirectPrompt = buildWifAgentPrompt({
+      provider: 'vertex',
+      exchangeKind: 'google_direct_metadata',
+      splitMode: true,
+      identity: {
+        id: 'gke-direct',
+        kind: 'gcp_metadata',
+        issuerUrl: 'https://accounts.google.com',
+        subject: '123456',
+        gsaEmail: 'cc-lb@example.iam.gserviceaccount.com',
+      },
+    });
+    expect(gcpDirectPrompt).toContain('Unresolved <...> placeholder');
+    expect(gcpDirectPrompt).not.toContain('<AWS_12_DIGIT_ACCOUNT_ID>');
+    expect(gcpDirectPrompt).not.toContain('<AWS_ROLE_NAME>');
+
+    const awsPrompt = buildWifAgentPrompt({
+      provider: 'vertex',
+      exchangeKind: 'google_sts',
+      splitMode: true,
+      identity: {
+        id: 'aws-sts',
+        kind: 'aws_sts',
+      },
+    });
+    expect(awsPrompt).toContain('<AWS_12_DIGIT_ACCOUNT_ID>');
+    expect(awsPrompt).toContain('<AWS_ROLE_NAME>');
+  });
+});

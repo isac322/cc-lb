@@ -1036,8 +1036,14 @@ for (const vp of VIEWPORTS) {
     assertContained(step1, 'kind');
     expect(step1.scrollTop, 'D4 step scrollTop reset on kind').toBe(0);
 
-    // Single-click Workload identity (WIF) -> Step 2: tall WIF setup guide
+    // Single-click Workload identity (WIF) -> Step 2: AI-first WIF view, then Manual setup guide
     await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic WIF' })).toBeVisible();
+    const wifAi = await measureWizard();
+    assertContained(wifAi, 'wif-ai');
+    expect(wifAi.scrollTop, 'D4 step scrollTop reset on wif-ai').toBe(0);
+
+    await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
     await expect(dlg.getByRole('heading', { name: 'Register trust in Anthropic' })).toBeVisible();
     await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
     const step2 = await measureWizard();
@@ -1046,6 +1052,7 @@ for (const vp of VIEWPORTS) {
 
     for (const [name, s] of [
       ['kind', step1],
+      ['wif-ai', wifAi],
       ['wif', step2],
     ] as const) {
       assertWithin1px(s.popup!.x, step0.popup!.x, `D4 popup.x (${name})`);
@@ -1119,20 +1126,24 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await expect(page.getByText('aws-sts')).toBeVisible();
   await expect(page.getByText('gemini, vertex only')).toBeVisible();
 
-  // Single compatible provider (aws-sts -> gemini) launches directly into the 3-step Google WIF wizard.
+  // Single compatible provider (aws-sts -> gemini) launches directly into the Google WIF wizard.
   await page.getByTestId('wif-add-upstream-aws-sts').click();
   await expect(page).toHaveURL(/\/upstreams/);
   const googleDlg = page.locator('[role="dialog"]').last();
   await expect(
-    googleDlg.getByRole('heading', { name: 'Register trust in Gemini' }),
+    googleDlg.getByRole('heading', { name: 'Connect Gemini WIF' }),
   ).toBeVisible();
   await googleDlg.getByRole('button', { name: 'Cancel' }).click();
 
-  // Full 3-step Anthropic WIF create flow with private K8s inline JWKS + Quick-Paste + 3-stage preflight.
+  // Anthropic WIF Manual 2-step flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await dlg.getByRole('button', { name: /Anthropic/i }).click();
   await dlg.getByRole('button', { name: /Workload identity \(WIF\)/i }).click();
+  await expect(
+    dlg.getByRole('heading', { name: 'Connect Anthropic WIF' }),
+  ).toBeVisible();
+  await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
   await expect(
     dlg.getByRole('heading', { name: 'Register trust in Anthropic' }),
   ).toBeVisible();
@@ -1140,22 +1151,16 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
 
   await dlg.getByTestId('wif-wizard-next').click();
   await expect(
-    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & verify' }),
+    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & save' }),
   ).toBeVisible();
 
-  // Quick-Paste fills all 4 Anthropic IDs at once.
+  // Quick-Paste fills all 4 Anthropic IDs at once; submit verifies and creates in one RPC.
   await dlg.getByLabel('Paste Anthropic Step 4 snippet').fill(
     'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
   );
   await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
-  await expect(dlg.getByTestId('wif-wizard-next')).toBeDisabled();
-
-  await dlg.getByTestId('wif-verify-btn').click();
-  await expect(dlg.getByTestId('wif-preflight-stages')).toBeVisible();
-  await expect(dlg.getByTestId('wif-wizard-next')).toBeEnabled();
-
-  await dlg.getByTestId('wif-wizard-next').click();
-  await expect(dlg.getByText('WIF trust & exchange verified')).toBeVisible();
+  await expect(dlg.getByTestId('wif-verify-btn')).toHaveCount(0);
+  await expect(dlg.getByTestId('wif-connect-submit')).toBeEnabled();
   await dlg.getByTestId('wif-connect-submit').click();
   await expect(dlg).toBeHidden();
 });

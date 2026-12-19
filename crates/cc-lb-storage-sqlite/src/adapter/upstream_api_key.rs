@@ -686,24 +686,29 @@ impl UpstreamApiKeyStore for SqliteStorage {
         Ok(Some(UpstreamCreditGrantRecord {
             upstream_id,
             total_amount_usd_micros: i64_to_u64(
-                row.try_get("total_amount_usd_micros").map_err(map_sqlx_error)?,
+                row.try_get("total_amount_usd_micros")
+                    .map_err(map_sqlx_error)?,
                 "credit grant total_amount_usd_micros",
             )?,
             baseline_spent_usd_micros: i64_to_u64(
-                row.try_get("baseline_spent_usd_micros").map_err(map_sqlx_error)?,
+                row.try_get("baseline_spent_usd_micros")
+                    .map_err(map_sqlx_error)?,
                 "credit grant baseline_spent_usd_micros",
             )?,
             tracking_start_unix_secs: i64_to_u64(
-                row.try_get("tracking_start_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("tracking_start_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "credit grant tracking_start_unix_secs",
             )?,
             expires_at_unix_secs: optional_i64_to_u64(
-                row.try_get("expires_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("expires_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "credit grant expires_at_unix_secs",
             )?,
             label: row.try_get("label").map_err(map_sqlx_error)?,
             updated_at_unix_secs: i64_to_u64(
-                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("updated_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "credit grant updated_at_unix_secs",
             )?,
         }))
@@ -801,11 +806,13 @@ impl UpstreamApiKeyStore for SqliteStorage {
                     "openai org credential revision",
                 )?,
                 created_at_unix_secs: i64_to_u64(
-                    row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                    row.try_get("created_at_unix_secs")
+                        .map_err(map_sqlx_error)?,
                     "openai org credential created_at",
                 )?,
                 updated_at_unix_secs: i64_to_u64(
-                    row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                    row.try_get("updated_at_unix_secs")
+                        .map_err(map_sqlx_error)?,
                     "openai org credential updated_at",
                 )?,
             });
@@ -831,11 +838,12 @@ impl UpstreamApiKeyStore for SqliteStorage {
             return Ok(None);
         };
         let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
-        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
-            || StorageError::Corrupted {
-                message: format!("invalid openai org reporting status `{status_raw}`"),
-            },
-        )?;
+        let status =
+            OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(|| {
+                StorageError::Corrupted {
+                    message: format!("invalid openai org reporting status `{status_raw}`"),
+                }
+            })?;
         Ok(Some(OpenAiOrgReportingCredentialEntry {
             organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
             label: row.try_get("label").map_err(map_sqlx_error)?,
@@ -846,11 +854,13 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 "openai org credential revision",
             )?,
             created_at_unix_secs: i64_to_u64(
-                row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("created_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "openai org credential created_at",
             )?,
             updated_at_unix_secs: i64_to_u64(
-                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("updated_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "openai org credential updated_at",
             )?,
         }))
@@ -874,11 +884,12 @@ impl UpstreamApiKeyStore for SqliteStorage {
             return Ok(None);
         };
         let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
-        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
-            || StorageError::Corrupted {
-                message: format!("invalid openai org reporting status `{status_raw}`"),
-            },
-        )?;
+        let status =
+            OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(|| {
+                StorageError::Corrupted {
+                    message: format!("invalid openai org reporting status `{status_raw}`"),
+                }
+            })?;
         Ok(Some(OpenAiOrgReportingCredentialCiphertextEntry {
             organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
             label: row.try_get("label").map_err(map_sqlx_error)?,
@@ -892,7 +903,8 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 "openai org credential revision",
             )?,
             updated_at_unix_secs: i64_to_u64(
-                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("updated_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "openai org credential updated_at",
             )?,
         }))
@@ -902,7 +914,10 @@ impl UpstreamApiKeyStore for SqliteStorage {
         &self,
         write: &OpenAiOrgReportingCredentialUpsert,
     ) -> StorageResult<OpenAiOrgReportingCredentialEntry> {
-        let now_i64 = u64_to_i64(write.updated_at_unix_secs, "openai org credential updated_at")?;
+        let now_i64 = u64_to_i64(
+            write.updated_at_unix_secs,
+            "openai org credential updated_at",
+        )?;
         let row = sqlx::query(
             "INSERT INTO openai_org_reporting_credentials_v1 \
                  (organization_id, label, encrypted_secret_ciphertext, redacted_hint, \
@@ -929,11 +944,12 @@ impl UpstreamApiKeyStore for SqliteStorage {
         .await
         .map_err(map_sqlx_error)?;
         let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
-        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
-            || StorageError::Corrupted {
-                message: format!("invalid openai org reporting status `{status_raw}`"),
-            },
-        )?;
+        let status =
+            OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(|| {
+                StorageError::Corrupted {
+                    message: format!("invalid openai org reporting status `{status_raw}`"),
+                }
+            })?;
         Ok(OpenAiOrgReportingCredentialEntry {
             organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
             label: row.try_get("label").map_err(map_sqlx_error)?,
@@ -944,14 +960,65 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 "openai org credential revision",
             )?,
             created_at_unix_secs: i64_to_u64(
-                row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("created_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "openai org credential created_at",
             )?,
             updated_at_unix_secs: i64_to_u64(
-                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                row.try_get("updated_at_unix_secs")
+                    .map_err(map_sqlx_error)?,
                 "openai org credential updated_at",
             )?,
         })
+    }
+
+    async fn set_upstream_openai_reporting_scope(
+        &self,
+        upstream_id: Uuid,
+        openai_org_id: Option<Option<&str>>,
+        project_id: Option<Option<&str>>,
+        now_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let now_i64 = u64_to_i64(now_unix_secs, "openai reporting scope updated_at")?;
+        let uid = upstream_id.to_string();
+        let mut tx = self.pool().begin().await.map_err(map_sqlx_error)?;
+        insert_details_if_missing_in_tx(&mut tx, upstream_id, "", now_unix_secs).await?;
+        if let Some(org) = openai_org_id {
+            sqlx::query(
+                "UPDATE upstream_api_key_details_v1 \
+                    SET openai_org_id = ?, \
+                        provider = COALESCE(provider, 'openai'), \
+                        usage_next_poll_after_unix_secs = NULL, \
+                        updated_at_unix_secs = ? \
+                  WHERE upstream_id = ?",
+            )
+            .bind(org)
+            .bind(now_i64)
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        if let Some(proj) = project_id {
+            let source = proj.map(|_| ProviderProjectSource::Configured.as_str());
+            sqlx::query(
+                "UPDATE upstream_api_key_details_v1 \
+                    SET project_id = ?, \
+                        project_source = ?, \
+                        provider = COALESCE(provider, 'openai'), \
+                        usage_next_poll_after_unix_secs = NULL, \
+                        updated_at_unix_secs = ? \
+                  WHERE upstream_id = ?",
+            )
+            .bind(proj)
+            .bind(source)
+            .bind(now_i64)
+            .bind(&uid)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)
     }
 
     async fn delete_openai_org_reporting_credential_for_org(
@@ -1003,7 +1070,12 @@ async fn ensure_pollable_spec_revision_in_tx(
     let row: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM upstream_spec_v1
           WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1
-            AND (credential_mode = 'stored_secret' OR (credential_mode = 'wif' AND kind = 'anthropic_api_key'))",
+            AND (credential_mode = 'stored_secret'
+                 OR (credential_mode = 'wif' AND kind = 'anthropic_api_key')
+                 OR (credential_mode = 'wif' AND kind = 'openai_api_key'
+                     AND EXISTS (SELECT 1 FROM upstream_api_key_details_v1 d
+                                  WHERE d.upstream_id = upstream_spec_v1.id
+                                    AND d.openai_org_id IS NOT NULL)))",
     )
     .bind(upstream_id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)

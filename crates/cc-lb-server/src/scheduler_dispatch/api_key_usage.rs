@@ -788,16 +788,36 @@ impl SchedulerDispatch {
                 .get_openai_org_reporting_credential_ciphertext()
                 .await
             {
-            Ok(Some(record)) => match record.status {
-                OpenAiOrganizationReportingCredentialStatus::Configured => {
-                    let revision = record.revision;
-                    match self.aead.decrypt(
-                        &record.encrypted_secret_ciphertext,
-                        cc_lb_storage_api::OPENAI_ORG_REPORTING_CREDENTIAL_AAD,
-                    ) {
-                        Ok(bytes) => match String::from_utf8(bytes) {
-                            Ok(secret) if !secret.is_empty() => (Zeroizing::new(secret), Some(revision)),
-                            _ => {
+                Ok(Some(record)) => match record.status {
+                    OpenAiOrganizationReportingCredentialStatus::Configured => {
+                        let revision = record.revision;
+                        match self.aead.decrypt(
+                            &record.encrypted_secret_ciphertext,
+                            cc_lb_storage_api::OPENAI_ORG_REPORTING_CREDENTIAL_AAD,
+                        ) {
+                            Ok(bytes) => match String::from_utf8(bytes) {
+                                Ok(secret) if !secret.is_empty() => {
+                                    (Zeroizing::new(secret), Some(revision))
+                                }
+                                _ => {
+                                    outcome.provider_report_state =
+                                        Some(ProviderReportState::Failed);
+                                    outcome.provider_report_status_metadata = Some(
+                                        "provider=openai;credential=decrypt_failed".to_owned(),
+                                    );
+                                    outcome.consecutive_failures =
+                                        outcome.consecutive_failures.saturating_add(1);
+                                    return self
+                                        .write_api_key_poll_outcome(
+                                            upstream,
+                                            outcome,
+                                            times,
+                                            PollLabel::DecryptFailed,
+                                        )
+                                        .await;
+                                }
+                            },
+                            Err(_) => {
                                 outcome.provider_report_state = Some(ProviderReportState::Failed);
                                 outcome.provider_report_status_metadata =
                                     Some("provider=openai;credential=decrypt_failed".to_owned());
@@ -812,75 +832,70 @@ impl SchedulerDispatch {
                                     )
                                     .await;
                             }
-                        },
-                        Err(_) => {
-                            outcome.provider_report_state = Some(ProviderReportState::Failed);
-                            outcome.provider_report_status_metadata =
-                                Some("provider=openai;credential=decrypt_failed".to_owned());
-                            outcome.consecutive_failures =
-                                outcome.consecutive_failures.saturating_add(1);
-                            return self
-                                .write_api_key_poll_outcome(
-                                    upstream,
-                                    outcome,
-                                    times,
-                                    PollLabel::DecryptFailed,
-                                )
-                                .await;
                         }
                     }
-                }
-                OpenAiOrganizationReportingCredentialStatus::Denied => {
-                    outcome.provider_report_state = Some(ProviderReportState::Denied);
+                    OpenAiOrganizationReportingCredentialStatus::Denied => {
+                        outcome.provider_report_state = Some(ProviderReportState::Denied);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=denied".to_owned());
+                        outcome.next_poll_after_unix_secs = None;
+                        return self
+                            .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Denied)
+                            .await;
+                    }
+                    OpenAiOrganizationReportingCredentialStatus::Unavailable => {
+                        outcome.provider_report_state = Some(ProviderReportState::Unavailable);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=unavailable".to_owned());
+                        return self
+                            .write_api_key_poll_outcome(
+                                upstream,
+                                outcome,
+                                times,
+                                PollLabel::Unavailable,
+                            )
+                            .await;
+                    }
+                    OpenAiOrganizationReportingCredentialStatus::Failed => {
+                        outcome.provider_report_state = Some(ProviderReportState::Failed);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=failed".to_owned());
+                        outcome.consecutive_failures =
+                            outcome.consecutive_failures.saturating_add(1);
+                        return self
+                            .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Failed)
+                            .await;
+                    }
+                },
+                Ok(None) => {
+                    outcome.provider_report_state = Some(ProviderReportState::NotConfigured);
                     outcome.provider_report_status_metadata =
-                        Some("provider=openai;credential=denied".to_owned());
+                        Some("provider=openai;credential=not_configured".to_owned());
                     outcome.next_poll_after_unix_secs = None;
-                    return self
-                        .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Denied)
-                        .await;
-                }
-                OpenAiOrganizationReportingCredentialStatus::Unavailable => {
-                    outcome.provider_report_state = Some(ProviderReportState::Unavailable);
-                    outcome.provider_report_status_metadata =
-                        Some("provider=openai;credential=unavailable".to_owned());
                     return self
                         .write_api_key_poll_outcome(
                             upstream,
                             outcome,
                             times,
-                            PollLabel::Unavailable,
+                            PollLabel::NotConfigured,
                         )
                         .await;
                 }
-                OpenAiOrganizationReportingCredentialStatus::Failed => {
-                    outcome.provider_report_state = Some(ProviderReportState::Failed);
+                Err(_) => {
+                    outcome.provider_report_state = Some(ProviderReportState::Unavailable);
                     outcome.provider_report_status_metadata =
-                        Some("provider=openai;credential=failed".to_owned());
+                        Some("provider=openai;credential=unavailable".to_owned());
                     outcome.consecutive_failures = outcome.consecutive_failures.saturating_add(1);
                     return self
-                        .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Failed)
+                        .write_api_key_poll_outcome(
+                            upstream,
+                            outcome,
+                            times,
+                            PollLabel::StorageError,
+                        )
                         .await;
                 }
-            },
-            Ok(None) => {
-                outcome.provider_report_state = Some(ProviderReportState::NotConfigured);
-                outcome.provider_report_status_metadata =
-                    Some("provider=openai;credential=not_configured".to_owned());
-                outcome.next_poll_after_unix_secs = None;
-                return self
-                    .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::NotConfigured)
-                    .await;
             }
-            Err(_) => {
-                outcome.provider_report_state = Some(ProviderReportState::Unavailable);
-                outcome.provider_report_status_metadata =
-                    Some("provider=openai;credential=unavailable".to_owned());
-                outcome.consecutive_failures = outcome.consecutive_failures.saturating_add(1);
-                return self
-                    .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::StorageError)
-                    .await;
-            }
-        }
         };
 
         if let Some(revision) = credential_revision

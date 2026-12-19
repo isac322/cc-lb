@@ -245,12 +245,8 @@ impl UpstreamStore for SqliteStorage {
             .map_err(map_sqlite_error)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let source_raw: String = row
-                .try_get("source_upstream_id")
-                .map_err(map_sqlx_error)?;
-            let target_raw: String = row
-                .try_get("target_upstream_id")
-                .map_err(map_sqlx_error)?;
+            let source_raw: String = row.try_get("source_upstream_id").map_err(map_sqlx_error)?;
+            let target_raw: String = row.try_get("target_upstream_id").map_err(map_sqlx_error)?;
             let relation_raw: String = row.try_get("relation").map_err(map_sqlx_error)?;
             let note: Option<String> = row.try_get("note").map_err(map_sqlx_error)?;
             let created_raw: i64 = row

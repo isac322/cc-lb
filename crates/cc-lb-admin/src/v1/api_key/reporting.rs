@@ -59,12 +59,11 @@ pub(crate) fn router() -> ProtectedRouter {
         )
         .route(
             "/admin/v1/openai/organization-credentials/{org_id}",
-            put(put_organization_credential_for_org)
-                .delete(delete_organization_credential_for_org),
+            put(put_organization_credential_for_org).delete(delete_organization_credential_for_org),
         )
 }
 
-fn validate_openai_org_id(org_id: &str) -> Result<(), UpstreamError> {
+pub(crate) fn validate_openai_org_id(org_id: &str) -> Result<(), UpstreamError> {
     let valid_prefix = org_id.starts_with("org-");
     let valid_len = (8..=132).contains(&org_id.len());
     let valid_chars = org_id

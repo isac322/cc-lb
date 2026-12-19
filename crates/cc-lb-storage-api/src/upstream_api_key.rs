@@ -565,6 +565,25 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         access: &ApiKeyAccessWrite,
     ) -> StorageResult<()>;
 
+    /// Associates or clears the OpenAI organization ID and/or configured
+    /// project ID on an upstream's API-key details row so per-org reporting
+    /// credentials and OpenAI WIF usage polling can select the owning
+    /// organization and project scope.
+    async fn set_upstream_openai_reporting_scope(
+        &self,
+        upstream_id: Uuid,
+        openai_org_id: Option<Option<&str>>,
+        project_id: Option<Option<&str>>,
+        now_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let _ = (upstream_id, openai_org_id, project_id, now_unix_secs);
+        Err(StorageError::Fatal {
+            message:
+                "set_upstream_openai_reporting_scope is not implemented for this storage backend"
+                    .to_owned(),
+        })
+    }
+
     /// Unreachable re-check: writes `last_error`, `remediation_json`, and
     /// `last_attempt_at_unix_secs` only.
     async fn record_api_key_probe_failure(

@@ -190,6 +190,12 @@ function CreditBudgetEditor({
           total_amount_usd_micros: Math.round(totalUsd * 1_000_000),
           baseline_spent_usd_micros: Math.round(baselineUsd * 1_000_000),
           label: budgetLabel.trim() || null,
+          ...(creditGrant
+            ? {
+                tracking_start_unix_secs: creditGrant.tracking_start_unix_secs,
+                expires_at_unix_secs: creditGrant.expires_at_unix_secs ?? null,
+              }
+            : {}),
         },
       });
       toast.success('Credit budget saved');

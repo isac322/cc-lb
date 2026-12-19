@@ -89,10 +89,8 @@ async fn upstream_links_crud_mn_family_validation_and_soft_delete() {
         create_api_upstream(&harness, "Claude Credits 1", UpstreamKind::AnthropicApiKey).await;
     let anth_api_2 =
         create_api_upstream(&harness, "Claude Credits 2", UpstreamKind::AnthropicApiKey).await;
-    let openai_sub =
-        create_oauth_upstream(&harness, "OpenAI Sub", UpstreamKind::OpenaiOauth).await;
-    let gemini_sub =
-        create_oauth_upstream(&harness, "Gemini Sub", UpstreamKind::GeminiOauth).await;
+    let openai_sub = create_oauth_upstream(&harness, "OpenAI Sub", UpstreamKind::OpenaiOauth).await;
+    let gemini_sub = create_oauth_upstream(&harness, "Gemini Sub", UpstreamKind::GeminiOauth).await;
     let vertex_cred =
         create_api_upstream(&harness, "Vertex Credits", UpstreamKind::VertexCredential).await;
 
@@ -164,7 +162,12 @@ async fn upstream_links_crud_mn_family_validation_and_soft_delete() {
             None,
         )
         .await;
-    assert_eq!(self_link.status, StatusCode::BAD_REQUEST, "{}", self_link.body);
+    assert_eq!(
+        self_link.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        self_link.body
+    );
 
     let oauth_to_oauth = harness
         .request(
@@ -189,25 +192,36 @@ async fn upstream_links_crud_mn_family_validation_and_soft_delete() {
             None,
         )
         .await;
-    assert_eq!(api_to_api.status, StatusCode::BAD_REQUEST, "{}", api_to_api.body);
+    assert_eq!(
+        api_to_api.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        api_to_api.body
+    );
 
     // 4. Both list and detail hydrate outgoing & incoming directions.
     let list_res = harness
         .request("GET", "/admin/v1/upstreams", None, None)
         .await;
     assert_eq!(list_res.status, StatusCode::OK, "{}", list_res.body);
-    let list_arr = list_res.body["upstreams"].as_array().expect("upstreams array");
+    let list_arr = list_res.body["upstreams"]
+        .as_array()
+        .expect("upstreams array");
     let find_item = |id: Uuid| -> &Value {
         list_arr
             .iter()
             .find(|u| u["id"] == id.to_string())
             .expect("upstream present in list")
     };
-    let sub1_links = find_item(anth_sub_1.id)["links"].as_array().expect("sub1 links");
+    let sub1_links = find_item(anth_sub_1.id)["links"]
+        .as_array()
+        .expect("sub1 links");
     assert_eq!(sub1_links.len(), 2);
     assert!(sub1_links.iter().all(|l| l["direction"] == "outgoing"));
 
-    let api1_links = find_item(anth_api_1.id)["links"].as_array().expect("api1 links");
+    let api1_links = find_item(anth_api_1.id)["links"]
+        .as_array()
+        .expect("api1 links");
     assert_eq!(api1_links.len(), 2);
     assert!(api1_links.iter().all(|l| l["direction"] == "incoming"));
 
@@ -229,7 +243,10 @@ async fn upstream_links_crud_mn_family_validation_and_soft_delete() {
     let del_reverse = harness
         .request(
             "DELETE",
-            &format!("/admin/v1/upstreams/{}/links/{}", anth_api_1.id, anth_sub_2.id),
+            &format!(
+                "/admin/v1/upstreams/{}/links/{}",
+                anth_api_1.id, anth_sub_2.id
+            ),
             None,
             None,
         )
@@ -239,7 +256,10 @@ async fn upstream_links_crud_mn_family_validation_and_soft_delete() {
     let del_again = harness
         .request(
             "DELETE",
-            &format!("/admin/v1/upstreams/{}/links/{}", anth_sub_2.id, anth_api_1.id),
+            &format!(
+                "/admin/v1/upstreams/{}/links/{}",
+                anth_sub_2.id, anth_api_1.id
+            ),
             None,
             None,
         )
