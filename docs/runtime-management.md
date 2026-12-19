@@ -448,6 +448,9 @@ to API keys, stored Google credentials and workload identity federation.
 The retry uses Priority PayGo, which can cost more. Requests that specify
 a service tier keep that choice. The retry must pass the higher cost limit
 check. Google can serve the retry at Standard rates or return another 429.
+If the connection drops after dispatch and before Google responds, cc-lb
+counts the reserved estimate against the limit and stops failover because
+Google may already have processed the request.
 
 Request history recognizes both `generationConfig.thinkingConfig.thinkingLevel`
 and the native SDK spelling `generationConfig.thinkingConfig.thinking_level` as

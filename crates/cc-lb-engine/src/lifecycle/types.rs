@@ -426,7 +426,10 @@ pub(super) struct VertexReplay {
 pub(super) enum VertexRetryShape<'a> {
     None,
     Capture(&'a mut Option<VertexReplay>),
-    Priority(Box<ShapedRequest>),
+    Priority {
+        shaped: Box<ShapedRequest>,
+        reservation: Option<&'a Reserved>,
+    },
 }
 
 impl<'a> VertexRetryShape<'a> {

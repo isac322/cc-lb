@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use axum::body::Body;
 use bytes::Bytes;
 use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
-use cc_lb_control::api_keys::limit_engine::LimitEngine;
+use cc_lb_control::api_keys::limit_engine::{LimitEngine, RejectReason};
 use cc_lb_control::api_keys::principal_view::PrincipalView;
 use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, RequestEventBus};
 use cc_lb_domain::{VertexTarget, VertexUpstreamConfig};
 use cc_lb_engine::{
-    ApiKeyAwareSignerFactory, DispatchError, Lifecycle, LifecycleConfig, LimitCostEstimator,
-    UpstreamDispatch,
+    ApiKeyAwareSignerFactory, BreakerError, DispatchError, Lifecycle, LifecycleConfig,
+    LimitCostEstimator, UpstreamDispatch,
 };
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind, UpstreamRecord};
@@ -38,12 +38,16 @@ enum Reply {
     Json(StatusCode, &'static [u8]),
     Bytes(StatusCode, HeaderMap, Bytes),
     TransportTimeout,
+    CancelDuringDispatch,
+    BulkheadFull,
+    BreakerOpen,
 }
 
 #[derive(Default)]
 struct Dispatch {
     replies: Mutex<VecDeque<Reply>>,
     requests: Mutex<Vec<SignedRequest>>,
+    pending_dispatch: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -71,6 +75,22 @@ impl UpstreamDispatch for Dispatch {
             Reply::TransportTimeout => {
                 return Err(DispatchError::Transport {
                     source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                });
+            }
+            Reply::CancelDuringDispatch => {
+                self.pending_dispatch.notify_one();
+                std::future::pending().await
+            }
+            Reply::BulkheadFull => {
+                return Err(DispatchError::BulkheadFull {
+                    retry_after: std::time::Duration::from_secs(1),
+                });
+            }
+            Reply::BreakerOpen => {
+                return Err(DispatchError::Transport {
+                    source: Box::new(BreakerError::Open {
+                        retry_after: std::time::Duration::from_secs(1),
+                    }),
                 });
             }
         };
@@ -849,8 +869,42 @@ async fn vertex_priority_retry_transport_timeout_does_not_dispatch_to_a_peer() {
     assert_eq!(requests[1].headers()[PRIORITY_HEADER], "priority");
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityOutcome {
+    Success,
+    HttpRejection,
+    BulkheadFull,
+    BreakerOpen,
+    TransportTimeout,
+    CancelDuringDispatch,
+}
+
 #[tokio::test]
 async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_failover() {
+    use PriorityOutcome::*;
+
+    check_vertex_priority_budget(&[
+        (100, true, Success),  // Priority alone exceeds the spend cap.
+        (150, false, Success), // A fallback price cannot admit Priority.
+        (150, true, Success),  // The old Standard hold must be released before admission.
+        (150, true, HttpRejection),
+        (150, true, BulkheadFull),
+        (150, true, BreakerOpen),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_settles_cost_after_ambiguous_transport_error() {
+    check_vertex_priority_budget(&[(150, true, PriorityOutcome::TransportTimeout)]).await;
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_settles_cost_after_cancel_during_dispatch() {
+    check_vertex_priority_budget(&[(150, true, PriorityOutcome::CancelDuringDispatch)]).await;
+}
+
+async fn check_vertex_priority_budget(cases: &[(i64, bool, PriorityOutcome)]) {
     struct TierEstimator {
         has_priority_rates: bool,
     }
@@ -886,13 +940,12 @@ async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_fai
         }
     }
 
-    for (cap, has_priority_rates, failover) in [
-        (100, true, false),  // Priority alone exceeds the spend cap.
-        (150, false, false), // A fallback price cannot admit Priority.
-        (150, true, false),  // The old Standard hold must be released before admission.
-        (150, true, true),   // Failed Priority refunds; the same-priced peer must reserve anew.
-    ] {
+    use PriorityOutcome::*;
+
+    for &(cap, has_priority_rates, priority_outcome) in cases {
         let priority_admitted = cap >= 120 && has_priority_rates;
+        let failover = matches!(priority_outcome, HttpRejection | BulkheadFull);
+        let ambiguous = matches!(priority_outcome, TransportTimeout | CancelDuringDispatch);
         let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
         let mut events = bus.subscribe_lifecycle();
         let principal = Arc::new(PrincipalView::for_tests(
@@ -908,7 +961,7 @@ async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_fai
                 Limit {
                     kind: LimitKind::Requests,
                     window_secs: 60,
-                    cap_micros: 1,
+                    cap_micros: if ambiguous { 2 } else { 1 },
                 },
                 Limit {
                     kind: LimitKind::Concurrent,
@@ -921,60 +974,101 @@ async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_fai
         let mut upstreams = vec![priority_retry_record(36, UpstreamKind::VertexApiKey, true)];
         let mut replies =
             VecDeque::from([Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY)]);
-        if failover {
+        if failover || ambiguous || priority_outcome == BreakerOpen {
             upstreams.push(priority_retry_record(37, UpstreamKind::VertexApiKey, false));
-            replies.push_back(Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY));
         }
+        let success = Reply::Json(
+            StatusCode::OK,
+            br#"{"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#,
+        );
         if priority_admitted {
-            replies.push_back(Reply::Json(
-                StatusCode::OK,
-                br#"{"candidates":[],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#,
-            ));
+            replies.push_back(match priority_outcome {
+                Success => success.clone(),
+                HttpRejection => Reply::Json(StatusCode::TOO_MANY_REQUESTS, VERTEX_CAPACITY),
+                BulkheadFull => Reply::BulkheadFull,
+                BreakerOpen => Reply::BreakerOpen,
+                TransportTimeout => Reply::TransportTimeout,
+                CancelDuringDispatch => Reply::CancelDuringDispatch,
+            });
+        }
+        if failover {
+            replies.push_back(success);
         }
         let dispatch = Arc::new(Dispatch {
             replies: Mutex::new(replies),
             ..Dispatch::default()
         });
+        let concurrency = Arc::new(KeyConcurrencyManager::new());
+        let engine = LimitEngine::new(concurrency.clone(), Arc::new(cc_lb_clock::SystemClock));
+        let record = StoredApiKeyRecord {
+            key_hash_b64: managed_key_id().to_owned(),
+            status: KeyStatus::Active,
+            ..StoredApiKeyRecord::default()
+        };
         let lifecycle = with_static_limit_subject(
             lifecycle_with_authn(
                 upstreams,
                 dispatch.clone(),
                 false,
-                TestAuthn::with_principal_view(TestState::default(), principal),
+                TestAuthn::with_principal_view(TestState::default(), principal.clone()),
             ),
-            LimitEngine::new(
-                Arc::new(KeyConcurrencyManager::new()),
-                Arc::new(cc_lb_clock::SystemClock),
-            ),
+            engine.clone(),
             "principal-test".to_owned(),
             managed_key_id().to_owned(),
-            StoredApiKeyRecord {
-                key_hash_b64: managed_key_id().to_owned(),
-                status: KeyStatus::Active,
-                ..StoredApiKeyRecord::default()
-            },
+            record.clone(),
         )
         .with_event_bus(bus)
         .with_limit_cost_estimator(Arc::new(TierEstimator { has_priority_rates }));
-        let (status, _, body) = send(
-            &lifecycle,
-            gemini_request(
-                Method::POST,
-                GENERATE,
-                br#"{"contents":[],"generationConfig":{"maxOutputTokens":10}}"#,
-            ),
-        )
-        .await;
-        assert_eq!(
-            status,
-            if priority_admitted {
-                StatusCode::OK
-            } else {
-                StatusCode::TOO_MANY_REQUESTS
-            }
+        let request = gemini_request(
+            Method::POST,
+            GENERATE,
+            br#"{"contents":[],"generationConfig":{"maxOutputTokens":10}}"#,
         );
-        if !priority_admitted {
-            assert_eq!(body.as_ref(), VERTEX_CAPACITY);
+        if priority_outcome == CancelDuringDispatch {
+            tokio::select! {
+                () = dispatch.pending_dispatch.notified() => {}
+                result = send(&lifecycle, request) => panic!("completed instead of parking: {result:?}"),
+            }
+        } else {
+            let (status, _, body) = send(&lifecycle, request).await;
+            let succeeded = priority_admitted && (matches!(priority_outcome, Success) || failover);
+            assert_eq!(
+                status,
+                if succeeded {
+                    StatusCode::OK
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                }
+            );
+            if !succeeded {
+                assert_eq!(body.as_ref(), VERTEX_CAPACITY);
+            }
+        }
+        if ambiguous || priority_outcome == BreakerOpen {
+            assert_eq!(concurrency.current(managed_key_id()), 0);
+            let probe = |cost| {
+                engine.reserve(
+                    &principal,
+                    &record,
+                    "principal-test",
+                    "gemini-2.5-flash",
+                    Some(10),
+                    0,
+                    Some(cost),
+                )
+            };
+            if ambiguous {
+                assert_eq!(
+                    probe(31).err(),
+                    Some(RejectReason::CostRateLimit),
+                    "{priority_outcome:?} refunded the 120-microdollar Priority reservation"
+                );
+            }
+            let remaining = if ambiguous { cap - 120 } else { cap };
+            assert!(
+                probe(remaining).is_ok(),
+                "{priority_outcome:?} must leave {remaining} microdollars available"
+            );
         }
         let requests = dispatch.requests.lock().expect("request lock");
         let expected_attempts = if failover {
@@ -985,6 +1079,14 @@ async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_fai
             1
         };
         assert_eq!(requests.len(), expected_attempts);
+        if priority_admitted {
+            assert_eq!(requests[0].upstream_id(), requests[1].upstream_id());
+            assert_eq!(requests[1].headers()[PRIORITY_HEADER], "priority");
+        }
+        if failover {
+            assert_ne!(requests[0].upstream_id(), requests[2].upstream_id());
+            assert!(requests[2].headers().get(PRIORITY_HEADER).is_none());
+        }
         let mut reservations = std::collections::HashSet::new();
         while let Ok(event) = events.try_recv() {
             if let cc_lb_lifecycle::LifecycleEvent::LimitDecision {
@@ -997,6 +1099,12 @@ async fn vertex_priority_retry_rechecks_its_spend_and_reacquires_standard_on_fai
             }
         }
         assert_eq!(reservations.len(), expected_attempts);
+        if ambiguous {
+            assert!(
+                reservations.iter().all(|id| !engine.refund_by_id(id)),
+                "neither the rejected Standard nor the settled Priority hold can be refunded again"
+            );
+        }
     }
 }
 

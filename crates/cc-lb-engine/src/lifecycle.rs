@@ -7803,7 +7803,10 @@ impl Lifecycle {
                                 &mut keepalive_shaped_body,
                                 &cache_metadata,
                                 &keepalive_request_started,
-                                VertexRetryShape::Priority(Box::new(replay.shaped)),
+                                VertexRetryShape::Priority {
+                                    shaped: Box::new(replay.shaped),
+                                    reservation: priority_reserved.as_ref(),
+                                },
                             )
                             .await;
                         match retry {
@@ -11160,12 +11163,15 @@ impl Lifecycle {
         } else {
             &route.upstream
         };
-        let (replay, capture) = match vertex_retry_shape {
-            VertexRetryShape::None => (None, None),
-            VertexRetryShape::Capture(out) => (None, Some(out)),
-            VertexRetryShape::Priority(mut shaped) => {
+        let (replay, capture, priority_reservation) = match vertex_retry_shape {
+            VertexRetryShape::None => (None, None, None),
+            VertexRetryShape::Capture(out) => (None, Some(out), None),
+            VertexRetryShape::Priority {
+                mut shaped,
+                reservation,
+            } => {
                 shaped.set_vertex_priority_retry();
-                (Some(*shaped), None)
+                (Some(*shaped), None, reservation)
             }
         };
         let mut shaped = match tracing::info_span!("proxy.shape").in_scope(|| {
@@ -11317,11 +11323,17 @@ impl Lifecycle {
 
         let dispatch_start = Instant::now();
         let stage_timings_carrier = Arc::new(Mutex::new(RequestStageTimings::default()));
+        let dispatch_accounting = priority_reservation
+            .zip(self.limit_engine.as_deref())
+            .and_then(|(reservation, engine)| reservation.guard_uncertain_dispatch(engine));
         let dispatch_result = drive_with_activity_heartbeat(
             REQUEST_STAGE_TIMINGS.scope(stage_timings_carrier.clone(), signed.dispatch(dispatcher)),
             observer,
         )
         .await;
+        if let Some(accounting) = dispatch_accounting {
+            accounting.record_outcome(&dispatch_result);
+        }
         let connection_snapshot = stage_timings_carrier.lock().unwrap().clone();
         timings.bulkhead_wait_ms = connection_snapshot.bulkhead_wait_ms;
         timings.dns_ms = connection_snapshot.dns_ms;

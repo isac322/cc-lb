@@ -7,8 +7,9 @@ use cc_lb_upstream::{ShapedRequest, SignedRequest, Signer, SignerError, sign_req
 use http::{HeaderMap, Method, Response};
 use url::Url;
 
+use crate::circuit_breaker::BreakerError;
 use crate::lifecycle::{Body, DispatchError, UpstreamDispatch};
-use cc_lb_control::api_keys::limit_engine::Reservation;
+use cc_lb_control::api_keys::limit_engine::{LimitEngine, Reservation};
 
 /// An unsent request's absolute send deadline, propagated through admission.
 pub struct DispatchDeadline {
@@ -79,6 +80,17 @@ impl Reserved {
         Scoped {
             _reserved: PhantomData,
         }
+    }
+
+    /// Protects a reservation once dispatch begins, when cancellation can hide a send.
+    pub(crate) fn guard_uncertain_dispatch<'a>(
+        &'a self,
+        engine: &'a LimitEngine,
+    ) -> Option<DispatchAccountingGuard<'a>> {
+        Some(DispatchAccountingGuard {
+            engine,
+            reservation_id: Some(self.reservation.as_ref()?.id()),
+        })
     }
 
     /// Moves the reservation into response finalization for RAII refund or success handoff.
@@ -162,6 +174,31 @@ impl Signed<'_> {
         dispatcher
             .dispatch_before(self.signed_request, deadline)
             .await
+    }
+}
+
+/// Settles an ambiguous dispatch at its admitted estimate, before the reservation
+/// owner can refund it or the lifecycle subscriber can settle it again.
+pub(crate) struct DispatchAccountingGuard<'a> {
+    engine: &'a LimitEngine,
+    reservation_id: Option<&'a str>,
+}
+
+impl DispatchAccountingGuard<'_> {
+    pub(crate) fn record_outcome(mut self, outcome: &Result<Response<Body>, DispatchError>) {
+        // The breaker reports a Transport error even though it vetoed dispatch.
+        if !matches!(outcome, Err(DispatchError::Transport { source }) if !source.is::<BreakerError>())
+        {
+            self.reservation_id = None;
+        }
+    }
+}
+
+impl Drop for DispatchAccountingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.reservation_id {
+            self.engine.commit_reserved_by_id(id);
+        }
     }
 }
 
