@@ -2000,3 +2000,66 @@ async fn vertex_credential_stored_secret_to_wif_transition_preserves_target_and_
         Some(&json!(["wif_config", "vertex_quota_project_id"]))
     );
 }
+
+#[tokio::test]
+async fn wif_create_prechecks_duplicate_name_before_live_preflight() {
+    let wif_cfg = UpstreamWifConfig {
+        enabled: true,
+        allow_cloud_metadata: true,
+        identities: vec![UpstreamWifIdentityConfig {
+            id: "gcp-meta".to_owned(),
+            label: Some("GKE".to_owned()),
+            kind: UpstreamWifIdentityKind::GcpMetadata,
+            allowed_providers: vec![WifTargetProvider::Vertex],
+            fixed_audience: None,
+            issuer_url: None,
+            jwks_public_hint: None,
+            path: None,
+            namespace: None,
+            service_account: Some("default".to_owned()),
+            expiration_seconds: None,
+            region: None,
+            client_id: None,
+            object_id: None,
+            msi_res_id: None,
+            spiffe_id: None,
+            socket_path: None,
+        }],
+        ..UpstreamWifConfig::default()
+    };
+    let (app, _storage, _dir) = spawn_wif_harness(wif_cfg).await;
+
+    let body = json!({
+        "name": "dup-wif-name",
+        "kind": "vertex_credential",
+        "credential_mode": "wif",
+        "project_id": "project-9860b797-ff6a-42bc-bcc",
+        "location": "global",
+        "skip_preflight": true,
+        "wif_config": {
+            "version": 1,
+            "identity_id": "gcp-meta",
+            "exchange": {
+                "kind": "google_direct_metadata",
+                "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+            }
+        }
+    });
+    let first = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(body.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.body);
+
+    // Duplicate name with skip_preflight=false in split mode must fail fast with 409 NameConflict
+    // instead of 400 wif_preflight_unavailable_in_split_mode.
+    let mut dup_body = body;
+    dup_body["skip_preflight"] = json!(false);
+    let dup = send(&app, "POST", "/admin/v1/upstreams", Some(dup_body), None).await;
+    assert_eq!(dup.status, StatusCode::CONFLICT, "{}", dup.body);
+    assert_eq!(dup.body["error"], "upstream_name_conflict");
+}

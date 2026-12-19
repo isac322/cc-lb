@@ -9,6 +9,7 @@
 
 import type { ReactNode } from 'react';
 import type {
+  CreditGrantUsage,
   KeyBillingStopKind,
   KeyUsageMonth,
   KeyUsageProvenance,
@@ -219,16 +220,32 @@ const NO_READING = (
   </span>
 );
 
+export function formatCreditGrantSub(
+  grant: CreditGrantUsage,
+  sourceLabel: 'Reported' | 'Estimated',
+): string {
+  const parts: string[] = [];
+  if (grant.label) parts.push(grant.label);
+  parts.push(`From ${utcDay(grant.tracking_start_unix_secs)}`);
+  if (grant.expires_at_unix_secs != null) {
+    parts.push(`exp ${utcDay(grant.expires_at_unix_secs)}`);
+  }
+  parts.push(sourceLabel);
+  return parts.join(' · ');
+}
+
 export function CreditStrip({
   provider,
   month,
   provenance,
+  creditGrant = null,
   isLoading,
   loadError = null,
 }: {
   provider: ProviderFamily;
   month: KeyUsageMonth | undefined;
   provenance: KeyUsageProvenance | undefined;
+  creditGrant?: CreditGrantUsage | null;
   isLoading: boolean;
   /**
    * Why the latest usage request failed. Without figures the strip says so
@@ -330,7 +347,11 @@ export function CreditStrip({
           }
         />
         <Cell
-          label="Balance"
+          label={
+            !stop && creditGrant && !creditGrant.superseded_by_billing_stop
+              ? 'Est. remaining'
+              : 'Balance'
+          }
           className={cx(
             'col-span-2 border-t border-border-row pt-3',
             '@md:col-span-1 @md:border-t-0 @md:pt-0',
@@ -341,6 +362,11 @@ export function CreditStrip({
               skeletonValue
             ) : stop ? (
               <StatusBadge tone="danger" label={stopLabel(stopKind ?? '')} />
+            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+              <span data-testid="credit-grant-remaining">
+                {fmtUsdCents(creditGrant.estimated_remaining_usd_micros)} est.
+                remaining
+              </span>
             ) : (
               NO_READING
             )
@@ -362,6 +388,19 @@ export function CreditStrip({
                   </>
                 )}
                 {anthropicStop && billing ? (
+                  <>
+                    {' · '}
+                    {billing}
+                  </>
+                ) : null}
+              </>
+            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+              <>
+                {formatCreditGrantSub(
+                  creditGrant,
+                  reported ? 'Reported' : 'Estimated',
+                )}
+                {billing ? (
                   <>
                     {' · '}
                     {billing}
