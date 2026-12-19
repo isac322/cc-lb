@@ -1,10 +1,11 @@
-//! Replicated API-key stop state (billing exhaustion and invalid credentials).
+//! Replicated billing and invalid API-key stops.
 //!
 //! Every deadline uses Postgres `clock_timestamp()` so replicas never compare wall clocks.
 //! The migration installs two triggers: secret replacement clears a stop, and every change to a
 //! stop's existence, reason, or generation emits `API_KEY_STOP_NOTIFY_PAYLOAD` on
 //! `ChangeChannel::UpstreamHealth` inside the writing transaction.
 
+use cc_lb_storage_api::upstream::WIF_RECONFIGURATION_REQUIRED;
 use cc_lb_storage_api::{
     API_KEY_STOP_FIRST_PROBE_DELAY_SECS, API_KEY_STOP_PROBE_LEASE_SECS, ApiKeyProbeOutcome,
     ApiKeyStop, ApiKeyStopReason, StorageError, StorageResult,
@@ -33,16 +34,12 @@ macro_rules! live_spec_at_revision {
 }
 
 /// Fence for a probe outcome: same leased generation of a billing stop on an enabled,
-/// live upstream at the probed revision. Binds `$1` id, `$2` generation, `$3` token,
-/// `$4` revision.
+/// live upstream at the probed revision, which the caller locks first.
 macro_rules! probe_fence {
     () => {
         concat!(
             "upstream_id = $1 AND generation = $2 AND reason = 'billing'
-             AND probe_token = $3 AND probe_lease_until > clock_timestamp()
-             AND ",
-            live_spec_at_revision!("$4"),
-            " AND spec.enabled)"
+             AND probe_token = $3 AND probe_lease_until > clock_timestamp()"
         )
     };
 }
@@ -90,21 +87,20 @@ pub(crate) async fn list(storage: &PostgresStorage) -> StorageResult<Vec<ApiKeyS
 
 pub(crate) async fn record(storage: &PostgresStorage, stop: &ApiKeyStop) -> StorageResult<bool> {
     let failures = i32::try_from(stop.failures).unwrap_or(i32::MAX);
-    // `FOR SHARE` makes a concurrent spec or secret write (rotation, disable, delete) either
-    // commit first, so the re-checked predicates see it, or wait until this stop commits, so
-    // its secret trigger clears the stop. A stale snapshot cannot install a stop afterwards.
+    // Lock the spec to serialize with credential replacement, disable, and deletion.
+    // Its revision changes in the same transaction as any credential replacement.
     let row = sqlx::query(
         "WITH live AS (
              SELECT spec.id
                FROM upstream_spec_v1 spec
-               JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
+               LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
               WHERE spec.id = $1
                 AND spec.spec_revision = $2
                 AND spec.deleted_at IS NULL
                 AND spec.enabled
-                AND spec.credential_mode = 'stored_secret'
-                AND secret.api_key_ciphertext IS NOT NULL
-              FOR SHARE OF spec, secret
+                AND ((spec.credential_mode = 'stored_secret' AND secret.api_key_ciphertext IS NOT NULL)
+                     OR (spec.credential_mode = 'wif' AND $3 = 'billing'))
+              FOR SHARE OF spec
          )
          INSERT INTO upstream_api_key_stop_v1 (
              upstream_id, reason, model, generation, failures, next_probe_at,
@@ -141,13 +137,35 @@ pub(crate) async fn record(storage: &PostgresStorage, stop: &ApiKeyStop) -> Stor
     Ok(row.is_some())
 }
 
+pub(crate) async fn wif_billing_stop_since(
+    storage: &PostgresStorage,
+    id: Uuid,
+    expected_revision: u64,
+) -> StorageResult<Option<u64>> {
+    let observed: Option<i64> = sqlx::query_scalar(
+        "SELECT FLOOR(EXTRACT(EPOCH FROM stop.created_at))::BIGINT
+           FROM upstream_api_key_stop_v1 stop
+           JOIN upstream_spec_v1 spec ON spec.id = stop.upstream_id
+          WHERE spec.id = $1 AND spec.spec_revision = $2 AND spec.enabled
+            AND spec.deleted_at IS NULL AND spec.credential_mode = 'wif' AND stop.reason = 'billing'",
+    )
+    .bind(id)
+    .bind(revision_to_i64(expected_revision)?)
+    .fetch_optional(&storage.pool)
+    .await
+    .map_err(map_sqlx_error)?;
+    observed
+        .map(|secs| super::i64_to_u64(secs, "WIF billing stop observation"))
+        .transpose()
+}
+
 pub(crate) async fn claim(
     storage: &PostgresStorage,
     token: Uuid,
 ) -> StorageResult<Option<ApiKeyStop>> {
     let row = sqlx::query(
         "WITH due AS (
-             SELECT stop.upstream_id
+             SELECT stop.upstream_id, spec.spec_revision
                FROM upstream_api_key_stop_v1 stop
                JOIN upstream_spec_v1 spec ON spec.id = stop.upstream_id
               WHERE stop.reason = 'billing'
@@ -155,22 +173,30 @@ pub(crate) async fn claim(
                 AND (stop.probe_lease_until IS NULL OR stop.probe_lease_until <= clock_timestamp())
                 AND spec.enabled
                 AND spec.deleted_at IS NULL
+                AND spec.spec_revision = (
+                    SELECT visible.spec_revision FROM upstream_spec_v1 visible WHERE visible.id = spec.id
+                )
+                AND NOT (spec.credential_mode = 'wif' AND EXISTS (
+                    SELECT 1 FROM upstream_status_v1 status
+                     WHERE status.upstream_id = spec.id AND status.last_apply_error = $3
+                ))
               ORDER BY stop.next_probe_at ASC, stop.upstream_id ASC
               LIMIT 1
+              FOR SHARE OF spec SKIP LOCKED
               FOR UPDATE OF stop SKIP LOCKED
          )
          UPDATE upstream_api_key_stop_v1 stop
             SET probe_token = $1,
                 probe_lease_until = clock_timestamp() + $2::BIGINT * INTERVAL '1 second',
                 updated_at = clock_timestamp()
-           FROM due, upstream_spec_v1 spec
+           FROM due
           WHERE stop.upstream_id = due.upstream_id
-            AND spec.id = stop.upstream_id
-         RETURNING stop.upstream_id, spec.spec_revision, stop.reason, stop.model,
+         RETURNING stop.upstream_id, due.spec_revision, stop.reason, stop.model,
                    stop.generation, stop.failures",
     )
     .bind(token)
     .bind(delay_secs(API_KEY_STOP_PROBE_LEASE_SECS))
+    .bind(WIF_RECONFIGURATION_REQUIRED)
     .fetch_optional(&storage.pool)
     .await
     .map_err(map_sqlx_error)?;
@@ -183,6 +209,28 @@ pub(crate) async fn finish(
     token: Uuid,
     outcome: ApiKeyProbeOutcome,
 ) -> StorageResult<bool> {
+    let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
+    let mode: Option<String> = sqlx::query_scalar(
+        "SELECT spec.credential_mode FROM upstream_spec_v1 spec
+          WHERE spec.id = $1 AND spec.spec_revision = $2 AND spec.enabled AND spec.deleted_at IS NULL
+            AND NOT (spec.credential_mode = 'wif' AND EXISTS (
+                SELECT 1 FROM upstream_status_v1 status
+                 WHERE status.upstream_id = spec.id AND status.last_apply_error = $3
+            ))
+          FOR SHARE",
+    )
+    .bind(stop.upstream_id)
+    .bind(revision_to_i64(stop.revision)?)
+    .bind(WIF_RECONFIGURATION_REQUIRED)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let Some(mode) = mode else {
+        return Ok(false);
+    };
+    if outcome == ApiKeyProbeOutcome::Invalid && mode != "stored_secret" {
+        return Ok(false);
+    }
     let query = match outcome {
         ApiKeyProbeOutcome::Recovered => sqlx::query(concat!(
             "DELETE FROM upstream_api_key_stop_v1 WHERE ",
@@ -198,7 +246,7 @@ pub(crate) async fn finish(
         ApiKeyProbeOutcome::RetryAfter(_) => sqlx::query(concat!(
             "UPDATE upstream_api_key_stop_v1
                 SET failures = LEAST(failures::BIGINT + 1, 2147483647)::INTEGER,
-                    next_probe_at = clock_timestamp() + $5::BIGINT * INTERVAL '1 second',
+                    next_probe_at = clock_timestamp() + $4::BIGINT * INTERVAL '1 second',
                     probe_token = NULL, probe_lease_until = NULL,
                     updated_at = clock_timestamp()
               WHERE ",
@@ -208,18 +256,18 @@ pub(crate) async fn finish(
     let query = query
         .bind(stop.upstream_id)
         .bind(stop.generation)
-        .bind(token)
-        .bind(revision_to_i64(stop.revision)?);
+        .bind(token);
     let query = match outcome {
         ApiKeyProbeOutcome::RetryAfter(secs) => query.bind(delay_secs(secs)),
         ApiKeyProbeOutcome::Recovered | ApiKeyProbeOutcome::Invalid => query,
     };
     let changed = query
-        .execute(&storage.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?
         .rows_affected()
         > 0;
+    tx.commit().await.map_err(map_sqlx_error)?;
     Ok(changed)
 }
 

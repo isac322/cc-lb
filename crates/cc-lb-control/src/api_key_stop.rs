@@ -7,14 +7,14 @@
 //! `FAILED_PRECONDITION`) never classify, because they say nothing durable
 //! about the key itself.
 //!
-//! The two reasons recover differently. A billing stop is temporary: the
-//! upstream is excluded from routing while a leased periodic minimal probe
-//! checks whether the provider serves it again, and clears the stop on
-//! success. An invalid key never recovers by probing; only credential rotation
-//! or a verified authentication recheck clears it. This module only
-//! classifies; recording, probing, and clearing live with the stop store.
+//! Billing stops apply to stored API-key upstreams and workload identity:
+//! minting a new credential does not replenish the provider account. A billing
+//! stop is temporary and only a leased recovery probe can verify recovery.
+//! Invalid-key stops apply only to stored secrets, never to minted credentials.
 
-use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind};
+use cc_lb_storage_api::{
+    ApiKeyStopReason, CredentialKind, CredentialMode, UpstreamKind, UpstreamRecord,
+};
 use http::StatusCode;
 use serde_json::Value;
 
@@ -46,6 +46,41 @@ const OPENAI_BILLING_CODES: [&str; 6] = [
 const OPENAI_RATE_CODES: [&str; 2] = ["rate_limit_exceeded", "slow_down"];
 
 const GOOGLE_ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
+
+/// Whether this credential mode can be stopped for the given provider evidence.
+pub fn stop_applies(upstream: &UpstreamRecord, reason: ApiKeyStopReason) -> bool {
+    match upstream.credential_mode {
+        CredentialMode::StoredSecret => upstream.kind.credential_kind() == CredentialKind::ApiKey,
+        CredentialMode::Wif => reason == ApiKeyStopReason::Billing && upstream.kind.supports_wif(),
+        CredentialMode::Oauth => false,
+    }
+}
+
+/// Classifies a response and discards reasons that do not apply to the upstream.
+pub fn classify_for_upstream(
+    upstream: &UpstreamRecord,
+    status: u16,
+    body: &[u8],
+) -> Option<ApiKeyStopReason> {
+    let possible_reason = if status == 401 {
+        ApiKeyStopReason::Invalid
+    } else {
+        ApiKeyStopReason::Billing
+    };
+    if !stop_applies(upstream, possible_reason) {
+        return None;
+    }
+    classify(upstream.kind, status, body).filter(|reason| stop_applies(upstream, *reason))
+}
+
+/// Classifies an already parsed response under the same credential-mode policy.
+pub fn classify_value_for_upstream(
+    upstream: &UpstreamRecord,
+    status: u16,
+    value: &Value,
+) -> Option<ApiKeyStopReason> {
+    classify_value(upstream.kind, status, value).filter(|reason| stop_applies(upstream, *reason))
+}
 
 /// Classifies a terminal non-success response from an API-key upstream.
 ///

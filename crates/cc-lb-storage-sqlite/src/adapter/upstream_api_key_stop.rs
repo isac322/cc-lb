@@ -1,9 +1,10 @@
-//! Replicated API-key stop state (billing exhaustion and invalid credentials).
+//! Replicated billing and invalid API-key stops.
 //!
 //! Times use the storage clock in milliseconds, like `upstream_health_state_v1`.
 //! Secret replacement clears a stop through the API-key secret table's triggers.
 
 use cc_lb_clock::unix_millis;
+use cc_lb_storage_api::upstream::WIF_RECONFIGURATION_REQUIRED;
 use cc_lb_storage_api::{
     API_KEY_STOP_FIRST_PROBE_DELAY_SECS, API_KEY_STOP_NOTIFY_PAYLOAD,
     API_KEY_STOP_PROBE_LEASE_SECS, ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, ChangeChannel,
@@ -33,13 +34,18 @@ macro_rules! live_spec_at_revision {
 /// Fence for a probe outcome: same leased generation of a billing stop on an enabled,
 /// live upstream at the probed revision.
 macro_rules! probe_fence {
-    () => {
+    ($mode_filter:literal) => {
         concat!(
             "upstream_id = ? AND generation = ? AND reason = 'billing'
              AND probe_token = ? AND probe_lease_until_ms > ?
              AND ",
             live_spec_at_revision!(),
-            " AND spec.enabled = 1)"
+            " AND spec.enabled = 1",
+            $mode_filter,
+            " AND NOT (spec.credential_mode = 'wif' AND EXISTS (
+                SELECT 1 FROM upstream_status_v1 status
+                 WHERE status.upstream_id = spec.id AND status.last_apply_error = ?
+            )))"
         )
     };
 }
@@ -79,7 +85,7 @@ fn stop_from_row(row: &sqlx::sqlite::SqliteRow, revision: i64) -> StorageResult<
     })
 }
 
-fn announce(changed: bool) -> bool {
+pub(super) fn announce(changed: bool) -> bool {
     if changed {
         publish_change(ChangeChannel::UpstreamHealth, API_KEY_STOP_NOTIFY_PAYLOAD);
     }
@@ -115,15 +121,15 @@ pub(crate) async fn record(storage: &SqliteStorage, stop: &ApiKeyStop) -> Storag
              upstream_id, reason, model, generation, failures, next_probe_at_ms,
              probe_token, probe_lease_until_ms, created_at_ms, updated_at_ms
          )
-         SELECT spec.id, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
+         SELECT spec.id, ?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7
            FROM upstream_spec_v1 spec
-           JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
-          WHERE spec.id = ?
-            AND spec.spec_revision = ?
+           LEFT JOIN upstream_api_key_secret_v1 secret ON secret.upstream_id = spec.id
+          WHERE spec.id = ?8
+            AND spec.spec_revision = ?9
             AND spec.deleted_at IS NULL
             AND spec.enabled = 1
-            AND spec.credential_mode = 'stored_secret'
-            AND secret.api_key_ciphertext IS NOT NULL
+            AND ((spec.credential_mode = 'stored_secret' AND secret.api_key_ciphertext IS NOT NULL)
+                 OR (spec.credential_mode = 'wif' AND ?1 = 'billing'))
          ON CONFLICT(upstream_id) DO UPDATE SET
              reason = excluded.reason,
              model = excluded.model,
@@ -151,6 +157,28 @@ pub(crate) async fn record(storage: &SqliteStorage, stop: &ApiKeyStop) -> Storag
     Ok(announce(row.is_some()))
 }
 
+pub(crate) async fn wif_billing_stop_since(
+    storage: &SqliteStorage,
+    id: Uuid,
+    expected_revision: u64,
+) -> StorageResult<Option<u64>> {
+    let observed: Option<i64> = sqlx::query_scalar(
+        "SELECT stop.created_at_ms / 1000
+           FROM upstream_api_key_stop_v1 stop
+           JOIN upstream_spec_v1 spec ON spec.id = stop.upstream_id
+          WHERE spec.id = ? AND spec.spec_revision = ? AND spec.enabled = 1
+            AND spec.deleted_at IS NULL AND spec.credential_mode = 'wif' AND stop.reason = 'billing'",
+    )
+    .bind(id.to_string())
+    .bind(revision_to_i64(expected_revision)?)
+    .fetch_optional(storage.pool())
+    .await
+    .map_err(map_sqlx_error)?;
+    observed
+        .map(|secs| super::upstreams::i64_to_u64(secs, "WIF billing stop observation"))
+        .transpose()
+}
+
 pub(crate) async fn claim(
     storage: &SqliteStorage,
     token: Uuid,
@@ -170,6 +198,10 @@ pub(crate) async fn claim(
                  AND (stop.probe_lease_until_ms IS NULL OR stop.probe_lease_until_ms <= ?)
                  AND spec.enabled = 1
                  AND spec.deleted_at IS NULL
+                 AND NOT (spec.credential_mode = 'wif' AND EXISTS (
+                     SELECT 1 FROM upstream_status_v1 status
+                      WHERE status.upstream_id = spec.id AND status.last_apply_error = ?
+                 ))
                ORDER BY stop.next_probe_at_ms ASC, stop.upstream_id ASC
                LIMIT 1
           )
@@ -180,6 +212,7 @@ pub(crate) async fn claim(
     .bind(now)
     .bind(now)
     .bind(now)
+    .bind(WIF_RECONFIGURATION_REQUIRED)
     .fetch_optional(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
@@ -209,14 +242,14 @@ pub(crate) async fn finish(
     let query = match outcome {
         ApiKeyProbeOutcome::Recovered => sqlx::query(concat!(
             "DELETE FROM upstream_api_key_stop_v1 WHERE ",
-            probe_fence!()
+            probe_fence!("")
         )),
         ApiKeyProbeOutcome::Invalid => sqlx::query(concat!(
             "UPDATE upstream_api_key_stop_v1
                 SET reason = 'invalid', next_probe_at_ms = NULL, probe_token = NULL,
                     probe_lease_until_ms = NULL, updated_at_ms = ?
               WHERE ",
-            probe_fence!()
+            probe_fence!(" AND spec.credential_mode = 'stored_secret'")
         ))
         .bind(now),
         ApiKeyProbeOutcome::RetryAfter(secs) => sqlx::query(concat!(
@@ -224,7 +257,7 @@ pub(crate) async fn finish(
                 SET failures = MIN(failures + 1, 4294967295), next_probe_at_ms = ?,
                     probe_token = NULL, probe_lease_until_ms = NULL, updated_at_ms = ?
               WHERE ",
-            probe_fence!()
+            probe_fence!("")
         ))
         .bind(now.saturating_add(secs_to_ms(secs)))
         .bind(now),
@@ -235,6 +268,7 @@ pub(crate) async fn finish(
         .bind(token.to_string())
         .bind(now)
         .bind(revision_to_i64(stop.revision)?)
+        .bind(WIF_RECONFIGURATION_REQUIRED)
         .execute(storage.pool())
         .await
         .map_err(map_sqlx_error)?

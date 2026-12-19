@@ -15,7 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use cc_lb_control::anthropic_api_key::{
-    classify_billing_stop,
+    BillingStopKind, classify_billing_stop,
     wire::{
         KeyBillingStop, KeyUsageEnvelope, KeyUsageMonth, KeyUsageSource, KeyUsageTotals,
         Remediation,
@@ -329,22 +329,34 @@ pub(crate) async fn get_upstream_usage(
         }
     };
 
-    let billing_stop = storage
-        .latest_upstream_request_outcome(record.id, month_start_unix_secs.saturating_mul(1_000))
-        .await?
-        .and_then(|outcome| {
-            classify_billing_stop(
-                record.kind,
-                outcome.status,
-                outcome.upstream_error_type.as_deref(),
-                outcome.upstream_error_code.as_deref(),
-                outcome.upstream_error_message.as_deref(),
-            )
-            .map(|kind| KeyBillingStop {
-                kind,
-                observed_at_unix_secs: outcome.observed_at_unix_ms / 1_000,
+    // A successful fallback can hide a rejected attempt. A recovery probe
+    // can also clear a stop without producing another client request event.
+    let billing_stop = if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        storage
+            .wif_billing_stop_since(record.id, record.revision)
+            .await?
+            .map(|observed_at_unix_secs| KeyBillingStop {
+                kind: BillingStopKind::BillingError,
+                observed_at_unix_secs,
             })
-        });
+    } else {
+        storage
+            .latest_upstream_request_outcome(record.id, month_start_unix_secs.saturating_mul(1_000))
+            .await?
+            .and_then(|outcome| {
+                classify_billing_stop(
+                    record.kind,
+                    outcome.status,
+                    outcome.upstream_error_type.as_deref(),
+                    outcome.upstream_error_code.as_deref(),
+                    outcome.upstream_error_message.as_deref(),
+                )
+                .map(|kind| KeyBillingStop {
+                    kind,
+                    observed_at_unix_secs: outcome.observed_at_unix_ms / 1_000,
+                })
+            })
+    };
 
     let cost_usd_micros = usage
         .series

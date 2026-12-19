@@ -1,5 +1,4 @@
-//! One synthetic inference that re-checks an API-key upstream stopped for
-//! billing.
+//! Synthetic inference that re-checks an upstream stopped for billing.
 //!
 //! The request is the smallest billable call the provider accepts for the
 //! rejected model: a fixed one-word prompt, the provider's minimum output
@@ -8,26 +7,27 @@
 //! token counts are not billed inference, so their result says nothing about
 //! credit; only a provider-native inference success with metered input does.
 //!
-//! The request reuses the upstream's base URL, stored key, and workspace
-//! header exactly as the signer applies them, goes through
-//! [`AnthropicOrgApi::http`] (which never follows redirects), and reads a
-//! bounded body under the per-probe deadline. There is no transport retry.
+//! The request uses the upstream's base URL and credential headers, with a
+//! fresh token for WIF. The HTTP client never follows redirects. Each send
+//! reads a bounded body under the per-probe deadline without transport retry.
 //!
 //! A retired, unsupported, or missing model would otherwise keep the stop
 //! forever. Only when the model is missing or unsafe, or the provider
 //! definitively says the model does not exist, the probe lists the provider's
 //! models once and makes one inference with a low-cost text model other than
 //! the rejected one. Billing, credential, transient, and ambiguous responses
-//! never cause a second inference. At most three sends of
-//! [`ProbeLimits::per_probe`](cc_lb_control::anthropic_api_key::ProbeLimits)
-//! each take at most 30 seconds in total within the 60-second lease.
+//! never cause a second inference. Each send and WIF mint has a 10-second
+//! deadline. Together they have 30 seconds within the 60-second lease.
 
 use bytes::Bytes;
 use cc_lb_aead::AeadService;
 use cc_lb_control::anthropic_api_key::{AnthropicOrgApi, resolve_api_key};
-use cc_lb_control::api_key_stop::classify_value;
+use cc_lb_control::api_key_stop::classify_value_for_upstream;
+use cc_lb_credential_runtime::{CredentialMinter, FailurePolicy};
 use cc_lb_domain::{ANTHROPIC_WORKSPACE_ID_HEADER, CredentialMode};
-use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind, UpstreamRecord};
+use cc_lb_storage_api::{
+    ApiKeyStopReason, UpstreamKind, UpstreamRecord, credential_failure_is_terminal_for_mode,
+};
 use cc_lb_vertex_rewrite::{VertexRoute, build_url, model_id};
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, StatusCode};
@@ -36,13 +36,17 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
+use crate::dynamic_view_builder::CredentialRuntime;
+
 /// What one probe proved about a billing-stopped upstream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProbeResult {
     /// The provider served and metered the inference.
     Recovered,
-    /// The provider rejected the credential itself.
+    /// The provider rejected the stored key itself.
     Invalid,
+    /// The token exchange proved that the federation configuration must change.
+    WifTerminal(&'static str),
     /// The provider still refuses for credit or billing.
     Billing {
         reset: Option<chrono::DateTime<chrono::Utc>>,
@@ -67,32 +71,115 @@ pub(super) async fn check(
     record: &UpstreamRecord,
     model: &str,
 ) -> ProbeResult {
-    probe(api, aead, record, model)
+    let Some(target) = Target::new(aead, record) else {
+        return ProbeResult::Inconclusive;
+    };
+    probe(api, target, model)
         .await
         .unwrap_or(ProbeResult::Inconclusive)
 }
 
-async fn probe(
+pub(super) fn wif_is_terminal(record: &UpstreamRecord) -> bool {
+    record.credential_mode == CredentialMode::Wif
+        && credential_failure_is_terminal_for_mode(
+            record.kind,
+            record.credential_mode,
+            record.last_apply_error.as_deref(),
+        )
+}
+
+pub(super) async fn check_wif(
     api: &AnthropicOrgApi,
-    aead: &AeadService,
+    runtime: &CredentialRuntime,
     record: &UpstreamRecord,
     model: &str,
-) -> Option<ProbeResult> {
-    let target = Target::new(aead, record)?;
+) -> ProbeResult {
+    if cc_lb_wif_runtime::validate_wif_base_url(
+        record.kind,
+        record.base_url.as_ref(),
+        &runtime.wif_config.allowed_upstream_hosts,
+    )
+    .is_err()
+    {
+        return ProbeResult::Inconclusive;
+    }
+    let Some(config) = &record.wif_config else {
+        return ProbeResult::Inconclusive;
+    };
+    let Ok(minter) = cc_lb_wif_runtime::build_two_stage_minter(
+        record.kind,
+        config,
+        &runtime.wif_config,
+        runtime.wif_stage1_transport.clone(),
+        runtime.wif_stage2_transport.clone(),
+    ) else {
+        return ProbeResult::Inconclusive;
+    };
+    check_wif_with_minter(api, &minter, record, model).await
+}
+
+async fn check_wif_with_minter(
+    api: &AnthropicOrgApi,
+    minter: &dyn CredentialMinter,
+    record: &UpstreamRecord,
+    model: &str,
+) -> ProbeResult {
+    if record.credential_mode != CredentialMode::Wif
+        || !record.kind.supports_wif()
+        || !record.enabled
+        || record.deleted_at_unix_secs.is_some()
+        || wif_is_terminal(record)
+    {
+        return ProbeResult::Inconclusive;
+    }
+
+    let per_probe = api.limits().per_probe;
+    let check = async {
+        let minted = match tokio::time::timeout(per_probe, minter.mint()).await {
+            Ok(Ok(token)) => token,
+            Ok(Err(error)) => {
+                return error
+                    .terminal_reason_with(FailurePolicy::Wif)
+                    .map_or(ProbeResult::Inconclusive, ProbeResult::WifTerminal);
+            }
+            Err(_) => return ProbeResult::Inconclusive,
+        };
+        let quota_project = match record.kind {
+            UpstreamKind::GeminiApiKey => minter.quota_project(),
+            UpstreamKind::VertexCredential => minter
+                .quota_project()
+                .or(record.vertex_quota_project_id.as_deref()),
+            _ => None,
+        };
+        let Some(target) = Target::bearer(record, &minted.secret, quota_project) else {
+            return ProbeResult::Inconclusive;
+        };
+        drop(minted);
+        probe(api, target, model)
+            .await
+            .unwrap_or(ProbeResult::Inconclusive)
+    };
+    tokio::time::timeout(per_probe * 3, check)
+        .await
+        .unwrap_or(ProbeResult::Inconclusive)
+}
+
+async fn probe(api: &AnthropicOrgApi, target: Target<'_>, model: &str) -> Option<ProbeResult> {
+    let record = target.record;
     if safe_model(record.kind, model) {
         let (status, body) = send(api, target.inference(model)?).await?;
-        let result = verdict(record.kind, status, &body);
+        let result = verdict(record, status, &body);
         if result != ProbeResult::Inconclusive || !model_rejected(record.kind, status, &body) {
             return Some(result);
         }
     }
     let (status, body) = send(api, target.discovery()?).await?;
     if !status.is_success() {
-        return Some(verdict(record.kind, status, &body));
+        return Some(verdict(record, status, &body));
     }
     let fallback = pick_model(record.kind, &body, model)?;
     let (status, body) = send(api, target.inference(&fallback)?).await?;
-    Some(verdict(record.kind, status, &body))
+    Some(verdict(record, status, &body))
 }
 
 /// An eligible upstream with its credential header, applied as the signer
@@ -101,6 +188,7 @@ struct Target<'a> {
     record: &'a UpstreamRecord,
     auth_name: &'static str,
     auth_value: HeaderValue,
+    quota_project: Option<HeaderValue>,
 }
 
 impl<'a> Target<'a> {
@@ -132,6 +220,23 @@ impl<'a> Target<'a> {
             record,
             auth_name,
             auth_value,
+            quota_project: None,
+        })
+    }
+
+    fn bearer(
+        record: &'a UpstreamRecord,
+        token: &str,
+        quota_project: Option<&str>,
+    ) -> Option<Self> {
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {token}"));
+        let mut auth_value = HeaderValue::from_str(&bearer).ok()?;
+        auth_value.set_sensitive(true);
+        Some(Self {
+            record,
+            auth_name: AUTHORIZATION.as_str(),
+            auth_value,
+            quota_project: quota_project.map(HeaderValue::from_str).transpose().ok()?,
         })
     }
 
@@ -190,7 +295,7 @@ impl<'a> Target<'a> {
                     gemini_body(),
                 )
             }
-            UpstreamKind::VertexApiKey => {
+            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
                 let id = model_id(model).ok()?;
                 (
                     self.vertex_url(VertexRoute::Generate, Some(id), "")?,
@@ -208,7 +313,7 @@ impl<'a> Target<'a> {
             UpstreamKind::AnthropicApiKey => self.url("/v1/models", Some("limit=1000"))?,
             UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => self.url("/v1/models", None)?,
             UpstreamKind::GeminiApiKey => self.url("/v1beta/models", Some("pageSize=1000"))?,
-            UpstreamKind::VertexApiKey => {
+            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
                 self.vertex_url(VertexRoute::Models, None, "pageSize=1000")?
             }
             _ => return None,
@@ -227,6 +332,9 @@ impl<'a> Target<'a> {
             .uri(url.as_str())
             .header(ACCEPT, "application/json")
             .header(self.auth_name, self.auth_value.clone());
+        if let Some(quota_project) = &self.quota_project {
+            builder = builder.header("x-goog-user-project", quota_project.clone());
+        }
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
@@ -274,7 +382,9 @@ fn safe_model(kind: UpstreamKind, model: &str) -> bool {
         && !model.contains("..")
         && (!matches!(
             kind,
-            UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey
+            UpstreamKind::GeminiApiKey
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
         ) || model_id(model).is_ok())
 }
 
@@ -306,7 +416,9 @@ fn model_rejected(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> bool {
                     || (message.contains("model")
                         && (message.contains("does not exist") || message.contains("not found"))))
         }
-        UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey => {
+        UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential => {
             status == StatusCode::NOT_FOUND
                 && text("/error/status") == "NOT_FOUND"
                 && text("/error/message")
@@ -316,7 +428,6 @@ fn model_rejected(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> bool {
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::VertexCredential
         | UpstreamKind::XaiOauth => false,
     }
 }
@@ -369,9 +480,9 @@ fn pick_model(kind: UpstreamKind, body: &[u8], rejected: &str) -> Option<String>
         UpstreamKind::AnthropicApiKey => ("claude-", &["haiku", "sonnet"]),
         UpstreamKind::OpenaiApiKey => ("gpt-", &["nano", "mini"]),
         UpstreamKind::XaiApiKey => ("grok-", &["mini", "fast"]),
-        UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey => {
-            ("gemini-", &["flash-lite", "flash"])
-        }
+        UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential => ("gemini-", &["flash-lite", "flash"]),
         _ => return None,
     };
     let list: ModelList = serde_json::from_slice(body).ok()?;
@@ -435,9 +546,9 @@ async fn send(api: &AnthropicOrgApi, request: Request<Full<Bytes>>) -> Option<(S
         .flatten()
 }
 
-fn verdict(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> ProbeResult {
+fn verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeResult {
     if status.is_success() {
-        return if metered(kind, body) {
+        return if metered(record.kind, body) {
             ProbeResult::Recovered
         } else {
             ProbeResult::Inconclusive
@@ -449,9 +560,9 @@ fn verdict(kind: UpstreamKind, status: StatusCode, body: &[u8]) -> ProbeResult {
     let Ok(error) = sonic_rs::from_slice::<serde_json::Value>(body) else {
         return ProbeResult::Inconclusive;
     };
-    match classify_value(kind, status.as_u16(), &error) {
+    match classify_value_for_upstream(record, status.as_u16(), &error) {
         Some(ApiKeyStopReason::Billing) => {
-            let reset = if kind == UpstreamKind::AnthropicApiKey {
+            let reset = if record.kind == UpstreamKind::AnthropicApiKey {
                 error
                     .pointer("/error/message")
                     .and_then(serde_json::Value::as_str)
@@ -541,24 +652,25 @@ fn metered(kind: UpstreamKind, body: &[u8]) -> bool {
                 completion.object == "chat.completion" && completion.usage.prompt_tokens > 0
             })
         }
-        UpstreamKind::GeminiApiKey | UpstreamKind::VertexApiKey => {
-            serde_json::from_slice::<GenerateContent>(body)
-                .is_ok_and(|response| response.usage_metadata.prompt_token_count > 0)
-        }
+        UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential => serde_json::from_slice::<GenerateContent>(body)
+            .is_ok_and(|response| response.usage_metadata.prompt_token_count > 0),
         UpstreamKind::AnthropicOauth
         | UpstreamKind::OpenaiOauth
         | UpstreamKind::GeminiOauth
-        | UpstreamKind::VertexCredential
         | UpstreamKind::XaiOauth => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use axum::Router;
     use axum::extract::Request as AxumRequest;
+    use cc_lb_credential_runtime::{MintError, MintedCredential};
     use cc_lb_domain::{VertexApiVersion, VertexTarget, VertexUpstreamConfig};
     use http::HeaderMap;
     use serde_json::Value;
@@ -567,6 +679,46 @@ mod tests {
     use super::*;
 
     const KEY: &str = "sk-probe-test-key-0001";
+    const WIF_TOKEN: &str = "wif-probe-test-token";
+
+    #[derive(Debug)]
+    struct ProbeMinter {
+        error: Option<MintError>,
+        quota_project: Option<&'static str>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialMinter for ProbeMinter {
+        async fn mint(&self) -> Result<MintedCredential, MintError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(error) = self.error {
+                return Err(error);
+            }
+            Ok(MintedCredential {
+                secret: zeroize::Zeroizing::new(WIF_TOKEN.to_owned()),
+                expires_at_unix: u64::MAX,
+                quota_project: self.quota_project.map(str::to_owned),
+                anthropic_grant: None,
+            })
+        }
+
+        fn metric_provider(&self) -> &'static str {
+            "test"
+        }
+
+        fn metric_auth_kind(&self) -> &'static str {
+            "test"
+        }
+
+        fn failure_policy(&self) -> FailurePolicy {
+            FailurePolicy::Wif
+        }
+
+        fn quota_project(&self) -> Option<&str> {
+            self.quota_project
+        }
+    }
 
     #[derive(Debug)]
     struct Seen {
@@ -650,6 +802,16 @@ mod tests {
                 aead.encrypt(KEY.as_bytes(), id.as_bytes())
                     .expect("encrypt key"),
             ),
+            ..UpstreamRecord::default()
+        }
+    }
+
+    fn wif_record(kind: UpstreamKind, base: Url) -> UpstreamRecord {
+        UpstreamRecord {
+            kind,
+            enabled: true,
+            credential_mode: CredentialMode::Wif,
+            base_url: Some(base),
             ..UpstreamRecord::default()
         }
     }
@@ -810,6 +972,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wif_recovery_sends_native_metered_inference_with_effective_bearer_headers() {
+        for (kind, model, path, response) in [
+            (
+                UpstreamKind::AnthropicApiKey,
+                "claude-haiku-4-5",
+                "/v1/messages",
+                ANTHROPIC_OK,
+            ),
+            (
+                UpstreamKind::OpenaiApiKey,
+                "gpt-5-mini",
+                "/v1/responses",
+                r#"{"object":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":1}}"#,
+            ),
+            (
+                UpstreamKind::GeminiApiKey,
+                "gemini-2.5-flash",
+                "/v1beta/models/gemini-2.5-flash:generateContent",
+                GEMINI_OK,
+            ),
+            (
+                UpstreamKind::VertexCredential,
+                "gemini-2.5-flash",
+                "/v1/projects/probe-project/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+                GEMINI_OK,
+            ),
+        ] {
+            let (base, log) = fake(
+                StatusCode::OK,
+                Bytes::from_static(response.as_bytes()),
+                None,
+            )
+            .await;
+            let mut record = wif_record(kind, base);
+            let minter = ProbeMinter {
+                error: None,
+                quota_project: (kind == UpstreamKind::GeminiApiKey).then_some("gemini-quota"),
+                calls: AtomicUsize::new(0),
+            };
+            if kind == UpstreamKind::AnthropicApiKey {
+                record.workspace_id = Some("workspace-probe".to_owned());
+            }
+            if kind == UpstreamKind::VertexCredential {
+                record.vertex = Some(VertexUpstreamConfig {
+                    target: VertexTarget::Regional {
+                        project_id: "probe-project".into(),
+                        location: "us-central1".into(),
+                    },
+                    api_version: VertexApiVersion::V1,
+                });
+                record.vertex_quota_project_id = Some("vertex-quota".to_owned());
+            }
+
+            assert_eq!(
+                check_wif_with_minter(&api(), &minter, &record, model).await,
+                ProbeResult::Recovered,
+                "{kind:?}"
+            );
+            assert_eq!(minter.calls.load(Ordering::Relaxed), 1);
+            let seen = only(&log);
+            assert_eq!(seen.method, Method::POST);
+            assert_eq!(seen.path_and_query, path);
+            assert_eq!(
+                header(&seen, "authorization"),
+                Some("Bearer wif-probe-test-token")
+            );
+            assert_eq!(header(&seen, "x-api-key"), None);
+            assert_eq!(header(&seen, "x-goog-api-key"), None);
+            match kind {
+                UpstreamKind::AnthropicApiKey => {
+                    assert_eq!(header(&seen, "anthropic-version"), Some(ANTHROPIC_VERSION));
+                    assert_eq!(
+                        header(&seen, ANTHROPIC_WORKSPACE_ID_HEADER),
+                        Some("workspace-probe")
+                    );
+                    assert_eq!(json_body(&seen)["max_tokens"], 1);
+                }
+                UpstreamKind::OpenaiApiKey => {
+                    assert_eq!(json_body(&seen)["store"], false);
+                }
+                UpstreamKind::GeminiApiKey => {
+                    assert_eq!(header(&seen, "x-goog-user-project"), Some("gemini-quota"));
+                    assert_eq!(json_body(&seen), gemini_body());
+                }
+                UpstreamKind::VertexCredential => {
+                    assert_eq!(header(&seen, "x-goog-user-project"), Some("vertex-quota"));
+                    assert_eq!(json_body(&seen), gemini_body());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn wif_inference_requires_metering_and_does_not_latch_bearer_rejections() {
+        for (status, body, expected) in [
+            (StatusCode::OK, r#"{"ok":true}"#, ProbeResult::Inconclusive),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+                ProbeResult::Inconclusive,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#,
+                ProbeResult::Billing { reset: None },
+            ),
+        ] {
+            let (base, log) = fake(status, Bytes::from_static(body.as_bytes()), None).await;
+            let record = wif_record(UpstreamKind::AnthropicApiKey, base);
+            let minter = ProbeMinter {
+                error: None,
+                quota_project: None,
+                calls: AtomicUsize::new(0),
+            };
+            assert_eq!(
+                check_wif_with_minter(&api(), &minter, &record, "claude-haiku-4-5").await,
+                expected
+            );
+            only(&log);
+        }
+    }
+
+    #[tokio::test]
+    async fn wif_mint_latches_only_definitive_exchange_errors_and_never_sends_inference() {
+        let (base, log) = fake(
+            StatusCode::OK,
+            Bytes::from_static(ANTHROPIC_OK.as_bytes()),
+            None,
+        )
+        .await;
+        let mut record = wif_record(UpstreamKind::AnthropicApiKey, base);
+        let terminal = "wif_reconfiguration_required";
+        for (error, expected) in [
+            (
+                MintError::UnauthorizedClient,
+                ProbeResult::WifTerminal(terminal),
+            ),
+            (MintError::Unauthorized, ProbeResult::Inconclusive),
+            (MintError::InvalidGrant, ProbeResult::Inconclusive),
+        ] {
+            let minter = ProbeMinter {
+                error: Some(error),
+                quota_project: None,
+                calls: AtomicUsize::new(0),
+            };
+            assert_eq!(
+                check_wif_with_minter(&api(), &minter, &record, "claude-haiku-4-5").await,
+                expected
+            );
+            record.last_apply_error = Some(terminal.to_owned());
+            assert_eq!(
+                check_wif_with_minter(&api(), &minter, &record, "claude-haiku-4-5").await,
+                ProbeResult::Inconclusive
+            );
+            assert_eq!(minter.calls.load(Ordering::Relaxed), 1);
+            record.last_apply_error = None;
+        }
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn success_without_provider_usage_is_inconclusive() {
         for body in [
             r#"{"type":"message","usage":{"input_tokens":0,"output_tokens":0}}"#,
@@ -852,8 +1176,12 @@ mod tests {
             (VertexApiKey, r#"{"usageMetadata":{"promptTokenCount":2}}"#),
         ];
         for (kind, body) in recovered {
+            let record = UpstreamRecord {
+                kind,
+                ..Default::default()
+            };
             assert_eq!(
-                verdict(kind, StatusCode::OK, body.as_bytes()),
+                verdict(&record, StatusCode::OK, body.as_bytes()),
                 ProbeResult::Recovered,
                 "{kind:?} {body}"
             );
@@ -909,8 +1237,12 @@ mod tests {
             ),
         ];
         for (kind, body) in inconclusive {
+            let record = UpstreamRecord {
+                kind,
+                ..Default::default()
+            };
             assert_eq!(
-                verdict(kind, StatusCode::OK, body.as_bytes()),
+                verdict(&record, StatusCode::OK, body.as_bytes()),
                 ProbeResult::Inconclusive,
                 "{kind:?} {body}"
             );

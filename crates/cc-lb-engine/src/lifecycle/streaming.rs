@@ -956,27 +956,23 @@ async fn collect_xai_error_matching(
     }
 }
 
-/// Only a stored static key can be stopped: a WIF-minted credential is
-/// replaced by the next exchange, so its rejection proves nothing durable.
-pub(super) fn api_key_stop_applies(record: &cc_lb_storage_api::UpstreamRecord) -> bool {
-    record.kind.credential_kind() == cc_lb_domain::CredentialKind::ApiKey
-        && record.credential_mode == cc_lb_domain::CredentialMode::StoredSecret
-}
-
 /// 401 and xAI's invalid-key 400 already pass through the signer path.
 pub(super) fn is_api_key_stop_candidate(
     record: &cc_lb_storage_api::UpstreamRecord,
     status: StatusCode,
 ) -> bool {
     use cc_lb_domain::Provider;
-    api_key_stop_applies(record)
-        && matches!(
-            (record.kind.provider(), status.as_u16()),
-            (Provider::Anthropic, 400 | 402 | 429)
-                | (Provider::Openai, 429)
-                | (Provider::Gemini, 400 | 402 | 403)
-                | (Provider::Xai, 403)
-        )
+    use cc_lb_storage_api::ApiKeyStopReason;
+
+    let reason = match (record.kind.provider(), status.as_u16()) {
+        (Provider::Anthropic, 400 | 402 | 429)
+        | (Provider::Openai, 429)
+        | (Provider::Gemini, 402 | 403)
+        | (Provider::Xai, 403) => ApiKeyStopReason::Billing,
+        (Provider::Gemini, 400) => ApiKeyStopReason::Invalid,
+        _ => return false,
+    };
+    cc_lb_control::api_key_stop::stop_applies(record, reason)
 }
 
 pub(super) enum ErrorInspection<T> {
@@ -993,9 +989,8 @@ pub(super) async fn collect_api_key_stop(
     nonblocking: bool,
 ) -> ErrorInspection<cc_lb_storage_api::ApiKeyStopReason> {
     let status = response.status();
-    let kind = record.kind;
     collect_error_classified(response, nonblocking, |body| {
-        cc_lb_control::api_key_stop::classify(kind, status.as_u16(), body)
+        cc_lb_control::api_key_stop::classify_for_upstream(record, status.as_u16(), body)
     })
     .await
 }
@@ -1006,7 +1001,13 @@ pub(super) fn classify_collected_api_key_stop(
     record: &cc_lb_storage_api::UpstreamRecord,
     collected: &CollectedResponse,
 ) -> Option<cc_lb_storage_api::ApiKeyStopReason> {
-    if !api_key_stop_applies(record) {
+    use cc_lb_control::api_key_stop::{classify_for_upstream, stop_applies};
+    use cc_lb_storage_api::ApiKeyStopReason;
+
+    if !stop_applies(record, ApiKeyStopReason::Billing)
+        || (collected.status == StatusCode::UNAUTHORIZED
+            && !stop_applies(record, ApiKeyStopReason::Invalid))
+    {
         return None;
     }
     let body = collected.body.as_deref()?;
@@ -1017,7 +1018,7 @@ pub(super) fn classify_collected_api_key_stop(
     )
     .ok()
     .flatten()?;
-    cc_lb_control::api_key_stop::classify(record.kind, collected.status.as_u16(), &decoded)
+    classify_for_upstream(record, collected.status.as_u16(), &decoded)
 }
 
 /// Reads an error body within the collection bounds and hands the decoded

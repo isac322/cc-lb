@@ -90,7 +90,9 @@ pub enum FailurePolicy {
         invalid_grant_reason: &'static str,
         invalid_client_reason: &'static str,
     },
-    /// Keyless workload identity credentials never write terminal DB latches across replicas.
+    /// Only explicit configuration failures from the WIF exchange are terminal.
+    Wif,
+    /// All mint failures back off locally.
     ReplicaLocalBackoffOnly,
 }
 
@@ -173,6 +175,7 @@ pub enum MintError {
     InvalidGrantTerminal,
     InvalidClient,
     UnauthorizedClient,
+    UnsupportedGrantType,
     InvalidScope,
     Unauthorized,
     PermissionDenied,
@@ -187,20 +190,25 @@ pub enum MintError {
 
 impl MintError {
     pub const fn terminal_reason_with(self, policy: FailurePolicy) -> Option<&'static str> {
-        let FailurePolicy::LatchTerminal {
-            invalid_grant_reason,
-            invalid_client_reason,
-        } = policy
-        else {
-            return None;
-        };
-        match self {
-            Self::InvalidGrantTerminal => Some(invalid_grant_reason),
-            Self::InvalidClient
-            | Self::UnauthorizedClient
-            | Self::InvalidScope
-            | Self::Unauthorized => Some(invalid_client_reason),
-            _ => None,
+        match policy {
+            FailurePolicy::LatchTerminal {
+                invalid_grant_reason,
+                invalid_client_reason,
+            } => match self {
+                Self::InvalidGrantTerminal => Some(invalid_grant_reason),
+                Self::InvalidClient
+                | Self::UnauthorizedClient
+                | Self::InvalidScope
+                | Self::Unauthorized => Some(invalid_client_reason),
+                _ => None,
+            },
+            FailurePolicy::Wif => match self {
+                Self::UnauthorizedClient | Self::UnsupportedGrantType | Self::InvalidScope => {
+                    Some("wif_reconfiguration_required")
+                }
+                _ => None,
+            },
+            FailurePolicy::ReplicaLocalBackoffOnly => None,
         }
     }
 
@@ -226,6 +234,7 @@ impl MintError {
             | Self::InvalidGrantTerminal
             | Self::InvalidClient
             | Self::UnauthorizedClient
+            | Self::UnsupportedGrantType
             | Self::InvalidScope
             | Self::Unauthorized
             | Self::ResponseTooLarge
@@ -245,6 +254,7 @@ impl fmt::Display for MintError {
             Self::InvalidGrantTerminal => "token_invalid_grant_terminal",
             Self::InvalidClient => "token_invalid_client",
             Self::UnauthorizedClient => "token_unauthorized_client",
+            Self::UnsupportedGrantType => "token_unsupported_grant_type",
             Self::InvalidScope => "token_invalid_scope",
             Self::Unauthorized => "token_unauthorized",
             Self::PermissionDenied => "token_permission_denied",

@@ -508,20 +508,17 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
     (candidates, selected_matches)
 }
 
-/// Excludes upstreams whose credentials are known dead: OAuth accounts that
-/// need an operator reconnect and any upstream whose last apply failed.
+/// Excludes upstreams with a credential stop, a terminal credential failure,
+/// or a failed configuration apply.
 pub(super) fn upstream_credentials_routable(view: &DynamicView, upstream: &UpstreamRecord) -> bool {
     if view.api_key_stops.is_blocked(upstream) {
         return false;
     }
-    if matches!(
+    if cc_lb_storage_api::credential_failure_is_terminal_for_mode(
         upstream.kind,
-        StorageUpstreamKind::AnthropicOauth
-            | StorageUpstreamKind::OpenaiOauth
-            | StorageUpstreamKind::GeminiOauth
-            | StorageUpstreamKind::XaiOauth
-    ) && cc_lb_oauth_protocol::refresh_requires_reconnect(upstream.last_apply_error.as_deref())
-    {
+        upstream.credential_mode,
+        upstream.last_apply_error.as_deref(),
+    ) {
         return false;
     }
     !view

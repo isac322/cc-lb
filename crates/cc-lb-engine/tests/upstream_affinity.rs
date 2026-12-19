@@ -1519,7 +1519,7 @@ async fn invalid_api_key_reasoning_owner_401_is_not_stripped_onto_fallback() {
 }
 
 #[tokio::test]
-async fn event_stream_labeled_quota_json_never_strips_owner_reasoning() {
+async fn wif_event_stream_labeled_quota_json_never_strips_owner_reasoning() {
     let origin = Uuid::from_u128(0xa);
     let store = Arc::new(MemoryAffinityStore::default());
     let replay = learn_openai_reasoning_owner(&store, origin).await;
@@ -1531,7 +1531,8 @@ async fn event_stream_labeled_quota_json_never_strips_owner_reasoning() {
         ),
         ResponseSpec::Json(json!({"id":"resp-fallback","object":"response","output":[]})),
     ]);
-    let owner = openai_upstream_record(origin, "origin", true);
+    let mut owner = openai_upstream_record(origin, "origin", true);
+    owner.credential_mode = cc_lb_domain::CredentialMode::Wif;
     let (proxy, view) = lifecycle_without_refresh(
         vec![
             owner.clone(),

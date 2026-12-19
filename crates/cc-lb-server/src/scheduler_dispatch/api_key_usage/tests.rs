@@ -106,17 +106,21 @@ impl cc_lb_wif::Stage2Transport for WifExchange {
                 release.await.unwrap();
             }
         }
-        Ok(cc_lb_wif::Stage2Response {
-            status: self.status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&json!({
+        let body = if self.status == 400 {
+            json!({"error": self.scope})
+        } else {
+            json!({
                 "access_token": WIF_TOKEN,
                 "expires_in": 3_153_600_000_i64,
                 "scope": self.scope,
                 "token_type": "Bearer",
                 "workspace_id": WIF_WORKSPACE,
-            }))
-            .unwrap(),
+            })
+        };
+        Ok(cc_lb_wif::Stage2Response {
+            status: self.status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
         })
     }
 }
@@ -360,6 +364,14 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
             wif_case("org:admin", 200, None, status, false).await;
         h.tick_with(&dispatch).await;
         let row = h.details(upstream.id).await;
+        assert!(
+            UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_apply_error
+                .is_none()
+        );
         assert_eq!(row.usage_report_state, state);
         assert_eq!(row.usage_poll_failures, failures);
         assert_eq!(row.usage_next_poll_after_unix_secs, next_poll);
@@ -374,6 +386,14 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
         wif_case("org:admin", 401, None, StatusCode::OK, false).await;
     h.tick_with(&dispatch).await;
     let row = h.details(upstream.id).await;
+    assert!(
+        UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_apply_error
+            .is_none()
+    );
     assert_eq!(row.usage_poll_failures, 1);
     assert!(row.wif_principal.is_none());
     assert!(!format!("{row:?}").contains(WIF_TOKEN));
@@ -395,6 +415,63 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
     );
     assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_wif_terminal_usage_mint_stops_scheduler_until_verified_clear() {
+    let (h, mut dispatch, upstream, rejected, requests) =
+        wif_case("unauthorized_client", 400, None, StatusCode::OK, false).await;
+    h.tick_with(&dispatch).await;
+    let stopped = UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped.last_apply_error.as_deref(),
+        Some("wif_reconfiguration_required")
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    dispatch.replica_id = Some(Uuid::new_v4());
+    let refresh = cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob::new(upstream.id);
+    assert_eq!(
+        dispatch.dispatch_oauth_refresh(refresh).await.unwrap(),
+        cc_lb_scheduler::retry::JobOutcome::Skip
+    );
+    let warmup = cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob::new(upstream.id, h.now());
+    assert_eq!(
+        dispatch.dispatch_warmup(warmup).await.unwrap(),
+        cc_lb_scheduler::retry::JobOutcome::Skip
+    );
+    assert_eq!(rejected.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(requests.lock().unwrap().is_empty());
+
+    assert!(
+        h.storage
+            .clear_wif_credential_failure(stopped.id, stopped.revision)
+            .await
+            .unwrap()
+    );
+    let restored = Arc::new(WifExchange {
+        calls: Default::default(),
+        scope: "org:admin",
+        status: 200,
+        gate: None,
+    });
+    dispatch.wif_usage_tokens = Arc::new(super::WifUsageTokens {
+        stage2: restored.clone(),
+        ..Default::default()
+    });
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    assert_eq!(restored.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!requests.lock().unwrap().is_empty());
+    assert_eq!(
+        h.details(upstream.id).await.usage_report_state,
+        Some(ApiKeyOrgCapability::Ok)
+    );
 }
 
 #[tokio::test]

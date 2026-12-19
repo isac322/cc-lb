@@ -3087,9 +3087,13 @@ async fn check_stored_vertex(
             .ok_or_else(|| UpstreamError::Internal {
                 detail: "vertex WIF upstream missing wif_config".to_owned(),
             })?;
-        let minted =
-            super::wif::mint_wif_for_preflight(state, UpstreamKind::VertexCredential, wif_config)
-                .await?;
+        let minted = super::wif::mint_wif_for_preflight(
+            state,
+            UpstreamKind::VertexCredential,
+            wif_config,
+            None,
+        )
+        .await?;
         let outcome = super::api_key::preflight::vertex_api_key_preflight_bearer(
             state,
             config,

@@ -917,6 +917,7 @@ pub(super) async fn mint_wif_for_preflight(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
+    stored: Option<&cc_lb_storage_api::UpstreamRecord>,
 ) -> Result<cc_lb_wif::MintedCredential, UpstreamError> {
     // Split admin-server deployments run without runtime proxy lifecycle ports
     // and must fail closed instead of attempting token acquisition/exchanges.
@@ -949,13 +950,35 @@ pub(super) async fn mint_wif_for_preflight(
                     detail: err.to_string(),
                 },
             })?;
-    minter
-        .mint_wif()
-        .await
-        .map_err(|error| UpstreamError::BadRequest {
-            error: "wif_preflight_failed",
-            detail: error.to_string(),
-        })
+    match minter.mint_wif().await {
+        Ok(credential) => Ok(credential),
+        Err(error) => {
+            // Only an explicit check of the saved credential can affect routing.
+            if let Some(record) = stored
+                && record.enabled
+                && let Some(reason) = error.terminal_reason()
+            {
+                let update = cc_lb_storage_api::UpstreamStatusUpdate {
+                    last_apply_error: Some(Some(reason.to_owned())),
+                    expected_spec_revision: Some(record.revision),
+                    ..Default::default()
+                };
+                match storage_arc(state)?.set_status(record.id, update).await {
+                    Ok(()) => {
+                        if let Err(error) = super::apply_dynamic_view_after_mutation(state).await {
+                            tracing::error!(%error, "WIF credential exclusion awaits reconciliation");
+                        }
+                    }
+                    Err(StorageError::Conflict { .. }) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(UpstreamError::BadRequest {
+                error: "wif_preflight_failed",
+                detail: error.to_string(),
+            })
+        }
+    }
 }
 
 fn finalize_wif_stage3_for_submit(
@@ -1295,7 +1318,7 @@ async fn install_upstream_wif_credential(
     let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        let updated = match UpstreamStore::set_wif_credential_with_options(
+        let mut updated = match UpstreamStore::set_wif_credential_with_options(
             storage.as_ref(),
             current.id,
             current.revision,
@@ -1322,6 +1345,21 @@ async fn install_upstream_wif_credential(
             Err(error) => return Err(error.into()),
         };
 
+        // A verified save can restore an unchanged identity after the operator
+        // repairs the provider's policy. A skipped check cannot prove that.
+        if !body.skip_preflight
+            && cc_lb_storage_api::credential_failure_is_terminal_for_mode(
+                updated.kind,
+                updated.credential_mode,
+                updated.last_apply_error.as_deref(),
+            )
+            && storage
+                .clear_wif_credential_failure(updated.id, updated.revision)
+                .await?
+        {
+            updated.revision += 1;
+            updated.last_apply_error = None;
+        }
         let mut fields_changed = vec!["wif_config"];
         if vertex_project_update.is_some() && updated.vertex != current.vertex {
             fields_changed.push("project_id");

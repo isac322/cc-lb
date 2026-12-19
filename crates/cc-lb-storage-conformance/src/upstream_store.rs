@@ -5,8 +5,9 @@ use cc_lb_aead::{AeadService, EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_clock::{ClockHandle, TestClock, unix_secs};
 use cc_lb_storage_api::upstream::{
     CredentialMode, UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStatusUpdate,
-    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WifConfig, canonical_wif_config_hash,
-    credential_failure_is_terminal_for_mode, has_sticky_credential_failure_for_mode,
+    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WIF_RECONFIGURATION_REQUIRED, WifConfig,
+    canonical_wif_config_hash, credential_failure_is_terminal_for_mode,
+    has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::{StorageError, StorageResult, validate_identifier};
 use tokio::sync::Mutex;
@@ -147,6 +148,11 @@ impl UpstreamStore for MemoryUpstreamStore {
                 reason: err.message,
             })?;
         let wif_config_hash = canonical_wif_config_hash(&wif_config)?;
+        let identity_changed = record.credential_mode != CredentialMode::Wif
+            || record.wif_config_hash.as_deref() != Some(wif_config_hash.as_str())
+            || base_url_update
+                .as_ref()
+                .is_some_and(|url| url != &record.base_url);
         record.credential_mode = CredentialMode::Wif;
         if record.kind == UpstreamKind::VertexCredential {
             record.vertex_credential_type = None;
@@ -169,7 +175,9 @@ impl UpstreamStore for MemoryUpstreamStore {
         record.oauth_credentials = None;
         record.wif_config = Some(wif_config);
         record.wif_config_hash = Some(wif_config_hash);
-        record.last_apply_error = None;
+        if identity_changed {
+            record.last_apply_error = None;
+        }
         record.revision += 1;
         record.owner_epoch += 1;
         record.updated_at_unix_secs = now;
@@ -233,6 +241,9 @@ impl UpstreamStore for MemoryUpstreamStore {
                 record.name = name;
             }
             if let Some(base_url) = update.base_url {
+                if record.credential_mode == CredentialMode::Wif && record.base_url != base_url {
+                    record.last_apply_error = None;
+                }
                 record.base_url = base_url;
             }
             if let Some(enabled) = update.enabled {
@@ -294,6 +305,23 @@ impl UpstreamStore for MemoryUpstreamStore {
             if expected_revision.is_some_and(|expected| record.revision != expected) {
                 return Err(conflict("stale upstream spec revision"));
             }
+            let reports_wif_terminal = record.credential_mode == CredentialMode::Wif
+                && last_apply_error.as_ref().and_then(Option::as_deref)
+                    == Some(WIF_RECONFIGURATION_REQUIRED);
+            if reports_wif_terminal {
+                if expected_revision.is_none()
+                    || !record.enabled
+                    || record.deleted_at_unix_secs.is_some()
+                {
+                    return Err(conflict(
+                        "terminal WIF status requires an enabled upstream at the observed revision",
+                    ));
+                }
+                if record.last_apply_error.as_deref() != Some(WIF_RECONFIGURATION_REQUIRED) {
+                    record.revision += 1;
+                    record.updated_at_unix_secs = unix_secs(self.clock.now());
+                }
+            }
             if let Some(value) = last_apply_error
                 && (!has_sticky_credential_failure_for_mode(
                     record.kind,
@@ -317,6 +345,28 @@ impl UpstreamStore for MemoryUpstreamStore {
         })
         .await?;
         Ok(())
+    }
+
+    async fn clear_wif_credential_failure(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+    ) -> StorageResult<bool> {
+        let mut records = self.records.lock().await;
+        let Some(record) = records.iter_mut().find(|record| {
+            record.id == id
+                && record.revision == expected_revision
+                && record.enabled
+                && record.deleted_at_unix_secs.is_none()
+                && record.credential_mode == CredentialMode::Wif
+                && record.last_apply_error.as_deref() == Some(WIF_RECONFIGURATION_REQUIRED)
+        }) else {
+            return Ok(false);
+        };
+        record.last_apply_error = None;
+        record.revision += 1;
+        record.updated_at_unix_secs = unix_secs(self.clock.now());
+        Ok(true)
     }
 
     async fn store_oauth_tokens(

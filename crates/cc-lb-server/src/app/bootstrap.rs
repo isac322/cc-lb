@@ -1550,6 +1550,7 @@ pub(super) async fn build_runtime_with_storage_core(
             storage.clone(),
             anthropic_org_api.clone(),
             aead.clone(),
+            stores.vertex_state.clone(),
             scheduler_cancel.clone(),
         )));
         tasks

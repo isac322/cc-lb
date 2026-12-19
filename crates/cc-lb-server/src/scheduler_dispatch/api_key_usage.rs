@@ -42,6 +42,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::vertex_status::wif_requires_reconfiguration;
+
 use super::SchedulerDispatch;
 use super::storage::storage_scheduler_error;
 
@@ -113,6 +115,7 @@ pub(super) enum PollLabel {
     NotConfigured,
     Unavailable,
     NotApplicable,
+    CredentialBlocked,
     NoSubject,
     Conflict,
     /// Another poller holds the upstream's claim; this cycle made no call.
@@ -135,6 +138,7 @@ impl PollLabel {
             Self::NotConfigured => "not_configured",
             Self::Unavailable => "unavailable",
             Self::NotApplicable => "not_applicable",
+            Self::CredentialBlocked => "credential_blocked",
             Self::NoSubject => "no_subject",
             Self::Conflict => "conflict",
             Self::ClaimLost => "claim_lost",
@@ -152,6 +156,7 @@ impl PollLabel {
             Self::DecryptFailed | Self::Unavailable => "unavailable",
             Self::NotConfigured => "not_configured",
             Self::NotApplicable => "not_applicable",
+            Self::CredentialBlocked => "credential_blocked",
             Self::NoSubject => "no_subject",
             Self::Conflict => "conflict",
             Self::ClaimLost => "claim_lost",
@@ -166,7 +171,12 @@ impl PollLabel {
     const fn is_failure(self) -> bool {
         !matches!(
             self,
-            Self::Success | Self::Probed | Self::NotApplicable | Self::ClaimLost | Self::Conflict
+            Self::Success
+                | Self::Probed
+                | Self::NotApplicable
+                | Self::CredentialBlocked
+                | Self::ClaimLost
+                | Self::Conflict
         )
     }
 }
@@ -331,6 +341,9 @@ impl SchedulerDispatch {
             mut upstream,
             details,
         } = candidate;
+        if wif_requires_reconfiguration(&upstream) {
+            return PollLabel::CredentialBlocked;
+        }
         let provider = upstream.kind.provider();
         let failures = details.as_ref().map_or(0, |row| row.usage_poll_failures);
         // Organization reporting never uses the serving credential for
@@ -539,11 +552,19 @@ impl SchedulerDispatch {
             ) else {
                 return wif_mint_failed(outcome);
             };
-            let Ok(Ok(minted)) =
-                tokio::time::timeout_at(window.exchange_deadline, minter.mint()).await
-            else {
-                return wif_mint_failed(outcome);
-            };
+            let minted =
+                match tokio::time::timeout_at(window.exchange_deadline, minter.mint()).await {
+                    Ok(Ok(minted)) => minted,
+                    Ok(Err(error)) => {
+                        self.stores
+                            .vertex_state
+                            .status_sink
+                            .report_wif_mint_error(upstream, error)
+                            .await;
+                        return wif_mint_failed(outcome);
+                    }
+                    Err(_) => return wif_mint_failed(outcome),
+                };
             let minted = Arc::new(minted);
             self.wif_usage_tokens.entries.lock().insert(
                 upstream.id,
@@ -1392,6 +1413,7 @@ impl SchedulerDispatch {
         if !(current.revision != polled.revision
             && current.deleted_at_unix_secs.is_none()
             && current.enabled
+            && !wif_requires_reconfiguration(&current)
             && current.owner_epoch == polled.owner_epoch
             && current.kind == polled.kind
             && current.credential_mode == polled.credential_mode
