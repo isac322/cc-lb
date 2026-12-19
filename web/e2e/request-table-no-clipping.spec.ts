@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const NOW_SEC = 1_794_683_225;
 
@@ -771,5 +771,15 @@ for (const route of [
       result.chipClientWidth! + 1,
     );
     expect(result.tailRight).toBeLessThanOrEqual(result.innerRight! + 0.5);
+
+    await page
+      .getByRole('row', { name: 'View request evt-review', exact: true })
+      .press('Enter');
+    await expect(page.getByRole('dialog', { name: 'Request detail' })).toBeVisible();
+    await expect.poll(() => uiSdkFor(page).read({
+      component: 'dialog',
+      label: 'Request detail',
+      state: { open: true },
+    })).toHaveLength(1);
   });
 }

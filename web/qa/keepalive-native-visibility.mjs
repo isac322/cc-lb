@@ -1386,6 +1386,18 @@ async function run() {
         );
       }
     }
+    // Keep SDK inspection outside every timed interval and heap sample.
+    for (const state of targetStates) {
+      const observation = await state.page
+        .evaluate(async () => {
+          const bridge = globalThis.__ccLbQaUiSdk;
+          if (typeof bridge?.observe !== 'function')
+            return { status: 'unavailable' };
+          return { status: 'observed', counts: await bridge.observe() };
+        })
+        .catch(() => ({ status: 'failed' }));
+      ledger.push('ui_sdk_observation', state.target.dataset, observation);
+    }
   } catch (error) {
     status = error instanceof NativeProofBlockedError ? 'BLOCKED' : 'FAIL';
     failure = {
@@ -1506,6 +1518,7 @@ async function run() {
       ),
     },
     observation_contract: {
+      sdk_observation: 'counts_only_after_all_network_heap_and_paint_measurements',
       visible_each_ms: visibleMs,
       hidden_all_ms: hiddenMs,
       minimum_visible_each_ms: MIN_VISIBLE_MS,

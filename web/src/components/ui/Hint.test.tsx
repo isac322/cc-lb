@@ -6,8 +6,8 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSdkUser, focusSdk } from '../../lib/test-utils/ui-sdk';
 import { Hint } from './primitives';
 
 function hover(trigger: HTMLElement) {
@@ -27,7 +27,8 @@ describe('Hint', () => {
   it('keeps the pressed button mounted when focus opens the hint', async () => {
     vi.useRealTimers();
     const onClick = vi.fn();
-    const user = userEvent.setup();
+    const user = createSdkUser();
+    const { sdk: agent } = user;
     render(
       <Hint label="Tooltip Content">
         <button type="button" onClick={onClick}>
@@ -42,9 +43,15 @@ describe('Hint', () => {
     expect(screen.getByText('Tooltip Content')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Run action' })).toBe(trigger);
     expect(document.activeElement).toBe(trigger);
+    expect(await agent.query({ kind: 'tooltip', text: 'Run action' })).toEqual([
+      expect.objectContaining({ component: 'tooltip', open: true }),
+    ]);
 
     await user.pointer({ target: trigger, keys: '[/MouseLeft]' });
     expect(onClick).toHaveBeenCalledOnce();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+    expect(document.activeElement).toBe(trigger);
   });
 
   it.each([
@@ -79,7 +86,7 @@ describe('Hint', () => {
         name: 'Show help',
         description: closedDescription,
       });
-      act(() => trigger.focus());
+      focusSdk(trigger);
       expect(screen.getByRole('tooltip').textContent).toBe('Tooltip Content');
       expect(
         screen.getByRole('button', {
@@ -150,7 +157,7 @@ describe('Hint', () => {
       </Hint>,
     );
 
-    act(() => screen.getByTestId('hint-trigger').focus());
+    focusSdk(screen.getByTestId('hint-trigger'));
     expect(screen.getByTestId('hint-content')).toBeDefined();
     expect(document.activeElement).toBe(screen.getByTestId('hint-trigger'));
 
@@ -164,7 +171,7 @@ describe('Hint', () => {
     'preserves first keyboard activation with openOnFocus=false using %s',
     async (key) => {
       vi.useRealTimers();
-      const user = userEvent.setup();
+      const user = createSdkUser();
       render(
         <Hint
           openOnFocus={false}
@@ -205,8 +212,8 @@ describe('Hint', () => {
         </Hint>,
       );
 
-      act(() => screen.getByTestId('hint-trigger').focus());
       const trigger = screen.getByTestId('hint-trigger');
+      focusSdk(trigger);
       if (!openOnFocus) expect(screen.queryByTestId('hint-content')).toBeNull();
       hover(trigger);
       act(() => vi.advanceTimersByTime(200));
@@ -240,7 +247,7 @@ describe('Hint', () => {
       );
 
       const other = screen.getByTestId('other-control');
-      act(() => other.focus());
+      focusSdk(other);
       hover(screen.getByTestId('hint-trigger'));
       act(() => vi.advanceTimersByTime(200));
       expect(screen.getByTestId('hint-content')).toBeDefined();
@@ -270,13 +277,13 @@ describe('Hint', () => {
     );
 
     const trigger = screen.getByTestId('hint-trigger');
-    act(() => trigger.focus());
+    focusSdk(trigger);
     hover(trigger);
     act(() => vi.advanceTimersByTime(100));
     const other = screen.getByTestId('other-control');
-    act(() => other.focus());
+    focusSdk(other);
     act(() => vi.advanceTimersByTime(100));
-    // Base UI cancels a pending hover open when focus leaves the trigger.
+    // The pending hint must not open after focus leaves the trigger.
     expect(screen.queryByTestId('hint-content')).toBeNull();
     expect(document.activeElement).toBe(other);
     // Hovering again opens the hint without pulling focus back.
@@ -311,7 +318,7 @@ describe('Hint', () => {
       act(() => vi.advanceTimersByTime(1000));
       expect(screen.queryByTestId('hint-content')).toBeNull();
 
-      fireEvent.focus(screen.getByTestId('hint-trigger'));
+      focusSdk(screen.getByTestId('hint-trigger'));
       expect(screen.queryByTestId('hint-content') !== null).toBe(openOnFocus);
     },
   );
@@ -332,7 +339,7 @@ describe('Hint', () => {
     const { rerender } = render(<Hint label="First label">{button}</Hint>);
 
     const trigger = screen.getByRole('button', { name: 'Show help' });
-    act(() => trigger.focus());
+    focusSdk(trigger);
     expect(screen.getByRole('tooltip').textContent).toBe('First label');
 
     rerender(<Hint label="New label">{button}</Hint>);

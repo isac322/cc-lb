@@ -3,6 +3,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  type Screen,
   screen,
   waitFor,
   within,
@@ -21,6 +22,7 @@ import {
   pendingQuery,
   successQuery,
 } from '../lib/test-utils/hook-results';
+import { createSdkUser, focusSdk } from '../lib/test-utils/ui-sdk';
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
 import { ApiKeysCard, Route, RouterSlotEditor } from './principals';
 
@@ -144,6 +146,20 @@ function withProviders(ui: React.ReactElement) {
 
 function renderWithProviders(ui: React.ReactElement) {
   return render(withProviders(ui));
+}
+
+function expectDisabledRadioButtons(
+  scope: Pick<Screen, 'getAllByRole'>,
+  count: number,
+) {
+  // SDK radios also render a hidden native input for form participation.
+  const radios = scope
+    .getAllByRole('radio', { hidden: true })
+    .filter((radio) => radio instanceof HTMLButtonElement);
+  expect(radios).toHaveLength(count);
+  for (const radio of radios) {
+    expect(radio.disabled).toBe(true);
+  }
 }
 
 function principalFixture(
@@ -979,6 +995,8 @@ test('empty router chain keeps Basic available and enables subscription-preferen
 });
 
 test('toggles terminal strategy', async () => {
+  const user = createSdkUser();
+  const { sdk } = user;
   vi.mocked(queries.usePluginChain).mockReturnValue({
     data: {
       entries: [
@@ -1026,11 +1044,14 @@ test('toggles terminal strategy', async () => {
   } as unknown as ReturnType<typeof queries.useDeleteChainEntry>);
 
   renderWithProviders(<RouterSlotEditor principal={principalFixture()} />);
-  fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }));
-  fireEvent.click(screen.getByRole('tab', { name: 'Basic' }));
+  const [tabs] = await sdk.query({ kind: 'tabs' });
+  expect(tabs?.actions).toContain('setValue');
+  await sdk.act([{ ref: tabs!.ref, action: 'setValue', args: ['advanced'] }]);
+  expect(screen.getByText('Add filter')).toBeDefined();
+  await sdk.act([{ ref: tabs!.ref, action: 'setValue', args: ['basic'] }]);
+  expect(screen.queryByText('Add filter')).toBeNull();
 
-  // In Basic tab
-  fireEvent.click(screen.getByRole('radio', { name: /Random/ }));
+  await user.click(screen.getByRole('radio', { name: /Random/ }));
 
   await waitFor(() => {
     expect(mutateMock).toHaveBeenCalledWith(
@@ -1567,7 +1588,8 @@ test('keeps dirty drafts and their starting revision until cancel, then re-enter
   );
 });
 
-test('create pending locks the modal draft and dismissal controls', () => {
+test('create pending locks the modal draft and dismissal controls', async () => {
+  const user = createSdkUser();
   const mutate = vi.fn();
   vi.mocked(queries.useCreatePrincipal).mockReturnValue({
     mutate,
@@ -1620,8 +1642,9 @@ test('create pending locks the modal draft and dismissal controls', () => {
     expect(control.hasAttribute('disabled')).toBe(true);
   }
 
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-  fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
+  await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  focusSdk(dialog);
+  await user.keyboard('{Escape}');
   expect(screen.getByRole('dialog', { name: 'New principal' })).toBeDefined();
 });
 
@@ -1647,7 +1670,9 @@ test('toggle pending locks both principal header mutations', () => {
   ).toBe(true);
 });
 
-test('principal disable waits for confirmation before mutating', () => {
+test('principal disable waits for confirmation before mutating', async () => {
+  const user = createSdkUser();
+  const { sdk } = user;
   const mutate = vi.fn();
   vi.mocked(queries.useTogglePrincipal).mockReturnValue({
     mutate,
@@ -1655,23 +1680,37 @@ test('principal disable waits for confirmation before mutating', () => {
   } as never);
   renderPrincipalDetail(principalFixture({ name: 'example-principal' }));
 
-  fireEvent.click(screen.getByRole('switch', { name: 'Enabled' }));
+  const toggle = screen.getByRole('switch', { name: 'Enabled' });
+  focusSdk(toggle);
+  await user.keyboard(' ');
   expect(mutate).not.toHaveBeenCalled();
   let dialog = screen.getByRole('alertdialog', { name: 'Disable principal?' });
   expect(dialog.textContent).toContain('example-principal');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+  const [confirmation] = await sdk.query({
+    kind: 'dialog',
+    text: 'Disable principal?',
+  });
+  expect(confirmation?.actions).toContain('press');
+  await sdk.act([
+    { ref: confirmation!.ref, action: 'press', args: ['Cancel'] },
+  ]);
+  expect(
+    screen.queryByRole('alertdialog', { name: 'Disable principal?' }),
+  ).toBeNull();
   expect(mutate).not.toHaveBeenCalled();
 
-  fireEvent.click(screen.getByRole('switch', { name: 'Enabled' }));
+  await user.click(toggle);
   dialog = screen.getByRole('alertdialog', { name: 'Disable principal?' });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Disable' }));
+  await user.click(within(dialog).getByRole('button', { name: 'Disable' }));
   expect(mutate).toHaveBeenCalledWith(
     { id: 'p-1', enabled: false, revision: 7 },
     expect.anything(),
   );
 });
 
-test('delete pending keeps principal confirmation context and locks actions', () => {
+test('delete pending keeps principal confirmation context and locks actions', async () => {
+  const user = createSdkUser();
   const mutate = vi.fn();
   vi.mocked(queries.useDeletePrincipal).mockReturnValue({
     mutate,
@@ -1704,7 +1743,8 @@ test('delete pending keeps principal confirmation context and locks actions', ()
   expect(principalToggle.hasAttribute('disabled')).toBe(true);
   expect(principalDelete.hasAttribute('disabled')).toBe(true);
 
-  fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
+  focusSdk(dialog);
+  await user.keyboard('{Escape}');
   expect(
     screen.getByRole('alertdialog', { name: 'Delete principal?' }),
   ).toBeDefined();
@@ -1819,20 +1859,12 @@ test('principal-wide pending writes lock every principal record control without 
       .hasAttribute('disabled'),
   ).toBe(true);
   fireEvent.click(screen.getByTestId('open-policy-drawer'));
-  expect(
-    cardNamed('Router')
-      .getAllByRole('radio', { hidden: true })
-      .filter((radio) => radio.hasAttribute('disabled')),
-  ).toHaveLength(2);
+  expectDisabledRadioButtons(cardNamed('Router'), 2);
   const addFilter = cardNamed('Router')
     .getByText('Add filter')
     .closest('[role="button"]');
   expect(addFilter?.getAttribute('aria-disabled')).toBe('true');
-  expect(
-    cardNamed('Shape')
-      .getAllByRole('radio', { hidden: true })
-      .filter((radio) => radio.hasAttribute('disabled')),
-  ).toHaveLength(1);
+  expectDisabledRadioButtons(cardNamed('Shape'), 1);
   expect(screen.queryByText('Updating strategy...')).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Close' }));
 
@@ -1951,11 +1983,7 @@ test('router pending locks terminal, reorder, insert, and delete controls', () =
   expect(terminalGroup.getAttribute('aria-busy')).toBe('true');
   expect(screen.getByText('Updating strategy...')).toBeDefined();
   expect(screen.getByText('Adding filter...')).toBeDefined();
-  expect(
-    within(terminalGroup)
-      .getAllByRole('radio', { hidden: true })
-      .filter((radio) => radio.hasAttribute('disabled')),
-  ).toHaveLength(2);
+  expectDisabledRadioButtons(within(terminalGroup), 2);
   for (const label of ['Move filter up', 'Move filter down', 'Remove filter']) {
     for (const button of screen.getAllByRole('button', { name: label })) {
       expect(button.hasAttribute('disabled')).toBe(true);

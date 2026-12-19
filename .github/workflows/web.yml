@@ -38,7 +38,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-web
-      - name: Build bundle and check CSP / routeTree / preview guards
+      - name: Build production bundle and check CSP / routeTree / preview guards
+        env:
+          VITE_UI_SDK_QA: "0"
         run: |
           set -euo pipefail
 
@@ -97,10 +99,10 @@ jobs:
           InlineScriptChecker().feed(Path("dist/index.html").read_text())
           PY
 
-          # PRE-01: the production bundle carries no preview transport or
-          # scenario fixtures (src/preview/ was removed; nothing may return).
-          if grep -rnE 'preview-scenario-key|apiKeyScenarios|registerPreviewTransport|wrkspc_01Preview' dist/; then
-            echo '::error::preview code found in dist/ (PRE-01)'
+          # PRE-01: the production bundle carries no preview transport,
+          # scenario fixtures, or UI SDK QA bridge.
+          if grep -rnE 'preview-scenario-key|apiKeyScenarios|registerPreviewTransport|wrkspc_01Preview|__ccLbQaUiSdk' dist/; then
+            echo '::error::preview or QA code found in dist/ (PRE-01)'
             exit 1
           fi
       - name: Run lint, UI governance guard, and typecheck in parallel
@@ -154,11 +156,13 @@ jobs:
       - name: Verify Playwright image version
         run: |
           bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
-      - name: Build static web bundle
-        run: bun run --shell=bun build
+      - name: Build isolated UI SDK QA bundle
+        env:
+          VITE_UI_SDK_QA: "1"
+        run: bunx --bun vite build --outDir node_modules/.cache/cc-lb-ui-sdk-qa
       - name: Verify and capture Codex credit views
         env:
-          PW_USE_PREVIEW: "1"
+          PW_UI_SDK_QA_PREBUILT: "1"
         run: |
           set -euo pipefail
           bun run e2e \
@@ -168,7 +172,7 @@ jobs:
           git rev-parse HEAD > "$RUNNER_TEMP/codex-credit-visuals/after-source.txt"
       - name: Run keepalive and plugin catalog Playwright E2E
         env:
-          PW_USE_PREVIEW: "1"
+          PW_UI_SDK_QA_PREBUILT: "1"
         run: |
           set -euo pipefail
           bun run e2e e2e/issue-1282-keepalive-plugins.spec.ts --retries=0 \
@@ -192,16 +196,16 @@ jobs:
           else
             bun install --frozen-lockfile --cwd "$base_web_dir"
           fi
-          (cd "$base_web_dir" && bun run --shell=bun build)
+          (cd "$base_web_dir" && VITE_UI_SDK_QA=0 bun run --shell=bun build)
           test -s "$base_web_dir/dist/index.html"
 
           bun qa/capture-codex-credit-baseline.ts \
             "$base_web_dir" \
-            "$RUNNER_TEMP/codex-credit-visuals/before" "$BASE_SHA" 5174 &
+            "$RUNNER_TEMP/codex-credit-visuals/before" "$BASE_SHA" 5174 --legacy-baseline &
           pid_1=$!
           bun qa/capture-issue-1282-baseline.ts \
             "$base_web_dir" \
-            "$RUNNER_TEMP/issue-1282-visuals/before" "$BASE_SHA" 5175 &
+            "$RUNNER_TEMP/issue-1282-visuals/before" "$BASE_SHA" 5175 --legacy-baseline &
           pid_2=$!
           rc=0
           wait "$pid_1" || rc=1
@@ -256,11 +260,13 @@ jobs:
       - name: Verify Playwright image version
         run: |
           bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
-      - name: Build static web bundle
-        run: bun run --shell=bun build
+      - name: Build isolated UI SDK QA bundle
+        env:
+          VITE_UI_SDK_QA: "1"
+        run: bunx --bun vite build --outDir node_modules/.cache/cc-lb-ui-sdk-qa
       - name: Verify and capture provider pool and settled quota views
         env:
-          PW_USE_PREVIEW: "1"
+          PW_UI_SDK_QA_PREBUILT: "1"
         run: |
           set -euo pipefail
           bun run e2e \
@@ -297,7 +303,7 @@ jobs:
           if-no-files-found: error
       - name: Verify layout invariants
         env:
-          PW_USE_PREVIEW: "1"
+          PW_UI_SDK_QA_PREBUILT: "1"
         run: |
           set -euo pipefail
           bun run e2e e2e/ui-invariants.spec.ts \
@@ -337,11 +343,13 @@ jobs:
       - name: Verify Playwright image version
         run: |
           bun -e 'import { strict as assert } from "node:assert"; assert.equal(require("playwright/package.json").version, "1.66.1", "Update the Playwright container image with bun.lock");'
-      - name: Build static web bundle
-        run: bun run --shell=bun build
+      - name: Build isolated UI SDK QA bundle
+        env:
+          VITE_UI_SDK_QA: "1"
+        run: bunx --bun vite build --outDir node_modules/.cache/cc-lb-ui-sdk-qa
       - name: Verify and capture pricing completeness views
         env:
-          PW_USE_PREVIEW: "1"
+          PW_UI_SDK_QA_PREBUILT: "1"
           CAPTURE_CONCURRENCY: "6"
           CI_MERGE_SHA: ${{ github.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -411,11 +419,11 @@ jobs:
           else
             bun install --frozen-lockfile --cwd "$base_web_dir"
           fi
-          (cd "$base_web_dir" && bun run --shell=bun build)
+          (cd "$base_web_dir" && VITE_UI_SDK_QA=0 bun run --shell=bun build)
           test -s "$base_web_dir/dist/index.html"
           bun qa/capture-issue-1280-baseline.ts \
             "$base_web_dir" \
-            "$RUNNER_TEMP/issue-1280-visuals/before" "$BASE_SHA" 5176 "$CI_MERGE_SHA" "$PR_HEAD_SHA"
+            "$RUNNER_TEMP/issue-1280-visuals/before" "$BASE_SHA" 5176 "$CI_MERGE_SHA" "$PR_HEAD_SHA" --legacy-baseline
       - name: Stage pricing before visuals for bun-checks bundle
         if: always()
         uses: actions/upload-artifact@v7

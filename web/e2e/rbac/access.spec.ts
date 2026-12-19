@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { expect, type Locator, type Page, type Route, test } from '@playwright/test';
 import type { AuthSession } from '../../src/lib/api';
+import { expect, type Locator, type Page, type Route, test, uiSdkFor } from '../ui-sdk';
 import type { RbacE2e, TestActor } from './global-setup';
 
 const VIEWER = 'builtin:viewer';
@@ -101,13 +101,10 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await context.addInitScript(() => localStorage.setItem('cclb.theme', 'system'));
     await context.route(`${state.web}/admin/**`, (route) => {
       // On hosts that cannot trust a process-local CA, the real server is
-      // tested with break-glass and seeded rows. These two responses are
-      // replayed only to exercise the read-only and permission-state UI.
+      // tested with break-glass and seeded rows. Replay only the session
+      // to exercise the read-only and permission-state UI.
       const path = new URL(route.request().url()).pathname;
       if (replay && path === '/admin/v1/auth/session') return route.fulfill({ json: replay });
-      if (replay?.mode === 'enforce' && path === '/admin/v1/audit') {
-        return route.fulfill({ status: 403, json: { error: 'authz_denied' } });
-      }
       return route.continue({ headers: { ...route.request().headers(), ...auth } });
     });
     const page = await context.newPage();
@@ -117,11 +114,31 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
   const emergency = await open(state.emergency);
   const policy = emergency.getByRole('heading', { name: 'Authorization mode' });
   const defaultRole = emergency.getByRole('combobox', { name: 'Default role' });
-  const toggleActorRole = async (page: Page, actorName: string, roleLabel: RegExp | string) => {
-    const trigger = page.getByRole('button', { name: `Manage roles for ${actorName}`, exact: true });
-    await trigger.click();
-    await page.getByRole('checkbox', { name: roleLabel }).click();
+  const openActorRolePicker = async (page: Page, actorName: string, openWith: 'sdk' | 'keyboard' = 'sdk') => {
+    const label = `Manage roles for ${actorName}`;
+    const trigger = page.getByRole('button', { name: label, exact: true });
+    const picker = page.getByRole('dialog', { name: `Roles · ${actorName}`, exact: true });
+    await expect(trigger).toBeEnabled();
+    if (openWith === 'keyboard') {
+      await trigger.press('Enter');
+    } else {
+      expect(await uiSdkFor(page).act({
+        target: { component: 'popover', label },
+        action: 'setOpen',
+        args: [true],
+      })).toMatchObject({ ok: true });
+    }
+    await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    await expect(picker).toBeVisible();
+    await expect(page.getByRole('dialog', { name: /^Roles · / })).toHaveCount(1);
+    return { picker, trigger };
+  };
+  const toggleActorRole = async (page: Page, actorName: string, roleLabel: RegExp | string, openWith: 'sdk' | 'keyboard' = 'sdk') => {
+    const { picker, trigger } = await openActorRolePicker(page, actorName, openWith);
+    await picker.getByRole('checkbox', { name: roleLabel }).click();
     await page.keyboard.press('Escape');
+    await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    await expect(picker).toHaveCount(0);
   };
   const removeRole = (page: Page, roleName: string, actorName: string) => page.getByRole('button', { name: `Remove ${roleName} from ${actorName}`, exact: true });
   const applyAdmin = emergency.getByRole('button', { name: 'Apply Admin update' });
@@ -138,6 +155,11 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(emergency.getByText(`Admin update · ${state.release}`, { exact: true })).toBeVisible();
     await select(defaultRole, emergency, 'Viewer');
     await expect(defaultRole).toHaveText('Viewer');
+    await expect.poll(() => uiSdkFor(emergency).read({
+      component: 'select',
+      label: 'Default role',
+      state: { value: VIEWER },
+    })).toHaveLength(1);
     await expect(applyViewer).toBeEnabled();
     expect(sqlite('SELECT default_role_id FROM rbac_settings;', true)).toBe(VIEWER);
 
@@ -209,7 +231,9 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(enabled).toBeChecked();
     if (people) expect((await session('agent')).permissions).toEqual([]);
 
-    await toggleActorRole(emergency, 'manager@example.test', /^Admin\b/);
+    // Opening another actor's picker by keyboard must dismiss the first.
+    await openActorRolePicker(emergency, 'viewer@example.test');
+    await toggleActorRole(emergency, 'manager@example.test', /^Admin\b/, 'keyboard');
     await expect(removeRole(emergency, 'Admin', 'manager@example.test')).toBeVisible();
     await toggleActorRole(emergency, 'viewer@example.test', /^Viewer\b/);
     await expect(removeRole(emergency, 'Viewer', 'viewer@example.test')).toBeVisible();
@@ -248,15 +272,25 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await expect(viewerPage.getByRole('button', { name: 'Add upstream' })).toHaveCount(0);
     await expect(viewerPage.getByRole('switch', { name: 'Enabled' })).toBeDisabled();
     await expect(viewerPage.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
-    const denied = viewerPage.waitForResponse((response) => new URL(response.url()).pathname === '/admin/v1/audit');
+    // The Audit page already knows the Viewer lacks permission, so it does
+    // not query the API. Check the service's enforcement independently.
+    if (people) await api('/audit', { auth: people.viewer, status: 403 });
+    let auditQueried = false;
+    viewerPage.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/admin/v1/audit') auditQueried = true;
+    });
     await viewerPage.getByRole('link', { name: 'Audit', exact: true }).click();
-    expect((await denied).status()).toBe(403);
-    await expect(viewerPage.getByRole('heading', { name: 'Permission required' })).toBeVisible();
+    await expect(viewerPage).toHaveURL(new URL('/audit', state.web).href);
+    const auditTitle = viewerPage.getByRole('heading', { name: 'Audit', level: 1, exact: true });
+    const auditView = viewerPage.locator('[data-frame="console"]').filter({ has: auditTitle });
+    await expect(auditView.getByRole('heading', { name: 'Audit', level: 1, exact: true })).toBeVisible();
+    await expect(auditView.getByRole('heading', { name: 'Permission required', level: 2, exact: true })).toBeVisible();
     await expect(viewerPage.getByRole('link', { name: 'Access', exact: true })).toBeVisible();
     await expect(viewerPage.locator('[data-sonner-toast]')).toHaveCount(0);
     await viewerPage.setViewportSize({ width: 390, height: 844 });
     await noOverflow(viewerPage);
     await viewerPage.screenshot({ path: testInfo.outputPath('viewer-permission-mobile.png') });
+    expect(auditQueried, 'the denied Audit view does not query the API').toBe(false);
     await viewerPage.context().close();
   });
 
@@ -275,8 +309,14 @@ test('enroll, stage, hand off, enforce, and recover against the real admin API',
     await applyViewer.click();
     await expect(applyViewer).toHaveCount(0);
     await expect(emergency.getByText('Elevated default')).toBeVisible();
-    await select(defaultRole, emergency, 'None');
+    expect(await uiSdkFor(emergency).act({
+      target: { component: 'select', label: 'Default role' },
+      action: 'setOpen',
+      args: [true],
+    })).toMatchObject({ ok: true });
+    await emergency.getByRole('option', { name: 'None', exact: true }).click();
     await expect(defaultRole).toHaveText('None');
+    expect(sqlite('SELECT default_role_id IS NULL FROM rbac_settings;', true)).toBe('1');
     if (people) {
       const grants = (await session('viewer')).permissions;
       expect(grants).toContain('config:export');

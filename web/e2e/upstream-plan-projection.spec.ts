@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const NOW = new Date('2026-12-10T12:00:00Z');
 const KEY_ID = 'static-key';
@@ -197,6 +197,13 @@ for (const viewport of [
       await page.keyboard.press('Control+k');
     }
     const palette = page.getByRole('dialog', { name: 'Command palette' });
+    const sdk = uiSdkFor(page);
+    const openPalette = {
+      component: 'dialog',
+      label: 'Command palette',
+      state: { open: true },
+    };
+    await expect.poll(() => sdk.read(openPalette)).toHaveLength(1);
     const paletteSearch = palette.getByPlaceholder('Search resources or run commands…');
     await paletteSearch.fill('East workspace');
     await expect(palette.getByRole('option', { name: /East workspace/ })).toContainText('ChatGPT Pro 200');
@@ -207,6 +214,7 @@ for (const viewport of [
 
     await result.click();
     await expect(palette).toBeHidden();
+    await expect.poll(() => sdk.read(openPalette)).toHaveLength(0);
     const detail = page.getByTestId('upstream-detail-pane');
     await expect(detail.getByText(LATE_EMAIL, { exact: true })).toBeVisible();
     expect(metadataGets).toEqual([LATE_ID]);

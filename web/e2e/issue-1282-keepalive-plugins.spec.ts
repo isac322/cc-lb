@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { type FixtureState, installFixtures, principal, PRINCIPAL_ID } from './issue1282Fixture';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 async function expectNoHorizontalOverflow(page: Page) {
   expect(
@@ -23,14 +23,28 @@ for (const { viewport, theme } of [
 
     const drawer = page.getByRole('dialog', { name: /Cache keepalive settings/i });
     await expect(drawer).toBeVisible();
+    const sdk = uiSdkFor(page);
+    await expect.poll(() => sdk.read({
+      component: 'dialog',
+      label: 'Cache keepalive settings',
+      state: { open: true },
+    })).toHaveLength(1);
     await expect(drawer.getByLabel('Renewal lead time · 5m / 30m', { exact: true })).toHaveValue('45');
     await expect(drawer.getByText('Seconds (= 45s)', { exact: true })).toBeVisible();
-    await drawer.getByRole('button', { name: 'Renewal lead time · 5m / 30m info' }).click();
+    const shortLeadHelp = 'Renewal lead time · 5m / 30m info';
+    const leadHint = (open: boolean) => sdk.read({
+      component: 'tooltip',
+      label: shortLeadHelp,
+      state: { open },
+    });
+    await drawer.getByRole('button', { name: shortLeadHelp }).click();
     await expect(page.getByText(
       'Seconds before an Anthropic 5m or OpenAI 30m cache expires.',
       { exact: true },
     )).toBeVisible();
+    await expect.poll(() => leadHint(true)).toHaveLength(1);
     await page.keyboard.press('Escape');
+    await expect.poll(() => leadHint(false)).toHaveLength(1);
     await expect(drawer.getByLabel('Renewal lead time · 1h / 12h', { exact: true })).toHaveValue('400');
     await expect(drawer.getByText('Seconds (= 400s)', { exact: true })).toBeVisible();
     await drawer.getByRole('button', { name: 'Renewal lead time · 1h / 12h info' }).click();
@@ -70,6 +84,10 @@ for (const viewport of [
       await expect(page.getByText('No plugins uploaded.', { exact: true })).toHaveCount(0);
       const retry = alert.getByRole('button', { name: 'Retry', exact: true });
       await expect(retry).toBeVisible();
+      await expect.poll(() => uiSdkFor(page).read({
+        component: 'button',
+        label: 'Retry',
+      })).toMatchObject([{ actions: expect.arrayContaining(['press']) }]);
       await expect(page.getByRole('button', { name: 'Clean orphaned uploads', exact: true })).toBeEnabled();
       if (viewport.width === 390) {
         const bounds = await retry.boundingBox();
@@ -88,6 +106,10 @@ for (const viewport of [
       await expect(pluginRow('First plugin')).toBeVisible();
       await expect(pluginRow('Second plugin')).toBeVisible();
       await expect(alert).toHaveCount(0);
+      await expect.poll(() => uiSdkFor(page).read({
+        component: 'button',
+        label: 'Retry',
+      })).toHaveLength(0);
       await expectNoHorizontalOverflow(page);
       await page.screenshot({ path: testInfo.outputPath(`plugin-catalog-recovered-${viewport.width}-${theme}.png`) });
 

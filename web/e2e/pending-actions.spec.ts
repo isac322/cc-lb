@@ -1,6 +1,6 @@
-import { expect, type Locator, type Page, test } from '@playwright/test';
-import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { Principal } from '../src/lib/queries';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 type ApiKeyRecord = {
   key_id: string;
@@ -70,9 +70,10 @@ async function tryModalDismissals(
   await page.keyboard.press('Escape');
   await expect(dialog).toBeVisible();
 
-  const backdrop = page.locator('.bg-modal-backdrop:visible').last();
-  await expect(backdrop).toBeVisible();
-  await backdrop.click({ position: { x: 4, y: 4 } });
+  await expect(page.locator('.bg-modal-backdrop:visible').last()).toBeVisible();
+  // The viewport sits above the backdrop. Its padding is outside the dialog.
+  const viewport = page.locator('[data-slot="dialog-viewport"]:visible').last();
+  await viewport.click({ position: { x: 4, y: 4 } });
   await expect(dialog).toBeVisible();
 }
 
@@ -324,6 +325,15 @@ test.describe('pending admin actions', () => {
       page.getByRole('dialog', { name: 'Cache keepalive sessions' }),
     ).toBeVisible();
     await expect.poll(() => fixtures.keepaliveSessionGetCount()).toBe(1);
+    await expect
+      .poll(() =>
+        uiSdkFor(page).read({
+          component: 'dialog',
+          label: 'Cache keepalive sessions',
+          state: { open: true },
+        }),
+      )
+      .toHaveLength(1);
     expect(fixtures.unexpectedRequests).toEqual([]);
   });
 
@@ -365,6 +375,15 @@ test.describe('pending admin actions', () => {
     await expect(dialog).toBeVisible();
     await issuing.click({ force: true });
     await tryModalDismissals(page, dialog);
+    await expect
+      .poll(() =>
+        uiSdkFor(page).read({
+          component: 'dialog',
+          label: 'Issue proxy key',
+          state: { open: true },
+        }),
+      )
+      .toHaveLength(1);
 
     expect(fixtures.issuePostCount()).toBe(1);
     expect(fixtures.issueBodies).toEqual([{ label: 'e2e-ci' }]);
@@ -381,6 +400,13 @@ test.describe('pending admin actions', () => {
     ).toBeVisible();
     await tryModalDismissals(page, dialog);
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
+    const readRevealDialog = () =>
+      uiSdkFor(page).read({
+        component: 'dialog',
+        label: 'Proxy key issued',
+        state: { open: true },
+      });
+    await expect.poll(readRevealDialog).toHaveLength(1);
 
     await expect(
       page.getByTestId('api-keys-table-slot').getByText('key-new', {
@@ -391,6 +417,7 @@ test.describe('pending admin actions', () => {
 
     await dialog.getByRole('button', { name: 'Done' }).click();
     await expect(dialog).toBeHidden();
+    await expect.poll(readRevealDialog).toHaveLength(0);
     await expect(page.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeHidden();
     expect(fixtures.unexpectedRequests).toEqual([]);
   });

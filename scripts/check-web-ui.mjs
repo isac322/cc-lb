@@ -230,7 +230,8 @@ export function discoverRoutePaths(webDir) {
 /**
  * Inspect top-level property keys (and object spreads) inside compiled
  * `jsx*(Component, { ... })` calls so TypeScript generics, nested JSX props,
- * and comments cannot fool or bypass prop checks.
+ * and comments cannot fool or bypass prop checks. Retain spans so callers can
+ * inspect layout attributes separately from child elements.
  */
 function findTopLevelJsxProps(compiled, componentNames) {
   const hits = [];
@@ -246,7 +247,8 @@ function findTopLevelJsxProps(compiled, componentNames) {
       hits.push({ component, hasSpread: true, keys: new Set() });
       continue;
     }
-    i += 1;
+    const attributesStart = ++i;
+    let childrenStart;
     let depth = 1;
     let inStr = null;
     let escaped = false;
@@ -270,7 +272,9 @@ function findTopLevelJsxProps(compiled, componentNames) {
         if (depth === 1 && expectKey) {
           const end = compiled.indexOf(ch, i + 1);
           if (end > i) {
-            keys.add(compiled.slice(i + 1, end));
+            const key = compiled.slice(i + 1, end);
+            keys.add(key);
+            if (key === 'children') childrenStart = i;
             expectKey = false;
             i = end + 1;
             continue;
@@ -305,7 +309,9 @@ function findTopLevelJsxProps(compiled, componentNames) {
         if (expectKey && /[A-Za-z_$]/.test(ch)) {
           const keyMatch = /^[A-Za-z_$][A-Za-z0-9_$-]*/.exec(compiled.slice(i));
           if (keyMatch) {
-            keys.add(keyMatch[0]);
+            const key = keyMatch[0];
+            keys.add(key);
+            if (key === 'children') childrenStart = i;
             expectKey = false;
             i += keyMatch[0].length;
             continue;
@@ -314,9 +320,64 @@ function findTopLevelJsxProps(compiled, componentNames) {
       }
       i += 1;
     }
-    hits.push({ component, hasSpread, keys });
+    hits.push({ component, hasSpread, keys, attributesStart, childrenStart, end: i - 1 });
   }
   return hits;
+}
+
+function checkSharedDialogs(compiled, relPath, errors) {
+  if (compiled.includes('-translate-y-1/2')) {
+    errors.push(
+      `${relPath} [dialog-no-center-translate] Center dialogs with DialogViewport flex layout, not -translate-y-1/2. Invariant D2.`,
+    );
+  }
+
+  const hasSlot = (source, slot) =>
+    new RegExp(`["']data-slot["']:\\s*["']${slot}["']`).test(source);
+  const attributes = (source, hit) =>
+    source.slice(hit.attributesStart, hit.childrenStart ?? hit.end);
+
+  const dialogs = compiled.split(/^(?:export )?function /m);
+  for (const name of ['Modal', 'ConfirmDialog']) {
+    const implementation = dialogs.find((source) => source.startsWith(`${name}(`)) ?? '';
+    const viewport = findTopLevelJsxProps(implementation, ['DialogViewport']).find((hit) => {
+      const props = attributes(implementation, hit);
+      const tokens = new Set(props.split(/[\s"'(),]+/));
+      return (
+        hasSlot(props, 'dialog-viewport') &&
+        ['fixed', 'inset-0', 'flex', 'items-center', 'justify-center'].every((token) =>
+          tokens.has(token),
+        )
+      );
+    });
+    const viewportChildren =
+      viewport?.childrenStart !== undefined
+        ? implementation.slice(viewport.childrenStart, viewport.end)
+        : '';
+    const content = findTopLevelJsxProps(viewportChildren, ['DialogContent'])[0];
+    if (!content) {
+      errors.push(
+        `${relPath} [dialog-viewport-required] ${name} must wrap DialogContent in a fixed, flex-centered DialogViewport with data-slot="dialog-viewport". Invariant D2.`,
+      );
+      continue;
+    }
+
+    const contentProps = attributes(viewportChildren, content);
+    const contentChildren =
+      content.childrenStart !== undefined
+        ? viewportChildren.slice(content.childrenStart, content.end)
+        : '';
+    if (
+      !contentProps.includes('grid-rows-[auto_minmax(0,1fr)_auto]') ||
+      !['dialog-header', 'dialog-body', 'dialog-footer'].every((slot) =>
+        hasSlot(contentChildren, slot),
+      )
+    ) {
+      errors.push(
+        `${relPath} [dialog-slots-required] ${name} needs the pinned dialog header, body, and footer slots inside its DialogContent grid. Invariant D3.`,
+      );
+    }
+  }
 }
 
 function parseFrontmatter(markdown) {
@@ -629,41 +690,22 @@ function checkWebSourceStatic(rootDir, errors) {
       }
     }
 
-    // D1: Prevent direct BaseDialog.Popup / BaseAlertDialog.Popup bypass outside primitives.
+    // D1: Only the shared primitives and named shell exceptions may render SDK dialog content.
     if (!ALLOW_DIALOG_PRIMITIVE_FILES.has(relPath)) {
       reportCompiledPatternHits({
         compiled,
         rawLines,
-        re: /\bjsx[A-Za-z0-9_]*\(\s*Base(?:Alert)?Dialog\.Popup\b/,
-        lineRe: /<Base(?:Alert)?Dialog\.Popup\b/,
+        re: /\bjsx[A-Za-z0-9_]*\(\s*(?:[\w$]+\.)?(?:Dialog|AlertDialog|Drawer)Content\s*,/,
+        lineRe: /<(?:[\w$]+\.)?(?:Dialog|AlertDialog|Drawer)Content\b/,
         relPath,
         ruleName: 'dialog-primitive-owner',
-        hint: 'Use <Modal> or <ConfirmDialog> from src/components/ui/primitives.tsx. Invariant D1.',
+        hint: 'Use <Modal>, <ConfirmDialog>, or <Drawer> from src/components/ui/primitives.tsx. Invariant D1.',
         errors,
       });
     }
 
-    // D2 / D3: Modal & ConfirmDialog in primitives must center via Base UI Viewport with grid chrome slots.
     if (relPath === 'src/components/ui/primitives.tsx') {
-      if (raw.includes('-translate-y-1/2')) {
-        errors.push(
-          `${relPath} [dialog-no-center-translate] Do not vertically center dialogs with -translate-y-1/2; use BaseDialog.Viewport flex centering. Invariant D2.`,
-        );
-      }
-      for (const requiredToken of [
-        'BaseDialog.Viewport',
-        'BaseAlertDialog.Viewport',
-        'data-slot="dialog-header"',
-        'data-slot="dialog-body"',
-        'data-slot="dialog-footer"',
-        'grid-rows-[auto_minmax(0,1fr)_auto]',
-      ]) {
-        if (!raw.includes(requiredToken)) {
-          errors.push(
-            `${relPath} [dialog-slots-required] Missing ${requiredToken} on Modal/ConfirmDialog. Invariant D2/D3.`,
-          );
-        }
-      }
+      checkSharedDialogs(compiled, relPath, errors);
     }
 
     // D1 / D4: Connect wizard files must rely on Modal layout="wizard" rather than ad-hoc min-h-[Nrem] hacks.

@@ -1,6 +1,6 @@
-import { expect, test } from '@playwright/test';
 import { installFixtures } from './issue1282Fixture';
 import { poolUpstreams, subscriptionPreference, upstreamPools } from './issue1297Fixture';
+import { expect, test, uiSdkFor } from './ui-sdk';
 
 // OpenAI-only exercises every responsive arrangement; the remaining pools and
 // query states are distributed across breakpoints rather than a full cross product.
@@ -47,6 +47,12 @@ for (const { pool, width } of scenarios) {
 
     const catalogCopy = page.getByText(subscriptionPreference.description, { exact: false });
     await expect(catalogCopy.filter({ visible: true })).toHaveCount(1);
+    const sdk = uiSdkFor(page);
+    const catalogTabs = { component: 'document-tabs', label: 'Plugins views' };
+    await expect.poll(() => sdk.read({
+      ...catalogTabs,
+      state: { value: 'library' },
+    })).toHaveLength(1);
     await expect(page.getByText(/quota health is not checked\./)).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath(`catalog-${pool}-${width}.png`) });
@@ -57,6 +63,7 @@ for (const { pool, width } of scenarios) {
     }
     await expect(page.getByRole('button', { name: 'Back to plugins' })).toBeVisible();
     await expect(page.getByText(subscriptionPreference.description, { exact: true })).toBeVisible();
+    await expect.poll(() => sdk.read(catalogTabs)).toHaveLength(0);
     for (const sentence of [
       subscriptionPreference.metadata.purpose,
       subscriptionPreference.metadata.keeps,

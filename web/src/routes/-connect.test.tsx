@@ -6,11 +6,11 @@ import {
   screen,
   within,
 } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import type React from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../lib/api';
 import * as queries from '../lib/queries';
+import { createSdkUser, focusSdk } from '../lib/test-utils/ui-sdk';
 import { Route } from './connect';
 
 const routeMocks = vi.hoisted(() => ({
@@ -137,7 +137,8 @@ afterEach(() => {
   cleanup();
 });
 
-test('defaults to Static when no enabled issuer+rule pair exists and warns on Federation tab', () => {
+test('defaults to Static when no enabled issuer+rule pair exists and warns on Federation tab', async () => {
+  const user = createSdkUser();
   renderConnect();
 
   const fedTab = screen.getByRole('radio', { name: 'Federation' });
@@ -146,7 +147,9 @@ test('defaults to Static when no enabled issuer+rule pair exists and warns on Fe
   expect(fedTab.getAttribute('aria-checked')).toBe('false');
   expect(screen.getByText('Claude Code prompt')).toBeDefined();
 
-  fireEvent.click(fedTab);
+  focusSdk(staticTab);
+  await user.keyboard('{ArrowLeft}');
+  expect(document.activeElement).toBe(fedTab);
   expect(screen.getByText('Federation is not configured yet')).toBeDefined();
   expect(
     screen
@@ -213,17 +216,34 @@ test('supports inline Proxy Origin editing: allows LAN HTTP in Static mode, enfo
   expect(screen.queryByText('http://192.168.1.50:8080/anthropic')).toBeNull();
 });
 
-test('switches client tool tabs and Agent prompt vs Manual snippets', () => {
+test('switches client tool tabs and Agent prompt vs Manual snippets', async () => {
+  const user = createSdkUser();
+  const { sdk } = user;
   renderConnect();
 
-  fireEvent.click(screen.getByRole('tab', { name: 'Codex CLI' }));
+  expect(screen.getByText('Claude Code prompt')).toBeDefined();
+  focusSdk(screen.getByRole('tab', { name: 'Claude Code' }));
+  await user.keyboard('{ArrowRight}');
+  expect(document.activeElement).toBe(
+    screen.getByRole('tab', { name: 'Codex CLI' }),
+  );
   const promptTitle = screen.getByText('Codex CLI prompt');
   const promptPanel = promptTitle.closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('/openai/backend-api/codex');
+  expect(screen.queryByText('Claude Code prompt')).toBeNull();
+  expect(routeMocks.navigate).toHaveBeenCalledWith(
+    expect.objectContaining({ replace: true, resetScroll: false }),
+  );
 
-  fireEvent.click(screen.getByRole('radio', { name: 'Manual snippets' }));
+  const [format] = await sdk.query({
+    kind: 'radio',
+    text: 'Setup output format',
+  });
+  expect(format?.actions).toContain('setValue');
+  await sdk.act([{ ref: format!.ref, action: 'setValue', args: ['manual'] }]);
   expect(screen.getByText(/Store proxy key safely/)).toBeDefined();
   expect(screen.getByText(/2\. ~\/\.codex\/config\.toml/)).toBeDefined();
+  expect(screen.queryByText('Codex CLI prompt')).toBeNull();
 });
 
 test('selects an enabled issuer with an active rule while keeping auto-matched rule by default', () => {
@@ -346,7 +366,8 @@ test('waits for rules to finish loading before choosing initial active issuer', 
 });
 
 test('filters disabled issuers/rules out of selects, omits Any enabled issuer, and resets disabled selections', async () => {
-  const user = userEvent.setup();
+  const user = createSdkUser();
+  const { sdk } = user;
   const disabledIssuer: FederationIssuer = {
     ...ISSUER,
     id: 'fdis_disabled',
@@ -403,6 +424,15 @@ test('filters disabled issuers/rules out of selects, omits Any enabled issuer, a
 
   const view = renderConnect();
 
+  // A disabled rule must be omitted even for its current, enabled issuer.
+  await user.click(screen.getByRole('button', { name: 'Advanced options' }));
+  const [mapping] = await sdk.query({ kind: 'select', text: 'Mapping rule' });
+  expect(mapping?.actions).toContain('setOpen');
+  await sdk.act([{ ref: mapping!.ref, action: 'setOpen', args: [true] }]);
+  await screen.findByRole('option', { name: 'eng-primary (jit_human)' });
+  expect(screen.queryByRole('option', { name: /eng-disabled/ })).toBeNull();
+  await sdk.act([{ ref: mapping!.ref, action: 'setOpen', args: [false] }]);
+
   // Issuer dropdown contains only enabled issuers and omits "Any enabled issuer".
   await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
   await screen.findByRole('option', { name: 'primary-google' });
@@ -414,14 +444,41 @@ test('filters disabled issuers/rules out of selects, omits Any enabled issuer, a
     await screen.findByRole('option', { name: 'secondary-github' }),
   );
 
-  // Open Advanced options and verify disabled rules are omitted; select secondaryRule.
-  await user.click(screen.getByRole('button', { name: 'Advanced options' }));
-  await user.click(screen.getByRole('combobox', { name: 'Mapping rule' }));
-  await screen.findByRole('option', { name: 'Auto-match on exchange' });
+  expect(
+    screen.getByRole('combobox', { name: 'Federation issuer' }).textContent,
+  ).toContain('secondary-github');
+
+  // Verify the secondary issuer's options, then select its rule through the SDK.
+  const [secondaryMapping] = await sdk.query({
+    kind: 'select',
+    text: 'Mapping rule',
+  });
+  expect(secondaryMapping).toMatchObject({
+    open: false,
+    value: '',
+    items: expect.arrayContaining([
+      { value: '', label: 'Auto-match on exchange' },
+      { value: 'fdrl_secondary', label: 'ci-secondary (jit_human)' },
+    ]),
+  });
+  await sdk.act([
+    { ref: secondaryMapping!.ref, action: 'setOpen', args: [true] },
+  ]);
+  await screen.findByRole('option', {
+    name: 'Auto-match on exchange',
+    selected: true,
+  });
   expect(screen.queryByRole('option', { name: /eng-disabled/ })).toBeNull();
-  await user.click(
-    await screen.findByRole('option', { name: 'ci-secondary (jit_human)' }),
-  );
+  await screen.findByRole('option', { name: 'ci-secondary (jit_human)' });
+  expect(secondaryMapping?.actions).toContain('setValue');
+  await sdk.act([
+    {
+      ref: secondaryMapping!.ref,
+      action: 'setValue',
+      args: ['fdrl_secondary'],
+    },
+    { ref: secondaryMapping!.ref, action: 'setOpen', args: [false] },
+  ]);
 
   const panelBefore = screen
     .getByText('Claude Code prompt')
@@ -494,7 +551,7 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
     isLoading: false,
   } as never);
 
-  const user = userEvent.setup();
+  const user = createSdkUser();
   renderConnect();
 
   const panel = screen

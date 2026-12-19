@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const UPSTREAM_ID = 'oauth-cadence';
 const INITIAL_TIME = new Date('2026-06-18T00:00:01.000Z');
@@ -281,6 +281,19 @@ function quotaHistoryRange(page: Page, label: string) {
     .getByRole('radio', { name: label, exact: true });
 }
 
+async function expectSelectedQuotaHistoryRange(page: Page, label: string) {
+  const sdk = uiSdkFor(page);
+  await expect
+    .poll(() =>
+      sdk.read({
+        component: 'radio',
+        label: 'Quota history range',
+        selectedLabel: label,
+      }),
+    )
+    .toHaveLength(1);
+}
+
 // These route-mocked tests are browser-layer evidence for request and DOM
 // behavior; backend storage and server transitions are covered separately.
 test.describe('Upstream quota history series browser behavior (mock API)', () => {
@@ -323,6 +336,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
         )
         .toBeDefined();
       await expect(chart).toBeVisible();
+      await expectSelectedQuotaHistoryRange(page, label);
       await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
       expect(pageErrors).toEqual([]);
     });
@@ -377,6 +391,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     fixtures.releaseSeriesResponses();
     await expect(quotaSection.getByText('No data in range')).toBeVisible();
     await expect(chart).toHaveCount(0);
+    await expectSelectedQuotaHistoryRange(page, '7d');
 
     fixtures.showSeriesData();
     const seriesCountBeforeRecovery = fixtures.seriesRequests.length;
@@ -385,6 +400,7 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
       .poll(() => fixtures.seriesRequests.length)
       .toBeGreaterThan(seriesCountBeforeRecovery);
     await expect(chart).toBeVisible();
+    await expectSelectedQuotaHistoryRange(page, '24h');
     await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });

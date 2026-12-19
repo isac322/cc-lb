@@ -7,11 +7,13 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
+import { createSdkUser } from '../../../lib/test-utils/ui-sdk';
 import { LatencyCell } from './LatencyCell';
+import { LatencyTimeline } from './LatencyTimeline';
 
 function renderCell(
   event: RequestEventWithPhase,
-  openBy: 'hover' | 'click' = 'hover',
+  openBy: 'hover' | 'click' | 'none' = 'hover',
 ) {
   render(
     <table>
@@ -27,9 +29,8 @@ function renderCell(
   });
   if (openBy === 'click') {
     fireEvent.click(trigger);
-  } else {
-    fireEvent.mouseEnter(trigger);
-    fireEvent.mouseMove(trigger);
+  } else if (openBy === 'hover') {
+    fireEvent.pointerEnter(trigger, { pointerType: 'mouse' });
     act(() => vi.advanceTimersByTime(200));
   }
   return trigger;
@@ -221,37 +222,70 @@ describe('LatencyCell timing breakdown', () => {
     ).toMatch(/50(?:\.0)? ms.*50%/);
   });
 
-  it('does not open on keyboard focus, only on explicit activation', () => {
-    render(
-      <table>
-        <tbody>
-          <tr>
-            <LatencyCell event={baseEvent} />
-          </tr>
-        </tbody>
-      </table>,
-    );
-    fireEvent.focus(
-      screen.getByRole('button', { name: /Latency .* show breakdown/ }),
-    );
-    expect(screen.queryByText('Latency by responsibility')).toBeNull();
-    cleanup();
+  it.each(['{Enter}', ' '])(
+    'does not open on keyboard focus, only on explicit activation with %j',
+    async (key) => {
+      vi.useRealTimers();
+      const user = createSdkUser();
+      const trigger = renderCell(
+        {
+          ...baseEvent,
+          proxy_setup_ms: 20,
+          json_parse_ms: 0.125,
+        },
+        'none',
+      );
 
-    const trigger = renderCell(
-      {
-        ...baseEvent,
-        proxy_setup_ms: 20,
-        json_parse_ms: 0.125,
-      },
-      'click',
-    );
+      await user.tab();
+      expect(document.activeElement).toBe(trigger);
+      expect(screen.queryByText('Latency by responsibility')).toBeNull();
 
-    expect(trigger.getAttribute('aria-label')).toBe(
-      'Latency 100 ms, show breakdown',
-    );
-    expect(describedText(trigger)).toBe('cc-lb 20 ms, Unattributed 80 ms');
-    expect(screen.getByText('Latency by responsibility')).toBeDefined();
-    expect(screen.getByText('JSON parse')).toBeDefined();
+      await user.keyboard(key);
+      expect(trigger.getAttribute('aria-label')).toBe(
+        'Latency 100 ms, show breakdown',
+      );
+      expect(describedText(trigger)).toBe('cc-lb 20 ms, Unattributed 80 ms');
+      expect(screen.getByText('Latency by responsibility')).toBeDefined();
+      expect(screen.getByText('JSON parse')).toBeDefined();
+    },
+  );
+
+  it('previews timeline details only after the mouse moves and rests', () => {
+    render(<LatencyTimeline event={{ ...baseEvent, dns_ms: 20 }} />);
+    const trigger = screen.getByRole('button', { name: /^Upstream net,/ });
+    const description = /DNS resolution and TCP\/TLS connection establishment/;
+    const stationaryMouse = {
+      pointerId: 1,
+      pointerType: 'mouse',
+      clientX: 400,
+      clientY: 200,
+    };
+
+    // A drawer sliding under the pointer can enter the trigger without motion.
+    fireEvent.pointerOver(trigger, stationaryMouse);
+    fireEvent.pointerEnter(trigger, stationaryMouse);
+    act(() => vi.advanceTimersByTime(60));
+    expect(screen.queryByText(description)).toBeNull();
+
+    fireEvent.pointerMove(trigger, stationaryMouse);
+    act(() => vi.advanceTimersByTime(60));
+    expect(screen.queryByText(description)).toBeNull();
+
+    fireEvent.pointerMove(trigger, { ...stationaryMouse, clientX: 401 });
+    act(() => vi.advanceTimersByTime(59));
+    expect(screen.queryByText(description)).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.getByText(description)).toBeDefined();
+
+    fireEvent.click(trigger);
+    const outsideTrigger = { ...stationaryMouse, clientX: 450 };
+    fireEvent.pointerOut(trigger, outsideTrigger);
+    fireEvent.pointerLeave(trigger, outsideTrigger);
+    act(() => vi.advanceTimersByTime(80));
+    expect(screen.getByText(description)).toBeDefined();
+
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('keeps the Warm pool indicator visible when DNS and connect are absent', () => {

@@ -1,7 +1,3 @@
-import { Popover as BasePopover } from '@base-ui/react/popover';
-import { Radio as BaseRadio } from '@base-ui/react/radio';
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
-import { Tabs as BaseTabs } from '@base-ui/react/tabs';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   createFileRoute,
@@ -10,6 +6,9 @@ import {
   useLocation,
   useNavigate,
 } from '@tanstack/react-router';
+import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
+import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
 import {
   ArrowDown,
   ArrowUp,
@@ -383,8 +382,8 @@ function PrincipalSidebarToolbar({
 
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">
-          <BasePopover.Root open={filterOpen} onOpenChange={setFilterOpen}>
-            <BasePopover.Trigger
+          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+            <PopoverTrigger
               type="button"
               data-testid="principal-filter-trigger"
               className={cx(
@@ -397,126 +396,118 @@ function PrincipalSidebarToolbar({
             >
               <SlidersHorizontal className="size-3.5" aria-hidden="true" />
               <span>Filter</span>
-            </BasePopover.Trigger>
-            <BasePopover.Portal>
-              <BasePopover.Positioner
-                align="start"
-                sideOffset={6}
-                className="z-50"
-              >
-                <BasePopover.Popup
-                  data-testid="principal-filter-popover"
-                  className="glass-strong w-64 rounded-md p-2.5 shadow-overlay outline-none"
-                >
-                  <div className="space-y-2.5">
-                    <div>
-                      <div className="px-2 pb-1 text-overline text-text-faint">
-                        Status
-                      </div>
-                      {(
-                        [
-                          { id: 'all', label: 'All statuses' },
-                          { id: 'enabled', label: 'Enabled only' },
-                          {
-                            id: 'disabled',
-                            label:
-                              disabledCount > 0
-                                ? `Disabled only (${disabledCount})`
-                                : 'Disabled only',
-                          },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() =>
-                            onChange({ filter: 'all', status: opt.id })
-                          }
-                          className={cx(
-                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                            status === opt.id
-                              ? 'bg-selected font-medium text-text'
-                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                          )}
-                        >
-                          <span>{opt.label}</span>
-                          {status === opt.id ? (
-                            <Check className="size-3.5" aria-hidden="true" />
-                          ) : null}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="border-t border-row pt-2">
-                      <div className="px-2 pb-1 text-overline text-text-faint">
-                        Kind
-                      </div>
-                      {(
-                        [
-                          { id: 'all', label: 'Any kind' },
-                          { id: 'human', label: 'Human' },
-                          { id: 'machine', label: 'Machine' },
-                          { id: 'admin', label: 'Admin' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() =>
-                            onChange({ filter: 'all', kind: opt.id })
-                          }
-                          className={cx(
-                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                            kind === opt.id
-                              ? 'bg-selected font-medium text-text'
-                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                          )}
-                        >
-                          <span>{opt.label}</span>
-                          {kind === opt.id ? (
-                            <Check className="size-3.5" aria-hidden="true" />
-                          ) : null}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="border-t border-row pt-2">
-                      <div className="px-2 pb-1 text-overline text-text-faint">
-                        Policy
-                      </div>
-                      {(
-                        [
-                          { id: 'all', label: 'Any policy' },
-                          { id: 'restricted', label: 'Restricted access' },
-                          { id: 'keepalive', label: 'Keepalive active' },
-                          { id: 'compat', label: 'OpenAI compat overrides' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() =>
-                            onChange({ filter: 'all', policy: opt.id })
-                          }
-                          className={cx(
-                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                            policy === opt.id
-                              ? 'bg-selected font-medium text-text'
-                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                          )}
-                        >
-                          <span>{opt.label}</span>
-                          {policy === opt.id ? (
-                            <Check className="size-3.5" aria-hidden="true" />
-                          ) : null}
-                        </button>
-                      ))}
-                    </div>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              sideOffset={6}
+              data-testid="principal-filter-popover"
+              className="glass-strong z-50 w-64 rounded-md p-2.5 shadow-overlay outline-none"
+            >
+              <div className="space-y-2.5">
+                <div>
+                  <div className="px-2 pb-1 text-overline text-text-faint">
+                    Status
                   </div>
-                </BasePopover.Popup>
-              </BasePopover.Positioner>
-            </BasePopover.Portal>
-          </BasePopover.Root>
+                  {(
+                    [
+                      { id: 'all', label: 'All statuses' },
+                      { id: 'enabled', label: 'Enabled only' },
+                      {
+                        id: 'disabled',
+                        label:
+                          disabledCount > 0
+                            ? `Disabled only (${disabledCount})`
+                            : 'Disabled only',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onChange({ filter: 'all', status: opt.id })
+                      }
+                      className={cx(
+                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                        status === opt.id
+                          ? 'bg-selected font-medium text-text'
+                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                      )}
+                    >
+                      <span>{opt.label}</span>
+                      {status === opt.id ? (
+                        <Check className="size-3.5" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="border-t border-row pt-2">
+                  <div className="px-2 pb-1 text-overline text-text-faint">
+                    Kind
+                  </div>
+                  {(
+                    [
+                      { id: 'all', label: 'Any kind' },
+                      { id: 'human', label: 'Human' },
+                      { id: 'machine', label: 'Machine' },
+                      { id: 'admin', label: 'Admin' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onChange({ filter: 'all', kind: opt.id })}
+                      className={cx(
+                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                        kind === opt.id
+                          ? 'bg-selected font-medium text-text'
+                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                      )}
+                    >
+                      <span>{opt.label}</span>
+                      {kind === opt.id ? (
+                        <Check className="size-3.5" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="border-t border-row pt-2">
+                  <div className="px-2 pb-1 text-overline text-text-faint">
+                    Policy
+                  </div>
+                  {(
+                    [
+                      { id: 'all', label: 'Any policy' },
+                      { id: 'restricted', label: 'Restricted access' },
+                      { id: 'keepalive', label: 'Keepalive active' },
+                      { id: 'compat', label: 'OpenAI compat overrides' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        onChange({ filter: 'all', policy: opt.id })
+                      }
+                      className={cx(
+                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                        policy === opt.id
+                          ? 'bg-selected font-medium text-text'
+                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                      )}
+                    >
+                      <span>{opt.label}</span>
+                      {policy === opt.id ? (
+                        <Check className="size-3.5" aria-hidden="true" />
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </PopoverContent>
+          </Popover>
 
           {activeLabels.length > 0 ? (
             <span
@@ -537,8 +528,8 @@ function PrincipalSidebarToolbar({
           ) : null}
         </div>
 
-        <BasePopover.Root open={sortOpen} onOpenChange={setSortOpen}>
-          <BasePopover.Trigger
+        <Popover open={sortOpen} onOpenChange={setSortOpen}>
+          <PopoverTrigger
             type="button"
             data-testid="principal-sort-trigger"
             className={cx(
@@ -550,43 +541,41 @@ function PrincipalSidebarToolbar({
             <span className="text-text-muted">
               Sort: <span className="font-medium text-text">{sortLabel}</span>
             </span>
-          </BasePopover.Trigger>
-          <BasePopover.Portal>
-            <BasePopover.Positioner align="end" sideOffset={6} className="z-50">
-              <BasePopover.Popup
-                data-testid="principal-sort-popover"
-                className="glass-strong w-44 rounded-md p-1.5 shadow-overlay outline-none"
+          </PopoverTrigger>
+          <PopoverContent
+            align="end"
+            sideOffset={6}
+            data-testid="principal-sort-popover"
+            className="glass-strong z-50 w-44 rounded-md p-1.5 shadow-overlay outline-none"
+          >
+            {(
+              [
+                { id: 'name', label: 'Name (A–Z)' },
+                { id: 'active', label: 'Most active' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  onChange({ sort: opt.id });
+                  setSortOpen(false);
+                }}
+                className={cx(
+                  'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                  sort === opt.id
+                    ? 'bg-selected font-medium text-text'
+                    : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                )}
               >
-                {(
-                  [
-                    { id: 'name', label: 'Name (A–Z)' },
-                    { id: 'active', label: 'Most active' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      onChange({ sort: opt.id });
-                      setSortOpen(false);
-                    }}
-                    className={cx(
-                      'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                      sort === opt.id
-                        ? 'bg-selected font-medium text-text'
-                        : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                    )}
-                  >
-                    <span>{opt.label}</span>
-                    {sort === opt.id ? (
-                      <Check className="size-3.5" aria-hidden="true" />
-                    ) : null}
-                  </button>
-                ))}
-              </BasePopover.Popup>
-            </BasePopover.Positioner>
-          </BasePopover.Portal>
-        </BasePopover.Root>
+                <span>{opt.label}</span>
+                {sort === opt.id ? (
+                  <Check className="size-3.5" aria-hidden="true" />
+                ) : null}
+              </button>
+            ))}
+          </PopoverContent>
+        </Popover>
       </div>
     </div>
   );
@@ -1884,7 +1873,7 @@ const PLUGIN_DRAWER_HEADING_CLASS =
 // Matches the shared underline tabs: 14/500, 36px tall (40px on phones),
 // 2px accent rule.
 const ROUTER_TAB_CLASS =
-  'h-9 max-md:h-10 px-3 text-body font-medium border-b-2 -mb-px transition-colors border-transparent text-text-muted hover:text-text data-[active]:border-accent data-[active]:text-text';
+  'h-9 max-md:h-10 px-3 text-body font-medium border-b-2 -mb-px transition-colors border-transparent text-text-muted hover:text-text data-selected:border-accent data-selected:text-text';
 
 /** Radio ring shared by the slot and terminal-strategy option cards. */
 function RadioMark({ isMutating }: { isMutating: boolean }) {
@@ -1892,7 +1881,7 @@ function RadioMark({ isMutating }: { isMutating: boolean }) {
     <Spinner className="w-3 h-3 text-text-muted" />
   ) : (
     <span className="flex size-4 items-center justify-center rounded-full border border-subtle-strong">
-      <BaseRadio.Indicator className="size-2 rounded-full bg-accent" />
+      <RadioIndicator className="size-2 rounded-full bg-accent" />
     </span>
   );
 }
@@ -1913,7 +1902,7 @@ function SlotRadioCard({
   disabled: boolean;
 }) {
   return (
-    <li role="radio" aria-checked={isActive}>
+    <li>
       <label
         className={cx(
           'relative flex items-start gap-3 p-3 border rounded-sm cursor-pointer transition-colors',
@@ -1923,13 +1912,13 @@ function SlotRadioCard({
           disabled ? 'pointer-events-none control-disabled' : '',
         )}
       >
-        <BaseRadio.Root
+        <Radio
           className="mt-0.5 flex items-center justify-center w-4 h-4 shrink-0"
           disabled={disabled}
           value={value}
         >
           <RadioMark isMutating={isMutating} />
-        </BaseRadio.Root>
+        </Radio>
         <div className="flex-1 min-w-0">
           <div
             className={cx(
@@ -2158,21 +2147,21 @@ function TerminalStrategyRadioGroup({
 }) {
   return (
     <div className="space-y-2">
-      <BaseRadioGroup
+      <RadioGroup
         aria-label="When multiple upstreams qualify, pick"
         aria-busy={isPending}
         aria-disabled={disabled}
         className="grid grid-cols-1 sm:grid-cols-2 gap-3"
         name={name}
-        onValueChange={onSelect}
+        onValueChange={(nextValue) => {
+          if (nextValue !== null) onSelect(nextValue);
+        }}
         value={value}
       >
         {TERMINAL_STRATEGY_OPTIONS.map((opt) => {
           const isActive = value === opt.value;
           const isMutating = isPending && pendingValue === opt.value;
           return (
-            // Base UI's Radio.Root is the radio; the wrapper stays neutral so
-            // assistive tech does not announce each option twice.
             <div key={opt.value} className="h-full">
               <label
                 className={cx(
@@ -2190,13 +2179,13 @@ function TerminalStrategyRadioGroup({
                     'pointer-events-none control-disabled',
                 )}
               >
-                <BaseRadio.Root
+                <Radio
                   className="mt-0.5 flex items-center justify-center w-4 h-4 shrink-0"
                   disabled={disabled}
                   value={opt.value}
                 >
                   <RadioMark isMutating={isMutating} />
-                </BaseRadio.Root>
+                </Radio>
                 <div className="flex-1 min-w-0">
                   <div
                     className={cx(
@@ -2221,7 +2210,7 @@ function TerminalStrategyRadioGroup({
             </div>
           );
         })}
-      </BaseRadioGroup>
+      </RadioGroup>
       {isPending && (
         <p
           role="status"
@@ -2530,16 +2519,18 @@ export function RouterSlotEditor({
         </Link>
       }
     >
-      <div className="flex flex-col border-b border-subtle relative">
-        <BaseTabs.Root
-          value={activeTab}
-          onValueChange={(value) => {
-            if (value === 'basic' || value === 'advanced') {
-              handleTabClick(value);
-            }
-          }}
-        >
-          <BaseTabs.List className="flex items-center w-fit">
+      <Tabs
+        className="flex flex-col gap-3"
+        activation="manual"
+        value={activeTab}
+        onValueChange={(value) => {
+          if (value === 'basic' || value === 'advanced') {
+            handleTabClick(value);
+          }
+        }}
+      >
+        <div className="flex flex-col border-b border-subtle relative">
+          <TabsList className="flex items-center w-fit">
             <Hint
               label={
                 isComplex
@@ -2548,8 +2539,8 @@ export function RouterSlotEditor({
               }
               stopClickPropagation={false}
             >
-              <BaseTabs.Tab
-                aria-disabled={isComplex}
+              <TabsTab
+                render={<button aria-disabled={isComplex} />}
                 className={cx(
                   ROUTER_TAB_CLASS,
                   'pl-0',
@@ -2558,318 +2549,319 @@ export function RouterSlotEditor({
                 value="basic"
               >
                 Basic
-              </BaseTabs.Tab>
+              </TabsTab>
             </Hint>
-            <BaseTabs.Tab className={ROUTER_TAB_CLASS} value="advanced">
+            <TabsTab className={ROUTER_TAB_CLASS} value="advanced">
               Advanced
-            </BaseTabs.Tab>
-          </BaseTabs.List>
-        </BaseTabs.Root>
-        {showMobileNotice && (
-          <div
-            role="status"
-            className="absolute left-0 top-full mt-2 z-10 text-warn-text bg-bg-sub border border-subtle-strong rounded-md pl-3 py-1 pr-1 text-caption shadow-overlay flex items-start gap-2 max-w-xs"
-          >
-            <span className="py-1">
-              Basic requires a router chain containing only
-              subscription-preference. Open Advanced to edit the full chain.
-            </span>
-            <IconButton
-              label="Dismiss"
-              className="shrink-0"
-              onClick={() => {
-                clearMobileNoticeTimer();
-                setShowMobileNotice(false);
-              }}
+            </TabsTab>
+          </TabsList>
+          {showMobileNotice && (
+            <div
+              role="status"
+              className="absolute left-0 top-full mt-2 z-10 text-warn-text bg-bg-sub border border-subtle-strong rounded-md pl-3 py-1 pr-1 text-caption shadow-overlay flex items-start gap-2 max-w-xs"
             >
-              <X className="w-3.5 h-3.5" aria-hidden="true" />
-            </IconButton>
-          </div>
-        )}
-      </div>
-      <div>
-        {activeTab === 'basic' && (
-          <div role="tabpanel" className="space-y-5">
-            {showSubscriptionPreference ? (
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-1.5 text-label font-medium text-text">
-                    <span>Prefer subscription upstreams</span>
-                    <HelpIcon
-                      label="Prefer subscription upstreams info"
-                      text="Applies subscription-quota and cache-cost ranking for Anthropic, OpenAI, Gemini, and xAI upstreams, with API keys, Vertex credentials, and workload identities as fallback."
-                    />
-                  </div>
-                  {scopedProviders !== undefined ? (
-                    <div className="mt-2 text-body-sm text-text-muted">
-                      Provider scope only changes which controls are shown.
-                      Changing this setting affects this principal's router
-                      chain across all providers.
-                    </div>
-                  ) : null}
-                </div>
-                <div className="flex items-center gap-2.5 shrink-0">
-                  {subscriptionPreferencePending ? (
-                    <span
-                      role="status"
-                      aria-live="polite"
-                      className="inline-flex items-center gap-1.5 text-caption text-text-muted"
-                    >
-                      <Spinner className="w-3 h-3 text-text-muted" />
-                      {hasSubscriptionPreference
-                        ? 'Turning off...'
-                        : 'Turning on...'}
-                    </span>
-                  ) : null}
-                  <ToggleSwitch
-                    variant="compact"
-                    role="switch"
-                    aria-label="Prefer subscription upstreams"
-                    checked={hasSubscriptionPreference}
-                    onChange={toggleSubscriptionPreference}
-                    aria-busy={subscriptionPreferencePending || undefined}
-                    disabled={isChainMetadataLoading || routerWriteBlocked}
-                  />
-                </div>
-              </div>
-            ) : null}
-
-            <div>
-              <div className="text-body font-medium text-text mb-2">
-                When multiple upstreams qualify, pick
-              </div>
-              <TerminalStrategyRadioGroup
-                name="strategy"
-                value={strategy}
-                disabled={terminalWriteBlocked}
-                isPending={updateTerminalStrategy.isPending}
-                pendingValue={pendingStrategy}
-                onSelect={setStrategy}
-              />
+              <span className="py-1">
+                Basic requires a router chain containing only
+                subscription-preference. Open Advanced to edit the full chain.
+              </span>
+              <IconButton
+                label="Dismiss"
+                className="shrink-0"
+                onClick={() => {
+                  clearMobileNoticeTimer();
+                  setShowMobileNotice(false);
+                }}
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </IconButton>
             </div>
-          </div>
-        )}
-
-        {activeTab === 'advanced' && (
-          <div role="tabpanel" className="space-y-4">
-            {entries.length === 0 && (
-              <p className="text-body-sm text-text-muted">
-                No filters — requests go straight to the terminal step.
-              </p>
-            )}
-
-            {isChainBusy && (
-              <div
-                role="status"
-                className="flex items-center gap-2 text-caption text-text-faint"
-              >
-                <Spinner className="w-3 h-3" />
-                {insert.isPending
-                  ? 'Adding filter...'
-                  : del.isPending
-                    ? 'Removing filter...'
-                    : 'Reordering steps...'}
-              </div>
-            )}
-
-            <BasePopover.Root
-              open={pickerOpen}
-              onOpenChange={(open) => {
-                if (!open && insert.isPending) return;
-                setPickerOpen(open);
-              }}
-            >
-              {/* Chain steps are flat rows on the ground, one 1px line between. */}
-              <ul
-                ref={listRef}
-                className={cx(entries.length > 0 && 'border-t border-row')}
-              >
-                {entries.map((e, idx) => {
-                  const reg = registry.data?.entries.find(
-                    (r) => r.id === e.wasm_registry_id,
-                  );
-                  return (
-                    // Narrow sections stack "Step N" over the name so the
-                    // name and purpose get the width the step column held.
-                    <li
-                      key={e.id}
-                      className="flex items-center gap-3 py-3 border-b border-row @max-md:grid @max-md:grid-cols-[minmax(0,1fr)_auto] @max-md:gap-x-2 @max-md:gap-y-0.5"
-                      data-key={e.id}
-                    >
-                      <div className="text-caption tabular-nums text-text-faint w-12 shrink-0 @max-md:col-start-1 @max-md:row-start-1 @max-md:w-auto">
-                        Step {idx + 1}
+          )}
+        </div>
+        <div>
+          {activeTab === 'basic' && (
+            <TabsPanel value="basic" className="space-y-5">
+              {showSubscriptionPreference ? (
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <div className="flex items-center gap-1.5 text-label font-medium text-text">
+                      <span>Prefer subscription upstreams</span>
+                      <HelpIcon
+                        label="Prefer subscription upstreams info"
+                        text="Applies subscription-quota and cache-cost ranking for Anthropic, OpenAI, Gemini, and xAI upstreams, with API keys, Vertex credentials, and workload identities as fallback."
+                      />
+                    </div>
+                    {scopedProviders !== undefined ? (
+                      <div className="mt-2 text-body-sm text-text-muted">
+                        Provider scope only changes which controls are shown.
+                        Changing this setting affects this principal's router
+                        chain across all providers.
                       </div>
-                      <div className="flex-1 min-w-0 @max-md:col-start-1 @max-md:row-start-2">
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:-my-2.5 max-md:py-2.5"
-                            onClick={() => setDetailPlugin(reg ?? null)}
-                          >
-                            {reg?.name ?? e.wasm_registry_id}
-                          </button>
-                        </div>
-                        <div className="text-body text-text-muted truncate mt-0.5 @max-md:line-clamp-2 @max-md:whitespace-normal">
-                          {reg?.metadata?.purpose ??
-                            'User-uploaded filter (no description supplied).'}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0 @max-md:col-start-2 @max-md:row-span-2 @max-md:row-start-1">
-                        <IconButton
-                          label="Move filter up"
-                          onClick={() => moveUp(idx)}
-                          disabled={idx === 0 || routerWriteBlocked}
-                        >
-                          <ArrowUp />
-                        </IconButton>
-                        <IconButton
-                          label="Move filter down"
-                          onClick={() => moveDown(idx)}
-                          disabled={
-                            idx === entries.length - 1 || routerWriteBlocked
-                          }
-                        >
-                          <ArrowDown />
-                        </IconButton>
-                        <IconButton
-                          label="Remove filter"
-                          onClick={() => removeFilter(e.id, e.revision)}
-                          className="hover:text-danger-text"
-                          disabled={routerWriteBlocked}
-                        >
-                          {deletingEntryId === e.id ? (
-                            <Spinner className="text-danger-text" />
-                          ) : (
-                            <Trash2 />
-                          )}
-                        </IconButton>
-                      </div>
-                    </li>
-                  );
-                })}
-
-                <BasePopover.Trigger
-                  disabled={routerWriteBlocked}
-                  nativeButton={false}
-                  render={
-                    <li
-                      className={cx(
-                        entries.length > 0 && 'mt-3',
-                        'flex items-center justify-center p-3 border border-dashed border-subtle-strong rounded-sm transition-colors',
-                        isChainBusy
-                          ? 'control-disabled cursor-progress'
-                          : principalWritePending
-                            ? 'control-disabled'
-                            : 'hover:bg-overlay-2 cursor-pointer',
-                      )}
-                      data-key="add-filter-placeholder"
-                      onClick={(e) => e.stopPropagation()}
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {subscriptionPreferencePending ? (
+                      <span
+                        role="status"
+                        aria-live="polite"
+                        className="inline-flex items-center gap-1.5 text-caption text-text-muted"
+                      >
+                        <Spinner className="w-3 h-3 text-text-muted" />
+                        {hasSubscriptionPreference
+                          ? 'Turning off...'
+                          : 'Turning on...'}
+                      </span>
+                    ) : null}
+                    <ToggleSwitch
+                      variant="compact"
+                      role="switch"
+                      aria-label="Prefer subscription upstreams"
+                      checked={hasSubscriptionPreference}
+                      onChange={toggleSubscriptionPreference}
+                      aria-busy={subscriptionPreferencePending || undefined}
+                      disabled={isChainMetadataLoading || routerWriteBlocked}
                     />
-                  }
-                >
-                  {insert.isPending ? (
-                    <div className="flex items-center gap-2">
-                      <Spinner className="w-4 h-4" />
-                      <span className="text-body font-medium">Adding...</span>
-                    </div>
-                  ) : (
-                    <div
-                      className={cx(
-                        'flex items-center gap-2',
-                        !routerWriteBlocked &&
-                          'text-text-muted hover:text-text',
-                      )}
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span className="text-body font-medium">Add filter</span>
-                    </div>
-                  )}
-                </BasePopover.Trigger>
-              </ul>
+                  </div>
+                </div>
+              ) : null}
 
-              <div className="flex flex-col gap-3 mt-5 border-t border-row pt-4">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 text-caption text-text-faint shrink-0 flex items-center gap-1">
-                    <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                    Final
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="text-body font-medium text-text truncate">
-                      Terminal step
-                    </div>
-                  </div>
+              <div>
+                <div className="text-body font-medium text-text mb-2">
+                  When multiple upstreams qualify, pick
                 </div>
-                <div className="@md:pl-15">
-                  <TerminalStrategyRadioGroup
-                    name="term-strategy"
-                    value={strategy}
-                    disabled={routerWriteBlocked}
-                    isPending={updateTerminalStrategy.isPending}
-                    pendingValue={pendingStrategy}
-                    onSelect={setStrategy}
-                  />
-                </div>
+                <TerminalStrategyRadioGroup
+                  name="strategy"
+                  value={strategy}
+                  disabled={terminalWriteBlocked}
+                  isPending={updateTerminalStrategy.isPending}
+                  pendingValue={pendingStrategy}
+                  onSelect={setStrategy}
+                />
               </div>
-              <BasePopover.Portal>
-                <BasePopover.Positioner
-                  align="start"
-                  className="z-50"
-                  sideOffset={4}
-                >
-                  <BasePopover.Popup
-                    className="glass-strong w-64 rounded-md z-50 p-1"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {registry.data?.entries
-                      .filter((p) => pluginSupportsSlot(p, 'router'))
-                      .map((p) => {
-                        const inChain = entries.some(
-                          (e) => e.wasm_registry_id === p.id,
-                        );
-                        const isInserting = insertingPluginId === p.id;
-                        const disabled = inChain || routerWriteBlocked;
+            </TabsPanel>
+          )}
 
-                        return (
-                          <button
-                            key={p.id}
-                            className={cx(
-                              'w-full text-left px-2 py-1.5 rounded-sm text-body flex flex-col gap-0.5',
-                              'hover:bg-overlay-2 disabled:control-disabled',
-                              isInserting && 'cursor-progress',
-                            )}
-                            disabled={disabled}
-                            onClick={() => addFilter(p.id)}
+          {activeTab === 'advanced' && (
+            <TabsPanel value="advanced" className="space-y-4">
+              {entries.length === 0 && (
+                <p className="text-body-sm text-text-muted">
+                  No filters — requests go straight to the terminal step.
+                </p>
+              )}
+
+              {isChainBusy && (
+                <div
+                  role="status"
+                  className="flex items-center gap-2 text-caption text-text-faint"
+                >
+                  <Spinner className="w-3 h-3" />
+                  {insert.isPending
+                    ? 'Adding filter...'
+                    : del.isPending
+                      ? 'Removing filter...'
+                      : 'Reordering steps...'}
+                </div>
+              )}
+
+              <Popover
+                open={pickerOpen}
+                onOpenChange={(open, details) => {
+                  if (!open && insert.isPending) {
+                    details.cancel();
+                    return;
+                  }
+                  setPickerOpen(open);
+                }}
+              >
+                {/* Chain steps are flat rows on the ground, one 1px line between. */}
+                <ul
+                  ref={listRef}
+                  className={cx(entries.length > 0 && 'border-t border-row')}
+                >
+                  {entries.map((e, idx) => {
+                    const reg = registry.data?.entries.find(
+                      (r) => r.id === e.wasm_registry_id,
+                    );
+                    return (
+                      // Narrow sections stack "Step N" over the name so the
+                      // name and purpose get the width the step column held.
+                      <li
+                        key={e.id}
+                        className="flex items-center gap-3 py-3 border-b border-row @max-md:grid @max-md:grid-cols-[minmax(0,1fr)_auto] @max-md:gap-x-2 @max-md:gap-y-0.5"
+                        data-key={e.id}
+                      >
+                        <div className="text-caption tabular-nums text-text-faint w-12 shrink-0 @max-md:col-start-1 @max-md:row-start-1 @max-md:w-auto">
+                          Step {idx + 1}
+                        </div>
+                        <div className="flex-1 min-w-0 @max-md:col-start-1 @max-md:row-start-2">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:-my-2.5 max-md:py-2.5"
+                              onClick={() => setDetailPlugin(reg ?? null)}
+                            >
+                              {reg?.name ?? e.wasm_registry_id}
+                            </button>
+                          </div>
+                          <div className="text-body text-text-muted truncate mt-0.5 @max-md:line-clamp-2 @max-md:whitespace-normal">
+                            {reg?.metadata?.purpose ??
+                              'User-uploaded filter (no description supplied).'}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0 @max-md:col-start-2 @max-md:row-span-2 @max-md:row-start-1">
+                          <IconButton
+                            label="Move filter up"
+                            onClick={() => moveUp(idx)}
+                            disabled={idx === 0 || routerWriteBlocked}
                           >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className={cx(
-                                  'font-medium',
-                                  disabled ? 'text-text-faint' : 'text-text',
-                                )}
-                              >
-                                {p.name}
-                              </span>
-                              {isInserting ? (
-                                <Spinner className="w-3 h-3 text-text-faint" />
-                              ) : inChain ? (
-                                <span className="text-caption text-text-faint">
-                                  Already in chain
-                                </span>
-                              ) : null}
-                            </div>
-                            <span className="text-caption text-text-faint truncate">
-                              {p.metadata?.purpose ?? 'Custom filter'}
+                            <ArrowUp />
+                          </IconButton>
+                          <IconButton
+                            label="Move filter down"
+                            onClick={() => moveDown(idx)}
+                            disabled={
+                              idx === entries.length - 1 || routerWriteBlocked
+                            }
+                          >
+                            <ArrowDown />
+                          </IconButton>
+                          <IconButton
+                            label="Remove filter"
+                            onClick={() => removeFilter(e.id, e.revision)}
+                            className="hover:text-danger-text"
+                            disabled={routerWriteBlocked}
+                          >
+                            {deletingEntryId === e.id ? (
+                              <Spinner className="text-danger-text" />
+                            ) : (
+                              <Trash2 />
+                            )}
+                          </IconButton>
+                        </div>
+                      </li>
+                    );
+                  })}
+
+                  <PopoverTrigger
+                    disabled={routerWriteBlocked}
+                    focusableWhenDisabled
+                    render={
+                      <li
+                        role="button"
+                        tabIndex={routerWriteBlocked ? -1 : 0}
+                        className={cx(
+                          entries.length > 0 && 'mt-3',
+                          'flex items-center justify-center p-3 border border-dashed border-subtle-strong rounded-sm transition-colors',
+                          isChainBusy
+                            ? 'control-disabled cursor-progress'
+                            : principalWritePending
+                              ? 'control-disabled'
+                              : 'hover:bg-overlay-2 cursor-pointer',
+                        )}
+                        data-key="add-filter-placeholder"
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    }
+                  >
+                    {insert.isPending ? (
+                      <div className="flex items-center gap-2">
+                        <Spinner className="w-4 h-4" />
+                        <span className="text-body font-medium">Adding...</span>
+                      </div>
+                    ) : (
+                      <div
+                        className={cx(
+                          'flex items-center gap-2',
+                          !routerWriteBlocked &&
+                            'text-text-muted hover:text-text',
+                        )}
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span className="text-body font-medium">
+                          Add filter
+                        </span>
+                      </div>
+                    )}
+                  </PopoverTrigger>
+                </ul>
+
+                <div className="flex flex-col gap-3 mt-5 border-t border-row pt-4">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 text-caption text-text-faint shrink-0 flex items-center gap-1">
+                      <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                      Final
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-body font-medium text-text truncate">
+                        Terminal step
+                      </div>
+                    </div>
+                  </div>
+                  <div className="@md:pl-15">
+                    <TerminalStrategyRadioGroup
+                      name="term-strategy"
+                      value={strategy}
+                      disabled={routerWriteBlocked}
+                      isPending={updateTerminalStrategy.isPending}
+                      pendingValue={pendingStrategy}
+                      onSelect={setStrategy}
+                    />
+                  </div>
+                </div>
+                <PopoverContent
+                  align="start"
+                  sideOffset={4}
+                  className="glass-strong w-64 rounded-md z-50 p-1"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {registry.data?.entries
+                    .filter((p) => pluginSupportsSlot(p, 'router'))
+                    .map((p) => {
+                      const inChain = entries.some(
+                        (e) => e.wasm_registry_id === p.id,
+                      );
+                      const isInserting = insertingPluginId === p.id;
+                      const disabled = inChain || routerWriteBlocked;
+
+                      return (
+                        <button
+                          key={p.id}
+                          className={cx(
+                            'w-full text-left px-2 py-1.5 rounded-sm text-body flex flex-col gap-0.5',
+                            'hover:bg-overlay-2 disabled:control-disabled',
+                            isInserting && 'cursor-progress',
+                          )}
+                          disabled={disabled}
+                          onClick={() => addFilter(p.id)}
+                        >
+                          <div className="flex items-center justify-between">
+                            <span
+                              className={cx(
+                                'font-medium',
+                                disabled ? 'text-text-faint' : 'text-text',
+                              )}
+                            >
+                              {p.name}
                             </span>
-                          </button>
-                        );
-                      })}
-                  </BasePopover.Popup>
-                </BasePopover.Positioner>
-              </BasePopover.Portal>
-            </BasePopover.Root>
-          </div>
-        )}
-      </div>
+                            {isInserting ? (
+                              <Spinner className="w-3 h-3 text-text-faint" />
+                            ) : inChain ? (
+                              <span className="text-caption text-text-faint">
+                                Already in chain
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="text-caption text-text-faint truncate">
+                            {p.metadata?.purpose ?? 'Custom filter'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                </PopoverContent>
+              </Popover>
+            </TabsPanel>
+          )}
+        </div>
+      </Tabs>
 
       <PluginDetailDrawer
         plugin={detailPlugin}
@@ -2992,12 +2984,14 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
       action={undefined}
     >
       <div>
-        <BaseRadioGroup
+        <RadioGroup
           className="space-y-2"
           aria-busy={shapeWritePending || undefined}
           name="shape-slot"
           onValueChange={(nextValue) => {
-            void handleSelect(nextValue === 'none' ? null : nextValue);
+            if (nextValue !== null) {
+              void handleSelect(nextValue === 'none' ? null : nextValue);
+            }
           }}
           render={<ul />}
           value={activeEntry?.wasm_registry_id ?? 'none'}
@@ -3023,7 +3017,7 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
                 disabled={shapeWriteBlocked}
               />
             ))}
-        </BaseRadioGroup>
+        </RadioGroup>
       </div>
     </DetailSection>
   );
@@ -3537,7 +3531,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                           {revoked ? (
                             <StatusBadge tone="neutral" label="Revoked" />
                           ) : blockedByConfig ? (
-                            <BasePopover.Root
+                            <Popover
                               open={rowHovered || rowFocused}
                               onOpenChange={(open, eventDetails) => {
                                 if (!open) {
@@ -3556,7 +3550,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                                 }
                               }}
                             >
-                              <BasePopover.Trigger
+                              <PopoverTrigger
                                 render={
                                   <button
                                     type="button"
@@ -3574,29 +3568,23 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                               >
                                 <Ban className="size-3" aria-hidden="true" />
                                 <span>Blocked</span>
-                              </BasePopover.Trigger>
-                              <BasePopover.Portal>
-                                <BasePopover.Positioner
-                                  className="z-50 pointer-events-none"
-                                  side="top"
-                                  sideOffset={6}
-                                >
-                                  <BasePopover.Popup
-                                    initialFocus={false}
-                                    finalFocus={false}
-                                    className="pointer-events-none max-w-xs rounded-sm border border-subtle-strong bg-bg-sub px-2.5 py-2 text-caption text-text shadow-overlay"
-                                  >
-                                    Blocked by server config (
-                                    <code className="font-mono text-data">
-                                      proxy_keys.disabled = true
-                                    </code>
-                                    ). Authentication with this key is blocked,
-                                    but the key is not revoked and will work
-                                    again if re-enabled.
-                                  </BasePopover.Popup>
-                                </BasePopover.Positioner>
-                              </BasePopover.Portal>
-                            </BasePopover.Root>
+                              </PopoverTrigger>
+                              <PopoverContent
+                                side="top"
+                                sideOffset={6}
+                                initialFocus="none"
+                                finalFocus="none"
+                                className="z-50 pointer-events-none max-w-xs rounded-sm border border-subtle-strong bg-bg-sub px-2.5 py-2 text-caption text-text shadow-overlay"
+                              >
+                                Blocked by server config (
+                                <code className="font-mono text-data">
+                                  proxy_keys.disabled = true
+                                </code>
+                                ). Authentication with this key is blocked, but
+                                the key is not revoked and will work again if
+                                re-enabled.
+                              </PopoverContent>
+                            </Popover>
                           ) : (
                             <span className="sr-only">Active</span>
                           )}

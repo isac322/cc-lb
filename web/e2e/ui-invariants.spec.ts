@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { poolUpstreams, subscriptionPreference } from './issue1297Fixture';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 type FrameKind = 'document' | 'console' | 'split';
 
@@ -833,7 +833,11 @@ for (const vp of VIEWPORTS) {
     expect(fedBar.panelGap, `T3 federation gap @ ${vp.width}`).toBe(32);
 
     // T5: switching Federation tab to Automated setup must not shift the tab bar.
+    const sdk = uiSdkFor(page);
+    const federationTabs = { component: 'document-tabs', label: 'Federation sections' };
+    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'config' } })).toHaveLength(1);
     await page.getByRole('tab', { name: 'Automated setup' }).click();
+    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'setup' } })).toHaveLength(1);
     const afterSwitchTop = await page
       .locator('[data-slot="page-tabs"] > div')
       .first()
@@ -1133,7 +1137,11 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await expect(
     googleDlg.getByRole('heading', { name: 'Connect Gemini WIF' }),
   ).toBeVisible();
+  const sdk = uiSdkFor(page);
+  const openWizard = { component: 'dialog', label: 'New upstream', state: { open: true } };
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
   await googleDlg.getByRole('button', { name: 'Cancel' }).click();
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
 
   // Anthropic WIF Manual 2-step flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
@@ -1161,6 +1169,8 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
   await expect(dlg.getByTestId('wif-verify-btn')).toHaveCount(0);
   await expect(dlg.getByTestId('wif-connect-submit')).toBeEnabled();
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
   await dlg.getByTestId('wif-connect-submit').click();
   await expect(dlg).toBeHidden();
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
 });

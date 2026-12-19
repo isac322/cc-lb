@@ -1,4 +1,4 @@
-import { Input as BaseInput } from '@base-ui/react/input';
+import { Input } from '@ui-sdk/react/input';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -88,7 +88,7 @@ export function InlineNameEditor({ upstream, className }: Props) {
         >
           {name.length > 0 ? name : ' '}
         </span>
-        <BaseInput
+        <Input
           className={cx(
             'col-start-1 row-start-1 w-full min-w-0 rounded-sm border-b border-dotted border-text-faint bg-transparent text-title-page text-text transition-colors',
             'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',

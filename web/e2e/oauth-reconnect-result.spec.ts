@@ -1,5 +1,5 @@
-import { expect, test, type Locator, type Page } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, test, type Locator, type Page, uiSdkFor } from './ui-sdk';
 
 type Provider = 'anthropic' | 'openai' | 'gemini';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
@@ -214,6 +214,14 @@ function callbackValue(provider: Provider) {
       : 'http://localhost:51121/oauth-callback?code=gemini-code-1234567890abcdef&state=qa-state';
 }
 
+function openReconnectDialogs(page: Page, provider: Provider) {
+  return uiSdkFor(page).read({
+    component: 'dialog',
+    label: `Reconnect ${provider} reconnect QA`,
+    state: { open: true },
+  });
+}
+
 async function openReconnect(page: Page, current: CurrentCase) {
   await page.goto(`/upstreams?selectedId=${UPSTREAM_ID}&action=reconnect`);
   const dialog = page.getByRole('dialog').last();
@@ -276,6 +284,7 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
         await expect(dialog.getByRole('button', { name: 'Done' })).toHaveCount(0);
         await expect(dialog).not.toContainText('bills the new account');
         await assertGeometry(page, dialog);
+        await expect.poll(() => openReconnectDialogs(page, current.provider)).toHaveLength(1);
         await dialog.getByRole('button', { name: 'Cancel' }).click();
       } else {
         await expect(dialog.getByRole('button', { name: 'Done' })).toBeVisible();
@@ -304,6 +313,7 @@ test('OAuth reconnect results stay readable at supported widths', async ({ page 
         await assertGeometry(page, dialog);
         await dialog.getByRole('button', { name: 'Done' }).click();
       }
+      await expect.poll(() => openReconnectDialogs(page, current.provider)).toHaveLength(0);
     }
   }
 });
@@ -334,6 +344,7 @@ test('OAuth upstream cards open reconnect directly for Anthropic, OpenAI, and Ge
       });
       await expect(dialog).toBeVisible();
       await assertGeometry(page, dialog);
+      await expect.poll(() => openReconnectDialogs(page, provider)).toHaveLength(1);
       await dialog.getByRole('button', { name: 'Cancel' }).click();
     }
   }

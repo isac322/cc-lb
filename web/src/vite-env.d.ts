@@ -1,6 +1,8 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
+  /** Include the UI SDK test bridge in isolated QA builds only. */
+  readonly VITE_UI_SDK_QA?: string;
   readonly VITE_CC_LB_VERSION?: string;
   /**
    * Optional same-origin API base path prefix (e.g. `"/control"`) when

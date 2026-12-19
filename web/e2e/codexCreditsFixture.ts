@@ -1,6 +1,7 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { Theme } from '../src/lib/theme';
 import type { QuotaCredits, QuotaSnapshot } from '../src/lib/api';
+import type { Page } from './ui-sdk';
 
 export const NOW = Date.parse('2026-11-11T12:00:00Z') / 1000;
 export const ID = 'codex-credit-fixture';
