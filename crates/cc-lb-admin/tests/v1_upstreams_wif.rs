@@ -2308,4 +2308,57 @@ async fn put_wif_credential_updates_vertex_target_atomically_and_preserves_on_re
     .await;
     assert_eq!(fetched.body["vertex"]["project_id"], "new-project");
     assert_eq!(fetched.body["vertex"]["location"], "us-central1");
+
+    // Invalid project ID / crafted location must be rejected even with skip_preflight=true
+    for (field, payload) in [
+        (
+            "project_id",
+            json!({
+                "wif_config": vertex_wif,
+                "vertex_project_id": "../evil",
+                "skip_preflight": true
+            }),
+        ),
+        (
+            "project_id",
+            json!({
+                "wif_config": vertex_wif,
+                "vertex_project_id": "   ",
+                "skip_preflight": true
+            }),
+        ),
+        (
+            "location",
+            json!({
+                "wif_config": vertex_wif,
+                "vertex_location": "us-central1.evil.example#",
+                "skip_preflight": true
+            }),
+        ),
+    ] {
+        let bad = send(
+            &app,
+            "PUT",
+            &format!("/admin/v1/upstreams/{id}/wif-credential"),
+            Some(payload),
+            Some(&updated.etag()),
+        )
+        .await;
+        assert_eq!(
+            bad.status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid {field}: {}",
+            bad.body
+        );
+    }
+    let unchanged = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(unchanged.body["vertex"]["project_id"], "new-project");
+    assert_eq!(unchanged.body["vertex"]["location"], "us-central1");
 }

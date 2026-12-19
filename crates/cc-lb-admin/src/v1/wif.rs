@@ -1222,18 +1222,8 @@ async fn install_upstream_wif_credential(
     } else {
         None
     };
-    let vertex_project_update = body
-        .vertex_project_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let vertex_location_update = body
-        .vertex_location
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let vertex_project_update = body.vertex_project_id.as_deref().map(str::trim);
+    let vertex_location_update = body.vertex_location.as_deref().map(str::trim);
     if (vertex_project_update.is_some() || vertex_location_update.is_some())
         && current.kind != UpstreamKind::VertexCredential
     {
@@ -1247,24 +1237,41 @@ async fn install_upstream_wif_credential(
         });
     }
     let effective_vertex = if vertex_project_update.is_some() || vertex_location_update.is_some() {
-        current.vertex.clone().map(|mut v| {
-            if let cc_lb_domain::VertexTarget::Regional {
+        let base_vertex = current
+            .vertex
+            .as_ref()
+            .ok_or_else(|| UpstreamError::BadRequest {
+                error: "invalid_vertex_config",
+                detail: "Vertex upstream is missing its configuration".to_owned(),
+            })?;
+        let (next_project, next_location, is_express) = match &base_vertex.target {
+            cc_lb_domain::VertexTarget::Regional {
                 project_id,
                 location,
-            } = &mut v.target
-            {
-                if let Some(ref p) = vertex_project_update {
-                    *project_id = p.clone().into();
-                }
-                if let Some(ref l) = vertex_location_update {
-                    *location = l.clone().into();
-                }
-            }
-            v
-        })
+            } => (
+                vertex_project_update.unwrap_or(project_id.as_ref()),
+                vertex_location_update.unwrap_or(location.as_ref()),
+                false,
+            ),
+            cc_lb_domain::VertexTarget::Express => (
+                vertex_project_update.unwrap_or_default(),
+                vertex_location_update.unwrap_or_default(),
+                true,
+            ),
+        };
+        let validated = super::api_key::preflight::vertex_config(
+            current.kind,
+            Some(next_project),
+            Some(next_location),
+            Some(is_express),
+            Some(base_vertex.api_version),
+        )?;
+        Some(validated)
     } else {
         current.vertex.clone()
     };
+    let vertex_project_update = vertex_project_update.map(str::to_owned);
+    let vertex_location_update = vertex_location_update.map(str::to_owned);
     let verdict = validate_and_preflight_wif(
         &state,
         current.kind,
