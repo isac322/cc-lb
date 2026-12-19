@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use super::upstream_api_key::{
     api_key_access_project_changed_in_tx, reset_api_key_poll_state_in_tx,
-    write_api_key_access_in_tx,
+    set_openai_reporting_scope_in_tx, write_api_key_access_in_tx,
 };
 use super::upstream_subscription_quota::reset_current_oauth_quota_in_tx;
 use crate::{
@@ -694,6 +694,7 @@ async fn update_split(
     let oauth_tokens = update.oauth_tokens.take();
     let oauth_token_generation = update.oauth_token_generation.take();
     let api_key_access = update.api_key_access.take();
+    let openai_reporting_scope = update.openai_reporting_scope.take();
     let reset_api_key_poll_state = std::mem::take(&mut update.reset_api_key_poll_state);
     // Spec, api-key, OAuth credentials, generation, and details updates share
     // one transaction so a partial update can never commit independently.
@@ -773,7 +774,21 @@ async fn update_split(
         reset_api_key_poll_state,
     )
     .await?;
-    if base_url_changed || credential_changed || project_changed {
+    let scope_changed = if let Some(scope) = openai_reporting_scope.as_ref() {
+        let now = unix_secs(storage.clock.now());
+        set_openai_reporting_scope_in_tx(
+            &mut tx,
+            id,
+            scope.openai_org_id.as_ref().map(|v| v.as_deref()),
+            scope.project_id.as_ref().map(|v| v.as_deref()),
+            now,
+        )
+        .await?;
+        true
+    } else {
+        false
+    };
+    if base_url_changed || credential_changed || project_changed || scope_changed {
         bump_split_owner_epoch_in_tx(&mut tx, id).await?;
     }
     if changed {

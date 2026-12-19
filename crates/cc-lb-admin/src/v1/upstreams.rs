@@ -2933,16 +2933,15 @@ async fn update_upstream(
     } else {
         None
     };
-    if openai_org_id_update.is_some() || openai_wif_project_update.is_some() {
-        storage
-            .set_upstream_openai_reporting_scope(
-                current.id,
-                openai_org_id_update.as_ref().map(|v| v.as_deref()),
-                openai_wif_project_update.as_ref().map(|v| v.as_deref()),
-                cc_lb_clock::unix_secs(state.clock.now()),
-            )
-            .await?;
-    }
+    let openai_reporting_scope =
+        if openai_org_id_update.is_some() || openai_wif_project_update.is_some() {
+            Some(cc_lb_storage_api::OpenAiReportingScopeUpdate {
+                openai_org_id: openai_org_id_update,
+                project_id: openai_wif_project_update,
+            })
+        } else {
+            None
+        };
     write_upstream(
         state,
         identity,
@@ -2954,6 +2953,7 @@ async fn update_upstream(
             warmup_enabled: body.warmup_enabled,
             warmup_dialect_plugin: body.warmup_dialect_plugin,
             workspace_id: api_key.workspace_id,
+            openai_reporting_scope,
             vertex: vertex.map(Some),
             api_key_access: vertex_check.map(|check| check.access),
             reset_api_key_poll_state: api_key.reset_poll_state,

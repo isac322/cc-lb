@@ -926,6 +926,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
             write.updated_at_unix_secs,
             "openai org credential updated_at",
         )?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let row = sqlx::query(
             "INSERT INTO openai_org_reporting_credentials_v1 \
                  (organization_id, label, encrypted_secret_ciphertext, redacted_hint, \
@@ -948,9 +949,32 @@ impl UpstreamApiKeyStore for PostgresStorage {
         .bind(&write.redacted_hint)
         .bind(write.status.as_str())
         .bind(now_i64)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        if write.status == OpenAiOrganizationReportingCredentialStatus::Configured {
+            sqlx::query(
+                "UPDATE upstream_api_key_details_v1 \
+                    SET provider_report_state = NULL, \
+                        provider_report_status_metadata_json = NULL, \
+                        usage_poll_failures = 0, \
+                        usage_next_poll_after_unix_secs = NULL, \
+                        usage_poll_claim_token = NULL, \
+                        usage_poll_claim_lease_until_unix_secs = NULL, \
+                        updated_at_unix_secs = CASE \
+                            WHEN updated_at_unix_secs >= $1 THEN updated_at_unix_secs \
+                            ELSE $1 \
+                        END \
+                  WHERE openai_org_id = $2 \
+                    AND provider_report_state IN ('not_configured', 'denied')",
+            )
+            .bind(now_i64)
+            .bind(&write.organization_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        tx.commit().await.map_err(map_sqlx_error)?;
         let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
         let status =
             OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(|| {
@@ -987,45 +1011,15 @@ impl UpstreamApiKeyStore for PostgresStorage {
         project_id: Option<Option<&str>>,
         now_unix_secs: u64,
     ) -> StorageResult<()> {
-        let now_i64 = u64_to_i64(now_unix_secs, "openai reporting scope updated_at")?;
-        let uid = upstream_id.to_string();
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        insert_details_if_missing_in_tx(&mut tx, upstream_id, "", now_unix_secs).await?;
-        if let Some(org) = openai_org_id {
-            sqlx::query(
-                "UPDATE upstream_api_key_details_v1 \
-                    SET openai_org_id = $1, \
-                        provider = COALESCE(provider, 'openai'), \
-                        usage_next_poll_after_unix_secs = NULL, \
-                        updated_at_unix_secs = $2 \
-                  WHERE upstream_id = $3",
-            )
-            .bind(org)
-            .bind(now_i64)
-            .bind(&uid)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-        }
-        if let Some(proj) = project_id {
-            let source = proj.map(|_| ProviderProjectSource::Configured.as_str());
-            sqlx::query(
-                "UPDATE upstream_api_key_details_v1 \
-                    SET project_id = $1, \
-                        project_source = $2, \
-                        provider = COALESCE(provider, 'openai'), \
-                        usage_next_poll_after_unix_secs = NULL, \
-                        updated_at_unix_secs = $3 \
-                  WHERE upstream_id = $4",
-            )
-            .bind(proj)
-            .bind(source)
-            .bind(now_i64)
-            .bind(&uid)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-        }
+        set_openai_reporting_scope_in_tx(
+            &mut tx,
+            upstream_id,
+            openai_org_id,
+            project_id,
+            now_unix_secs,
+        )
+        .await?;
         tx.commit().await.map_err(map_sqlx_error)
     }
 
@@ -1165,6 +1159,63 @@ pub(crate) async fn api_key_access_project_changed_in_tx(
     .await
     .map_err(map_sqlx_error)?;
     Ok(previous.flatten().as_deref() != access.project_id.as_deref())
+}
+
+pub(crate) async fn set_openai_reporting_scope_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    upstream_id: Uuid,
+    openai_org_id: Option<Option<&str>>,
+    project_id: Option<Option<&str>>,
+    now_unix_secs: u64,
+) -> StorageResult<()> {
+    let now_i64 = u64_to_i64(now_unix_secs, "openai reporting scope updated_at")?;
+    insert_details_if_missing_in_tx(tx, upstream_id, "", now_unix_secs).await?;
+    if let Some(org) = openai_org_id {
+        sqlx::query(
+            "UPDATE upstream_api_key_details_v1 \
+                SET openai_org_id = $1, \
+                    provider = COALESCE(provider, 'openai'), \
+                    provider_report_state = NULL, \
+                    provider_report_status_metadata_json = NULL, \
+                    usage_poll_failures = 0, \
+                    usage_next_poll_after_unix_secs = NULL, \
+                    usage_poll_claim_token = NULL, \
+                    usage_poll_claim_lease_until_unix_secs = NULL, \
+                    updated_at_unix_secs = $2 \
+              WHERE upstream_id = $3",
+        )
+        .bind(org)
+        .bind(now_i64)
+        .bind(upstream_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    }
+    if let Some(proj) = project_id {
+        let source = proj.map(|_| ProviderProjectSource::Configured.as_str());
+        sqlx::query(
+            "UPDATE upstream_api_key_details_v1 \
+                SET project_id = $1, \
+                    project_source = $2, \
+                    provider = COALESCE(provider, 'openai'), \
+                    provider_report_state = NULL, \
+                    provider_report_status_metadata_json = NULL, \
+                    usage_poll_failures = 0, \
+                    usage_next_poll_after_unix_secs = NULL, \
+                    usage_poll_claim_token = NULL, \
+                    usage_poll_claim_lease_until_unix_secs = NULL, \
+                    updated_at_unix_secs = $3 \
+              WHERE upstream_id = $4",
+        )
+        .bind(proj)
+        .bind(source)
+        .bind(now_i64)
+        .bind(upstream_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+    }
+    Ok(())
 }
 
 /// Capability/access column write inside a transaction that already

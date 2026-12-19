@@ -175,6 +175,16 @@ pub struct UpstreamWifCreate {
     pub wif_config: WifConfig,
 }
 
+/// Atomic update to an OpenAI upstream's reporting organization/project scope,
+/// applied inside the revision-checked [`UpstreamUpdate`] transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAiReportingScopeUpdate {
+    /// `None` preserves; `Some(None)` clears; `Some(Some(org_id))` sets.
+    pub openai_org_id: Option<Option<String>>,
+    /// `None` preserves; `Some(None)` clears; `Some(Some(project_id))` sets.
+    pub project_id: Option<Option<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpstreamUpdate {
     pub name: Option<String>,
@@ -193,6 +203,9 @@ pub struct UpstreamUpdate {
     /// Capability/access snapshot written in the same transaction as the spec
     /// update. `None` leaves the details row untouched.
     pub api_key_access: Option<crate::upstream_api_key::ApiKeyAccessWrite>,
+    /// OpenAI organization/project reporting scope written in the same
+    /// revision-checked transaction as the spec update.
+    pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
     /// Vertex connection configuration; `Some(None)` clears it.
     pub vertex: Option<Option<VertexUpstreamConfig>>,
     pub vertex_credential_type: Option<Option<VertexCredentialType>>,

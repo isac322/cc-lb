@@ -495,6 +495,218 @@ async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
     .expect("list candidates with org");
     assert_eq!(cands_with.len(), 1);
 
+    // Seed a Reported daily bucket + credit grant and verify GET /usage returns real provenance.
+    let day_start = now / 86_400 * 86_400;
+    let rev_num = ok_patch.body["spec_revision"].as_u64().unwrap();
+    UpstreamApiKeyStore::write_api_key_usage_poll_outcome(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        rev_num,
+        &ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: now - 30,
+            usage_report_state: None,
+            provider: Some(Provider::Openai),
+            provider_report_state: Some(ProviderReportState::Reported),
+            provider_report_status_metadata: None,
+            wif_principal: None,
+            access_revision_seen: 0,
+            consecutive_failures: 0,
+            next_poll_after_unix_secs: Some(now + 600),
+            last_success_at_unix_secs: Some(now - 30),
+            legacy_key_hint: None,
+            claim_token: None,
+            buckets: vec![cc_lb_storage_api::UpstreamApiUsageBucketWrite {
+                attribution: cc_lb_storage_api::ApiUsageAttribution::Workspace,
+                subject_id: "proj_wiforg".to_owned(),
+                bucket_width_secs: 86_400,
+                bucket_start_unix_secs: day_start,
+                model: "gpt-5".to_owned(),
+                uncached_input_tokens: 1_000,
+                cache_creation_5m_input_tokens: 0,
+                cache_creation_1h_input_tokens: 0,
+                cache_read_input_tokens: 0,
+                output_tokens: 500,
+                list_cost_micros: 7_000_000,
+            }],
+        },
+    )
+    .await
+    .expect("seed OpenAI WIF reported bucket");
+    let put_wif_grant = harness
+        .request(
+            "PUT",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}/credit-grant"),
+            Some(json!({
+                "total_amount_usd_micros": 50_000_000,
+                "baseline_spent_usd_micros": 0,
+                "tracking_start_unix_secs": day_start + 3_600,
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        put_wif_grant.status,
+        StatusCode::OK,
+        "{}",
+        put_wif_grant.body
+    );
+    let wif_usage = harness
+        .request(
+            "GET",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}/usage?range=24h"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(wif_usage.status, StatusCode::OK, "{}", wif_usage.body);
+    assert_eq!(wif_usage.body["source"], "real");
+    assert_eq!(wif_usage.body["provider_report_state"], "reported");
+    assert_eq!(wif_usage.body["project_id"], "proj_wiforg");
+    assert_eq!(
+        wif_usage.body["credit_grant"]["observed_spend_usd_micros"],
+        7_000_000
+    );
+    assert_eq!(
+        wif_usage.body["credit_grant"]["estimated_remaining_usd_micros"],
+        43_000_000
+    );
+
+    // Atomic rollback: stale If-Match and name conflict must leave openai_org_id unchanged.
+    let stale_patch = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({ "openai_org_id": "org-shouldNotSave1" })),
+            Some("W/\"999\""),
+        )
+        .await;
+    assert_eq!(stale_patch.status, StatusCode::CONFLICT);
+    let conflict_patch = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({
+                "name": "OpenAI WIF NoOrg",
+                "openai_org_id": "org-shouldNotSave2",
+            })),
+            Some(rev_after_set.as_str()),
+        )
+        .await;
+    assert_eq!(conflict_patch.status, StatusCode::CONFLICT);
+    let still_original = harness
+        .request(
+            "GET",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(still_original.body["openai_org_id"], "org-personal1234");
+
+    // not_configured -> reset on per-org credential upsert -> re-enters poll candidates.
+    UpstreamApiKeyStore::write_api_key_usage_poll_outcome(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        rev_num,
+        &ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: now - 10,
+            usage_report_state: None,
+            provider: Some(Provider::Openai),
+            provider_report_state: Some(ProviderReportState::NotConfigured),
+            provider_report_status_metadata: Some(
+                "provider=openai;credential=not_configured".to_owned(),
+            ),
+            wif_principal: None,
+            access_revision_seen: 0,
+            consecutive_failures: 1,
+            next_poll_after_unix_secs: None,
+            last_success_at_unix_secs: None,
+            legacy_key_hint: None,
+            claim_token: None,
+            buckets: Vec::new(),
+        },
+    )
+    .await
+    .expect("mark not_configured");
+    assert!(
+        UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            harness.storage.as_ref(),
+            now,
+            Some(wif_with_org_id),
+            10,
+        )
+        .await
+        .expect("list after not_configured")
+        .is_empty()
+    );
+    let put_per_org = harness
+        .request(
+            "PUT",
+            "/admin/v1/openai/organization-credentials/org-personal1234",
+            Some(json!({ "administrator_key": "sk-admin-reset-test-1234" })),
+            None,
+        )
+        .await;
+    assert_eq!(put_per_org.status, StatusCode::OK, "{}", put_per_org.body);
+    assert_eq!(
+        UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            harness.storage.as_ref(),
+            now,
+            Some(wif_with_org_id),
+            10,
+        )
+        .await
+        .expect("list after per-org credential upsert")
+        .len(),
+        1
+    );
+
+    // not_configured -> reset on scope PATCH -> re-enters poll candidates.
+    UpstreamApiKeyStore::write_api_key_usage_poll_outcome(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        rev_num,
+        &ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: now - 5,
+            usage_report_state: None,
+            provider: Some(Provider::Openai),
+            provider_report_state: Some(ProviderReportState::NotConfigured),
+            provider_report_status_metadata: None,
+            wif_principal: None,
+            access_revision_seen: 0,
+            consecutive_failures: 1,
+            next_poll_after_unix_secs: None,
+            last_success_at_unix_secs: None,
+            legacy_key_hint: None,
+            claim_token: None,
+            buckets: Vec::new(),
+        },
+    )
+    .await
+    .expect("mark not_configured again");
+    let rescoped = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({ "project_id": "proj_wiforg2" })),
+            Some(rev_after_set.as_str()),
+        )
+        .await;
+    assert_eq!(rescoped.status, StatusCode::OK, "{}", rescoped.body);
+    let rev_after_rescope = format!("W/\"{}\"", rescoped.body["spec_revision"].as_u64().unwrap());
+    assert_eq!(
+        UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            harness.storage.as_ref(),
+            now,
+            Some(wif_with_org_id),
+            10,
+        )
+        .await
+        .expect("list after scope patch")
+        .len(),
+        1
+    );
+
     let cands_without = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
         harness.storage.as_ref(),
         now,
@@ -511,7 +723,7 @@ async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
             "PATCH",
             &format!("/admin/v1/upstreams/{wif_with_org_id}"),
             Some(json!({ "clear_openai_org_id": true })),
-            Some(rev_after_set.as_str()),
+            Some(rev_after_rescope.as_str()),
         )
         .await;
     assert_eq!(cleared.status, StatusCode::OK, "{}", cleared.body);

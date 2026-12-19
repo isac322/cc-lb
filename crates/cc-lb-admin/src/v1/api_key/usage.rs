@@ -128,10 +128,13 @@ pub(crate) async fn get_upstream_usage(
     let record = load_api_key_or_provider_upstream(storage, &id).await?;
     let anthropic_wif = record.kind == UpstreamKind::AnthropicApiKey
         && record.credential_mode == cc_lb_domain::CredentialMode::Wif;
+    let openai_wif = record.kind == UpstreamKind::OpenaiApiKey
+        && record.credential_mode == cc_lb_domain::CredentialMode::Wif;
     let (details, provenance, provider, provider_report_state, project_id) = if record
         .credential_mode
         == cc_lb_domain::CredentialMode::Wif
         && !anthropic_wif
+        && !openai_wif
     {
         let provider = match record.kind {
             UpstreamKind::OpenaiApiKey => Some(Provider::Openai),
@@ -159,10 +162,20 @@ pub(crate) async fn get_upstream_usage(
         let (provenance, provider, provider_report_state, project_id) = match record.kind {
             UpstreamKind::OpenaiApiKey => {
                 let provenance = derive_openai_provenance(&record, details.as_ref());
+                let report_state = if openai_wif
+                    && details
+                        .as_ref()
+                        .and_then(|row| row.openai_org_id.as_ref())
+                        .is_none()
+                {
+                    Some(ProviderReportState::NotApplicable)
+                } else {
+                    provider_report_state_for_response(record.kind, details.as_ref())
+                };
                 (
                     provenance,
                     Some(Provider::Openai),
-                    provider_report_state_for_response(record.kind, details.as_ref()),
+                    report_state,
                     details
                         .as_ref()
                         .and_then(|details| details.project_id.clone()),

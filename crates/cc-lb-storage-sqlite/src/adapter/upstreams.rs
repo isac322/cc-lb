@@ -16,7 +16,9 @@ use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
 use url::Url;
 use uuid::Uuid;
 
-use super::upstream_api_key::{reset_api_key_poll_state_in_tx, write_api_key_access_in_tx};
+use super::upstream_api_key::{
+    reset_api_key_poll_state_in_tx, set_openai_reporting_scope_in_tx, write_api_key_access_in_tx,
+};
 use super::upstream_subscription_quota::reset_current_oauth_quota_in_tx;
 use crate::{SqliteStorage, map_sqlx_error};
 
@@ -593,6 +595,7 @@ async fn update_split(
     let oauth_tokens = update.oauth_tokens.take();
     let oauth_token_generation = update.oauth_token_generation.take();
     let api_key_access = update.api_key_access.take();
+    let openai_reporting_scope = update.openai_reporting_scope.take();
     let reset_api_key_poll_state = std::mem::take(&mut update.reset_api_key_poll_state);
     // Spec, api-key, OAuth credentials, generation, and details updates share
     // one transaction so a partial update can never commit independently.
@@ -669,8 +672,25 @@ async fn update_split(
         reset_api_key_poll_state,
     )
     .await?;
-    let identity_changed =
-        api_key_changed || oauth_changed || oauth_generation_changed || access_identity_changed;
+    let scope_changed = if let Some(scope) = openai_reporting_scope.as_ref() {
+        let now = now_unix_secs_u64(storage.clock())?;
+        set_openai_reporting_scope_in_tx(
+            &mut tx,
+            id,
+            scope.openai_org_id.as_ref().map(|v| v.as_deref()),
+            scope.project_id.as_ref().map(|v| v.as_deref()),
+            now,
+        )
+        .await?;
+        true
+    } else {
+        false
+    };
+    let identity_changed = api_key_changed
+        || oauth_changed
+        || oauth_generation_changed
+        || access_identity_changed
+        || scope_changed;
     if spec_owner_changed || identity_changed {
         bump_split_owner_epoch_in_tx(&mut tx, id).await?;
     }
