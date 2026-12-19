@@ -148,19 +148,8 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
         model: &str,
         estimate: &dyn Fn() -> Option<i64>,
     ) -> Option<i64> {
-        // Ordinary estimates fall back to base rates. An automatic upgrade
-        // must have an explicit Priority quote from the same catalog version.
-        let snapshot = self.catalog.current();
-        snapshot
-            .lookup_for_context(
-                model,
-                Some("priority"),
-                cc_lb_pricing::PricingContext::Vertex,
-            )?
-            .by_tier
-            .get("priority")?;
-        let cost = estimate()?;
-        Arc::ptr_eq(&snapshot, &self.catalog.current()).then_some(cost)
+        self.catalog
+            .with_explicit_vertex_priority_rates(model, estimate)
     }
 
     fn estimate_max(

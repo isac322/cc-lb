@@ -1521,6 +1521,29 @@ impl PriceCatalog {
         Arc::clone(&self.snapshot.load().catalog)
     }
 
+    /// Quotes an automatic Vertex Priority retry only if the resolved model
+    /// has explicit Priority input and output rates throughout its token bands
+    /// and the installed catalog generation stays unchanged during the quote.
+    pub fn with_explicit_vertex_priority_rates<T>(
+        &self,
+        model: &str,
+        quote: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let installed = self.snapshot.load();
+        let (model_key, _) = installed
+            .catalog
+            .lookup_model_entry_for_context(model, PricingContext::Vertex)?;
+        if !installed
+            .gemini_rates
+            .get(model_key)?
+            .complete_priority_token_rates
+        {
+            return None;
+        }
+        let cost = quote()?;
+        Arc::ptr_eq(&installed, &self.snapshot.load()).then_some(cost)
+    }
+
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
         self.current().lookup(model, service_tier)
     }

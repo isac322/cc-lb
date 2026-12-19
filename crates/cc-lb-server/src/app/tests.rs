@@ -1208,38 +1208,230 @@ fn default_fallback_populates_empty_catalog() {
     assert!(catalog.lookup("claude-opus-4-5", None).is_some());
 }
 
-#[test]
-fn vertex_priority_retry_requires_stable_explicit_pricing() {
+async fn load_vertex_priority_price_fixture(raw: &[u8]) -> PricingLimitCostEstimator {
+    use cc_lb_storage_api::PriceCatalogCache;
+
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    let clock = Arc::new(cc_lb_clock::SystemClock);
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+            .await
+            .expect("open in-memory pricing storage"),
+    );
+    storage.initialize().await.expect("initialize storage");
+    storage
+        .put_price_snapshot(raw, 1_000)
+        .await
+        .expect("store pricing fixture");
+    let loader = cc_lb_pricing::LiteLlmLoader::new(
+        catalog.clone(),
+        storage,
+        "http://127.0.0.1:9/unused.json".to_owned(),
+        Default::default(),
+        clock,
+    );
+    assert!(
+        loader
+            .install_latest_local()
+            .await
+            .expect("install fixture")
+    );
+    PricingLimitCostEstimator { catalog }
+}
+
+fn vertex_priority_fixture_quote(
+    estimator: &PricingLimitCostEstimator,
+    model: &str,
+) -> Option<i64> {
+    cc_lb_engine::LimitCostEstimator::estimate_max_with_cache_and_images_for_context(
+        estimator,
+        model,
+        1_000_000,
+        1_000_000,
+        0,
+        false,
+        false,
+        Some("priority"),
+        cc_lb_pricing::PricingContext::Vertex,
+    )
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_rejects_loader_fallback_for_missing_components() {
     use cc_lb_engine::LimitCostEstimator;
 
-    let base = pricing_limit_cost_estimator(BTreeMap::new());
-    let model = TIER_PRICING_TEST_MODEL;
-    assert_eq!(
-        base.estimate_with_vertex_priority_rates(model, &|| Some(1)),
-        None
-    );
+    let estimator = load_vertex_priority_price_fixture(
+        br#"{
+            "vertex_ai/gemini-input-only": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003
+            },
+            "vertex_ai/gemini-invalid-priority-output": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_priority": "not a price"
+            },
+            "vertex_ai/gemini-output-only": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "output_cost_per_token_priority": 0.000012
+            },
+            "vertex_ai/gemini-base-only": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008
+            }
+        }"#,
+    )
+    .await;
 
-    let estimator = pricing_limit_cost_estimator(BTreeMap::from([(
-        "priority".to_owned(),
-        cc_lb_pricing::TierRate {
-            input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(3),
-            output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(12),
-        },
-    )]));
-    let quote = || estimator.estimate_max(model, 1_000_000, 0, Some("priority"));
-    assert_eq!(
-        estimator.estimate_with_vertex_priority_rates(model, &quote),
-        Some(3_000_000)
-    );
+    for (model, ordinary_estimate) in [
+        ("gemini-input-only", 11_000_000),
+        ("gemini-invalid-priority-output", 11_000_000),
+        ("gemini-output-only", 14_000_000),
+        ("gemini-base-only", 10_000_000),
+    ] {
+        let quote = || vertex_priority_fixture_quote(&estimator, model);
+        assert_eq!(quote(), Some(ordinary_estimate), "{model}");
+        assert_eq!(
+            estimator.estimate_with_vertex_priority_rates(model, &quote),
+            None,
+            "{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_requires_stable_explicit_pricing() {
+    use cc_lb_engine::LimitCostEstimator;
+
+    let estimator = load_vertex_priority_price_fixture(
+        br#"{
+            "vertex_ai/gemini-test": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_priority": 0.000012
+            },
+            "gemini/gemini-test": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008
+            },
+            "vertex_ai/gemini-equal-prices": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000002,
+                "output_cost_per_token_priority": 0.000008
+            }
+        }"#,
+    )
+    .await;
+
+    for (model, expected) in [
+        ("vertex_ai/gemini-test", 15_000_000),
+        ("models/gemini-test", 15_000_000),
+        ("gemini-equal-prices", 10_000_000),
+    ] {
+        assert_eq!(
+            estimator.estimate_with_vertex_priority_rates(model, &|| {
+                vertex_priority_fixture_quote(&estimator, model)
+            }),
+            Some(expected),
+            "{model}"
+        );
+    }
+
+    let model = "models/gemini-test";
+    let before = estimator.catalog.current();
+    let replacement = load_vertex_priority_price_fixture(
+        br#"{
+            "vertex_ai/gemini-test": {
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000016,
+                "input_cost_per_token_priority": 0.000005
+            }
+        }"#,
+    )
+    .await;
+    let quote = || vertex_priority_fixture_quote(&estimator, model);
     assert_eq!(
         estimator.estimate_with_vertex_priority_rates(model, &|| {
             estimator
                 .catalog
-                .install_snapshot((*base.catalog.current()).clone());
-            quote()
+                .install_snapshot((*replacement.catalog.current()).clone());
+            let cost = quote();
+            estimator.catalog.install_snapshot((*before).clone());
+            cost
         }),
         None
     );
+    assert_eq!(
+        estimator.estimate_with_vertex_priority_rates(model, &quote),
+        Some(15_000_000)
+    );
+    estimator
+        .catalog
+        .install_snapshot((*replacement.catalog.current()).clone());
+    assert_eq!(quote(), Some(21_000_000));
+    assert_eq!(
+        estimator.estimate_with_vertex_priority_rates(model, &quote),
+        None
+    );
+}
+
+#[tokio::test]
+async fn vertex_priority_retry_requires_explicit_long_context_overrides() {
+    use cc_lb_engine::LimitCostEstimator;
+
+    let estimator = load_vertex_priority_price_fixture(
+        br#"{
+            "vertex_ai/gemini-partial-band": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_priority": 0.000012,
+                "input_cost_per_token_priority_above_200k_tokens": 0.000004,
+                "output_cost_per_token_above_200k_tokens": 0.000016
+            },
+            "vertex_ai/gemini-complete-band": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_priority": 0.000012,
+                "input_cost_per_token_priority_above_200k_tokens": 0.000004,
+                "output_cost_per_token_above_200k_tokens": 0.000016,
+                "output_cost_per_token_priority_above_200k_tokens": 0.000018,
+                "output_cost_per_token_flex_above_400k_tokens": 0.000009
+            },
+            "vertex_ai/gemini-explicit-inherited-output": {
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000008,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_priority": 0.000012,
+                "input_cost_per_token_priority_above_200k_tokens": 0.000004
+            }
+        }"#,
+    )
+    .await;
+
+    for (model, ordinary_estimate, priority_retry_estimate) in [
+        ("gemini-partial-band", 20_000_000, None),
+        ("gemini-complete-band", 22_000_000, Some(22_000_000)),
+        (
+            "gemini-explicit-inherited-output",
+            16_000_000,
+            Some(16_000_000),
+        ),
+    ] {
+        let quote = || vertex_priority_fixture_quote(&estimator, model);
+        assert_eq!(quote(), Some(ordinary_estimate), "{model}");
+        assert_eq!(
+            estimator.estimate_with_vertex_priority_rates(model, &quote),
+            priority_retry_estimate,
+            "{model}"
+        );
+    }
 }
 
 #[test]

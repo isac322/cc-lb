@@ -18,6 +18,7 @@ pub(crate) struct GeminiModelRates {
     pub(crate) regional_endpoint_uplift_ppm: Option<u64>,
     pub(crate) search_micros: Option<u64>,
     pub(crate) search_per_query: bool,
+    pub(crate) complete_priority_token_rates: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -35,6 +36,17 @@ struct RawGeminiModelRates {
     search_context_cost_per_query: Option<Value>,
     web_search: Option<Value>,
     web_search_billing_unit: Option<Value>,
+    #[serde(deserialize_with = "deserialize_price_presence")]
+    input_cost_per_token_priority: bool,
+    #[serde(deserialize_with = "deserialize_price_presence")]
+    output_cost_per_token_priority: bool,
+}
+
+fn deserialize_price_presence<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<bool, D::Error> {
+    let value = <Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(value.is_number())
 }
 
 pub(crate) fn parse_gemini_model_rates(
@@ -91,16 +103,41 @@ pub(crate) fn parse_gemini_model_rates(
                     name.starts_with("gemini-2.") || name.starts_with("gemini-1.")
                 }),
             };
-            (regional_endpoint_uplift_ppm.is_some() || search_micros.is_some()).then_some((
-                model,
-                GeminiModelRates {
-                    regional_endpoint_uplift_ppm,
-                    search_micros,
-                    search_per_query,
-                },
-            ))
+            let complete_priority_token_rates = fields.input_cost_per_token_priority
+                && fields.output_cost_per_token_priority
+                && snapshot.above_tokens_rates.get(&model).is_none_or(|bands| {
+                    bands
+                        .range(..u64::MAX)
+                        .all(|(_, band)| preserves_explicit_priority_token_rates(band))
+                });
+            (regional_endpoint_uplift_ppm.is_some()
+                || search_micros.is_some()
+                || complete_priority_token_rates)
+                .then_some((
+                    model,
+                    GeminiModelRates {
+                        regional_endpoint_uplift_ppm,
+                        search_micros,
+                        search_per_query,
+                        complete_priority_token_rates,
+                    },
+                ))
         })
         .collect()
+}
+
+fn preserves_explicit_priority_token_rates(band: &ThresholdBand) -> bool {
+    let priority = band.by_tier.get("priority");
+    let alias =
+        crate::tier_resolver::tier_alias("priority").and_then(|tier| band.by_tier.get(tier));
+    // A band may inherit the preceding explicit component. A default or alias
+    // override instead needs a matching Priority component in this band.
+    let preserves_component = |price: fn(&ThresholdRate) -> Option<UsdPerMillion>| {
+        priority.and_then(price).is_some()
+            || (price(&band.default).is_none() && alias.and_then(price).is_none())
+    };
+    preserves_component(|rate| rate.input_per_million_usd)
+        && preserves_component(|rate| rate.output_per_million_usd)
 }
 
 fn to_micros(value: f64) -> Option<u64> {
