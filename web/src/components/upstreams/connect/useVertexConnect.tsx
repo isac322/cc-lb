@@ -83,9 +83,12 @@ export function useVertexConnect({
   const busy = preflight.isPending || saving || reading;
   const isExpress = mode === 'express';
   const isCredential = mode === 'credential';
+  const revertingFromWif = opened?.credential_mode === 'wif';
   const lockedSpec = savedUpstream !== null;
   const canEditTarget =
-    !isExpress && (opened ? can('upstreams:update') : !lockedSpec);
+    !isExpress &&
+    !revertingFromWif &&
+    (opened ? can('upstreams:update') : !lockedSpec);
   const canInstall = !opened || can('upstream_credentials:update');
   const parsedKey = key.trim();
   const hasSecret =
@@ -174,7 +177,11 @@ export function useVertexConnect({
       return;
     }
     if (!hasSecret && !targetChanged) {
-      if (opened && canEditTarget) {
+      if (revertingFromWif) {
+        setFieldError(
+          'Choose or paste the Google credential JSON to switch away from WIF.',
+        );
+      } else if (opened && canEditTarget) {
         setRequestError(
           'Change the project or location to save settings without a replacement.',
         );

@@ -1132,6 +1132,7 @@ export const ApiKeyAccessSchema = z.object({
     .enum(['configured', 'admin_resolved', 'unverified'])
     .nullable()
     .optional(),
+  openai_org_id: z.string().nullable().optional(),
   provider_report_state: ProviderReportStateSchema.nullable().optional(),
   /** Redacted backend metadata; never rendered as raw provider output. */
   provider_report_status_metadata: z.string().nullable().optional(),
@@ -1878,6 +1879,8 @@ export const UpstreamSchema = z.object({
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
   key_hint: z.string().optional(),
+  openai_org_id: z.string().nullable().optional(),
+  openai_project_id: z.string().nullable().optional(),
   /** Inventory only, omitted without permission to read OAuth account status. */
   oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
   /** Inventory only. Null means no known plan; omission also covers older servers. */

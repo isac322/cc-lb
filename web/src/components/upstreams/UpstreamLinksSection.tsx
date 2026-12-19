@@ -31,15 +31,25 @@ export function UpstreamLinksSection({
   allUpstreams,
   canUpdate,
   canCreate,
+  wifRuntimeEnabled = false,
+  hasCompatibleWifIdentity = false,
+  pickerOpenControlled,
+  onPickerOpenChange,
   onSelectUpstream,
   onCreateAndLinkWif,
+  onCreateAndLinkApiKey,
 }: {
   upstream: Upstream;
   allUpstreams: readonly Upstream[];
   canUpdate: boolean;
   canCreate: boolean;
+  wifRuntimeEnabled?: boolean;
+  hasCompatibleWifIdentity?: boolean;
+  pickerOpenControlled?: boolean;
+  onPickerOpenChange?: (open: boolean) => void;
   onSelectUpstream: (id: string) => void;
   onCreateAndLinkWif: (source: Upstream) => void;
+  onCreateAndLinkApiKey?: (source: Upstream) => void;
 }) {
   const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
   const provider = providerOf(upstream.kind);
@@ -47,7 +57,13 @@ export function UpstreamLinksSection({
   const createLink = useCreateUpstreamLink();
   const deleteLink = useDeleteUpstreamLink();
 
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const [ownPickerOpen, setOwnPickerOpen] = useState(false);
+  const pickerOpen = pickerOpenControlled ?? ownPickerOpen;
+  const setPickerOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved = typeof next === 'function' ? next(pickerOpen) : next;
+    setOwnPickerOpen(resolved);
+    onPickerOpenChange?.(resolved);
+  };
   const [selectedTargetId, setSelectedTargetId] = useState('');
   const [linkError, setLinkError] = useState<string | null>(null);
 
@@ -81,8 +97,8 @@ export function UpstreamLinksSection({
       }));
   }, [allUpstreams, isSubscription, linkedPeerIds, provider, upstream.id]);
 
-  // Exception-first: non-subscription upstreams stay silent when unlinked.
-  if (!isSubscription && relevantLinks.length === 0) {
+  // Exception-first: hide when unlinked (subscriptions surface a quiet header CTA instead).
+  if (relevantLinks.length === 0 && !(isSubscription && pickerOpen)) {
     return null;
   }
 
@@ -131,24 +147,24 @@ export function UpstreamLinksSection({
   };
 
   const busy = createLink.isPending || deleteLink.isPending;
-  const canCreateWif = canCreate && provider !== 'xai';
+  const canCreateWif =
+    canCreate &&
+    provider !== 'xai' &&
+    wifRuntimeEnabled &&
+    hasCompatibleWifIdentity;
 
   return (
     <DetailSection
       span="full"
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          <span>
-            {isSubscription ? 'Linked API credits' : 'Linked subscription'}
-          </span>
-          {isSubscription ? (
-            <HelpIcon
-              tone="help"
-              label="About linked API credits"
-              text="Links this subscription to independent API key, Vertex, or WIF upstreams funded by its credits without coupling routing or failover."
-            />
-          ) : null}
-        </span>
+      title={isSubscription ? 'Linked API credits' : 'Linked subscription'}
+      titleAddon={
+        isSubscription ? (
+          <HelpIcon
+            tone="help"
+            label="About linked API credits"
+            text="Links this subscription to independent API key, Vertex, or WIF upstreams funded by its credits without coupling routing or failover."
+          />
+        ) : undefined
       }
       action={
         isSubscription && canUpdate ? (
@@ -210,25 +226,45 @@ export function UpstreamLinksSection({
               </div>
             )}
 
-            {canCreateWif ? (
+            {canCreate ? (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-subtle pt-2.5">
                 <span className="text-caption text-text-muted">
-                  Set up a new keyless WIF credit upstream and link it
-                  automatically.
+                  {canCreateWif
+                    ? 'Set up a new credit upstream and link it automatically.'
+                    : `Create a new ${PROVIDER_LABELS[provider]} API key${provider === 'gemini' ? ' or Vertex' : ''} upstream and link it.`}
                 </span>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  iconLeft={<Plus />}
-                  disabled={busy}
-                  data-testid="create-and-link-wif-btn"
-                  onClick={() => {
-                    setPickerOpen(false);
-                    onCreateAndLinkWif(upstream);
-                  }}
-                >
-                  Connect new {PROVIDER_LABELS[provider]} WIF &amp; link
-                </Button>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onCreateAndLinkApiKey ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busy}
+                      data-testid="create-and-link-apikey-btn"
+                      onClick={() => {
+                        setPickerOpen(false);
+                        onCreateAndLinkApiKey(upstream);
+                      }}
+                    >
+                      New API key{provider === 'gemini' ? ' / Vertex' : ''}{' '}
+                      &amp; link
+                    </Button>
+                  ) : null}
+                  {canCreateWif ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      iconLeft={<Plus />}
+                      disabled={busy}
+                      data-testid="create-and-link-wif-btn"
+                      onClick={() => {
+                        setPickerOpen(false);
+                        onCreateAndLinkWif(upstream);
+                      }}
+                    >
+                      Connect new {PROVIDER_LABELS[provider]} WIF &amp; link
+                    </Button>
+                  ) : null}
+                </div>
               </div>
             ) : null}
           </div>

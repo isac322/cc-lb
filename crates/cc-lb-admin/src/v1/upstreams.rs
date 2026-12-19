@@ -520,6 +520,8 @@ pub(super) struct UpstreamResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     openai_org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    openai_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     vertex: Option<VertexResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
@@ -4360,6 +4362,10 @@ pub(super) fn upstream_response(
         api_key_access,
         key_hint,
         openai_org_id: details.and_then(|d| d.openai_org_id.clone()),
+        openai_project_id: (record.kind == UpstreamKind::OpenaiApiKey)
+            .then_some(details)
+            .flatten()
+            .and_then(|d| d.project_id.clone()),
         vertex,
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),

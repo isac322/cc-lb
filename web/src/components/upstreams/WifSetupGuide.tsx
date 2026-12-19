@@ -334,64 +334,73 @@ export function WifPreflightStages({
   verdict: 'ok' | 'failed';
   detail?: string | null;
 }) {
+  const failingDetail =
+    verdict !== 'ok'
+      ? STAGE_META.map(({ key }) => stages[key]).find(
+          (item) => item.status === 'failed',
+        )?.detail
+      : null;
+  const showTrailingDetail =
+    verdict !== 'ok' && Boolean(detail) && detail !== failingDetail;
+
   return (
     <div
-      className="flex flex-col gap-2 rounded-sm border border-subtle bg-bg-sub p-3"
+      className="flex flex-col gap-2 rounded-sm border border-subtle bg-bg-sub p-2.5"
       data-testid="wif-preflight-stages"
     >
-      <div className="text-caption font-medium text-text">
-        {verdict === 'ok'
-          ? stages.stage3.status === 'skipped'
-            ? 'Stage 1 & Stage 2 verified (Stage 3 skipped)'
-            : stages.stage3.status === 'unverified'
-              ? 'Stage 1 & Stage 2 verified (Stage 3 unverified)'
-              : 'All 3 verification checks passed'
-          : 'Verification blocked — resolve failing stage'}
-      </div>
-      <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {STAGE_META.map(({ key, label }) => {
           const item = stages[key];
-          const badgeClass =
+          const pillClass =
             item.status === 'passed'
-              ? 'text-ok'
+              ? 'border-ok/40 bg-ok/10 text-ok'
               : item.status === 'failed'
-                ? 'text-danger-text'
+                ? 'border-danger/40 bg-danger/10 text-danger-text'
                 : item.status === 'unverified'
-                  ? 'text-warn-text'
-                  : 'text-text-faint';
-          const badgeLabel =
+                  ? 'border-warn/40 bg-warn/10 text-warn-text'
+                  : 'border-subtle bg-panel text-text-faint';
+          const symbol =
             item.status === 'passed'
-              ? 'PASS'
+              ? '✓'
               : item.status === 'failed'
-                ? 'FAIL'
+                ? '✕'
                 : item.status === 'unverified'
-                  ? 'UNVERIFIED'
-                  : 'SKIP';
+                  ? '!'
+                  : '—';
           return (
-            <div
+            <span
               key={key}
-              className="flex items-start justify-between gap-2 text-body-sm"
+              className={cx(
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-caption font-medium tabular-nums',
+                pillClass,
+              )}
+              title={`${item.detail}${item.summary ? ` (${item.summary})` : ''}`}
             >
-              <div className="min-w-0">
-                <div className="font-medium text-text">{label}</div>
-                <div className="text-caption text-text-muted">
-                  {item.detail}
-                  {item.summary ? ` (${item.summary})` : ''}
-                </div>
-              </div>
-              <span
-                className={cx(
-                  'shrink-0 text-caption font-medium tabular-nums',
-                  badgeClass,
-                )}
-              >
-                {badgeLabel}
-              </span>
-            </div>
+              <span aria-hidden="true">{symbol}</span>
+              {label}
+            </span>
           );
         })}
       </div>
-      {verdict !== 'ok' && detail ? (
+      {STAGE_META.map(({ key, label }) => {
+        const item = stages[key];
+        if (item.status !== 'failed' && item.status !== 'unverified') {
+          return null;
+        }
+        return (
+          <div
+            key={`${key}-detail`}
+            className={cx(
+              'text-caption',
+              item.status === 'failed' ? 'text-danger-text' : 'text-warn-text',
+            )}
+          >
+            <span className="font-medium">{label}:</span> {item.detail}
+            {item.summary ? ` (${item.summary})` : ''}
+          </div>
+        );
+      })}
+      {showTrailingDetail ? (
         <Notice tone="danger" role="alert">
           {detail}
         </Notice>

@@ -35,6 +35,8 @@ export interface WifFormDraft {
   openaiIdentityProviderId: string;
   openaiServiceAccountId: string;
   openaiSubjectTokenType: OpenaiSubjectTokenType;
+  openaiOrgId: string;
+  openaiProjectId: string;
   googleWorkloadIdentityProvider: string;
   googleServiceAccountEmail: string;
   googleQuotaProjectId: string;
@@ -50,6 +52,8 @@ const DEFAULT_ANTHROPIC_AUDIENCE = 'https://api.anthropic.com';
 const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
 const DEFAULT_CLOUD_PLATFORM_SCOPE =
   'https://www.googleapis.com/auth/cloud-platform';
+const DEFAULT_GEMINI_SCOPE =
+  'https://www.googleapis.com/auth/generative-language.retriever';
 
 export function providerKeyForKind(kind: UpstreamKind): WifTargetProvider {
   switch (kind) {
@@ -164,6 +168,8 @@ export function initialWifDraft(
       ex?.kind === 'openai_rfc8693' ? ex.service_account_id : '',
     openaiSubjectTokenType:
       ex?.kind === 'openai_rfc8693' ? ex.subject_token_type : 'jwt',
+    openaiOrgId: '',
+    openaiProjectId: '',
     googleWorkloadIdentityProvider:
       ex?.kind === 'google_sts' ? ex.workload_identity_provider : '',
     googleServiceAccountEmail:
@@ -175,7 +181,9 @@ export function initialWifDraft(
     googleScopes:
       ex?.kind === 'google_sts'
         ? ex.scopes.join(', ')
-        : DEFAULT_CLOUD_PLATFORM_SCOPE,
+        : kind === 'gemini_api_key'
+          ? DEFAULT_GEMINI_SCOPE
+          : DEFAULT_CLOUD_PLATFORM_SCOPE,
     googleDirectQuotaProjectId:
       ex?.kind === 'google_direct_metadata'
         ? (ex.quota_project_id ?? existingVertexQuotaProjectId ?? '')
@@ -183,7 +191,9 @@ export function initialWifDraft(
     googleDirectScopes:
       ex?.kind === 'google_direct_metadata'
         ? ex.scopes.join(', ')
-        : DEFAULT_CLOUD_PLATFORM_SCOPE,
+        : kind === 'gemini_api_key'
+          ? DEFAULT_GEMINI_SCOPE
+          : DEFAULT_CLOUD_PLATFORM_SCOPE,
     baseUrlOpen: Boolean(existingBaseUrl),
     baseUrl: existingBaseUrl ?? '',
     skipPreflight: false,
@@ -424,6 +434,7 @@ export function WifConfigForm({
   catalog,
   busy = false,
   hideIdentitySelector = false,
+  hideGoogleExchangeSelector = false,
   enforcePreflight = false,
   showEndpointDisclosure = true,
   endpointHint = 'Requests go here instead of the provider default endpoint (HTTPS required unless explicitly allowlisted).',
@@ -434,6 +445,7 @@ export function WifConfigForm({
   catalog?: UpstreamCatalog | null;
   busy?: boolean;
   hideIdentitySelector?: boolean;
+  hideGoogleExchangeSelector?: boolean;
   enforcePreflight?: boolean;
   showEndpointDisclosure?: boolean;
   endpointHint?: string;
@@ -731,7 +743,7 @@ export function WifConfigForm({
         </Field>
       ) : null}
 
-      {isGoogle ? (
+      {isGoogle && !hideGoogleExchangeSelector ? (
         <Field label="Google exchange">
           <Select
             aria-label="Google exchange"
@@ -768,7 +780,7 @@ export function WifConfigForm({
                 htmlFor="anthropic-wif-quick-paste"
                 className="text-caption font-medium text-text"
               >
-                Quick fill from Anthropic Step 4 curl snippet
+                Quick fill from Claude Console Step 4 curl snippet
               </label>
               {snippetStatus ? (
                 <span
@@ -781,10 +793,10 @@ export function WifConfigForm({
             </div>
             <input
               id="anthropic-wif-quick-paste"
-              aria-label="Paste Anthropic Step 4 snippet"
+              aria-label="Paste Claude Console Step 4 snippet"
               className={INPUT_CLASS}
               value={snippetDraft}
-              placeholder="Paste the entire curl command or JSON from Step 4 (Test)…"
+              placeholder="Paste the entire curl command or JSON from Claude Console Step 4 (Test)…"
               spellCheck={false}
               disabled={busy}
               onChange={(e) => {
@@ -894,6 +906,34 @@ export function WifConfigForm({
               onChange={(next) =>
                 set('openaiSubjectTokenType', next as OpenaiSubjectTokenType)
               }
+            />
+          </Field>
+          <Field
+            label="Organization ID (for usage reporting)"
+            hint="Non-secret org-... ID used to match your per-org OpenAI admin key."
+          >
+            <input
+              aria-label="OpenAI Organization ID"
+              className={INPUT_CLASS}
+              value={draft.openaiOrgId}
+              placeholder="org-..."
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('openaiOrgId', e.target.value)}
+            />
+          </Field>
+          <Field
+            label="Project ID (optional)"
+            hint="Scopes OpenAI usage and cost reporting to one project."
+          >
+            <input
+              aria-label="OpenAI Project ID"
+              className={INPUT_CLASS}
+              value={draft.openaiProjectId}
+              placeholder="proj_..."
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('openaiProjectId', e.target.value)}
             />
           </Field>
         </div>

@@ -800,11 +800,15 @@ pub(crate) async fn probe_wif_minted_outcome(
         }
         UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
             let origin = effective_base_url(base_url, kind)?;
+            let extra_quota_project = (kind == UpstreamKind::GeminiApiKey)
+                .then_some(quota_project)
+                .flatten();
             return Ok(provider_native_preflight_inner(
                 state,
                 None,
                 bearer_token,
                 true,
+                extra_quota_project,
                 &origin,
                 kind,
                 None,
@@ -930,6 +934,7 @@ pub(crate) async fn provider_native_preflight(
         key_hint(key.as_str()),
         key.as_str(),
         false,
+        None,
         base_url,
         kind,
         project_id,
@@ -944,11 +949,18 @@ async fn provider_native_preflight_inner(
     hint: Option<String>,
     header_secret: &str,
     force_bearer: bool,
+    quota_project: Option<&str>,
     base_url: &Url,
     kind: UpstreamKind,
     project_id: Option<&str>,
     now_unix_secs: u64,
 ) -> PreflightOutcome {
+    let extra_header = (kind == UpstreamKind::GeminiApiKey && force_bearer)
+        .then_some(quota_project)
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| ("x-goog-user-project", value));
     let (header_name, header_value) = match kind {
         UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
             ("authorization", format!("Bearer {header_secret}"))
@@ -986,12 +998,13 @@ async fn provider_native_preflight_inner(
     // rejection is a useful provider-native authentication result and must not
     // be hidden by a follow-up inference request.
     let models_url = provider_probe_url(base_url, kind);
-    let (status, zero_rpm, body) = match provider_request(
+    let (status, zero_rpm, body) = match provider_request_with_headers(
         state,
         Method::GET,
         models_url,
         header_name,
         header_value.clone(),
+        extra_header,
         None,
     )
     .await
@@ -1065,12 +1078,13 @@ async fn provider_native_preflight_inner(
                 }
             }
             UpstreamKind::GeminiApiKey => {
-                let generate = provider_request(
+                let generate = provider_request_with_headers(
                     state,
                     Method::POST,
                     provider_inference_url(base_url, kind, &model, Some("generateContent")),
                     header_name,
                     header_value.clone(),
+                    extra_header,
                     Some(provider_inference_payload(
                         UpstreamKind::GeminiApiKey,
                         &model,
@@ -1082,12 +1096,13 @@ async fn provider_native_preflight_inner(
                     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
                 })
                 .unwrap_or_else(|result| result);
-                let count_tokens = provider_request(
+                let count_tokens = provider_request_with_headers(
                     state,
                     Method::POST,
                     provider_inference_url(base_url, kind, &model, Some("countTokens")),
                     header_name,
                     header_value.clone(),
+                    extra_header,
                     Some(provider_inference_payload(
                         UpstreamKind::GeminiApiKey,
                         &model,
@@ -2802,5 +2817,76 @@ mod tests {
             StatusCode::BAD_REQUEST,
             br#"{"code":"invalid-argument","error":"Model not found"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn gemini_bearer_preflight_forwards_quota_project_header() {
+        use axum::extract::State as AxumState;
+        use axum::routing::any;
+        use std::sync::{Arc, Mutex};
+
+        type ProbeLog = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        let seen: ProbeLog = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_handler = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/{*path}",
+                        any(
+                            |AxumState(log): AxumState<ProbeLog>,
+                             uri: axum::http::Uri,
+                             headers: axum::http::HeaderMap| async move {
+                                let auth = headers
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let quota = headers
+                                    .get("x-goog-user-project")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                log.lock().unwrap().push((uri.path().to_owned(), auth, quota));
+                                (
+                                    StatusCode::OK,
+                                    r#"{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent","countTokens"]}]}"#,
+                                )
+                            },
+                        ),
+                    )
+                    .with_state(seen_handler),
+            )
+            .await
+            .unwrap();
+        });
+
+        let state = crate::routes::tests::test_state_without_storage();
+        let base_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let _outcome = provider_native_preflight_inner(
+            &state,
+            None,
+            "ya29.test-bearer",
+            true,
+            Some("quota-proj-123"),
+            &base_url,
+            UpstreamKind::GeminiApiKey,
+            None,
+            42,
+        )
+        .await;
+
+        let calls = seen.lock().unwrap().clone();
+        assert!(!calls.is_empty(), "expected Gemini probe requests");
+        assert!(
+            calls.iter().all(|(_, auth, quota)| {
+                auth.as_deref() == Some("Bearer ya29.test-bearer")
+                    && quota.as_deref() == Some("quota-proj-123")
+            }),
+            "every Gemini bearer probe must send Authorization Bearer and x-goog-user-project: {calls:?}"
+        );
+        server.abort();
     }
 }

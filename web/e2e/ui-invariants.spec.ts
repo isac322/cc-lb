@@ -1155,7 +1155,7 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   ).toBeVisible();
 
   // Quick-Paste fills all 4 Anthropic IDs at once; submit verifies and creates in one RPC.
-  await dlg.getByLabel('Paste Anthropic Step 4 snippet').fill(
+  await dlg.getByLabel('Paste Claude Console Step 4 snippet').fill(
     'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
   );
   await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');

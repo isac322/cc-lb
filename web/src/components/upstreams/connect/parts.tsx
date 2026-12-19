@@ -1129,6 +1129,7 @@ export function WizardBody({
   activeIndex,
   stepKey,
   statusSlot,
+  hideRail = false,
   children,
 }: {
   steps: ReadonlyArray<{ title: string; hint: string }>;
@@ -1136,6 +1137,8 @@ export function WizardBody({
   stepKey: string | number;
   /** Optional status strip pinned above the desktop footer (0px when omitted). */
   statusSlot?: ReactNode;
+  /** Hide the left step rail for single-step views so the body uses full width. */
+  hideRail?: boolean;
   children: ReactNode;
 }) {
   const paneRef = useRef<HTMLDivElement>(null);
@@ -1146,16 +1149,20 @@ export function WizardBody({
 
   return (
     <>
-      <div
-        data-slot="wizard-rail"
-        className="hidden md:flex md:flex-col w-44 shrink-0 border-r border-subtle p-4 overflow-y-auto"
-      >
-        <StepRail steps={steps} activeIndex={activeIndex} />
-      </div>
-      <div className="min-w-0 min-h-0 flex-1 flex flex-col">
-        <div className="md:hidden shrink-0 border-b border-subtle px-4 py-2.5">
-          <MobileStepLine steps={steps} activeIndex={activeIndex} />
+      {hideRail ? null : (
+        <div
+          data-slot="wizard-rail"
+          className="hidden md:flex md:flex-col w-44 shrink-0 border-r border-subtle p-4 overflow-y-auto"
+        >
+          <StepRail steps={steps} activeIndex={activeIndex} />
         </div>
+      )}
+      <div className="min-w-0 min-h-0 flex-1 flex flex-col">
+        {hideRail ? null : (
+          <div className="md:hidden shrink-0 border-b border-subtle px-4 py-2.5">
+            <MobileStepLine steps={steps} activeIndex={activeIndex} />
+          </div>
+        )}
         <div
           ref={paneRef}
           data-slot="wizard-step-body"
@@ -1168,7 +1175,7 @@ export function WizardBody({
         {statusSlot ? (
           <div
             data-slot="wizard-status-slot"
-            className="shrink-0 max-h-32 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
+            className="shrink-0 max-h-64 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
           >
             {statusSlot}
           </div>

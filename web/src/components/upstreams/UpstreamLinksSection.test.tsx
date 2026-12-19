@@ -83,27 +83,48 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
   });
   const onSelectUpstream = vi.fn();
   const onCreateAndLinkWif = vi.fn();
+  const onCreateAndLinkApiKey = vi.fn();
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
 
-  const { rerender } = render(
+  // Unlinked subscription stays hidden until picker is opened from the header.
+  const { rerender, container } = render(
     <QueryClientProvider client={qc}>
       <UpstreamLinksSection
         upstream={sub}
         allUpstreams={[sub, wifPeer]}
         canUpdate
         canCreate
+        wifRuntimeEnabled
+        hasCompatibleWifIdentity
         onSelectUpstream={onSelectUpstream}
         onCreateAndLinkWif={onCreateAndLinkWif}
+        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
+      />
+    </QueryClientProvider>,
+  );
+  expect(container.firstChild).toBeNull();
+
+  // Opening the picker from the Connection header exposes link + create actions.
+  rerender(
+    <QueryClientProvider client={qc}>
+      <UpstreamLinksSection
+        upstream={sub}
+        allUpstreams={[sub, wifPeer]}
+        canUpdate
+        canCreate
+        wifRuntimeEnabled
+        hasCompatibleWifIdentity
+        pickerOpenControlled
+        onSelectUpstream={onSelectUpstream}
+        onCreateAndLinkWif={onCreateAndLinkWif}
+        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
       />
     </QueryClientProvider>,
   );
 
   expect(screen.getByText('Linked API credits')).toBeTruthy();
-  expect(screen.getByText('No API credit upstreams linked yet.')).toBeTruthy();
-
-  fireEvent.click(screen.getByTestId('link-api-credits-btn'));
   const panel = await screen.findByTestId('link-api-credits-panel');
   fireEvent.click(within(panel).getByTestId('confirm-link-upstream-btn'));
 
@@ -117,10 +138,31 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     ).toBe(true);
   });
 
-  // Launch WIF create-and-link callback
-  fireEvent.click(screen.getByTestId('link-api-credits-btn'));
+  // Launch WIF and API key create-and-link callbacks.
   fireEvent.click(screen.getByTestId('create-and-link-wif-btn'));
   expect(onCreateAndLinkWif).toHaveBeenCalledWith(sub);
+  fireEvent.click(screen.getByTestId('create-and-link-apikey-btn'));
+  expect(onCreateAndLinkApiKey).toHaveBeenCalledWith(sub);
+
+  // When WIF runtime/identity is unavailable, WIF CTA stays hidden while API key fallback remains.
+  rerender(
+    <QueryClientProvider client={qc}>
+      <UpstreamLinksSection
+        upstream={sub}
+        allUpstreams={[sub, wifPeer]}
+        canUpdate
+        canCreate
+        wifRuntimeEnabled={false}
+        hasCompatibleWifIdentity={false}
+        pickerOpenControlled
+        onSelectUpstream={onSelectUpstream}
+        onCreateAndLinkWif={onCreateAndLinkWif}
+        onCreateAndLinkApiKey={onCreateAndLinkApiKey}
+      />
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTestId('create-and-link-wif-btn')).toBeNull();
+  expect(screen.getByTestId('create-and-link-apikey-btn')).toBeTruthy();
 
   // Re-render with hydrated link -> jump and unlink
   const linkedSub = makeUpstream({

@@ -175,6 +175,20 @@ pub struct UpstreamWifCreate {
     pub wif_config: WifConfig,
 }
 
+/// Optional target and reporting-scope updates applied atomically with a WIF
+/// credential write inside the same revision-checked transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifCredentialWriteOptions {
+    /// `None` preserves; `Some(None)` clears; `Some(Some(url))` sets.
+    pub base_url_update: Option<Option<Url>>,
+    /// Regional Vertex target project ID update (`vertex_credential` only).
+    pub vertex_project_id: Option<String>,
+    /// Regional Vertex target location update (`vertex_credential` only).
+    pub vertex_location: Option<String>,
+    /// Atomic OpenAI reporting scope update (`openai_api_key` only).
+    pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
+}
+
 /// Atomic update to an OpenAI upstream's reporting organization/project scope,
 /// applied inside the revision-checked [`UpstreamUpdate`] transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -307,15 +321,32 @@ pub trait UpstreamStore: Send + Sync {
         wif_config: WifConfig,
         base_url_update: Option<Option<Url>>,
     ) -> StorageResult<UpstreamRecord> {
-        if base_url_update.is_none() {
+        self.set_wif_credential_with_options(
+            id,
+            expected_revision,
+            wif_config,
+            WifCredentialWriteOptions {
+                base_url_update,
+                ..WifCredentialWriteOptions::default()
+            },
+        )
+        .await
+    }
+    async fn set_wif_credential_with_options(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        options: WifCredentialWriteOptions,
+    ) -> StorageResult<UpstreamRecord> {
+        if options == WifCredentialWriteOptions::default() {
             return self
                 .set_wif_credential(id, expected_revision, wif_config)
                 .await;
         }
         Err(crate::StorageError::Fatal {
-            message:
-                "set_wif_credential_with_destination requires a WIF-aware storage implementation"
-                    .to_owned(),
+            message: "set_wif_credential_with_options requires a WIF-aware storage implementation"
+                .to_owned(),
         })
     }
     /// Returns the live (non-soft-deleted) record with this name.

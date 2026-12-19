@@ -13,7 +13,6 @@ use cc_lb_storage_api::{
     UpstreamUpdate, validate_identifier,
 };
 use sqlx::{Column, Row, Sqlite, SqlitePool, Transaction, sqlite::SqliteRow};
-use url::Url;
 use uuid::Uuid;
 
 use super::upstream_api_key::{
@@ -55,17 +54,24 @@ impl UpstreamStore for SqliteStorage {
         expected_revision: u64,
         wif_config: WifConfig,
     ) -> StorageResult<UpstreamRecord> {
-        set_split_wif_credential(self, id, expected_revision, wif_config, None).await
+        set_split_wif_credential(
+            self,
+            id,
+            expected_revision,
+            wif_config,
+            cc_lb_storage_api::WifCredentialWriteOptions::default(),
+        )
+        .await
     }
 
-    async fn set_wif_credential_with_destination(
+    async fn set_wif_credential_with_options(
         &self,
         id: Uuid,
         expected_revision: u64,
         wif_config: WifConfig,
-        base_url_update: Option<Option<Url>>,
+        options: cc_lb_storage_api::WifCredentialWriteOptions,
     ) -> StorageResult<UpstreamRecord> {
-        set_split_wif_credential(self, id, expected_revision, wif_config, base_url_update).await
+        set_split_wif_credential(self, id, expected_revision, wif_config, options).await
     }
 
     async fn get_by_name(&self, name: &str) -> StorageResult<Option<UpstreamRecord>> {
@@ -758,7 +764,7 @@ async fn set_split_wif_credential(
     id: Uuid,
     expected_revision: u64,
     wif_config: WifConfig,
-    base_url_update: Option<Option<Url>>,
+    options: cc_lb_storage_api::WifCredentialWriteOptions,
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.begin_immediate().await?;
     let kind_raw: Option<String> = sqlx::query_scalar(
@@ -781,9 +787,25 @@ async fn set_split_wif_credential(
         })?;
     let config_json = canonical_wif_config_json(&wif_config)?;
     let config_hash = canonical_wif_config_hash(&wif_config)?;
-    let (update_base_url, next_base_url) = match base_url_update {
+    let (update_base_url, next_base_url) = match options.base_url_update {
         Some(maybe_url) => (true, maybe_url.map(|u| u.to_string())),
         None => (false, None),
+    };
+    let (update_vertex_project, next_vertex_project) = if kind == UpstreamKind::VertexCredential {
+        match options.vertex_project_id {
+            Some(proj) => (true, Some(proj)),
+            None => (false, None),
+        }
+    } else {
+        (false, None)
+    };
+    let (update_vertex_location, next_vertex_location) = if kind == UpstreamKind::VertexCredential {
+        match options.vertex_location {
+            Some(loc) => (true, Some(loc)),
+            None => (false, None),
+        }
+    } else {
+        (false, None)
     };
     let next_quota_project = if kind == UpstreamKind::VertexCredential {
         match &wif_config.exchange {
@@ -804,6 +826,8 @@ async fn set_split_wif_credential(
             SET credential_mode = 'wif',
                 vertex_credential_type = CASE WHEN kind = 'vertex_credential' THEN NULL ELSE vertex_credential_type END,
                 vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
+                vertex_project_id = CASE WHEN ? THEN ? ELSE vertex_project_id END,
+                vertex_location = CASE WHEN ? THEN ? ELSE vertex_location END,
                 base_url = CASE WHEN ? THEN ? ELSE base_url END,
                 spec_revision = spec_revision + 1,
                 owner_epoch = owner_epoch + 1,
@@ -813,6 +837,10 @@ async fn set_split_wif_credential(
     )
     .bind(next_quota_project.0)
     .bind(next_quota_project.1)
+    .bind(update_vertex_project)
+    .bind(next_vertex_project)
+    .bind(update_vertex_location)
+    .bind(next_vertex_location)
     .bind(update_base_url)
     .bind(next_base_url)
     .bind(id.to_string())
@@ -829,11 +857,39 @@ async fn set_split_wif_credential(
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-    sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ?")
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
+    // Preserve explicit OpenAI reporting scope (openai_org_id / project_id)
+    // across static-key -> WIF switch and WIF edits while dropping static key
+    // metadata and poll state.
+    sqlx::query(
+        "DELETE FROM upstream_api_key_details_v1
+          WHERE upstream_id = ?
+            AND NOT (openai_org_id IS NOT NULL OR (provider = 'openai' AND project_id IS NOT NULL))",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    sqlx::query(
+        "UPDATE upstream_api_key_details_v1
+            SET key_hint = '',
+                verified = 0,
+                key_class = 'unknown',
+                api_key_id = NULL,
+                wif_principal_json = NULL,
+                usage_report_state = NULL,
+                provider_report_state = NULL,
+                provider_report_status_metadata_json = NULL,
+                usage_poll_failures = 0,
+                usage_next_poll_after_unix_secs = NULL,
+                usage_poll_claim_token = NULL,
+                usage_poll_claim_lease_until_unix_secs = NULL,
+                updated_at_unix_secs = CAST(strftime('%s', 'now') AS INTEGER)
+          WHERE upstream_id = ?",
+    )
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
     sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
         .bind(id.to_string())
         .execute(&mut *tx)
@@ -853,6 +909,17 @@ async fn set_split_wif_credential(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
+    if let Some(scope) = options.openai_reporting_scope.as_ref() {
+        let now = now_unix_secs_u64(storage.clock())?;
+        set_openai_reporting_scope_in_tx(
+            &mut tx,
+            id,
+            scope.openai_org_id.as_ref().map(|v| v.as_deref()),
+            scope.project_id.as_ref().map(|v| v.as_deref()),
+            now,
+        )
+        .await?;
+    }
     clear_split_apply_error_in_tx(&mut tx, id).await?;
 
     let record = require_split_in_tx(&mut tx, id).await?;

@@ -129,6 +129,14 @@ pub(super) struct PutWifCredentialBody {
     pub(super) base_url: Option<String>,
     #[serde(default)]
     pub(super) clear_base_url: bool,
+    pub(super) openai_org_id: Option<String>,
+    #[serde(default)]
+    pub(super) clear_openai_org_id: bool,
+    pub(super) project_id: Option<String>,
+    #[serde(default)]
+    pub(super) clear_project_id: bool,
+    pub(super) vertex_project_id: Option<String>,
+    pub(super) vertex_location: Option<String>,
     #[serde(default)]
     pub(super) skip_preflight: bool,
     #[serde(default)]
@@ -339,7 +347,7 @@ pub(super) async fn validate_and_preflight_wif(
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
     options: WifPreflightOptions,
-) -> Result<(), UpstreamError> {
+) -> Result<&'static str, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
             field: "kind".to_owned(),
@@ -367,7 +375,7 @@ pub(super) async fn validate_and_preflight_wif(
     )
     .map_err(map_runtime_error)?;
     if !options.skip_preflight {
-        run_wif_live_preflight(
+        let verdict = run_wif_live_preflight(
             state,
             kind,
             wif_config,
@@ -377,8 +385,10 @@ pub(super) async fn validate_and_preflight_wif(
             options.allow_unverified,
         )
         .await?;
+        Ok(verdict)
+    } else {
+        Ok("wif_unverified")
     }
-    Ok(())
 }
 
 fn map_runtime_error(error: WifRuntimeError) -> UpstreamError {
@@ -951,20 +961,23 @@ pub(super) async fn mint_wif_for_preflight(
 fn finalize_wif_stage3_for_submit(
     result: WifCandidatePreflightResponse,
     allow_unverified: bool,
-) -> Result<(), UpstreamError> {
+) -> Result<&'static str, UpstreamError> {
     if result.verdict != "ok" {
         return Err(UpstreamError::WifPreflightFailed {
             detail: result.detail,
             stages: Box::new(result.stages),
         });
     }
-    if result.stages.stage3.status == StageCheckStatus::Unverified && !allow_unverified {
-        return Err(UpstreamError::WifStage3Unverified {
-            detail: result.stages.stage3.detail.clone(),
-            stages: Box::new(result.stages),
-        });
+    if result.stages.stage3.status == StageCheckStatus::Unverified {
+        if !allow_unverified {
+            return Err(UpstreamError::WifStage3Unverified {
+                detail: result.stages.stage3.detail.clone(),
+                stages: Box::new(result.stages),
+            });
+        }
+        return Ok("wif_stage3_unverified");
     }
-    Ok(())
+    Ok("wif_verified")
 }
 
 pub(super) async fn run_wif_live_preflight(
@@ -975,7 +988,7 @@ pub(super) async fn run_wif_live_preflight(
     workspace_id: Option<&str>,
     vertex: Option<&VertexUpstreamConfig>,
     allow_unverified: bool,
-) -> Result<(), UpstreamError> {
+) -> Result<&'static str, UpstreamError> {
     if state.lifecycle.is_none() {
         return Err(UpstreamError::BadRequest {
             error: "wif_preflight_unavailable_in_split_mode",
@@ -1013,7 +1026,7 @@ pub(super) async fn create_wif_upstream(
         });
     }
     let base_url = parse_optional_create_base_url(params.kind, params.base_url.as_deref())?;
-    validate_and_preflight_wif(
+    let verdict = validate_and_preflight_wif(
         &state,
         params.kind,
         &params.wif_config,
@@ -1082,14 +1095,7 @@ pub(super) async fn create_wif_upstream(
             upstream_id: record.id.to_string(),
             kind: record.kind.as_str().to_owned(),
             key_hint: None,
-            verdict: Some(
-                if params.skip_preflight {
-                    "wif_unverified"
-                } else {
-                    "wif_verified"
-                }
-                .to_owned(),
-            ),
+            verdict: Some(verdict.to_owned()),
             remediation: Vec::new(),
         };
         if let Err(error) = audit_upstream_action(
@@ -1167,13 +1173,112 @@ async fn install_upstream_wif_credential(
         Some(next) => next.as_ref(),
         None => current.base_url.as_ref(),
     };
-    validate_and_preflight_wif(
+    let openai_org_id_update = if body.clear_openai_org_id && body.openai_org_id.is_some() {
+        return Err(UpstreamError::BadRequest {
+            error: "conflicting_openai_org_id",
+            detail: "provide either openai_org_id or clear_openai_org_id, not both".to_owned(),
+        });
+    } else if body.clear_openai_org_id {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "openai_org_id".to_owned(),
+                reason: "openai_org_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        Some(None)
+    } else if let Some(raw) = body.openai_org_id.as_deref().map(str::trim) {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "openai_org_id".to_owned(),
+                reason: "openai_org_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        super::api_key::reporting::validate_openai_org_id(raw)?;
+        Some(Some(raw.to_owned()))
+    } else {
+        None
+    };
+    let openai_project_id_update = if body.clear_project_id && body.project_id.is_some() {
+        return Err(UpstreamError::BadRequest {
+            error: "conflicting_project_id",
+            detail: "provide either project_id or clear_project_id, not both".to_owned(),
+        });
+    } else if body.clear_project_id {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "project_id".to_owned(),
+                reason: "project_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        Some(None)
+    } else if let Some(raw) = body.project_id.as_deref().map(str::trim) {
+        if current.kind != UpstreamKind::OpenaiApiKey {
+            return Err(UpstreamError::InvalidInput {
+                field: "project_id".to_owned(),
+                reason: "project_id applies only to openai_api_key upstreams".to_owned(),
+            });
+        }
+        (!raw.is_empty()).then_some(Some(raw.to_owned()))
+    } else {
+        None
+    };
+    let vertex_project_update = body.vertex_project_id.as_deref().map(str::trim);
+    let vertex_location_update = body.vertex_location.as_deref().map(str::trim);
+    if (vertex_project_update.is_some() || vertex_location_update.is_some())
+        && current.kind != UpstreamKind::VertexCredential
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: if vertex_project_update.is_some() {
+                "vertex_project_id".to_owned()
+            } else {
+                "vertex_location".to_owned()
+            },
+            reason: "vertex target updates apply only to vertex_credential upstreams".to_owned(),
+        });
+    }
+    let effective_vertex = if vertex_project_update.is_some() || vertex_location_update.is_some() {
+        let base_vertex = current
+            .vertex
+            .as_ref()
+            .ok_or_else(|| UpstreamError::BadRequest {
+                error: "invalid_vertex_config",
+                detail: "Vertex upstream is missing its configuration".to_owned(),
+            })?;
+        let (next_project, next_location, is_express) = match &base_vertex.target {
+            cc_lb_domain::VertexTarget::Regional {
+                project_id,
+                location,
+            } => (
+                vertex_project_update.unwrap_or(project_id.as_ref()),
+                vertex_location_update.unwrap_or(location.as_ref()),
+                false,
+            ),
+            cc_lb_domain::VertexTarget::Express => (
+                vertex_project_update.unwrap_or_default(),
+                vertex_location_update.unwrap_or_default(),
+                true,
+            ),
+        };
+        let validated = super::api_key::preflight::vertex_config(
+            current.kind,
+            Some(next_project),
+            Some(next_location),
+            Some(is_express),
+            Some(base_vertex.api_version),
+        )?;
+        Some(validated)
+    } else {
+        current.vertex.clone()
+    };
+    let vertex_project_update = vertex_project_update.map(str::to_owned);
+    let vertex_location_update = vertex_location_update.map(str::to_owned);
+    let verdict = validate_and_preflight_wif(
         &state,
         current.kind,
         &body.wif_config,
         effective_base_url,
         current.workspace_id.as_deref(),
-        current.vertex.as_ref(),
+        effective_vertex.as_ref(),
         WifPreflightOptions {
             skip_preflight: body.skip_preflight,
             allow_unverified: body.allow_unverified,
@@ -1181,15 +1286,26 @@ async fn install_upstream_wif_credential(
     )
     .await?;
 
+    let openai_reporting_scope = (openai_org_id_update.is_some()
+        || openai_project_id_update.is_some())
+    .then_some(cc_lb_storage_api::OpenAiReportingScopeUpdate {
+        openai_org_id: openai_org_id_update.clone(),
+        project_id: openai_project_id_update.clone(),
+    });
     let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        let updated = match UpstreamStore::set_wif_credential_with_destination(
+        let updated = match UpstreamStore::set_wif_credential_with_options(
             storage.as_ref(),
             current.id,
             current.revision,
             body.wif_config,
-            base_url_update,
+            cc_lb_storage_api::WifCredentialWriteOptions {
+                base_url_update,
+                vertex_project_id: vertex_project_update.clone(),
+                vertex_location: vertex_location_update.clone(),
+                openai_reporting_scope,
+            },
         )
         .await
         {
@@ -1207,6 +1323,18 @@ async fn install_upstream_wif_credential(
         };
 
         let mut fields_changed = vec!["wif_config"];
+        if vertex_project_update.is_some() && updated.vertex != current.vertex {
+            fields_changed.push("project_id");
+        }
+        if vertex_location_update.is_some() && updated.vertex != current.vertex {
+            fields_changed.push("location");
+        }
+        if openai_org_id_update.is_some() {
+            fields_changed.push("openai_org_id");
+        }
+        if openai_project_id_update.is_some() {
+            fields_changed.push("project_id");
+        }
         if updated.credential_mode != current.credential_mode {
             fields_changed.push("credential_mode");
         }
@@ -1223,14 +1351,7 @@ async fn install_upstream_wif_credential(
             upstream_id: updated.id.to_string(),
             fields_changed,
             key_hint: None,
-            verdict: Some(
-                if body.skip_preflight {
-                    "wif_unverified"
-                } else {
-                    "wif_verified"
-                }
-                .to_owned(),
-            ),
+            verdict: Some(verdict.to_owned()),
             remediation: Vec::new(),
             old_host: current
                 .base_url
@@ -1466,8 +1587,9 @@ mod tests {
         assert_eq!(pause_err.error_code(), "wif_stage3_unverified");
         let pause_http = pause_err.into_response();
         assert_eq!(pause_http.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        finalize_wif_stage3_for_submit(unverified_resp, true)
+        let passed_verdict = finalize_wif_stage3_for_submit(unverified_resp, true)
             .expect("allow_unverified=true must permit submit");
+        assert_eq!(passed_verdict, "wif_stage3_unverified");
 
         let failed_resp = WifCandidatePreflightResponse {
             verdict: "failed",

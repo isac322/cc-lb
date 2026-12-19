@@ -21,9 +21,12 @@ import { Route as SettingsRoute } from './settings';
 const queryMocks = vi.hoisted(() => ({
   useConfigEditor: vi.fn(),
   useConfigHistory: vi.fn(),
+  useDeleteOpenAiOrgReportingCredential: vi.fn(),
+  useOpenAiOrgReportingCredentials: vi.fn(),
   useSaveConfigFile: vi.fn(),
   useSaveDraft: vi.fn(),
   useStatus: vi.fn(),
+  useUpsertOpenAiOrgReportingCredential: vi.fn(),
   useUpstreamCatalog: vi.fn(),
   useUpstreams: vi.fn(),
   useValidateConfig: vi.fn(),
@@ -483,6 +486,15 @@ function setSettingsLoaded(editor = editorResponse()) {
     }),
   );
   queryMocks.useUpstreams.mockReturnValue(loadedResult({ upstreams: [] }));
+  queryMocks.useOpenAiOrgReportingCredentials.mockReturnValue(
+    loadedResult({ credentials: [] }),
+  );
+  queryMocks.useUpsertOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
+  queryMocks.useDeleteOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
 }
 
 function applySearchUpdate(
@@ -646,6 +658,13 @@ beforeEach(() => {
   queryMocks.useUpstreams.mockReturnValue(loadingResult());
   queryMocks.useSaveConfigFile.mockReturnValue(mutationResult());
   queryMocks.useSaveDraft.mockReturnValue(mutationResult());
+  queryMocks.useOpenAiOrgReportingCredentials.mockReturnValue(loadingResult());
+  queryMocks.useUpsertOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
+  queryMocks.useDeleteOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
   queryMocks.useValidateConfig.mockReturnValue(mutationResult());
 });
 

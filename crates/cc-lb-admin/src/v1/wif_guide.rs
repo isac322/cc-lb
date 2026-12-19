@@ -358,7 +358,7 @@ pub(super) fn build_inspect_response(
             )
         {
             warnings.push(format!(
-                "Mounted token fixes `aud` to `{fixed}` (provider default is `{expected_default}`). Set provider Audience and Step 2 Expected audience to `{fixed}`."
+                "Mounted token fixes `aud` to `{fixed}` (provider default is `{expected_default}`). Set provider Audience and Bind & save → Expected audience to `{fixed}`."
             ));
         }
         if let Some(claims) = claims
@@ -371,7 +371,7 @@ pub(super) fn build_inspect_response(
             )
         {
             warnings.push(format!(
-                "Inspected file JWT `aud` is [{}]. Make sure Step 2 Expected audience matches `{}`.",
+                "Inspected file JWT `aud` is [{}]. Make sure Bind & save → Expected audience matches `{}`.",
                 claims.aud.join(", "),
                 claims.aud[0]
             ));
@@ -412,8 +412,8 @@ pub(super) fn build_inspect_response(
         (WifTargetProvider::Openai, _) => {
             openai_steps(identity, claims, reachability, default_audience.as_deref())
         }
-        (_, "google_direct_metadata") => google_direct_steps(identity, claims),
-        (_, "google_sts") => google_sts_steps(identity, claims, reachability),
+        (_, "google_direct_metadata") => google_direct_steps(provider, identity, claims),
+        (_, "google_sts") => google_sts_steps(provider, identity, claims, reachability),
         _ => Vec::new(),
     };
 
@@ -674,7 +674,7 @@ fn anthropic_steps(
             let app_id_uri = observed_aud.unwrap_or("api://<AZURE_APP_ID>");
             vec![
                 WifRegistrationStep {
-                    title: "Step 0 · Microsoft Entra App Registration".to_owned(),
+                    title: "Microsoft Entra App Registration".to_owned(),
                     action: if is_v2 {
                         "In Microsoft Entra ID, set an Application ID URI (`api://<APP_ID>`) and set `requestedAccessTokenVersion: 2` in the app manifest for v2.0 tokens."
                     } else {
@@ -686,7 +686,7 @@ fn anthropic_steps(
                         copy_field("Application ID URI / IMDS resource", app_id_uri),
                     ],
                     note: Some(
-                        "Anthropic rules validate the App ID GUID for v2.0 tokens (`<APP_ID>`) or `api://<APP_ID>` for v1.0 tokens; enter the exact JWT `aud` claim in Step 2 Expected audience on cc-lb."
+                        "Anthropic rules validate the App ID GUID for v2.0 tokens (`<APP_ID>`) or `api://<APP_ID>` for v1.0 tokens; enter the exact JWT `aud` claim in Bind & save → Expected audience on cc-lb."
                             .to_owned(),
                     ),
                     cli_label: None,
@@ -694,8 +694,8 @@ fn anthropic_steps(
                     cli_expanded_by_default: false,
                 },
                 WifRegistrationStep {
-                    title: "Step 1 · Connect workload (Microsoft Entra)".to_owned(),
-                    action: "Click Connect workload → Microsoft Entra, enter Directory (tenant) ID, select Token issuer, then configure Audience on Step 2:".to_owned(),
+                    title: "Claude Console Step 1 · Connect workload (Microsoft Entra)".to_owned(),
+                    action: "Click Connect workload → Microsoft Entra, enter Directory (tenant) ID, select Token issuer, then configure Audience in Claude Console Step 2:".to_owned(),
                     fields: vec![
                         plain_field(
                             "Token issuer",
@@ -791,7 +791,7 @@ fn anthropic_steps(
 
 fn anthropic_target_step() -> WifRegistrationStep {
     WifRegistrationStep {
-        title: "Step 3 · Target".to_owned(),
+        title: "Claude Console Step 3 · Target".to_owned(),
         action: "Select Existing or New service account (and Workspace if needed), then create the rule.".to_owned(),
         fields: Vec::new(),
         note: None,
@@ -803,8 +803,8 @@ fn anthropic_target_step() -> WifRegistrationStep {
 
 fn anthropic_test_step() -> WifRegistrationStep {
     WifRegistrationStep {
-        title: "Step 4 · Test snippet → Next".to_owned(),
-        action: "Copy Anthropic's Step 4 cURL snippet and paste it straight into Next: Paste IDs (Quick-Paste auto-fills fdrl_, org UUID, svac_, wrkspc_).".to_owned(),
+        title: "Claude Console Step 4 · Test snippet → Next".to_owned(),
+        action: "Copy Anthropic's Step 4 cURL snippet and paste it straight into Next: Bind IDs (Quick-Paste auto-fills fdrl_, org UUID, svac_, wrkspc_).".to_owned(),
         fields: Vec::new(),
         note: None,
         cli_label: None,
@@ -994,10 +994,17 @@ fn openai_steps(
 }
 
 fn google_sts_steps(
+    provider: WifTargetProvider,
     identity: &UpstreamWifIdentityConfig,
     claims: Option<&UnverifiedJwtClaims>,
     reachability: IssuerReachability,
 ) -> Vec<WifRegistrationStep> {
+    let is_gemini = provider == WifTargetProvider::Gemini;
+    let role = if is_gemini {
+        "roles/serviceusage.serviceUsageConsumer"
+    } else {
+        "roles/aiplatform.user"
+    };
     let effective_issuer = claims
         .and_then(|c| c.iss.as_deref())
         .or(identity.issuer_url.as_deref());
@@ -1005,7 +1012,7 @@ fn google_sts_steps(
     match identity.kind {
         UpstreamWifIdentityKind::AwsSts => vec![
             WifRegistrationStep {
-                title: "Step 1 · Add AWS provider to Workload Identity Pool".to_owned(),
+                title: "Add AWS provider to Workload Identity Pool".to_owned(),
                 action: "Create pool (or Add provider to pool) → Select a provider: `AWS`:".to_owned(),
                 fields: vec![
                     copy_field("AWS account ID", "<AWS_12_DIGIT_ACCOUNT_ID>"),
@@ -1020,18 +1027,24 @@ fn google_sts_steps(
                 cli_expanded_by_default: false,
             },
             WifRegistrationStep {
-                title: "Step 2 · Grant IAM role & copy provider path → Next".to_owned(),
-                action: "Grant access using federated identities (Recommended) for `roles/aiplatform.user`, or use Service account impersonation, then copy the provider resource:".to_owned(),
+                title: "Grant IAM role & copy provider path → Next".to_owned(),
+                action: format!(
+                    "Grant access using federated identities (Recommended) for `{role}`{}, or use Service account impersonation, then copy the provider resource:",
+                    if is_gemini {
+                        " and enable `generativelanguage.googleapis.com`"
+                    } else {
+                        ""
+                    }
+                ),
                 fields: vec![copy_field(
                     "Provider resource template",
                     "//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/providers/<PROVIDER_ID>",
                 )],
                 note: None,
                 cli_label: Some("Or run gcloud CLI (grant AWS role access)".to_owned()),
-                cli_command: Some(
-                    "gcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"roles/aiplatform.user\" \\\n  --member=\"principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/attribute.aws_role/arn:aws:sts::<AWS_ACCOUNT_ID>:assumed-role/<ROLE_NAME>\""
-                        .to_owned(),
-                ),
+                cli_command: Some(format!(
+                    "gcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"{role}\" \\\n  --member=\"principalSet://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/attribute.aws_role/arn:aws:sts::<AWS_ACCOUNT_ID>:assumed-role/<ROLE_NAME>\""
+                )),
                 cli_expanded_by_default: false,
             },
         ],
@@ -1047,14 +1060,14 @@ fn google_sts_steps(
                 .unwrap_or("<MANAGED_IDENTITY_OBJECT_ID_GUID>");
             vec![
                 WifRegistrationStep {
-                    title: "Step 1 · Add Entra OIDC provider with Allowed audiences".to_owned(),
+                    title: "Add Entra OIDC provider with Allowed audiences".to_owned(),
                     action: "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)`, choose `Allowed audiences`, and configure mappings:".to_owned(),
                     fields: vec![
                         copy_field("Issuer (URL)", issuer_val),
                         copy_field_hint(
                             "Audiences → Audience 1",
                             entra_aud,
-                            "Must also be entered in Step 2 Expected audience on cc-lb",
+                            "Must also be entered in Bind & save → Expected audience on cc-lb",
                         ),
                         plain_field("Configure provider attributes (Google 1 / OIDC 1)", "google.subject = assertion.sub", None),
                     ],
@@ -1068,7 +1081,7 @@ fn google_sts_steps(
                     )),
                     cli_expanded_by_default: false,
                 },
-                google_sts_grant_step(sub),
+                google_sts_grant_step(provider, sub),
             ]
         }
         UpstreamWifIdentityKind::K8sTokenRequest | UpstreamWifIdentityKind::SpiffeSocket => {
@@ -1108,9 +1121,9 @@ fn google_sts_steps(
             vec![
                 WifRegistrationStep {
                     title: if is_private {
-                        "Step 1 · Add OIDC provider & upload JWK file (JSON)"
+                        "Add OIDC provider & upload JWK file (JSON)"
                     } else {
-                        "Step 1 · Add OpenID Connect (OIDC) provider"
+                        "Add OpenID Connect (OIDC) provider"
                     }
                     .to_owned(),
                     action: if is_private {
@@ -1153,7 +1166,7 @@ fn google_sts_steps(
                     cli_command: Some(cli_cmd),
                     cli_expanded_by_default: is_private,
                 },
-                google_sts_grant_step(&sub),
+                google_sts_grant_step(provider, &sub),
             ]
         }
         UpstreamWifIdentityKind::File | UpstreamWifIdentityKind::GcpMetadata => {
@@ -1169,12 +1182,12 @@ fn google_sts_steps(
                 .unwrap_or("<TOKEN_SUB_CLAIM>");
             let fixed_aud_note = identity.fixed_audience.as_deref().map(|a| {
                 format!(
-                    "Fixed `aud = {a}`: select `Allowed audiences` → `Audience 1 = {a}` and enter the same `{a}` in Step 2 Expected audience."
+                    "Fixed `aud = {a}`: select `Allowed audiences` → `Audience 1 = {a}` and enter the same `{a}` in Bind & save → Expected audience."
                 )
             });
             vec![
                 WifRegistrationStep {
-                    title: "Step 1 · Add OpenID Connect (OIDC) provider".to_owned(),
+                    title: "Add OpenID Connect (OIDC) provider".to_owned(),
                     action: "Add a provider to pool → Select a provider: `OpenID Connect (OIDC)` (upload `JWK file (JSON)` if the issuer isn't public):".to_owned(),
                     fields: vec![
                         copy_field("Issuer (URL)", issuer_val),
@@ -1195,17 +1208,29 @@ fn google_sts_steps(
                     )),
                     cli_expanded_by_default: reachability == IssuerReachability::Private,
                 },
-                google_sts_grant_step(sub),
+                google_sts_grant_step(provider, sub),
             ]
         }
     }
 }
 
-fn google_sts_grant_step(subject: &str) -> WifRegistrationStep {
+fn google_sts_grant_step(provider: WifTargetProvider, subject: &str) -> WifRegistrationStep {
+    let is_gemini = provider == WifTargetProvider::Gemini;
+    let role = if is_gemini {
+        "roles/serviceusage.serviceUsageConsumer"
+    } else {
+        "roles/aiplatform.user"
+    };
+    let extra = if is_gemini {
+        " and enable `generativelanguage.googleapis.com` on your quota project"
+    } else {
+        ""
+    };
     WifRegistrationStep {
-        title: "Step 2 · Grant access & copy provider resource → Next".to_owned(),
-        action: "On the Pool → `Grant access` → choose `Grant access using federated identities (Recommended)` with `roles/aiplatform.user` (or `Grant access using service account impersonation`):"
-            .to_owned(),
+        title: "Grant access & copy provider resource → Next".to_owned(),
+        action: format!(
+            "On the Pool → `Grant access` → choose `Grant access using federated identities (Recommended)` with `{role}`{extra} (or `Grant access using service account impersonation`):"
+        ),
         fields: vec![
             copy_field(
                 "IAM principal (Pool Subject attribute value)",
@@ -1216,44 +1241,70 @@ fn google_sts_grant_step(subject: &str) -> WifRegistrationStep {
                 "//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/providers/<PROVIDER_ID>",
             ),
         ],
-        note: None,
+        note: is_gemini.then(|| {
+            "Set Quota project ID in Bind & save so cc-lb sends `x-goog-user-project` on Gemini API requests."
+                .to_owned()
+        }),
         cli_label: Some("Or run gcloud CLI (Direct federated identity IAM binding)".to_owned()),
         cli_command: Some(format!(
-            "gcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"roles/aiplatform.user\" \\\n  --member=\"principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/subject/{subject}\""
+            "gcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"{role}\" \\\n  --member=\"principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/subject/{subject}\""
         )),
         cli_expanded_by_default: false,
     }
 }
 
 fn google_direct_steps(
+    provider: WifTargetProvider,
     identity: &UpstreamWifIdentityConfig,
     claims: Option<&UnverifiedJwtClaims>,
 ) -> Vec<WifRegistrationStep> {
+    let is_gemini = provider == WifTargetProvider::Gemini;
+    let role = if is_gemini {
+        "roles/serviceusage.serviceUsageConsumer"
+    } else {
+        "roles/aiplatform.user"
+    };
+    let role_label = if is_gemini {
+        "roles/serviceusage.serviceUsageConsumer (Service Usage Consumer)"
+    } else {
+        "roles/aiplatform.user (Vertex AI User)"
+    };
     let sa = claims
         .and_then(|c| c.email.as_deref())
         .or(identity.service_account.as_deref())
         .unwrap_or("default");
     vec![
         WifRegistrationStep {
-            title: "Step 1 · Grant Vertex AI User (`roles/aiplatform.user`)".to_owned(),
-            action: "No Workload Identity Pool needed — grant `roles/aiplatform.user` on the target GCP project to your attached identity:".to_owned(),
+            title: format!("Grant `{role}`"),
+            action: format!(
+                "No Workload Identity Pool needed — grant `{role}` on the target GCP project{} to your attached identity:",
+                if is_gemini {
+                    " (and enable `generativelanguage.googleapis.com`)"
+                } else {
+                    ""
+                }
+            ),
             fields: vec![
                 copy_field("Attached service account / identity", sa),
-                plain_field("Required role", "roles/aiplatform.user (Vertex AI User)", None),
+                plain_field("Required role", role_label, None),
             ],
             note: Some(
-                "On Compute Engine VMs, ensure instance OAuth scopes include `https://www.googleapis.com/auth/cloud-platform` (not read-only defaults)."
-                    .to_owned(),
+                if is_gemini {
+                    "On Compute Engine VMs, ensure instance OAuth scopes include `https://www.googleapis.com/auth/generative-language.retriever` or `https://www.googleapis.com/auth/cloud-platform`."
+                } else {
+                    "On Compute Engine VMs, ensure instance OAuth scopes include `https://www.googleapis.com/auth/cloud-platform` (not read-only defaults)."
+                }
+                .to_owned(),
             ),
             cli_label: Some("Show gcloud CLI (GKE Direct / GSA / GCE)".to_owned()),
             cli_command: Some(format!(
-                "# GKE Direct KSA binding:\ngcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"roles/aiplatform.user\" \\\n  --member=\"principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/<K8S_NS>/sa/<K8S_SA>\"\n\n# Or attached Google Service Account (GKE GSA / GCE / Cloud Run):\ngcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"roles/aiplatform.user\" \\\n  --member=\"serviceAccount:{sa}\""
+                "# GKE Direct KSA binding:\ngcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"{role}\" \\\n  --member=\"principal://iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<PROJECT_ID>.svc.id.goog/subject/ns/<K8S_NS>/sa/<K8S_SA>\"\n\n# Or attached Google Service Account (GKE GSA / GCE / Cloud Run):\ngcloud projects add-iam-policy-binding \"<PROJECT_ID>\" \\\n  --role=\"{role}\" \\\n  --member=\"serviceAccount:{sa}\""
             )),
             cli_expanded_by_default: false,
         },
         WifRegistrationStep {
-            title: "Step 2 · Continue to cc-lb configuration".to_owned(),
-            action: "Click Next: Paste IDs and confirm optional Project / Quota Project ID.".to_owned(),
+            title: "Continue to cc-lb configuration".to_owned(),
+            action: "Click Next: Bind IDs and confirm optional Project / Quota Project ID.".to_owned(),
             fields: Vec::new(),
             note: None,
             cli_label: None,
@@ -1527,5 +1578,39 @@ mod tests {
         let mut gcp_with_sa = gcp_default;
         gcp_with_sa.service_account = Some("cc-lb-wif@runbear.iam.gserviceaccount.com".to_owned());
         assert_eq!(project_field_value(&gcp_with_sa, None), "runbear");
+    }
+
+    #[test]
+    fn gemini_direct_guide_uses_service_usage_role_and_bind_labels() {
+        let gcp_default = id_for(UpstreamWifIdentityKind::GcpMetadata, false);
+        let res = build_inspect_response(
+            &gcp_default,
+            WifTargetProvider::Gemini,
+            "google_direct_metadata",
+            true,
+            None,
+            None,
+            IssuerReachability::Public,
+        );
+        let dumped = serde_json::to_string(&res).unwrap();
+        assert!(dumped.contains("roles/serviceusage.serviceUsageConsumer"));
+        assert!(dumped.contains("generativelanguage.googleapis.com"));
+        assert!(!dumped.contains("roles/aiplatform.user"));
+        assert!(dumped.contains("Next: Bind IDs"));
+
+        let k8s = id_for(UpstreamWifIdentityKind::K8sTokenRequest, false);
+        let sts_gemini = build_inspect_response(
+            &k8s,
+            WifTargetProvider::Gemini,
+            "google_sts",
+            true,
+            None,
+            None,
+            IssuerReachability::Private,
+        );
+        let sts_dumped = serde_json::to_string(&sts_gemini).unwrap();
+        assert!(sts_dumped.contains("roles/serviceusage.serviceUsageConsumer"));
+        assert!(sts_dumped.contains("Bind & save"));
+        assert!(!sts_dumped.contains("roles/aiplatform.user"));
     }
 }

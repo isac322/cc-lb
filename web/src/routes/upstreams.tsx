@@ -174,7 +174,7 @@ import {
   creditMiniData,
   formatCreditInteger,
 } from '../lib/creditHistory';
-import { fmtChartTooltipTs, formatCount } from '../lib/format';
+import { fmtChartTooltipTs, fmtUsdCents, formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
   isTerminalOAuthReconnectReason,
@@ -212,6 +212,7 @@ import {
   useSubscriptionQuotaSeries,
   useTriggerSubscriptionMetadataRefresh,
   useUpdateUpstreamWarmupSettings,
+  useUpstreamCatalog,
   useUpstreamKeyUsage,
   useUpstreamOAuthStatus,
   useUpstreamSubscriptionMetadata,
@@ -855,7 +856,8 @@ function UpstreamsPage() {
       ? searchAuth
       : legacyFilter === 'oauth' ||
           legacyFilter === 'api_key' ||
-          legacyFilter === 'credential'
+          legacyFilter === 'credential' ||
+          legacyFilter === 'wif'
         ? legacyFilter
         : 'all';
   const effectiveProvider: UpstreamProviderFilter = searchProvider;
@@ -1504,6 +1506,13 @@ function UpstreamsPage() {
                 linkFromUpstream: { id: source.id, name: source.name },
               })
             }
+            onCreateAndLinkApiKey={(source) =>
+              setConnectTarget({
+                mode: 'create',
+                initialProvider: providerOf(source.kind),
+                linkFromUpstream: { id: source.id, name: source.name },
+              })
+            }
             onConnect={() =>
               setConnectTarget({ mode: 'reconnect', upstream: selected })
             }
@@ -1821,6 +1830,7 @@ export function DetailView({
   onConnect,
   onSelectUpstream,
   onCreateAndLinkWif,
+  onCreateAndLinkApiKey,
 }: {
   upstream: Upstream;
   reconnectNudge?: OAuthReconnectNudge | null;
@@ -1829,10 +1839,10 @@ export function DetailView({
   onConnect: () => void;
   onSelectUpstream?: (id: string) => void;
   onCreateAndLinkWif?: (source: Upstream) => void;
+  onCreateAndLinkApiKey?: (source: Upstream) => void;
 }) {
   const can = useOrdinaryPermission();
-  const canCreate =
-    can('upstreams:create') || can('upstream_credentials:update');
+  const canCreate = can('upstreams:create');
   const canEdit = can('upstreams:update');
   const canDelete = can('upstreams:delete');
   const canReplace = can('upstream_credentials:update');
@@ -1845,6 +1855,37 @@ export function DetailView({
   const isSubscription = authMode === 'subscription';
   const isApiKey = authMode === 'api_key' && !isWif;
   const isVertexCredential = authMode === 'google_credential' && !isWif;
+  const catalogQ = useUpstreamCatalog(isSubscription);
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const linkPickerUpstreamRef = useRef(upstream.id);
+  useEffect(() => {
+    if (linkPickerUpstreamRef.current !== upstream.id) {
+      linkPickerUpstreamRef.current = upstream.id;
+      setLinkPickerOpen(false);
+    }
+  }, [upstream.id]);
+  const wifRuntimeEnabled = catalogQ?.data?.wif_runtime.enabled === true;
+  const currentProvider = providerOf(upstream.kind);
+  const hasCompatibleWifIdentity = useMemo(() => {
+    const ids = catalogQ?.data?.wif_runtime.identities ?? [];
+    if (ids.length === 0) return false;
+    return ids.some((item) => {
+      if (!item.available) return false;
+      if (item.compatible_providers.length === 0) return true;
+      return currentProvider === 'gemini'
+        ? item.compatible_providers.includes('vertex') ||
+            item.compatible_providers.includes('gemini')
+        : item.compatible_providers.includes(
+            currentProvider as 'anthropic' | 'openai',
+          );
+    });
+  }, [catalogQ?.data?.wif_runtime.identities, currentProvider]);
+  const outgoingCreditLinks = (upstream.links ?? []).filter(
+    (l) => l.direction === 'outgoing',
+  );
+  const incomingSubLink = (upstream.links ?? []).find(
+    (l) => l.direction === 'incoming',
+  );
   const navigate = useNavigate({ from: Route.fullPath });
   const toggle = useUpdateUpstreamWarmupSettings();
   const del = useDeleteUpstream();
@@ -2054,7 +2095,7 @@ export function DetailView({
     'tokens',
   );
   const apiUsageQ = useUpstreamKeyUsage(
-    isApiKey || isWif ? upstream.id : null,
+    isApiKey || isWif || isVertexCredential ? upstream.id : null,
     range,
     range === '7d' || range === '24h' ? 'hour' : 'minute',
   );
@@ -2312,8 +2353,41 @@ export function DetailView({
       ].filter((value): value is string => Boolean(value)),
     ),
   );
+  const creditGrantMeta = apiUsageQ.data?.credit_grant ?? null;
   const headerMeta: React.ReactNode[] = !isSubscription
-    ? []
+    ? incomingSubLink
+      ? [
+          <button
+            key="from-sub"
+            type="button"
+            className="inline-flex items-center gap-1 text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+            data-testid="header-credits-from-link"
+            onClick={() =>
+              onSelectUpstream
+                ? onSelectUpstream(incomingSubLink.peer_id)
+                : void navigate({
+                    search: (prev) => ({
+                      ...prev,
+                      selectedId: incomingSubLink.peer_id,
+                    }),
+                  })
+            }
+          >
+            Credits from {incomingSubLink.peer_name}
+          </button>,
+          ...(creditGrantMeta && !creditGrantMeta.superseded_by_billing_stop
+            ? [
+                <span
+                  key="est-rem"
+                  className="text-caption tabular-nums text-text-muted"
+                >
+                  {fmtUsdCents(creditGrantMeta.estimated_remaining_usd_micros)}{' '}
+                  est. remaining
+                </span>,
+              ]
+            : []),
+        ]
+      : []
     : metadataPending
       ? [<Skeleton key="meta" as="span" className="inline-block h-4 w-48" />]
       : headerValues.map((value) => (
@@ -3178,7 +3252,7 @@ export function DetailView({
               {quotaWindowsSection}
               {capabilities.quotaHistory ? quotaHistory : null}
             </>
-          ) : isApiKey || isWif ? (
+          ) : isApiKey || isWif || isVertexCredential ? (
             isPermissionDenied(apiUsageQ.error) ? (
               <DetailSection span="full" title="Usage">
                 <PermissionState headingLevel={4} />
@@ -3202,6 +3276,7 @@ export function DetailView({
                 }
                 usageModeShown={
                   !isWif &&
+                  !isVertexCredential &&
                   providerOf(upstream.kind) !== 'xai' &&
                   apiKeyUsable(keyAccess)
                 }
@@ -3211,8 +3286,13 @@ export function DetailView({
                     ? vertexBillingUrl(upstream.vertex?.project_id)
                     : undefined
                 }
+                isVertexWif={isWif && upstream.kind === 'vertex_credential'}
+                openaiOrgId={
+                  upstream.openai_org_id ?? keyAccess?.openai_org_id ?? null
+                }
                 creditGrant={apiUsageQ.data?.credit_grant ?? null}
                 upstreamId={upstream.id}
+                upstreamSpecRevision={upstream.spec_revision}
                 canEditBudget={canEdit}
                 setupProgress={
                   usageScopeMissing ? (
@@ -3298,33 +3378,43 @@ export function DetailView({
               {upstream.kind === 'anthropic_oauth' ? (
                 <>
                   <DetailSection
-                    title={
-                      <span className="inline-flex flex-wrap items-center gap-2">
-                        <span>Credential</span>
-                        {oauthStatusPending ? (
-                          <Skeleton as="span" className="h-5 w-20" />
-                        ) : oauthStatusDenied ? null : (
-                          <span data-testid="oauth-current-status">
-                            <StatusBadge
-                              tone={oauthStatusBadge.tone}
-                              label={oauthStatusBadge.label}
-                            />
-                          </span>
-                        )}
-                      </span>
+                    title="Credential"
+                    titleAddon={
+                      oauthStatusPending ? (
+                        <Skeleton as="span" className="h-5 w-20" />
+                      ) : oauthStatusDenied ? null : (
+                        <span data-testid="oauth-current-status">
+                          <StatusBadge
+                            tone={oauthStatusBadge.tone}
+                            label={oauthStatusBadge.label}
+                          />
+                        </span>
+                      )
                     }
                     action={
                       oauthStatusPending ? (
                         <Skeleton className="h-7 w-24" />
                       ) : (
-                        <Button
-                          size="sm"
-                          iconLeft={<KeyRound />}
-                          disabled={!canReplace}
-                          onClick={onConnect}
-                        >
-                          {hasBoundToken ? 'Reconnect' : 'Connect'}
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {outgoingCreditLinks.length === 0 && canEdit ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid="connection-link-api-credits-btn"
+                              onClick={() => setLinkPickerOpen(true)}
+                            >
+                              Link API credits
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            iconLeft={<KeyRound />}
+                            disabled={!canReplace}
+                            onClick={onConnect}
+                          >
+                            {hasBoundToken ? 'Reconnect' : 'Connect'}
+                          </Button>
+                        </div>
                       )
                     }
                   >
@@ -3516,48 +3606,58 @@ export function DetailView({
               ) : (
                 <>
                   <DetailSection
-                    title={
-                      <span className="inline-flex flex-wrap items-center gap-2">
-                        <span>Connection</span>
-                        {oauthStatusPending ? (
-                          <Skeleton as="span" className="h-5 w-20" />
-                        ) : (
-                          <StatusBadge
-                            tone={
-                              reconnectNudge
-                                ? 'warn'
-                                : upstreamOAuthQ.isError || !upstreamOAuthQ.data
-                                  ? 'danger'
-                                  : hasBoundToken
-                                    ? 'ok'
-                                    : 'neutral'
-                            }
-                            label={
-                              reconnectNudge
-                                ? 'Reconnect required'
-                                : upstreamOAuthQ.isError || !upstreamOAuthQ.data
-                                  ? 'Unavailable'
-                                  : hasBoundToken
-                                    ? 'Connected'
-                                    : 'Not connected'
-                            }
-                          />
-                        )}
-                      </span>
+                    title="Connection"
+                    titleAddon={
+                      oauthStatusPending ? (
+                        <Skeleton as="span" className="h-5 w-20" />
+                      ) : (
+                        <StatusBadge
+                          tone={
+                            reconnectNudge
+                              ? 'warn'
+                              : upstreamOAuthQ.isError || !upstreamOAuthQ.data
+                                ? 'danger'
+                                : hasBoundToken
+                                  ? 'ok'
+                                  : 'neutral'
+                          }
+                          label={
+                            reconnectNudge
+                              ? 'Reconnect required'
+                              : upstreamOAuthQ.isError || !upstreamOAuthQ.data
+                                ? 'Unavailable'
+                                : hasBoundToken
+                                  ? 'Connected'
+                                  : 'Not connected'
+                          }
+                        />
+                      )
                     }
                     span="full"
                     action={
                       oauthStatusPending ? (
                         <Skeleton className="h-7 w-24" />
                       ) : (
-                        <Button
-                          size="sm"
-                          iconLeft={<KeyRound />}
-                          disabled={!canReplace}
-                          onClick={onConnect}
-                        >
-                          {hasBoundToken ? 'Reconnect' : 'Connect'}
-                        </Button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {outgoingCreditLinks.length === 0 && canEdit ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              data-testid="connection-link-api-credits-btn"
+                              onClick={() => setLinkPickerOpen(true)}
+                            >
+                              Link API credits
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            iconLeft={<KeyRound />}
+                            disabled={!canReplace}
+                            onClick={onConnect}
+                          >
+                            {hasBoundToken ? 'Reconnect' : 'Connect'}
+                          </Button>
+                        </div>
                       )
                     }
                   >
@@ -3597,6 +3697,10 @@ export function DetailView({
                 allUpstreams={allUpstreams.data?.upstreams ?? []}
                 canUpdate={canEdit}
                 canCreate={canCreate}
+                wifRuntimeEnabled={wifRuntimeEnabled}
+                hasCompatibleWifIdentity={hasCompatibleWifIdentity}
+                pickerOpenControlled={linkPickerOpen}
+                onPickerOpenChange={setLinkPickerOpen}
                 onSelectUpstream={(id) =>
                   onSelectUpstream
                     ? onSelectUpstream(id)
@@ -3605,6 +3709,9 @@ export function DetailView({
                       })
                 }
                 onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
+                onCreateAndLinkApiKey={(source) =>
+                  onCreateAndLinkApiKey?.(source)
+                }
               />
               {capabilities.warmup ? (
                 <WarmupCardMinimal
@@ -3634,16 +3741,14 @@ export function DetailView({
           ) : isVertexCredential ? (
             <DetailSection
               span="full"
-              title={
-                <span className="inline-flex flex-wrap items-center gap-2">
-                  <span className="inline-flex items-center gap-1.5">
-                    Credential
-                    <HelpIcon
-                      tone="help"
-                      label="Vertex credential security"
-                      text="Google credential stored encrypted; never shown again. Use a least-privilege service account with Vertex AI User (roles/aiplatform.user) and permission to use the quota project."
-                    />
-                  </span>
+              title="Credential"
+              titleAddon={
+                <>
+                  <HelpIcon
+                    tone="help"
+                    label="Vertex credential security"
+                    text="Google credential stored encrypted; never shown again. Use a least-privilege service account with Vertex AI User (roles/aiplatform.user) and permission to use the quota project."
+                  />
                   <span role="status">
                     {vertexCredentialHealth === 'rejected' ? (
                       <StatusBadge tone="danger" label="Credential rejected" />
@@ -3662,7 +3767,7 @@ export function DetailView({
                       />
                     )}
                   </span>
-                </span>
+                </>
               }
               action={
                 canReplace ? (
