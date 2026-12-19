@@ -386,14 +386,14 @@ ${gsaEmail ? `- GCP Service Account email: \`${gsaEmail}\`\n` : ''}- Target Audi
 - Telemetry mode: **${wantUsage ? 'Reported usage (org:admin included — auto-detected by cc-lb from Stage 2 OAuth scope)' : 'Least-privilege Estimated usage'}**
 ${privSection}
 ### Step ${stepRule} · Connect Workload in Claude Console (Browser — Wizard Steps 1 & 2)
-*(Note: UI labels may render in the user's locale, e.g. Korean \`워크로드 연결\`, \`등록된 발급자\`, \`새 공급자\`, \`규칙 이름\`, \`고급 일치 옵션\`, \`고급 규칙 옵션\`.)*
+*(Note: UI labels may render in the user's browser locale; match buttons and fields by semantic role if localized.)*
 1. Open \`https://platform.claude.com/keys/workload-identity\` (ask me to sign in / pass MFA if prompted).
 2. Confirm the active **Organization** at \`/settings/organization\` (no global Workspace switcher exists here; list Workspaces at \`/settings/workspaces\`). If >1 org or workspace exists and I did not specify, STOP and ask me.
 3. Under **Rules** (\`?tab=rules\`), open each rule drawer (\`?tab=rules&rule=fdrl_...\`) to inspect \`sub\` / \`email\` (hidden in table). Reuse if exact match; otherwise click **Connect workload**:
-   - **Wizard Step 1 (Issuer)**: If the issuer already exists, stay on **Registered issuer** (\`등록된 발급자\`) — the card under **New provider** is disabled with a \`Registered\` badge! Otherwise choose **New provider**:
+   - **Wizard Step 1 (Issuer)**: If the issuer already exists, stay on **Registered issuer** — the card under **New provider** is disabled with a \`Registered\` badge! Otherwise choose **New provider**:
 ${anthropicCardGuide(identity, issuerUrl, sub, gsaEmail, gcpProject, audience)}
    - **Wizard Step 2 (Federation rule)**:
-     - Enter **Rule name** (\`규칙 이름\`, lowercase/numbers/hyphens, e.g. \`cc-lb-${sanitizeGcpProviderId(identity.id)}\`).
+     - Enter **Rule name** (lowercase/numbers/hyphens, e.g. \`cc-lb-${sanitizeGcpProviderId(identity.id)}\`).
      - Enter the issuer/subject/project fields above.
      - To override audience, expand **Advanced matching options** -> **Expected audience (optional)** (leave blank for default \`https://api.anthropic.com\`).
      - Select target **Workspace(s)** and expand **Advanced rule options** -> **OAuth scopes** (default chip is \`workspace:developer\`; remove it if replacing with \`workspace:inference\` or \`org:admin\`).
