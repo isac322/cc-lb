@@ -688,6 +688,7 @@ async fn update_split(
         || update.vertex.is_some()
         || update.vertex_credential_type.is_some()
         || update.vertex_quota_project_id.is_some()
+        || update.openai_reporting_scope.is_some()
         || credential_changed
         || update.oauth_tokens.is_some();
     let api_key_ciphertext = update.api_key_ciphertext.take();

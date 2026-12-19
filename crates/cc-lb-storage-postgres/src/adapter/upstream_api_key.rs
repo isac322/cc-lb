@@ -955,9 +955,18 @@ impl UpstreamApiKeyStore for PostgresStorage {
         if write.status == OpenAiOrganizationReportingCredentialStatus::Configured {
             sqlx::query(
                 "UPDATE upstream_api_key_details_v1 \
-                    SET provider_report_state = NULL, \
-                        provider_report_status_metadata_json = NULL, \
-                        usage_poll_failures = 0, \
+                    SET provider_report_state = CASE \
+                            WHEN provider_report_state IN ('not_configured', 'denied') THEN NULL \
+                            ELSE provider_report_state \
+                        END, \
+                        provider_report_status_metadata_json = CASE \
+                            WHEN provider_report_state IN ('not_configured', 'denied') THEN NULL \
+                            ELSE provider_report_status_metadata_json \
+                        END, \
+                        usage_poll_failures = CASE \
+                            WHEN provider_report_state IN ('not_configured', 'denied') THEN 0 \
+                            ELSE usage_poll_failures \
+                        END, \
                         usage_next_poll_after_unix_secs = NULL, \
                         usage_poll_claim_token = NULL, \
                         usage_poll_claim_lease_until_unix_secs = NULL, \
@@ -965,8 +974,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
                             WHEN updated_at_unix_secs >= $1 THEN updated_at_unix_secs \
                             ELSE $1 \
                         END \
-                  WHERE openai_org_id = $2 \
-                    AND provider_report_state IN ('not_configured', 'denied')",
+                  WHERE openai_org_id = $2",
             )
             .bind(now_i64)
             .bind(&write.organization_id)

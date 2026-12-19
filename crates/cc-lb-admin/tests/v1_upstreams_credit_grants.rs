@@ -467,7 +467,7 @@ async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
         .await;
     assert_eq!(bad_patch.status, StatusCode::BAD_REQUEST);
 
-    // Valid org id + project_id persisted and exposed on top-level openai_org_id.
+    // Valid org id + project_id persisted, advances spec_revision, and exposes top-level openai_org_id.
     let ok_patch = harness
         .request(
             "PATCH",
@@ -482,7 +482,41 @@ async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
     assert_eq!(ok_patch.status, StatusCode::OK, "{}", ok_patch.body);
     assert_eq!(ok_patch.body["openai_org_id"], "org-personal1234");
     assert!(ok_patch.body["api_key_access"].is_null());
-    let rev_after_set = format!("W/\"{}\"", ok_patch.body["spec_revision"].as_u64().unwrap());
+    let rev_num_after_set = ok_patch.body["spec_revision"].as_u64().unwrap();
+    assert!(
+        rev_num_after_set > wif_with_org.revision,
+        "scope-only PATCH must advance spec_revision"
+    );
+    let rev_after_set = format!("W/\"{rev_num_after_set}\"");
+
+    // Concurrent scope PATCH using the old If-Match revision must conflict.
+    let concurrent_patch = harness
+        .request(
+            "PATCH",
+            &format!("/admin/v1/upstreams/{wif_with_org_id}"),
+            Some(json!({ "openai_org_id": "org-concurrent12" })),
+            Some(rev_str.as_str()),
+        )
+        .await;
+    assert_eq!(concurrent_patch.status, StatusCode::CONFLICT);
+    // Candidate read at the old revision cannot claim after the scope PATCH.
+    let stale_claim = UpstreamApiKeyStore::claim_api_key_usage_poll(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        wif_with_org.revision,
+        Uuid::new_v4(),
+        now + 60,
+        "",
+        now,
+    )
+    .await;
+    assert!(
+        matches!(
+            stale_claim,
+            Err(cc_lb_storage_api::StorageError::Conflict { .. })
+        ),
+        "expected Conflict for stale claim, got {stale_claim:?}"
+    );
 
     // Only the OpenAI WIF upstream WITH openai_org_id is eligible to poll.
     let cands_with = UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
@@ -657,6 +691,75 @@ async fn openai_org_id_persists_validates_exposes_and_gates_wif_polling() {
         )
         .await
         .expect("list after per-org credential upsert")
+        .len(),
+        1
+    );
+
+    // In-flight claim on an eligible row is invalidated when per-org credential rotates.
+    let inflight_token = Uuid::new_v4();
+    let claimed = UpstreamApiKeyStore::claim_api_key_usage_poll(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        rev_num,
+        inflight_token,
+        now + 120,
+        "",
+        now,
+    )
+    .await
+    .expect("claim eligible row");
+    assert!(claimed);
+    let rotate_per_org = harness
+        .request(
+            "PUT",
+            "/admin/v1/openai/organization-credentials/org-personal1234",
+            Some(json!({ "administrator_key": "sk-admin-rotated-test-5678" })),
+            None,
+        )
+        .await;
+    assert_eq!(
+        rotate_per_org.status,
+        StatusCode::OK,
+        "{}",
+        rotate_per_org.body
+    );
+    let stale_outcome = UpstreamApiKeyStore::write_api_key_usage_poll_outcome(
+        harness.storage.as_ref(),
+        wif_with_org_id,
+        rev_num,
+        &ApiKeyUsagePollOutcome {
+            attempted_at_unix_secs: now,
+            usage_report_state: None,
+            provider: Some(Provider::Openai),
+            provider_report_state: Some(ProviderReportState::Denied),
+            provider_report_status_metadata: Some("provider=openai;credential=denied".to_owned()),
+            wif_principal: None,
+            access_revision_seen: 0,
+            consecutive_failures: 1,
+            next_poll_after_unix_secs: None,
+            last_success_at_unix_secs: None,
+            legacy_key_hint: None,
+            claim_token: Some(inflight_token),
+            buckets: Vec::new(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            stale_outcome,
+            Err(cc_lb_storage_api::StorageError::Conflict { .. })
+        ),
+        "expected Conflict for stale in-flight poll after credential upsert, got {stale_outcome:?}"
+    );
+    assert_eq!(
+        UpstreamApiKeyStore::list_api_key_usage_poll_candidates(
+            harness.storage.as_ref(),
+            now,
+            Some(wif_with_org_id),
+            10,
+        )
+        .await
+        .expect("list after invalidated in-flight claim")
         .len(),
         1
     );
