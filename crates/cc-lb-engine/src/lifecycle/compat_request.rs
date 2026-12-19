@@ -125,7 +125,7 @@ pub(crate) async fn prepare_request(
                         policy,
                         transport: Transport::Http,
                     })?;
-                if normalized.body.is_some() || normalized.aggregate_to_json {
+                if normalized.normalize_response {
                     plan = Some(CompatResponsePlan {
                         kind: if normalized.aggregate_to_json {
                             CompatResponseKind::ResponsesAggregate {

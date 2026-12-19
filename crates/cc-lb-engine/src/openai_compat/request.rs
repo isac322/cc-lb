@@ -19,6 +19,8 @@ pub struct NormalizeInput<'a> {
 
 pub struct Normalized {
     pub body: Option<Value>,
+    /// Request-only wire repairs do not require translating provider events.
+    pub normalize_response: bool,
     pub aggregate_to_json: bool,
     pub echo_metadata: Option<Value>,
     pub truncation_emulate: bool,
@@ -55,6 +57,23 @@ fn has_non_null(v: &Map<String, Value>, key: &str) -> bool {
     v.get(key).is_some_and(|value| !value.is_null())
 }
 
+fn typed_system_message(item: &Value) -> bool {
+    item.get("role").and_then(Value::as_str) == Some("system")
+        && item.get("type").and_then(Value::as_str) == Some("message")
+}
+
+// Codex accepts system instructions in place only without the optional
+// message discriminator. Keep their position, including after tool results.
+pub(super) fn omit_system_message_types(items: &mut [Value]) {
+    for item in items {
+        if typed_system_message(item)
+            && let Some(message) = item.as_object_mut()
+        {
+            message.remove("type");
+        }
+    }
+}
+
 pub fn normalize_responses_request(
     input: NormalizeInput<'_>,
 ) -> Result<Normalized, super::CompatReject> {
@@ -64,6 +83,7 @@ pub fn normalize_responses_request(
     let Some(original) = input.body.as_object() else {
         return Ok(Normalized {
             body: None,
+            normalize_response: false,
             aggregate_to_json: false,
             echo_metadata: None,
             truncation_emulate: false,
@@ -196,7 +216,8 @@ pub fn normalize_responses_request(
         }
     }
     drop_or_reject(&mut obj, "max_tool_calls", input.policy.max_tool_calls)?;
-    let body = if let Cow::Owned(obj) = obj {
+    let normalize_response = matches!(obj, Cow::Owned(_));
+    if normalize_response {
         // Public-shaped frames with unsupported hosted tool types are rejected
         // only when another normalization applies.
         if let Some((i, typ)) = obj
@@ -223,12 +244,21 @@ pub fn normalize_responses_request(
                 typ,
             ));
         }
-        Some(Value::Object(obj))
-    } else {
-        None
-    };
+    }
+    if let Some(first) = obj
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().position(typed_system_message))
+        && let Some(items) = obj.to_mut().get_mut("input").and_then(Value::as_array_mut)
+    {
+        omit_system_message_types(&mut items[first..]);
+    }
     Ok(Normalized {
-        body,
+        body: match obj {
+            Cow::Owned(obj) => Some(Value::Object(obj)),
+            Cow::Borrowed(_) => None,
+        },
+        normalize_response,
         aggregate_to_json: aggregate,
         echo_metadata: echo,
         truncation_emulate: trunc_emulate,
@@ -513,6 +543,42 @@ mod tests {
         })
         .unwrap();
         assert!(n.body.is_none());
+    }
+
+    #[test]
+    fn system_messages_keep_their_role_and_position_across_tool_calls() {
+        let body = json!({
+            "model":"gpt-test", "stream":true, "store":false,
+            "input":[
+                {"type":"message","role":"system","content":"Use the tool."},
+                {"type":"message","role":"developer","content":"Keep this."},
+                {"type":"message","role":"user","content":"Look up the value."},
+                {"type":"function_call","call_id":"c","name":"lookup","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":"lime"},
+                {"role":"system","content":"Keep this too."},
+                {"type":"message","role":"system","status":"completed",
+                 "content":[{"type":"input_text","text":"Return the result."}]}
+            ]
+        });
+        let mut expected = body.clone();
+        for i in [0, 6] {
+            expected["input"][i].as_object_mut().unwrap().remove("type");
+        }
+        for transport in [Transport::Http, Transport::WebSocket] {
+            let policy = OpenaiOauthCompatPolicy::default();
+            let normalize = |body| {
+                normalize_responses_request(NormalizeInput {
+                    body,
+                    policy: &policy,
+                    transport,
+                })
+                .unwrap()
+            };
+            let sent = normalize(&body);
+            assert_eq!(sent.body.as_ref(), Some(&expected));
+            assert!(!sent.normalize_response);
+            assert!(normalize(&expected).body.is_none());
+        }
     }
 
     #[test]

@@ -578,6 +578,45 @@ async fn openai_oauth_public_responses_and_models() {
 }
 
 #[tokio::test]
+async fn oauth_responses_omit_only_the_system_message_type() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let s = common::spawn_test_server_with_openai_budget("").await;
+    let f = spawn().await;
+    let c = reqwest::Client::new();
+    setup(&s, &f.base, &c).await;
+    let input = json!([
+        {"role":"system","content":"First"},
+        {"type":"message","role":"user","content":"Question"},
+        {"type":"message","role":"system","content":[{"type":"input_text","text":"Last"}]}
+    ]);
+    let mut expected = input.clone();
+    expected[2].as_object_mut().unwrap().remove("type");
+    for stream in [true, false] {
+        let response = c
+            .post(format!("http://{}/openai/v1/responses", s.proxy_addr))
+            .bearer_auth(&s.managed_key.plaintext)
+            .json(&json!({"model":"gpt-test","input":input,"stream":stream,"store":false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        assert_eq!(text.contains("event: response.completed"), stream);
+        let mut records = f.state.0.lock().unwrap();
+        let (_, _, bytes) = records
+            .drain(..)
+            .find(|(path, headers, _)| {
+                path == "/codex/responses" && headers.iter().any(|(key, _)| key == "request-id")
+            })
+            .expect("request reached Codex");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["input"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;
