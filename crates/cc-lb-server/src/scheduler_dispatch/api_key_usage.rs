@@ -365,7 +365,9 @@ impl SchedulerDispatch {
         };
         let mut claim = claim_at_revision(upstream.revision).await;
         if matches!(claim, Err(StorageError::Conflict { .. }))
-            && let Some(current) = self.same_poll_inputs(&upstream).await
+            && let Some(current) = self
+                .same_poll_inputs(&upstream, Some(details.as_ref()))
+                .await
         {
             // A rename (or a disable and re-enable) since the candidate read
             // changes nothing this poll reads: claim against the current
@@ -1217,7 +1219,7 @@ impl SchedulerDispatch {
             .write_api_key_usage_poll_outcome(upstream.id, upstream.revision, &outcome)
             .await;
         if matches!(written, Err(StorageError::Conflict { .. }))
-            && let Some(current) = self.same_poll_inputs(upstream).await
+            && let Some(current) = self.same_poll_inputs(upstream, None).await
         {
             // A rename (or a disable and re-enable) mid-poll leaves the result
             // valid; the claim token still guards against a reclaim or access
@@ -1254,25 +1256,52 @@ impl SchedulerDispatch {
 
     /// The upstream as stored now, when its spec changed since `polled` but
     /// it is still enabled and nothing a poll reads changed (key, host,
-    /// workspace, kind): a rename must not drop a valid result. `None` when
-    /// the revision is the same (the conflict was the claim), the upstream is
-    /// gone or disabled, or a polled input changed. Storage enforces the same
-    /// `enabled` check atomically with the claim and the completion.
-    async fn same_poll_inputs(&self, polled: &UpstreamRecord) -> Option<UpstreamRecord> {
+    /// workspace, kind, `owner_epoch`, or—when `polled_details` is supplied—
+    /// reporting scope `openai_org_id`/`project_id`/`project_source`): a rename
+    /// must not drop a valid result. `None` when the revision is the same (the
+    /// conflict was the claim), the upstream is gone or disabled, or a polled
+    /// input or reporting scope changed. Storage enforces the same `enabled`
+    /// check atomically with the claim and the completion.
+    async fn same_poll_inputs(
+        &self,
+        polled: &UpstreamRecord,
+        polled_details: Option<Option<&UpstreamApiKeyDetailsRecord>>,
+    ) -> Option<UpstreamRecord> {
         let current = UpstreamStore::get_by_id(self.storage.as_ref(), polled.id)
             .await
             .ok()
             .flatten()?;
-        (current.revision != polled.revision
+        if !(current.revision != polled.revision
             && current.deleted_at_unix_secs.is_none()
             && current.enabled
+            && current.owner_epoch == polled.owner_epoch
             && current.kind == polled.kind
             && current.credential_mode == polled.credential_mode
             && current.wif_config_hash == polled.wif_config_hash
             && current.api_key_ciphertext == polled.api_key_ciphertext
             && current.base_url == polled.base_url
             && current.workspace_id == polled.workspace_id)
-            .then_some(current)
+        {
+            return None;
+        }
+        if let Some(expected_details) = polled_details {
+            let current_details = self.storage.get_api_key_details(polled.id).await.ok()?;
+            fn scope_of(
+                d: Option<&UpstreamApiKeyDetailsRecord>,
+            ) -> (Option<&str>, Option<&str>, Option<ProviderProjectSource>) {
+                d.map_or((None, None, None), |row| {
+                    (
+                        row.openai_org_id.as_deref(),
+                        row.project_id.as_deref(),
+                        row.project_source,
+                    )
+                })
+            }
+            if scope_of(current_details.as_ref()) != scope_of(expected_details) {
+                return None;
+            }
+        }
+        Some(current)
     }
 }
 
