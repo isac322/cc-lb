@@ -25,7 +25,8 @@ use cc_lb_storage_api::{
     ApiKeyClass, ApiKeyOrgCapability, ApiUsageAttribution, PricingCompletenessInput, Provider,
     ProviderProjectSource, ProviderReportState, RemediationCode, Storage,
     UpstreamApiKeyDetailsRecord, UpstreamApiUsageBucketQuery, UpstreamApiUsageBucketRecord,
-    UpstreamKind, UpstreamRecord, UsageRollupResolution, derive_pricing_completeness,
+    UpstreamCreditGrantRecord, UpstreamCreditGrantWrite, UpstreamKind, UpstreamRecord,
+    UsageRollupResolution, derive_pricing_completeness,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -54,6 +55,32 @@ pub(crate) struct KeyUsageQuery {
     step: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct CreditGrantUsageResponse {
+    total_amount_usd_micros: u64,
+    baseline_spent_usd_micros: u64,
+    observed_spend_usd_micros: u64,
+    estimated_remaining_usd_micros: u64,
+    tracking_start_unix_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    superseded_by_billing_stop: bool,
+    updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PutCreditGrantBody {
+    total_amount_usd_micros: u64,
+    #[serde(default)]
+    baseline_spent_usd_micros: u64,
+    tracking_start_unix_secs: Option<u64>,
+    expires_at_unix_secs: Option<u64>,
+    label: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct UpstreamKeyUsageResponse {
     #[serde(flatten)]
@@ -68,6 +95,8 @@ struct UpstreamKeyUsageResponse {
     project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     report_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credit_grant: Option<CreditGrantUsageResponse>,
 }
 
 pub(crate) async fn get_upstream_usage(
@@ -340,6 +369,48 @@ pub(crate) async fn get_upstream_usage(
                 .then_some(month_totals.pricing.unmetered_event_count),
         },
     };
+    let credit_grant_record = storage.get_upstream_credit_grant(record.id).await?;
+    let credit_grant = match credit_grant_record {
+        Some(grant) => {
+            let grant_start = grant.tracking_start_unix_secs;
+            let grant_end = now_unix_secs.saturating_add(1).max(grant_start);
+            let observed_spend_usd_micros = match &provenance.subject {
+                Some(subject) => {
+                    let hourly_from_poll = (record.kind == UpstreamKind::AnthropicApiKey)
+                        .then_some(last_reported_unix_secs.unwrap_or(now_unix_secs));
+                    reported_month(
+                        storage,
+                        record.id,
+                        subject,
+                        grant_start,
+                        grant_end,
+                        hourly_from_poll,
+                    )
+                    .await?
+                    .cost_usd_micros
+                }
+                None => estimated_month(storage, record.id, grant_start, grant_end)
+                    .await?
+                    .cost_usd_micros,
+            };
+            let spent = grant
+                .baseline_spent_usd_micros
+                .saturating_add(observed_spend_usd_micros);
+            let estimated_remaining_usd_micros = grant.total_amount_usd_micros.saturating_sub(spent);
+            Some(CreditGrantUsageResponse {
+                total_amount_usd_micros: grant.total_amount_usd_micros,
+                baseline_spent_usd_micros: grant.baseline_spent_usd_micros,
+                observed_spend_usd_micros,
+                estimated_remaining_usd_micros,
+                tracking_start_unix_secs: grant.tracking_start_unix_secs,
+                expires_at_unix_secs: grant.expires_at_unix_secs,
+                label: grant.label,
+                superseded_by_billing_stop: envelope.month.billing_stop.is_some(),
+                updated_at_unix_secs: grant.updated_at_unix_secs,
+            })
+        }
+        None => None,
+    };
     let report_hint = details
         .filter(|row| anthropic_wif && row.usage_report_state == Some(ApiKeyOrgCapability::Denied))
         .and_then(|row| row.provider_report_status_metadata);
@@ -350,8 +421,70 @@ pub(crate) async fn get_upstream_usage(
         provider_report_state,
         project_id,
         report_hint,
+        credit_grant,
     })
     .into_response())
+}
+
+pub(crate) async fn put_upstream_credit_grant(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<PutCreditGrantBody>,
+) -> Result<Response, UpstreamError> {
+    let storage = storage(&state)?;
+    let record = load_api_key_or_provider_upstream(storage, &id).await?;
+    if matches!(
+        record.kind,
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+    ) {
+        return Err(UpstreamError::InvalidInput {
+            field: "upstream_id".to_owned(),
+            reason: "credit grants apply only to API key, Vertex, or WIF upstreams".to_owned(),
+        });
+    }
+    if body.total_amount_usd_micros == 0 {
+        return Err(UpstreamError::InvalidInput {
+            field: "total_amount_usd_micros".to_owned(),
+            reason: "must be greater than zero".to_owned(),
+        });
+    }
+    let label = body
+        .label
+        .map(|raw| raw.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty());
+    if let Some(ref text) = label
+        && text.chars().count() > 120
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "label".to_owned(),
+            reason: "must be at most 120 characters".to_owned(),
+        });
+    }
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let write = UpstreamCreditGrantWrite {
+        upstream_id: record.id,
+        total_amount_usd_micros: body.total_amount_usd_micros,
+        baseline_spent_usd_micros: body.baseline_spent_usd_micros,
+        tracking_start_unix_secs: body.tracking_start_unix_secs.unwrap_or(now),
+        expires_at_unix_secs: body.expires_at_unix_secs,
+        label,
+        updated_at_unix_secs: now,
+    };
+    let saved: UpstreamCreditGrantRecord = storage.upsert_upstream_credit_grant(&write).await?;
+    Ok(Json(saved).into_response())
+}
+
+pub(crate) async fn delete_upstream_credit_grant(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Response, UpstreamError> {
+    let storage = storage(&state)?;
+    let record = load_api_key_or_provider_upstream(storage, &id).await?;
+    let _ = storage.delete_upstream_credit_grant(record.id).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT.into_response())
 }
 
 fn bad_request(error: &'static str, detail: &str) -> UpstreamError {
@@ -855,6 +988,7 @@ mod tests {
             provider_report_state: None,
             provider_report_status_metadata: None,
             wif_principal: None,
+            openai_org_id: None,
             last_error: None,
             checked_at_unix_secs: Some(1),
             last_attempt_at_unix_secs: Some(1),

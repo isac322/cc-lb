@@ -3211,6 +3211,9 @@ export function DetailView({
                     ? vertexBillingUrl(upstream.vertex?.project_id)
                     : undefined
                 }
+                creditGrant={apiUsageQ.data?.credit_grant ?? null}
+                upstreamId={upstream.id}
+                canEditBudget={canEdit}
                 setupProgress={
                   usageScopeMissing ? (
                     <UsageReportSetupProgress upstream={upstream} />

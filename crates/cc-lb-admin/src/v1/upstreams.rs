@@ -231,6 +231,11 @@ pub(crate) fn router() -> ProtectedRouter {
             "/admin/v1/upstreams/{id}/links/{peer_id}",
             delete(delete_upstream_link),
         )
+        .route(
+            "/admin/v1/upstreams/{id}/credit-grant",
+            put(super::api_key::usage::put_upstream_credit_grant)
+                .delete(super::api_key::usage::delete_upstream_credit_grant),
+        )
         .merge(super::api_key::reporting::router())
 }
 

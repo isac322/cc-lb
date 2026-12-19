@@ -3,14 +3,15 @@
 
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, HeaderValue, header},
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, put},
 };
 use cc_lb_storage_api::{
-    OPENAI_ORG_REPORTING_CREDENTIAL_AAD, OpenAiOrganizationReportingCredentialStatus,
-    OpenAiOrganizationReportingCredentialWrite,
+    OPENAI_ORG_REPORTING_CREDENTIAL_AAD, OpenAiOrgReportingCredentialEntry,
+    OpenAiOrgReportingCredentialUpsert, OpenAiOrganizationReportingCredentialStatus,
+    OpenAiOrganizationReportingCredentialWrite, openai_org_reporting_credential_aad,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,11 +39,110 @@ struct CredentialMetadataResponse {
     updated_at_unix_secs: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct PutOrgCredentialBody {
+    #[serde(alias = "admin_key", alias = "api_key", alias = "key")]
+    administrator_key: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
 pub(crate) fn router() -> ProtectedRouter {
-    ProtectedRouter::new().route(
-        "/admin/v1/openai/organization-credential",
-        get(get_organization_credential).put(put_organization_credential),
-    )
+    ProtectedRouter::new()
+        .route(
+            "/admin/v1/openai/organization-credential",
+            get(get_organization_credential).put(put_organization_credential),
+        )
+        .route(
+            "/admin/v1/openai/organization-credentials",
+            get(list_organization_credentials),
+        )
+        .route(
+            "/admin/v1/openai/organization-credentials/{org_id}",
+            put(put_organization_credential_for_org)
+                .delete(delete_organization_credential_for_org),
+        )
+}
+
+fn validate_openai_org_id(org_id: &str) -> Result<(), UpstreamError> {
+    let valid_prefix = org_id.starts_with("org-");
+    let valid_len = (8..=132).contains(&org_id.len());
+    let valid_chars = org_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !valid_prefix || !valid_len || !valid_chars {
+        return Err(UpstreamError::InvalidInput {
+            field: "org_id".to_owned(),
+            reason: "must match ^org-[A-Za-z0-9_-]{4,128}$".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn list_organization_credentials(
+    State(state): State<AdminState>,
+) -> Result<Response, UpstreamError> {
+    let storage = storage(&state)?;
+    let credentials: Vec<OpenAiOrgReportingCredentialEntry> =
+        storage.list_openai_org_reporting_credentials().await?;
+    Ok(no_store(
+        Json(serde_json::json!({ "credentials": credentials })).into_response(),
+    ))
+}
+
+async fn put_organization_credential_for_org(
+    State(state): State<AdminState>,
+    Path(org_id): Path<String>,
+    Json(body): Json<PutOrgCredentialBody>,
+) -> Result<Response, UpstreamError> {
+    validate_openai_org_id(&org_id)?;
+    validate_administrator_key(&body.administrator_key)?;
+    let label = body
+        .label
+        .map(|raw| raw.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty());
+    if let Some(ref text) = label
+        && text.chars().count() > 120
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "label".to_owned(),
+            reason: "must be at most 120 characters".to_owned(),
+        });
+    }
+    let aad = openai_org_reporting_credential_aad(&org_id);
+    let encrypted_secret_ciphertext = state
+        .aead
+        .encrypt(body.administrator_key.as_bytes(), &aad)
+        .map_err(|error| UpstreamError::Internal {
+            detail: format!("credential encryption failed: {error}"),
+        })?;
+    let write = OpenAiOrgReportingCredentialUpsert {
+        organization_id: org_id,
+        label,
+        encrypted_secret_ciphertext,
+        redacted_hint: cc_lb_control::anthropic_api_key::key_hint(&body.administrator_key)
+            .unwrap_or_else(|| "...".to_owned()),
+        status: OpenAiOrganizationReportingCredentialStatus::Configured,
+        updated_at_unix_secs: cc_lb_clock::unix_secs(state.clock.now()),
+    };
+    let saved = storage(&state)?
+        .upsert_openai_org_reporting_credential_for_org(&write)
+        .await?;
+    Ok(no_store(Json(saved).into_response()))
+}
+
+async fn delete_organization_credential_for_org(
+    State(state): State<AdminState>,
+    Path(org_id): Path<String>,
+) -> Result<Response, UpstreamError> {
+    validate_openai_org_id(&org_id)?;
+    let deleted = storage(&state)?
+        .delete_openai_org_reporting_credential_for_org(&org_id)
+        .await?;
+    if !deleted {
+        return Err(UpstreamError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn get_organization_credential(

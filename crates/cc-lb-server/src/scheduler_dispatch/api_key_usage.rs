@@ -764,11 +764,30 @@ impl SchedulerDispatch {
         window: ClaimWindow,
         mut outcome: ApiKeyUsagePollOutcome,
     ) -> PollLabel {
-        let (credential, credential_revision) = match self
-            .storage
-            .get_openai_org_reporting_credential_ciphertext()
-            .await
+        let mut resolved_org_cred: Option<(Zeroizing<String>, Option<u64>)> = None;
+        if let Some(org_id) = details.and_then(|row| row.openai_org_id.as_deref())
+            && let Ok(Some(record)) = self
+                .storage
+                .get_openai_org_reporting_credential_ciphertext_for_org(org_id)
+                .await
+            && record.status == OpenAiOrganizationReportingCredentialStatus::Configured
         {
+            let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
+            if let Ok(bytes) = self.aead.decrypt(&record.encrypted_secret_ciphertext, &aad)
+                && let Ok(secret) = String::from_utf8(bytes)
+                && !secret.is_empty()
+            {
+                resolved_org_cred = Some((Zeroizing::new(secret), None));
+            }
+        }
+        let (credential, credential_revision) = if let Some(entry) = resolved_org_cred {
+            entry
+        } else {
+            match self
+                .storage
+                .get_openai_org_reporting_credential_ciphertext()
+                .await
+            {
             Ok(Some(record)) => match record.status {
                 OpenAiOrganizationReportingCredentialStatus::Configured => {
                     let revision = record.revision;
@@ -777,7 +796,7 @@ impl SchedulerDispatch {
                         cc_lb_storage_api::OPENAI_ORG_REPORTING_CREDENTIAL_AAD,
                     ) {
                         Ok(bytes) => match String::from_utf8(bytes) {
-                            Ok(secret) if !secret.is_empty() => (Zeroizing::new(secret), revision),
+                            Ok(secret) if !secret.is_empty() => (Zeroizing::new(secret), Some(revision)),
                             _ => {
                                 outcome.provider_report_state = Some(ProviderReportState::Failed);
                                 outcome.provider_report_status_metadata =
@@ -861,17 +880,19 @@ impl SchedulerDispatch {
                     .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::StorageError)
                     .await;
             }
+        }
         };
 
-        if !self
-            .storage
-            .claim_openai_org_reporting_poll(
-                credential_revision,
-                times.now,
-                times.now.saturating_add(CLAIM_LEASE_SECS),
-            )
-            .await
-            .unwrap_or(false)
+        if let Some(revision) = credential_revision
+            && !self
+                .storage
+                .claim_openai_org_reporting_poll(
+                    revision,
+                    times.now,
+                    times.now.saturating_add(CLAIM_LEASE_SECS),
+                )
+                .await
+                .unwrap_or(false)
         {
             return self
                 .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::ClaimLost)
@@ -972,11 +993,13 @@ impl SchedulerDispatch {
                         break 'usage_windows;
                     }
                     Err(error) => {
-                        if matches!(error, OpenAiOrgApiError::Denied { .. }) {
+                        if matches!(error, OpenAiOrgApiError::Denied { .. })
+                            && let Some(revision) = credential_revision
+                        {
                             let _ = self
                                 .storage
                                 .mark_openai_org_reporting_credential_denied(
-                                    credential_revision,
+                                    revision,
                                     unix_secs(self.clock.now()),
                                 )
                                 .await;
@@ -1057,11 +1080,13 @@ impl SchedulerDispatch {
                         break;
                     }
                     Err(error) => {
-                        if matches!(error, OpenAiOrgApiError::Denied { .. }) {
+                        if matches!(error, OpenAiOrgApiError::Denied { .. })
+                            && let Some(revision) = credential_revision
+                        {
                             let _ = self
                                 .storage
                                 .mark_openai_org_reporting_credential_denied(
-                                    credential_revision,
+                                    revision,
                                     unix_secs(self.clock.now()),
                                 )
                                 .await;

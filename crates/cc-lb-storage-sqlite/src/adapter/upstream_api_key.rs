@@ -2,12 +2,14 @@ use async_trait::async_trait;
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyOrgCapability,
     ApiKeyUsagePollCandidate, ApiKeyUsagePollOutcome, ApiUsageAttribution,
-    OpenAiOrganizationReportingCredentialCiphertextRecord,
+    OpenAiOrgReportingCredentialCiphertextEntry, OpenAiOrgReportingCredentialEntry,
+    OpenAiOrgReportingCredentialUpsert, OpenAiOrganizationReportingCredentialCiphertextRecord,
     OpenAiOrganizationReportingCredentialRecord, OpenAiOrganizationReportingCredentialStatus,
     OpenAiOrganizationReportingCredentialWrite, Provider, ProviderProjectSource,
     ProviderReportState, RemediationCode, StorageError, StorageResult, UpstreamApiKeyDetailsRecord,
     UpstreamApiKeyStore, UpstreamApiUsageBucketQuery, UpstreamApiUsageBucketRecord,
-    UpstreamApiUsageBucketWrite, UpstreamRequestOutcome,
+    UpstreamApiUsageBucketWrite, UpstreamCreditGrantRecord, UpstreamCreditGrantWrite,
+    UpstreamRequestOutcome,
 };
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
@@ -22,7 +24,7 @@ use crate::{SqliteStorage, map_sqlx_error};
 /// the poll-candidate join. `details_upstream_id IS NULL` means no row.
 macro_rules! details_columns {
     () => {
-        "d.upstream_id AS details_upstream_id, d.verified AS details_verified, d.key_class AS details_key_class, d.key_hint AS details_key_hint, d.api_key_id AS details_api_key_id, d.needs_workspace AS details_needs_workspace, d.capabilities_json AS details_capabilities_json, d.remediation_json AS details_remediation_json, d.usage_report_state AS details_usage_report_state, d.provider AS details_provider, d.project_id AS details_project_id, d.project_source AS details_project_source, d.provider_report_state AS details_provider_report_state, d.provider_report_status_metadata_json AS details_provider_report_status_metadata_json, d.wif_principal_json AS details_wif_principal_json, d.last_error AS details_last_error, d.checked_at_unix_secs AS details_checked_at_unix_secs, d.last_attempt_at_unix_secs AS details_last_attempt_at_unix_secs, d.access_revision AS details_access_revision, d.usage_poll_failures AS details_usage_poll_failures, d.usage_next_poll_after_unix_secs AS details_usage_next_poll_after_unix_secs, d.usage_last_success_at_unix_secs AS details_usage_last_success_at_unix_secs, d.usage_last_attempt_at_unix_secs AS details_usage_last_attempt_at_unix_secs, d.usage_poll_claim_token AS details_usage_poll_claim_token, d.usage_poll_claim_lease_until_unix_secs AS details_usage_poll_claim_lease_until_unix_secs, d.created_at_unix_secs AS details_created_at_unix_secs, d.updated_at_unix_secs AS details_updated_at_unix_secs"
+        "d.upstream_id AS details_upstream_id, d.verified AS details_verified, d.key_class AS details_key_class, d.key_hint AS details_key_hint, d.api_key_id AS details_api_key_id, d.needs_workspace AS details_needs_workspace, d.capabilities_json AS details_capabilities_json, d.remediation_json AS details_remediation_json, d.usage_report_state AS details_usage_report_state, d.provider AS details_provider, d.project_id AS details_project_id, d.project_source AS details_project_source, d.provider_report_state AS details_provider_report_state, d.provider_report_status_metadata_json AS details_provider_report_status_metadata_json, d.wif_principal_json AS details_wif_principal_json, d.openai_org_id AS details_openai_org_id, d.last_error AS details_last_error, d.checked_at_unix_secs AS details_checked_at_unix_secs, d.last_attempt_at_unix_secs AS details_last_attempt_at_unix_secs, d.access_revision AS details_access_revision, d.usage_poll_failures AS details_usage_poll_failures, d.usage_next_poll_after_unix_secs AS details_usage_next_poll_after_unix_secs, d.usage_last_success_at_unix_secs AS details_usage_last_success_at_unix_secs, d.usage_last_attempt_at_unix_secs AS details_usage_last_attempt_at_unix_secs, d.usage_poll_claim_token AS details_usage_poll_claim_token, d.usage_poll_claim_lease_until_unix_secs AS details_usage_poll_claim_lease_until_unix_secs, d.created_at_unix_secs AS details_created_at_unix_secs, d.updated_at_unix_secs AS details_updated_at_unix_secs"
     };
 }
 
@@ -257,7 +259,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
                           FROM upstream_spec_v1 spec
                          WHERE spec.id = upstream_api_key_details_v1.upstream_id
                            AND spec.kind = 'openai_api_key'
-                           AND spec.credential_mode = 'stored_secret'
+                           AND spec.credential_mode IN ('stored_secret', 'wif')
                     )",
             )
             .bind(u64_to_i64(
@@ -363,7 +365,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled = 1 \
-               AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND spec.kind = 'anthropic_api_key')) \
+               AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND spec.kind IN ('anthropic_api_key', 'openai_api_key'))) \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND (?1 IS NULL OR spec.id = ?1) \
                AND ( \
@@ -373,7 +375,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
                           OR (d.usage_report_state = 'ok' AND (d.key_class = 'org_scoped' OR spec.credential_mode = 'wif')))) \
                     OR (spec.kind IN ('openai_api_key', 'gemini_api_key') \
                         AND (d.provider_report_state IS NULL \
-                             OR d.provider_report_state IN ('unavailable', 'failed', 'stale'))) \
+                             OR d.provider_report_state IN ('reported', 'unavailable', 'failed', 'stale'))) \
                ) \
                AND (d.usage_next_poll_after_unix_secs IS NULL \
                     OR d.usage_next_poll_after_unix_secs <= ?2) \
@@ -435,10 +437,11 @@ impl UpstreamApiKeyStore for SqliteStorage {
                                               OR spec.credential_mode = 'wif'))))) \
                      OR (EXISTS (SELECT 1 FROM upstream_spec_v1 spec \
                                  WHERE spec.id = upstream_api_key_details_v1.upstream_id \
-                                   AND spec.credential_mode = 'stored_secret' \
+                                   AND (spec.credential_mode = 'stored_secret' \
+                                        OR (spec.credential_mode = 'wif' AND spec.kind = 'openai_api_key')) \
                                    AND spec.kind IN ('openai_api_key', 'gemini_api_key')) \
                          AND (upstream_api_key_details_v1.provider_report_state IS NULL \
-                              OR upstream_api_key_details_v1.provider_report_state IN ('unavailable', 'failed', 'stale'))) \
+                              OR upstream_api_key_details_v1.provider_report_state IN ('reported', 'unavailable', 'failed', 'stale'))) \
                 ) \
                 AND (upstream_api_key_details_v1.usage_next_poll_after_unix_secs IS NULL \
                      OR upstream_api_key_details_v1.usage_next_poll_after_unix_secs <= ?7)",
@@ -661,6 +664,308 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 "request event list_ts_ms",
             )?,
         }))
+    }
+
+    async fn get_upstream_credit_grant(
+        &self,
+        upstream_id: Uuid,
+    ) -> StorageResult<Option<UpstreamCreditGrantRecord>> {
+        let row = sqlx::query(
+            "SELECT upstream_id, total_amount_usd_micros, baseline_spent_usd_micros, \
+                    tracking_start_unix_secs, expires_at_unix_secs, label, updated_at_unix_secs \
+             FROM upstream_credit_grants_v1 \
+             WHERE upstream_id = ?1",
+        )
+        .bind(upstream_id.to_string())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(UpstreamCreditGrantRecord {
+            upstream_id,
+            total_amount_usd_micros: i64_to_u64(
+                row.try_get("total_amount_usd_micros").map_err(map_sqlx_error)?,
+                "credit grant total_amount_usd_micros",
+            )?,
+            baseline_spent_usd_micros: i64_to_u64(
+                row.try_get("baseline_spent_usd_micros").map_err(map_sqlx_error)?,
+                "credit grant baseline_spent_usd_micros",
+            )?,
+            tracking_start_unix_secs: i64_to_u64(
+                row.try_get("tracking_start_unix_secs").map_err(map_sqlx_error)?,
+                "credit grant tracking_start_unix_secs",
+            )?,
+            expires_at_unix_secs: optional_i64_to_u64(
+                row.try_get("expires_at_unix_secs").map_err(map_sqlx_error)?,
+                "credit grant expires_at_unix_secs",
+            )?,
+            label: row.try_get("label").map_err(map_sqlx_error)?,
+            updated_at_unix_secs: i64_to_u64(
+                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                "credit grant updated_at_unix_secs",
+            )?,
+        }))
+    }
+
+    async fn upsert_upstream_credit_grant(
+        &self,
+        write: &UpstreamCreditGrantWrite,
+    ) -> StorageResult<UpstreamCreditGrantRecord> {
+        let expires = write
+            .expires_at_unix_secs
+            .map(|v| u64_to_i64(v, "credit grant expires_at_unix_secs"))
+            .transpose()?;
+        sqlx::query(
+            "INSERT INTO upstream_credit_grants_v1 \
+                 (upstream_id, total_amount_usd_micros, baseline_spent_usd_micros, \
+                  tracking_start_unix_secs, expires_at_unix_secs, label, updated_at_unix_secs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT (upstream_id) DO UPDATE SET \
+                 total_amount_usd_micros = excluded.total_amount_usd_micros, \
+                 baseline_spent_usd_micros = excluded.baseline_spent_usd_micros, \
+                 tracking_start_unix_secs = excluded.tracking_start_unix_secs, \
+                 expires_at_unix_secs = excluded.expires_at_unix_secs, \
+                 label = excluded.label, \
+                 updated_at_unix_secs = excluded.updated_at_unix_secs",
+        )
+        .bind(write.upstream_id.to_string())
+        .bind(u64_to_i64(
+            write.total_amount_usd_micros,
+            "credit grant total_amount_usd_micros",
+        )?)
+        .bind(u64_to_i64(
+            write.baseline_spent_usd_micros,
+            "credit grant baseline_spent_usd_micros",
+        )?)
+        .bind(u64_to_i64(
+            write.tracking_start_unix_secs,
+            "credit grant tracking_start_unix_secs",
+        )?)
+        .bind(expires)
+        .bind(&write.label)
+        .bind(u64_to_i64(
+            write.updated_at_unix_secs,
+            "credit grant updated_at_unix_secs",
+        )?)
+        .execute(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(UpstreamCreditGrantRecord {
+            upstream_id: write.upstream_id,
+            total_amount_usd_micros: write.total_amount_usd_micros,
+            baseline_spent_usd_micros: write.baseline_spent_usd_micros,
+            tracking_start_unix_secs: write.tracking_start_unix_secs,
+            expires_at_unix_secs: write.expires_at_unix_secs,
+            label: write.label.clone(),
+            updated_at_unix_secs: write.updated_at_unix_secs,
+        })
+    }
+
+    async fn delete_upstream_credit_grant(&self, upstream_id: Uuid) -> StorageResult<bool> {
+        let result = sqlx::query("DELETE FROM upstream_credit_grants_v1 WHERE upstream_id = ?1")
+            .bind(upstream_id.to_string())
+            .execute(self.pool())
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_openai_org_reporting_credentials(
+        &self,
+    ) -> StorageResult<Vec<OpenAiOrgReportingCredentialEntry>> {
+        let rows = sqlx::query(
+            "SELECT organization_id, label, redacted_hint, status, revision, \
+                    created_at_unix_secs, updated_at_unix_secs \
+             FROM openai_org_reporting_credentials_v1 \
+             ORDER BY organization_id ASC",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
+            let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw)
+                .ok_or_else(|| StorageError::Corrupted {
+                    message: format!("invalid openai org reporting status `{status_raw}`"),
+                })?;
+            out.push(OpenAiOrgReportingCredentialEntry {
+                organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
+                label: row.try_get("label").map_err(map_sqlx_error)?,
+                redacted_hint: row.try_get("redacted_hint").map_err(map_sqlx_error)?,
+                status,
+                revision: i64_to_u64(
+                    row.try_get("revision").map_err(map_sqlx_error)?,
+                    "openai org credential revision",
+                )?,
+                created_at_unix_secs: i64_to_u64(
+                    row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                    "openai org credential created_at",
+                )?,
+                updated_at_unix_secs: i64_to_u64(
+                    row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                    "openai org credential updated_at",
+                )?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn get_openai_org_reporting_credential_for_org(
+        &self,
+        org_id: &str,
+    ) -> StorageResult<Option<OpenAiOrgReportingCredentialEntry>> {
+        let row = sqlx::query(
+            "SELECT organization_id, label, redacted_hint, status, revision, \
+                    created_at_unix_secs, updated_at_unix_secs \
+             FROM openai_org_reporting_credentials_v1 \
+             WHERE organization_id = ?1",
+        )
+        .bind(org_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
+        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
+            || StorageError::Corrupted {
+                message: format!("invalid openai org reporting status `{status_raw}`"),
+            },
+        )?;
+        Ok(Some(OpenAiOrgReportingCredentialEntry {
+            organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
+            label: row.try_get("label").map_err(map_sqlx_error)?,
+            redacted_hint: row.try_get("redacted_hint").map_err(map_sqlx_error)?,
+            status,
+            revision: i64_to_u64(
+                row.try_get("revision").map_err(map_sqlx_error)?,
+                "openai org credential revision",
+            )?,
+            created_at_unix_secs: i64_to_u64(
+                row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                "openai org credential created_at",
+            )?,
+            updated_at_unix_secs: i64_to_u64(
+                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                "openai org credential updated_at",
+            )?,
+        }))
+    }
+
+    async fn get_openai_org_reporting_credential_ciphertext_for_org(
+        &self,
+        org_id: &str,
+    ) -> StorageResult<Option<OpenAiOrgReportingCredentialCiphertextEntry>> {
+        let row = sqlx::query(
+            "SELECT organization_id, label, encrypted_secret_ciphertext, redacted_hint, \
+                    status, revision, updated_at_unix_secs \
+             FROM openai_org_reporting_credentials_v1 \
+             WHERE organization_id = ?1",
+        )
+        .bind(org_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
+        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
+            || StorageError::Corrupted {
+                message: format!("invalid openai org reporting status `{status_raw}`"),
+            },
+        )?;
+        Ok(Some(OpenAiOrgReportingCredentialCiphertextEntry {
+            organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
+            label: row.try_get("label").map_err(map_sqlx_error)?,
+            encrypted_secret_ciphertext: row
+                .try_get("encrypted_secret_ciphertext")
+                .map_err(map_sqlx_error)?,
+            redacted_hint: row.try_get("redacted_hint").map_err(map_sqlx_error)?,
+            status,
+            revision: i64_to_u64(
+                row.try_get("revision").map_err(map_sqlx_error)?,
+                "openai org credential revision",
+            )?,
+            updated_at_unix_secs: i64_to_u64(
+                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                "openai org credential updated_at",
+            )?,
+        }))
+    }
+
+    async fn upsert_openai_org_reporting_credential_for_org(
+        &self,
+        write: &OpenAiOrgReportingCredentialUpsert,
+    ) -> StorageResult<OpenAiOrgReportingCredentialEntry> {
+        let now_i64 = u64_to_i64(write.updated_at_unix_secs, "openai org credential updated_at")?;
+        let row = sqlx::query(
+            "INSERT INTO openai_org_reporting_credentials_v1 \
+                 (organization_id, label, encrypted_secret_ciphertext, redacted_hint, \
+                  status, revision, created_at_unix_secs, updated_at_unix_secs) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6) \
+             ON CONFLICT (organization_id) DO UPDATE SET \
+                 label = excluded.label, \
+                 encrypted_secret_ciphertext = excluded.encrypted_secret_ciphertext, \
+                 redacted_hint = excluded.redacted_hint, \
+                 status = excluded.status, \
+                 revision = openai_org_reporting_credentials_v1.revision + 1, \
+                 updated_at_unix_secs = excluded.updated_at_unix_secs, \
+                 poll_claim_lease_until_unix_secs = NULL \
+             RETURNING organization_id, label, redacted_hint, status, revision, \
+                       created_at_unix_secs, updated_at_unix_secs",
+        )
+        .bind(&write.organization_id)
+        .bind(&write.label)
+        .bind(&write.encrypted_secret_ciphertext)
+        .bind(&write.redacted_hint)
+        .bind(write.status.as_str())
+        .bind(now_i64)
+        .fetch_one(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        let status_raw: String = row.try_get("status").map_err(map_sqlx_error)?;
+        let status = OpenAiOrganizationReportingCredentialStatus::parse(&status_raw).ok_or_else(
+            || StorageError::Corrupted {
+                message: format!("invalid openai org reporting status `{status_raw}`"),
+            },
+        )?;
+        Ok(OpenAiOrgReportingCredentialEntry {
+            organization_id: row.try_get("organization_id").map_err(map_sqlx_error)?,
+            label: row.try_get("label").map_err(map_sqlx_error)?,
+            redacted_hint: row.try_get("redacted_hint").map_err(map_sqlx_error)?,
+            status,
+            revision: i64_to_u64(
+                row.try_get("revision").map_err(map_sqlx_error)?,
+                "openai org credential revision",
+            )?,
+            created_at_unix_secs: i64_to_u64(
+                row.try_get("created_at_unix_secs").map_err(map_sqlx_error)?,
+                "openai org credential created_at",
+            )?,
+            updated_at_unix_secs: i64_to_u64(
+                row.try_get("updated_at_unix_secs").map_err(map_sqlx_error)?,
+                "openai org credential updated_at",
+            )?,
+        })
+    }
+
+    async fn delete_openai_org_reporting_credential_for_org(
+        &self,
+        org_id: &str,
+    ) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "DELETE FROM openai_org_reporting_credentials_v1 WHERE organization_id = ?1",
+        )
+        .bind(org_id)
+        .execute(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -994,6 +1299,9 @@ fn details_from_row(row: &SqliteRow) -> StorageResult<Option<UpstreamApiKeyDetai
             .as_deref()
             .map(serde_json::from_str)
             .transpose()?,
+        openai_org_id: row
+            .try_get("details_openai_org_id")
+            .map_err(map_sqlx_error)?,
         last_error: row.try_get("details_last_error").map_err(map_sqlx_error)?,
         checked_at_unix_secs: optional_i64_to_u64(
             row.try_get("details_checked_at_unix_secs")

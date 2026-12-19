@@ -27,6 +27,7 @@ import {
 import {
   useCreateUpstream,
   useInstallUpstreamWifCredential,
+  useUpsertUpstreamCreditGrant,
   useUpstreamCatalog,
 } from '../../../lib/queries';
 import { useCopyButton } from '../../../lib/useCopyButton';
@@ -196,6 +197,7 @@ export function useWifConnect({
   const catalogQ = useUpstreamCatalog(enabled);
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
+  const upsertCreditGrant = useUpsertUpstreamCreditGrant();
   const { copied: promptCopied, copy: copyPrompt } = useCopyButton();
   const isReplace = replace !== null;
 
@@ -632,6 +634,41 @@ export function useWifConnect({
         skip_preflight: !preflightSupported,
         allow_unverified: allowUnverifiedArmed,
       });
+      if (parsedHandoff?.credit_grant) {
+        const g = parsedHandoff.credit_grant;
+        const trackingStart = g.tracking_start
+          ? Math.floor(Date.parse(g.tracking_start) / 1000)
+          : undefined;
+        const expiresAt = g.expires_at
+          ? Math.floor(Date.parse(g.expires_at) / 1000)
+          : null;
+        try {
+          await upsertCreditGrant.mutateAsync({
+            id: created.id,
+            body: {
+              total_amount_usd_micros: Math.round(
+                g.total_amount_usd * 1_000_000,
+              ),
+              baseline_spent_usd_micros: Math.round(
+                (g.baseline_spent_usd ?? 0) * 1_000_000,
+              ),
+              ...(trackingStart && Number.isFinite(trackingStart)
+                ? { tracking_start_unix_secs: trackingStart }
+                : {}),
+              ...(expiresAt !== null && Number.isFinite(expiresAt)
+                ? { expires_at_unix_secs: expiresAt }
+                : {}),
+              ...(g.label ? { label: g.label } : {}),
+            },
+          });
+        } catch (err) {
+          toast.error(
+            err instanceof Error
+              ? `Created ${created.name}, but credit budget failed: ${err.message}`
+              : `Created ${created.name}, but credit budget could not be saved.`,
+          );
+        }
+      }
       toast.success(`${created.name} added`);
       onDone(created);
     } catch (err) {

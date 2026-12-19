@@ -31,6 +31,7 @@ import {
   type CreateFederationIssuerInput,
   type CreateFederationRuleInput,
   type CredentialMode,
+  type CreditGrantUsage,
   type CreditHistoryResponse,
   completeOauthDraft,
   createFederationIssuer,
@@ -61,6 +62,7 @@ import {
   type OAuthStartFlow,
   type OAuthStartResponse,
   type OAuthTokenMode,
+  type OpenAiOrgReportingCredentialEntry,
   type PoolHistoryResponse,
   type PrincipalTotalsByProviderResponse,
   patchJson,
@@ -1529,6 +1531,104 @@ export function useDeleteUpstreamLink() {
       ),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: qk.upstreams });
+    },
+  });
+}
+
+export interface UpsertCreditGrantRequest {
+  total_amount_usd_micros: number;
+  baseline_spent_usd_micros?: number;
+  tracking_start_unix_secs?: number;
+  expires_at_unix_secs?: number | null;
+  label?: string | null;
+}
+
+export function useUpsertUpstreamCreditGrant() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+    }: {
+      id: string;
+      body: UpsertCreditGrantRequest;
+    }) =>
+      putJson<CreditGrantUsage, UpsertCreditGrantRequest>(
+        `/admin/v1/upstreams/${id}/credit-grant`,
+        body,
+      ),
+    onSuccess: async (_data, vars) => {
+      await qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
+      await qc.invalidateQueries({ queryKey: qk.upstreams });
+    },
+  });
+}
+
+export function useDeleteUpstreamCreditGrant() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: (id: string) =>
+      deleteJson(`/admin/v1/upstreams/${id}/credit-grant`),
+    onSuccess: async (_data, id) => {
+      await qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] });
+      await qc.invalidateQueries({ queryKey: qk.upstreams });
+    },
+  });
+}
+
+export function useOpenAiOrgReportingCredentials(enabled = true) {
+  return usePermittedQuery('openai_org_credential:read', {
+    queryKey: ['openai-org-reporting-credentials'] as const,
+    enabled,
+    queryFn: () =>
+      getJson<{ credentials: OpenAiOrgReportingCredentialEntry[] }>(
+        '/admin/v1/openai/organization-credentials',
+      ),
+  });
+}
+
+export function useUpsertOpenAiOrgReportingCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      orgId,
+      administrator_key,
+      label,
+    }: {
+      orgId: string;
+      administrator_key: string;
+      label?: string;
+    }) =>
+      putJson<
+        OpenAiOrgReportingCredentialEntry,
+        { administrator_key: string; label?: string }
+      >(
+        `/admin/v1/openai/organization-credentials/${encodeURIComponent(orgId)}`,
+        { administrator_key, ...(label ? { label } : {}) },
+      ),
+    onSuccess: async () => {
+      await qc.invalidateQueries({
+        queryKey: ['openai-org-reporting-credentials'],
+      });
+    },
+  });
+}
+
+export function useDeleteOpenAiOrgReportingCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: (orgId: string) =>
+      deleteJson(
+        `/admin/v1/openai/organization-credentials/${encodeURIComponent(orgId)}`,
+      ),
+    onSuccess: async () => {
+      await qc.invalidateQueries({
+        queryKey: ['openai-org-reporting-credentials'],
+      });
     },
   });
 }

@@ -95,3 +95,84 @@ impl std::fmt::Debug for OpenAiOrganizationReportingCredentialWrite {
             .finish()
     }
 }
+
+/// Domain-separated AEAD AAD for an organization-scoped OpenAI reporting credential.
+pub fn openai_org_reporting_credential_aad(organization_id: &str) -> Vec<u8> {
+    format!("openai-organization-reporting-credential:v2:{organization_id}").into_bytes()
+}
+
+/// Redacted per-organization OpenAI reporting credential metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAiOrgReportingCredentialEntry {
+    pub organization_id: String,
+    pub label: Option<String>,
+    pub redacted_hint: String,
+    pub status: OpenAiOrganizationReportingCredentialStatus,
+    pub revision: u64,
+    pub created_at_unix_secs: u64,
+    pub updated_at_unix_secs: u64,
+}
+
+/// Encrypted per-organization OpenAI reporting credential for background polling.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenAiOrgReportingCredentialCiphertextEntry {
+    pub organization_id: String,
+    pub label: Option<String>,
+    pub encrypted_secret_ciphertext: Vec<u8>,
+    pub redacted_hint: String,
+    pub status: OpenAiOrganizationReportingCredentialStatus,
+    pub revision: u64,
+    pub updated_at_unix_secs: u64,
+}
+
+impl std::fmt::Debug for OpenAiOrgReportingCredentialCiphertextEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiOrgReportingCredentialCiphertextEntry")
+            .field("organization_id", &self.organization_id)
+            .field("label", &self.label)
+            .field(
+                "encrypted_secret_ciphertext",
+                &format_args!(
+                    "<{} bytes redacted>",
+                    self.encrypted_secret_ciphertext.len()
+                ),
+            )
+            .field("redacted_hint", &self.redacted_hint)
+            .field("status", &self.status)
+            .field("revision", &self.revision)
+            .field("updated_at_unix_secs", &self.updated_at_unix_secs)
+            .finish()
+    }
+}
+
+/// Write payload for creating or updating an organization-scoped OpenAI reporting credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpenAiOrgReportingCredentialUpsert {
+    pub organization_id: String,
+    pub label: Option<String>,
+    pub encrypted_secret_ciphertext: Vec<u8>,
+    pub redacted_hint: String,
+    pub status: OpenAiOrganizationReportingCredentialStatus,
+    pub updated_at_unix_secs: u64,
+}
+
+impl std::fmt::Debug for OpenAiOrgReportingCredentialUpsert {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OpenAiOrgReportingCredentialUpsert")
+            .field("organization_id", &self.organization_id)
+            .field("label", &self.label)
+            .field(
+                "encrypted_secret_ciphertext",
+                &format_args!(
+                    "<{} bytes redacted>",
+                    self.encrypted_secret_ciphertext.len()
+                ),
+            )
+            .field("redacted_hint", &self.redacted_hint)
+            .field("status", &self.status)
+            .field("updated_at_unix_secs", &self.updated_at_unix_secs)
+            .finish()
+    }
+}

@@ -1289,6 +1289,32 @@ export interface UpstreamWorkspacesResponse {
   workspaces: AnthropicWorkspace[];
 }
 
+export const CreditGrantUsageSchema = z.object({
+  total_amount_usd_micros: z.number().int().positive(),
+  baseline_spent_usd_micros: z.number().int().nonnegative(),
+  observed_spend_usd_micros: z.number().int().nonnegative(),
+  estimated_remaining_usd_micros: z.number().int().nonnegative(),
+  tracking_start_unix_secs: z.number().int().nonnegative(),
+  expires_at_unix_secs: z.number().int().nonnegative().nullable().optional(),
+  label: z.string().nullable().optional(),
+  superseded_by_billing_stop: z.boolean(),
+  updated_at_unix_secs: z.number().int().nonnegative(),
+});
+export type CreditGrantUsage = z.infer<typeof CreditGrantUsageSchema>;
+
+export const OpenAiOrgReportingCredentialEntrySchema = z.object({
+  organization_id: z.string(),
+  label: z.string().nullable().optional(),
+  redacted_hint: z.string(),
+  status: z.enum(['configured', 'denied', 'unavailable', 'failed']),
+  revision: z.number().int().positive(),
+  created_at_unix_secs: z.number().int().nonnegative(),
+  updated_at_unix_secs: z.number().int().nonnegative(),
+});
+export type OpenAiOrgReportingCredentialEntry = z.infer<
+  typeof OpenAiOrgReportingCredentialEntrySchema
+>;
+
 /**
  * `GET /admin/v1/upstreams/{id}/usage?range=&step=` (plan §7): the usage
  * card's series for one API-key upstream.
@@ -1301,6 +1327,7 @@ export interface UpstreamKeyUsageResponse extends DashboardUsageResponse {
   provider_report_state?: ProviderReportState | null;
   project_id?: string | null;
   report_hint?: string;
+  credit_grant?: CreditGrantUsage | null;
   /**
    * `api_key`: everything the key did, including traffic outside cc-lb.
    * `workspace`: the key could not be matched (`key_id_unresolved`), so the
