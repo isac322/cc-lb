@@ -1121,9 +1121,11 @@ export function useWifConnect({
               </div>
 
               {effectiveProvider === 'anthropic' ? (
-                <div className="flex items-center justify-between gap-2 border-t border-subtle px-3 py-2">
+                <div className="flex items-center border-t border-subtle px-3 py-1.5">
                   <ToggleSwitch
                     variant="compact"
+                    size="sm"
+                    className="w-full justify-between"
                     checked={wantOrgAdmin}
                     disabled={busy}
                     label="Include org:admin for reported usage"

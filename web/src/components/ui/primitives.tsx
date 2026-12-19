@@ -1000,9 +1000,10 @@ export function ToggleSwitch({
   labelHelp,
   className,
   variant = 'card',
+  size = 'md',
   id,
   ...rest
-}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'aria-label'> &
+}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'aria-label' | 'size'> &
   ToggleSwitchName & {
     description?: ReactNode;
     /** Optional interactive help icon rendered outside the toggle `<label>`. */
@@ -1013,14 +1014,23 @@ export function ToggleSwitch({
      * sit inline inside a denser header row.
      */
     variant?: 'card' | 'compact';
+    /**
+     * 'md' matches standard settings/header rows. 'sm' scales down the track
+     * and label for secondary options tucked inside a prompt or helper card.
+     */
+    size?: 'md' | 'sm';
   }) {
   const autoId = useId();
   const inputId = id ?? autoId;
   const compact = variant === 'compact';
+  const small = size === 'sm';
   const hasText = label != null || description != null;
   const rowClassName = cx(
     compact
-      ? 'flex min-h-[44px] md:min-h-7 min-w-0 cursor-pointer items-center gap-2'
+      ? cx(
+          'flex min-h-[44px] min-w-0 cursor-pointer items-center gap-2',
+          small ? 'md:min-h-6' : 'md:min-h-7',
+        )
       : cx(
           'well flex min-w-0 cursor-pointer justify-between gap-4 px-3 py-2.5',
           description ? 'items-start' : 'items-center',
@@ -1031,7 +1041,8 @@ export function ToggleSwitch({
   const track = (
     <span
       className={cx(
-        'relative inline-flex h-5 w-9 shrink-0',
+        'relative inline-flex shrink-0',
+        small ? 'h-4 w-7' : 'h-5 w-9',
         compact || !description ? undefined : 'mt-0.5',
       )}
     >
@@ -1042,7 +1053,14 @@ export function ToggleSwitch({
         className="peer sr-only"
       />
       <span className="absolute inset-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2" />
-      <span className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:translate-x-4 peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled" />
+      <span
+        className={cx(
+          'pointer-events-none absolute left-0.5 top-0.5 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled',
+          small
+            ? 'h-3 w-3 peer-checked:translate-x-3'
+            : 'h-4 w-4 peer-checked:translate-x-4',
+        )}
+      />
     </span>
   );
   if (labelHelp) {
@@ -1053,8 +1071,13 @@ export function ToggleSwitch({
             {label != null ? (
               <div
                 className={cx(
-                  'flex items-center gap-1.5 text-body-sm',
-                  rest.disabled ? 'text-text-disabled' : 'text-text',
+                  'flex items-center gap-1.5',
+                  small ? 'text-caption' : 'text-body-sm',
+                  rest.disabled
+                    ? 'text-text-disabled'
+                    : small
+                      ? 'text-text-muted'
+                      : 'text-text',
                 )}
               >
                 <label
@@ -1095,8 +1118,13 @@ export function ToggleSwitch({
           {label != null ? (
             <span
               className={cx(
-                'block text-body-sm',
-                rest.disabled ? 'text-text-disabled' : 'text-text',
+                'block',
+                small ? 'text-caption' : 'text-body-sm',
+                rest.disabled
+                  ? 'text-text-disabled'
+                  : small
+                    ? 'text-text-muted'
+                    : 'text-text',
               )}
             >
               {label}
