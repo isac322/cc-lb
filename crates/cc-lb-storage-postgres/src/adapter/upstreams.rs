@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use cc_lb_aead::EncryptedOAuthTokens;
 use cc_lb_clock::unix_secs;
 use cc_lb_storage_api::upstream::{
-    CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamStatusUpdate,
-    UpstreamWifCreate, WifConfig, canonical_wif_config_hash,
-    credential_failure_is_terminal_for_mode, has_sticky_credential_failure_for_mode,
+    CredentialKind, CredentialMode, OAuthRefreshFence, UpstreamKind, UpstreamLinkRecord,
+    UpstreamLinkRelation, UpstreamStatusUpdate, UpstreamWifCreate, WifConfig,
+    canonical_wif_config_hash, credential_failure_is_terminal_for_mode,
+    has_sticky_credential_failure_for_mode,
 };
 use cc_lb_storage_api::{
     OAuthTokensCreate, StorageError, StorageResult, UpstreamCreate, UpstreamRecord, UpstreamStore,
@@ -183,6 +184,115 @@ impl UpstreamStore for PostgresStorage {
         expected_revision: u64,
     ) -> StorageResult<Option<UpstreamRecord>> {
         clear_split_warmup_dialect_plugin(&self.pool, id, expected_revision).await
+    }
+
+    async fn list_links_for_upstreams(
+        &self,
+        ids: &[Uuid],
+    ) -> StorageResult<Vec<UpstreamLinkRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "SELECT l.source_upstream_id, l.target_upstream_id, l.relation, l.note, l.created_at_unix_secs \
+             FROM upstream_links_v1 l \
+             JOIN upstream_spec_v1 src ON src.id = l.source_upstream_id \
+             JOIN upstream_spec_v1 dst ON dst.id = l.target_upstream_id \
+             WHERE src.deleted_at IS NULL AND dst.deleted_at IS NULL \
+               AND (l.source_upstream_id = ANY($1) OR l.target_upstream_id = ANY($1)) \
+             ORDER BY l.created_at_unix_secs ASC, l.source_upstream_id ASC, l.target_upstream_id ASC",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let source_upstream_id: Uuid = row
+                .try_get("source_upstream_id")
+                .map_err(map_sqlx_error)?;
+            let target_upstream_id: Uuid = row
+                .try_get("target_upstream_id")
+                .map_err(map_sqlx_error)?;
+            let relation_raw: String = row.try_get("relation").map_err(map_sqlx_error)?;
+            let note: Option<String> = row.try_get("note").map_err(map_sqlx_error)?;
+            let created_raw: i64 = row
+                .try_get("created_at_unix_secs")
+                .map_err(map_sqlx_error)?;
+            out.push(UpstreamLinkRecord {
+                source_upstream_id,
+                target_upstream_id,
+                relation: relation_raw
+                    .parse::<UpstreamLinkRelation>()
+                    .map_err(|message| StorageError::Corrupted { message })?,
+                note,
+                created_at_unix_secs: i64_to_u64(created_raw, "upstream link created_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn upsert_link(
+        &self,
+        source_upstream_id: Uuid,
+        target_upstream_id: Uuid,
+        relation: UpstreamLinkRelation,
+        note: Option<String>,
+        created_at_unix_secs: u64,
+    ) -> StorageResult<UpstreamLinkRecord> {
+        if source_upstream_id == target_upstream_id {
+            return Err(StorageError::InvalidInput {
+                field: "target_upstream_id".to_owned(),
+                reason: "cannot link an upstream to itself".to_owned(),
+            });
+        }
+        let created_i64 = u64_to_i64(created_at_unix_secs, "upstream link created_at")?;
+        let row = sqlx::query(
+            "INSERT INTO upstream_links_v1 \
+                 (source_upstream_id, target_upstream_id, relation, note, created_at_unix_secs) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (source_upstream_id, target_upstream_id, relation) \
+             DO UPDATE SET note = EXCLUDED.note \
+             RETURNING note, created_at_unix_secs",
+        )
+        .bind(source_upstream_id)
+        .bind(target_upstream_id)
+        .bind(relation.as_str())
+        .bind(note)
+        .bind(created_i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        let stored_note: Option<String> = row.try_get("note").map_err(map_sqlx_error)?;
+        let stored_created: i64 = row
+            .try_get("created_at_unix_secs")
+            .map_err(map_sqlx_error)?;
+        Ok(UpstreamLinkRecord {
+            source_upstream_id,
+            target_upstream_id,
+            relation,
+            note: stored_note,
+            created_at_unix_secs: i64_to_u64(stored_created, "upstream link created_at")?,
+        })
+    }
+
+    async fn delete_link(
+        &self,
+        source_upstream_id: Uuid,
+        target_upstream_id: Uuid,
+        relation: UpstreamLinkRelation,
+    ) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "DELETE FROM upstream_links_v1 \
+             WHERE source_upstream_id = $1 AND target_upstream_id = $2 AND relation = $3",
+        )
+        .bind(source_upstream_id)
+        .bind(target_upstream_id)
+        .bind(relation.as_str())
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -1269,6 +1379,13 @@ async fn soft_delete_split(
         tx.rollback().await.map_err(map_sqlx_error)?;
         return Err(conflict("stale upstream revision"));
     }
+    sqlx::query(
+        "DELETE FROM upstream_links_v1 WHERE source_upstream_id = $1 OR target_upstream_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(map_sqlx_error)?;
     notify(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(())

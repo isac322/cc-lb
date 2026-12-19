@@ -1812,6 +1812,25 @@ const WifPrincipalSchema = z.object({
   checked_at_unix_secs: z.number(),
 });
 
+export const UpstreamLinkRelationSchema = z.enum(['subscription_credits']);
+export type UpstreamLinkRelation = z.infer<typeof UpstreamLinkRelationSchema>;
+
+export const UpstreamLinkDirectionSchema = z.enum(['outgoing', 'incoming']);
+export type UpstreamLinkDirection = z.infer<typeof UpstreamLinkDirectionSchema>;
+
+export const UpstreamLinkSchema = z.object({
+  peer_id: z.string(),
+  peer_name: z.string(),
+  peer_kind: UpstreamKindSchema,
+  peer_credential_mode: CredentialModeSchema,
+  peer_enabled: z.boolean(),
+  direction: UpstreamLinkDirectionSchema,
+  relation: UpstreamLinkRelationSchema,
+  note: z.string().nullable().optional(),
+  created_at_unix_secs: z.number().int().nonnegative(),
+});
+export type UpstreamLink = z.infer<typeof UpstreamLinkSchema>;
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -1827,6 +1846,7 @@ export const UpstreamSchema = z.object({
 
   wif_config: WifConfigSchema.nullable().optional(),
   wif_principal: WifPrincipalSchema.optional(),
+  links: z.array(UpstreamLinkSchema).optional(),
 
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),

@@ -83,6 +83,8 @@ export type UpstreamConnectTarget =
       mode: 'create';
       initialWifIdentityId?: string;
       initialProvider?: ProviderFamily;
+      initialCredentialMode?: 'wif';
+      linkFromUpstream?: { id: string; name: string };
     }
   | { mode: 'reconnect'; upstream: Upstream }
   | { mode: 'replace'; upstream: Upstream }
@@ -123,7 +125,7 @@ export function UpstreamConnectDialog({
     <ConnectDialogBody
       key={
         target.mode === 'create'
-          ? `create:${target.initialWifIdentityId ?? ''}:${target.initialProvider ?? ''}`
+          ? `create:${target.initialWifIdentityId ?? ''}:${target.initialProvider ?? ''}:${target.initialCredentialMode ?? ''}:${target.linkFromUpstream?.id ?? ''}`
           : target.upstream.id
       }
       target={target}
@@ -305,7 +307,12 @@ function ConnectDialogBody({
     target.mode === 'create' ? target.initialWifIdentityId : undefined;
   const initialProvider =
     target.mode === 'create' ? target.initialProvider : undefined;
-  const directWifStart = Boolean(initialWifIdentityId && initialProvider);
+  const initialCredentialMode =
+    target.mode === 'create' ? target.initialCredentialMode : undefined;
+  const directWifStart = Boolean(
+    initialProvider &&
+      (initialWifIdentityId || initialCredentialMode === 'wif'),
+  );
   const catalogQ = useUpstreamCatalog(
     isCreate && Boolean(initialWifIdentityId),
   );

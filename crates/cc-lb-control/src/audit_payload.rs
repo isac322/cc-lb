@@ -56,6 +56,16 @@ pub enum AuditPayload {
     UpstreamDelete {
         upstream_id: String,
     },
+    UpstreamLinkCreate {
+        source_upstream_id: String,
+        target_upstream_id: String,
+        relation: String,
+    },
+    UpstreamLinkDelete {
+        source_upstream_id: String,
+        target_upstream_id: String,
+        relation: String,
+    },
     UpstreamOauthStart {
         upstream_id: String,
         upstream_name: String,
@@ -196,6 +206,24 @@ impl fmt::Display for AuditPayload {
             AuditPayload::UpstreamDelete { upstream_id } => {
                 write!(f, "upstream_delete(id={})", upstream_id)
             }
+            AuditPayload::UpstreamLinkCreate {
+                source_upstream_id,
+                target_upstream_id,
+                relation,
+            } => write!(
+                f,
+                "upstream_link_create(source={}, target={}, relation={})",
+                source_upstream_id, target_upstream_id, relation
+            ),
+            AuditPayload::UpstreamLinkDelete {
+                source_upstream_id,
+                target_upstream_id,
+                relation,
+            } => write!(
+                f,
+                "upstream_link_delete(source={}, target={}, relation={})",
+                source_upstream_id, target_upstream_id, relation
+            ),
             AuditPayload::UpstreamOauthStart {
                 upstream_id,
                 upstream_name,

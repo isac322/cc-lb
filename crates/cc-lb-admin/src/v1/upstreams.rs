@@ -39,8 +39,8 @@ use cc_lb_scheduler::error::SchedulerError;
 use cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{
-    UpstreamKind, UpstreamWarmupDialectPlugin, VertexApiVersion, VertexCredentialType,
-    VertexTarget, VertexUpstreamConfig,
+    UpstreamKind, UpstreamLinkRecord, UpstreamLinkRelation, UpstreamWarmupDialectPlugin,
+    VertexApiVersion, VertexCredentialType, VertexTarget, VertexUpstreamConfig,
 };
 use cc_lb_storage_api::{
     OAuthTokensCreate, OrganizationMetadataRecord, Provider, RemediationCode, Storage,
@@ -222,6 +222,14 @@ pub(crate) fn router() -> ProtectedRouter {
         .route(
             "/admin/v1/upstreams/{id}/usage",
             get(super::api_key::usage::get_upstream_usage),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/links",
+            get(list_upstream_links).post(create_upstream_link),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/links/{peer_id}",
+            delete(delete_upstream_link),
         )
         .merge(super::api_key::reporting::router())
 }
@@ -439,6 +447,42 @@ struct VertexResponse {
     credential_type: Option<VertexCredentialType>,
     quota_project_id: Option<String>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum UpstreamLinkDirection {
+    Outgoing,
+    Incoming,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct UpstreamLinkView {
+    peer_id: String,
+    peer_name: String,
+    peer_kind: UpstreamKind,
+    peer_credential_mode: cc_lb_domain::CredentialMode,
+    peer_enabled: bool,
+    direction: UpstreamLinkDirection,
+    relation: UpstreamLinkRelation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    created_at_unix_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateUpstreamLinkBody {
+    target_upstream_id: String,
+    #[serde(default)]
+    relation: Option<UpstreamLinkRelation>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeleteUpstreamLinkQuery {
+    relation: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub(super) struct UpstreamResponse {
     id: String,
@@ -470,6 +514,8 @@ pub(super) struct UpstreamResponse {
     wif_config: Option<cc_lb_domain::WifConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wif_principal: Option<cc_lb_storage_api::WifPrincipal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<UpstreamLinkView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1238,7 +1284,7 @@ async fn list_upstreams(
     }
     let total = all.len();
     let page = all
-        .into_iter()
+        .iter()
         .filter(|record| {
             query
                 .after
@@ -1269,11 +1315,19 @@ async fn list_upstreams(
     } else {
         UpstreamApiKeyStore::list_api_key_details(storage(&state)?, &api_key_ids).await?
     };
+    let page_ids = page.iter().map(|record| record.id).collect::<Vec<_>>();
+    let by_id = all
+        .iter()
+        .map(|record| (record.id, record))
+        .collect::<HashMap<_, _>>();
+    let mut links_by_upstream =
+        hydrate_links_map(storage(&state)?, &page_ids, &by_id).await?;
     let projection_now = projection
         .filter(|Extension(GrantedProjection(permission))| *permission == UPSTREAM_ACCOUNT_READ)
         .map(|_| cc_lb_clock::unix_secs(state.clock.now()));
+    let page_owned = page.iter().copied().cloned().collect::<Vec<_>>();
     let mut plan_inputs = match projection_now {
-        Some(_) => subscription_plan_inputs(storage(&state)?, &page).await,
+        Some(_) => subscription_plan_inputs(storage(&state)?, &page_owned).await,
         None => None,
     };
     let page = page
@@ -1285,6 +1339,7 @@ async fn list_upstreams(
             let mut response = upstream_response(record, details);
             response.wif_principal =
                 wif_principal_projection(record, details, projection_now.is_some());
+            response.links = links_by_upstream.remove(&record.id).unwrap_or_default();
             if let Some((reconnect, bundle)) =
                 projection_now.and_then(|now| oauth_inventory_credential(&state, record, now))
             {
@@ -1395,6 +1450,7 @@ async fn get_upstream(
         payload.wif_principal =
             wif_principal_projection(&record, details.as_ref(), can_read_account);
     }
+    payload.links = load_links_for_single_upstream(storage, record.id).await?;
     let mut response = Json(payload).into_response();
     response
         .headers_mut()
@@ -4218,7 +4274,252 @@ pub(super) fn upstream_response(
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
         wif_principal: None,
+        links: Vec::new(),
     }
+}
+
+fn is_subscription_kind(kind: UpstreamKind) -> bool {
+    matches!(
+        kind,
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
+    )
+}
+
+fn build_link_view(
+    link: &UpstreamLinkRecord,
+    direction: UpstreamLinkDirection,
+    peer: &UpstreamRecord,
+) -> UpstreamLinkView {
+    UpstreamLinkView {
+        peer_id: peer.id.to_string(),
+        peer_name: peer.name.clone(),
+        peer_kind: peer.kind,
+        peer_credential_mode: peer.credential_mode,
+        peer_enabled: peer.enabled,
+        direction,
+        relation: link.relation,
+        note: link.note.clone(),
+        created_at_unix_secs: link.created_at_unix_secs,
+    }
+}
+
+async fn hydrate_links_map(
+    storage: &dyn Storage,
+    page_ids: &[Uuid],
+    by_id: &HashMap<Uuid, &UpstreamRecord>,
+) -> Result<HashMap<Uuid, Vec<UpstreamLinkView>>, UpstreamError> {
+    let mut map: HashMap<Uuid, Vec<UpstreamLinkView>> = HashMap::new();
+    if page_ids.is_empty() {
+        return Ok(map);
+    }
+    let page_set = page_ids
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    let links = UpstreamStore::list_links_for_upstreams(storage, page_ids).await?;
+    for link in &links {
+        if page_set.contains(&link.source_upstream_id)
+            && let Some(peer) = by_id.get(&link.target_upstream_id)
+        {
+            map.entry(link.source_upstream_id)
+                .or_default()
+                .push(build_link_view(link, UpstreamLinkDirection::Outgoing, peer));
+        }
+        if page_set.contains(&link.target_upstream_id)
+            && let Some(peer) = by_id.get(&link.source_upstream_id)
+        {
+            map.entry(link.target_upstream_id)
+                .or_default()
+                .push(build_link_view(link, UpstreamLinkDirection::Incoming, peer));
+        }
+    }
+    Ok(map)
+}
+
+async fn load_links_for_single_upstream(
+    storage: &dyn Storage,
+    upstream_id: Uuid,
+) -> Result<Vec<UpstreamLinkView>, UpstreamError> {
+    let links = UpstreamStore::list_links_for_upstreams(storage, &[upstream_id]).await?;
+    let mut views = Vec::with_capacity(links.len());
+    for link in &links {
+        let (direction, peer_id) = if link.source_upstream_id == upstream_id {
+            (UpstreamLinkDirection::Outgoing, link.target_upstream_id)
+        } else {
+            (UpstreamLinkDirection::Incoming, link.source_upstream_id)
+        };
+        if let Some(peer) = UpstreamStore::get_by_id(storage, peer_id).await? {
+            views.push(build_link_view(link, direction, &peer));
+        }
+    }
+    Ok(views)
+}
+
+async fn list_upstream_links(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Response, UpstreamError> {
+    let record = find_upstream(&state, &id)
+        .await?
+        .ok_or(UpstreamError::NotFound)?;
+    let links = load_links_for_single_upstream(storage(&state)?, record.id).await?;
+    Ok(no_store(Json(json!({ "links": links })).into_response()))
+}
+
+async fn create_upstream_link(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<String>,
+    body: Result<Json<CreateUpstreamLinkBody>, JsonRejection>,
+) -> Result<Response, UpstreamError> {
+    let Json(body) = body.map_err(|rejection| UpstreamError::InvalidInput {
+        field: "body".to_owned(),
+        reason: rejection.body_text(),
+    })?;
+    let source = find_upstream(&state, &id)
+        .await?
+        .ok_or(UpstreamError::NotFound)?;
+    let target = find_upstream(&state, &body.target_upstream_id)
+        .await?
+        .ok_or(UpstreamError::NotFound)?;
+    if source.id == target.id {
+        return Err(UpstreamError::InvalidInput {
+            field: "target_upstream_id".to_owned(),
+            reason: "cannot link an upstream to itself".to_owned(),
+        });
+    }
+    let relation = body
+        .relation
+        .unwrap_or(UpstreamLinkRelation::SubscriptionCredits);
+    if relation == UpstreamLinkRelation::SubscriptionCredits {
+        if !is_subscription_kind(source.kind) {
+            return Err(UpstreamError::InvalidInput {
+                field: "source_upstream_id".to_owned(),
+                reason: "subscription_credits links must start from an OAuth subscription upstream"
+                    .to_owned(),
+            });
+        }
+        if is_subscription_kind(target.kind) {
+            return Err(UpstreamError::InvalidInput {
+                field: "target_upstream_id".to_owned(),
+                reason: "subscription_credits links must target a non-subscription API key, Vertex, or WIF upstream".to_owned(),
+            });
+        }
+        let source_family = crate::dashboard::ProviderFamily::from(source.kind.provider());
+        let target_family = crate::dashboard::ProviderFamily::from(target.kind.provider());
+        if source_family != target_family {
+            return Err(UpstreamError::InvalidInput {
+                field: "target_upstream_id".to_owned(),
+                reason: "linked upstreams must belong to the same provider family".to_owned(),
+            });
+        }
+    }
+    let note = body
+        .note
+        .map(|raw| raw.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty());
+    if let Some(ref text) = note
+        && text.chars().count() > 240
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: "note".to_owned(),
+            reason: "note must be at most 240 characters".to_owned(),
+        });
+    }
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let stored =
+        UpstreamStore::upsert_link(storage(&state)?, source.id, target.id, relation, note, now)
+            .await?;
+    let route = format!("/admin/v1/upstreams/{}/links", source.id);
+    let target_upstream = source.id.to_string();
+    let payload = AuditPayload::UpstreamLinkCreate {
+        source_upstream_id: source.id.to_string(),
+        target_upstream_id: target.id.to_string(),
+        relation: relation.to_string(),
+    };
+    if let Err(error) = record_admin_audit(
+        &state,
+        AdminAuditEvent {
+            identity: Some(&identity),
+            system_component: None,
+            action: "upstream_link_create",
+            route: &route,
+            target_principal_id: None,
+            target_upstream: Some(&target_upstream),
+            api_key_id: None,
+            status: StatusCode::CREATED.as_u16(),
+            payload: serde_json::to_value(&payload).ok(),
+        },
+    )
+    .await
+    {
+        tracing::error!(error = %error, "admin audit write failed");
+        return Err(UpstreamError::AuditWriteFailed);
+    }
+    let view = build_link_view(&stored, UpstreamLinkDirection::Outgoing, &target);
+    Ok(no_store((StatusCode::CREATED, Json(view)).into_response()))
+}
+
+async fn delete_upstream_link(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path((id, peer_id)): Path<(String, String)>,
+    Query(query): Query<DeleteUpstreamLinkQuery>,
+) -> Result<Response, UpstreamError> {
+    let source = find_upstream(&state, &id)
+        .await?
+        .ok_or(UpstreamError::NotFound)?;
+    let peer = find_upstream(&state, &peer_id)
+        .await?
+        .ok_or(UpstreamError::NotFound)?;
+    let relation = match query.relation.as_deref() {
+        Some(raw) => raw
+            .parse::<UpstreamLinkRelation>()
+            .map_err(|reason| UpstreamError::InvalidInput {
+                field: "relation".to_owned(),
+                reason,
+            })?,
+        None => UpstreamLinkRelation::SubscriptionCredits,
+    };
+    let store = storage(&state)?;
+    let (actual_source, actual_target) =
+        if UpstreamStore::delete_link(store, source.id, peer.id, relation).await? {
+            (source.id, peer.id)
+        } else if UpstreamStore::delete_link(store, peer.id, source.id, relation).await? {
+            (peer.id, source.id)
+        } else {
+            return Err(UpstreamError::NotFound);
+        };
+    let route = format!("/admin/v1/upstreams/{}/links/{}", source.id, peer.id);
+    let target_upstream = source.id.to_string();
+    let payload = AuditPayload::UpstreamLinkDelete {
+        source_upstream_id: actual_source.to_string(),
+        target_upstream_id: actual_target.to_string(),
+        relation: relation.to_string(),
+    };
+    if let Err(error) = record_admin_audit(
+        &state,
+        AdminAuditEvent {
+            identity: Some(&identity),
+            system_component: None,
+            action: "upstream_link_delete",
+            route: &route,
+            target_principal_id: None,
+            target_upstream: Some(&target_upstream),
+            api_key_id: None,
+            status: StatusCode::NO_CONTENT.as_u16(),
+            payload: serde_json::to_value(&payload).ok(),
+        },
+    )
+    .await
+    {
+        tracing::error!(error = %error, "admin audit write failed");
+        return Err(UpstreamError::AuditWriteFailed);
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 fn parse_if_match(headers: &HeaderMap) -> Result<u64, UpstreamError> {

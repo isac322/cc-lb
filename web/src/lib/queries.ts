@@ -81,6 +81,8 @@ import {
   type UpstreamCatalog,
   type UpstreamDestinationRequest,
   type UpstreamKeyUsageResponse,
+  type UpstreamLink,
+  type UpstreamLinkRelation,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
   updateFederationIssuer,
@@ -1478,6 +1480,55 @@ export function useInstallUpstreamWifCredential() {
         qc.invalidateQueries({ queryKey: qk.upstreams }),
         qc.invalidateQueries({ queryKey: qk.status }),
       ]);
+    },
+  });
+}
+
+export interface CreateUpstreamLinkRequest {
+  target_upstream_id: string;
+  relation?: UpstreamLinkRelation;
+  note?: string;
+}
+
+export function useCreateUpstreamLink() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      sourceId,
+      body,
+    }: {
+      sourceId: string;
+      body: CreateUpstreamLinkRequest;
+    }) =>
+      postJson<UpstreamLink, CreateUpstreamLinkRequest>(
+        `/admin/v1/upstreams/${sourceId}/links`,
+        body,
+      ),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: qk.upstreams });
+    },
+  });
+}
+
+export function useDeleteUpstreamLink() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      peerId,
+      relation = 'subscription_credits',
+    }: {
+      id: string;
+      peerId: string;
+      relation?: UpstreamLinkRelation;
+    }) =>
+      deleteJson(
+        `/admin/v1/upstreams/${id}/links/${peerId}?relation=${encodeURIComponent(relation)}`,
+      ),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: qk.upstreams });
     },
   });
 }
