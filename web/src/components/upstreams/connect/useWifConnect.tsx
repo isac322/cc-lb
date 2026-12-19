@@ -27,7 +27,6 @@ import {
 import {
   useCreateUpstream,
   useInstallUpstreamWifCredential,
-  useUpdateUpstream,
   useUpsertUpstreamCreditGrant,
   useUpstreamCatalog,
 } from '../../../lib/queries';
@@ -217,7 +216,6 @@ export function useWifConnect({
   const catalogQ = useUpstreamCatalog(enabled);
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
-  const updateUpstream = useUpdateUpstream();
   const upsertCreditGrant = useUpsertUpstreamCreditGrant();
   const { copied: promptCopied, copy: copyPrompt } = useCopyButton();
   const isReplace = replace !== null;
@@ -588,7 +586,6 @@ export function useWifConnect({
   const busy =
     createUpstream.isPending ||
     installWif.isPending ||
-    updateUpstream.isPending ||
     upsertCreditGrant.isPending;
   // Default to true while catalog loads so split-mode notice never flashes.
   const splitMode = catalogQ?.data
@@ -747,28 +744,22 @@ export function useWifConnect({
     const trimmedOpenaiProject = draft.openaiProjectId.trim();
     try {
       if (isReplace && replace) {
-        let rev = openedSpecRevision ?? replace.spec_revision;
-        if (
+        const rev = openedSpecRevision ?? replace.spec_revision;
+        const vertexChanged =
           effectiveKind === 'vertex_credential' &&
           (projectId.trim() !== (replace.vertex?.project_id ?? '') ||
-            location.trim() !== (replace.vertex?.location ?? ''))
-        ) {
-          const patched = await updateUpstream.mutateAsync({
-            id: replace.id,
-            spec_revision: rev,
-            body: {
-              project_id: projectId.trim(),
-              location: location.trim() || 'global',
-            },
-          });
-          rev = patched.spec_revision;
-          setOpenedSpecRevision(rev);
-        }
+            location.trim() !== (replace.vertex?.location ?? ''));
         const updated = await installWif.mutateAsync({
           id: replace.id,
           spec_revision: rev,
           body: {
             wif_config: built.config,
+            ...(vertexChanged
+              ? {
+                  vertex_project_id: projectId.trim(),
+                  vertex_location: location.trim() || 'global',
+                }
+              : {}),
             ...(draft.baseUrlOpen && trimmedBaseUrl
               ? { base_url: trimmedBaseUrl }
               : replace.base_url && !draft.baseUrlOpen

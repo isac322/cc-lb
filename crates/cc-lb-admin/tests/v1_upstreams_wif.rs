@@ -2209,3 +2209,103 @@ async fn put_wif_credential_preserves_updates_and_clears_openai_reporting_scope(
                 })
     }));
 }
+
+#[tokio::test]
+async fn put_wif_credential_updates_vertex_target_atomically_and_preserves_on_reject() {
+    let wif_cfg = UpstreamWifConfig {
+        enabled: true,
+        allow_cloud_metadata: true,
+        identities: vec![UpstreamWifIdentityConfig {
+            id: "gcp-meta".to_owned(),
+            label: Some("GKE".to_owned()),
+            kind: UpstreamWifIdentityKind::GcpMetadata,
+            allowed_providers: vec![WifTargetProvider::Vertex],
+            fixed_audience: None,
+            issuer_url: None,
+            jwks_public_hint: None,
+            path: None,
+            namespace: None,
+            service_account: Some("default".to_owned()),
+            expiration_seconds: None,
+            region: None,
+            client_id: None,
+            object_id: None,
+            msi_res_id: None,
+            spiffe_id: None,
+            socket_path: None,
+        }],
+        ..UpstreamWifConfig::default()
+    };
+    let (app, _storage, _dir) = spawn_wif_harness(wif_cfg).await;
+    let vertex_wif = json!({
+        "version": 1,
+        "identity_id": "gcp-meta",
+        "exchange": {
+            "kind": "google_direct_metadata",
+            "scopes": ["https://www.googleapis.com/auth/cloud-platform"]
+        }
+    });
+    let created = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-atomic-target",
+            "kind": "vertex_credential",
+            "credential_mode": "wif",
+            "project_id": "old-project",
+            "location": "global",
+            "skip_preflight": true,
+            "wif_config": vertex_wif
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let id = created.body["id"].as_str().unwrap().to_owned();
+
+    // Update target atomically in PUT wif-credential
+    let updated = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/wif-credential"),
+        Some(json!({
+            "wif_config": vertex_wif,
+            "vertex_project_id": "new-project",
+            "vertex_location": "us-central1",
+            "skip_preflight": true
+        })),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    assert_eq!(updated.body["vertex"]["project_id"], "new-project");
+    assert_eq!(updated.body["vertex"]["location"], "us-central1");
+
+    // Rejected preflight / stale revision must leave vertex target unchanged
+    let stale = send(
+        &app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/wif-credential"),
+        Some(json!({
+            "wif_config": vertex_wif,
+            "vertex_project_id": "never-committed",
+            "vertex_location": "europe-west1",
+            "skip_preflight": true
+        })),
+        Some(&created.etag()),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+    assert_eq!(stale.body["error"], "stale_revision");
+    let fetched = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(fetched.body["vertex"]["project_id"], "new-project");
+    assert_eq!(fetched.body["vertex"]["location"], "us-central1");
+}

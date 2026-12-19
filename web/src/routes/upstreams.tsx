@@ -3292,6 +3292,7 @@ export function DetailView({
                 }
                 creditGrant={apiUsageQ.data?.credit_grant ?? null}
                 upstreamId={upstream.id}
+                upstreamSpecRevision={upstream.spec_revision}
                 canEditBudget={canEdit}
                 setupProgress={
                   usageScopeMissing ? (

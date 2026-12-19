@@ -1463,6 +1463,8 @@ export interface InstallUpstreamWifCredentialRequest {
   clear_openai_org_id?: boolean;
   project_id?: string;
   clear_project_id?: boolean;
+  vertex_project_id?: string;
+  vertex_location?: string;
   skip_preflight?: boolean;
   allow_unverified?: boolean;
 }

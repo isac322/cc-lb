@@ -511,15 +511,22 @@ pub trait UpstreamApiKeyStore: Send + Sync {
     }
 
     /// Marks a per-organization OpenAI reporting credential denied after a
-    /// 401/403. The revision fence prevents an older poll from overwriting a
-    /// replacement credential for the same organization.
+    /// 401/403. The revision + ciphertext fence prevents an older poll from
+    /// overwriting a replacement credential for the same organization even
+    /// after delete+recreate resets revision to 1.
     async fn mark_openai_org_reporting_credential_denied_for_org(
         &self,
         org_id: &str,
         expected_revision: u64,
+        expected_ciphertext: &[u8],
         updated_at_unix_secs: u64,
     ) -> StorageResult<()> {
-        let _ = (org_id, expected_revision, updated_at_unix_secs);
+        let _ = (
+            org_id,
+            expected_revision,
+            expected_ciphertext,
+            updated_at_unix_secs,
+        );
         Err(StorageError::Fatal {
             message:
                 "mark_openai_org_reporting_credential_denied_for_org is not implemented for this storage backend"

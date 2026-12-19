@@ -28,6 +28,7 @@ import {
 import type { ProviderFamily } from '../../lib/providers';
 import {
   useDeleteUpstreamCreditGrant,
+  useUpdateUpstream,
   useUpsertOpenAiOrgReportingCredential,
   useUpsertUpstreamCreditGrant,
 } from '../../lib/queries';
@@ -137,6 +138,7 @@ type Props = {
   /** Optional operator-entered credit grant envelope. */
   creditGrant?: CreditGrantUsage | null;
   upstreamId?: string;
+  upstreamSpecRevision?: number;
   canEditBudget?: boolean;
   /** OpenAI reporting organization ID when known on this upstream. */
   openaiOrgId?: string | null;
@@ -234,16 +236,28 @@ function CreditBudgetEditor({
       setBudgetError('Baseline spent must be zero or positive.');
       return;
     }
-    const trackingStartSecs = budgetTrackingStart.trim()
-      ? dateInputToUtcMidnightSecs(budgetTrackingStart)
-      : undefined;
+    const trackingStartUnchanged =
+      creditGrant != null &&
+      budgetTrackingStart.trim() ===
+        unixSecsToDateInput(creditGrant.tracking_start_unix_secs);
+    const trackingStartSecs = trackingStartUnchanged
+      ? creditGrant.tracking_start_unix_secs
+      : budgetTrackingStart.trim()
+        ? dateInputToUtcMidnightSecs(budgetTrackingStart)
+        : undefined;
     if (budgetTrackingStart.trim() && trackingStartSecs === null) {
       setBudgetError('Enter a valid tracking start date (YYYY-MM-DD).');
       return;
     }
-    const expiresSecs = budgetExpires.trim()
-      ? dateInputToUtcMidnightSecs(budgetExpires)
-      : null;
+    const expiresUnchanged =
+      creditGrant != null &&
+      budgetExpires.trim() ===
+        unixSecsToDateInput(creditGrant.expires_at_unix_secs);
+    const expiresSecs = expiresUnchanged
+      ? (creditGrant.expires_at_unix_secs ?? null)
+      : budgetExpires.trim()
+        ? dateInputToUtcMidnightSecs(budgetExpires)
+        : null;
     if (budgetExpires.trim() && expiresSecs === null) {
       setBudgetError('Enter a valid expiry date (YYYY-MM-DD).');
       return;
@@ -407,15 +421,23 @@ function CreditBudgetEditor({
 
 function OpenAiOrgKeyDrawer({
   initialOrgId,
+  upstreamId,
+  upstreamSpecRevision,
+  canBindScope,
   onClose,
 }: {
   initialOrgId: string | null;
+  upstreamId?: string;
+  upstreamSpecRevision?: number;
+  canBindScope: boolean;
   onClose: () => void;
 }) {
   const upsertOpenaiOrgKey = useUpsertOpenAiOrgReportingCredential();
+  const updateUpstream = useUpdateUpstream({ inlineError: true });
   const [orgInput, setOrgInput] = useState(initialOrgId ?? '');
   const [orgKeyInput, setOrgKeyInput] = useState('');
   const [orgError, setOrgError] = useState<string | null>(null);
+  const busy = upsertOpenaiOrgKey.isPending || updateUpstream.isPending;
 
   const saveOpenaiOrgReportingKey = async () => {
     const trimmedOrg = orgInput.trim();
@@ -434,7 +456,25 @@ function OpenAiOrgKeyDrawer({
         orgId: trimmedOrg,
         administrator_key: trimmedKey,
       });
-      toast.success(`Saved reporting key for ${trimmedOrg}`);
+      const needsScopeBind = trimmedOrg !== (initialOrgId ?? '');
+      if (needsScopeBind) {
+        if (upstreamId && upstreamSpecRevision !== undefined && canBindScope) {
+          await updateUpstream.mutateAsync({
+            id: upstreamId,
+            spec_revision: upstreamSpecRevision,
+            body: { openai_org_id: trimmedOrg },
+          });
+          toast.success(
+            `Saved reporting key and bound ${trimmedOrg} to this upstream`,
+          );
+        } else {
+          toast.warning(
+            `Saved reporting key for ${trimmedOrg}, but this upstream's openai_org_id is not bound to it yet.`,
+          );
+        }
+      } else {
+        toast.success(`Saved reporting key for ${trimmedOrg}`);
+      }
       setOrgKeyInput('');
       onClose();
     } catch (err) {
@@ -464,7 +504,7 @@ function OpenAiOrgKeyDrawer({
             placeholder="org-..."
             spellCheck={false}
             value={orgInput}
-            disabled={upsertOpenaiOrgKey.isPending}
+            disabled={busy}
             onChange={(e) => setOrgInput(e.target.value)}
           />
         </Field>
@@ -476,23 +516,19 @@ function OpenAiOrgKeyDrawer({
             placeholder="sk-admin-..."
             autoComplete="off"
             value={orgKeyInput}
-            disabled={upsertOpenaiOrgKey.isPending}
+            disabled={busy}
             onChange={(e) => setOrgKeyInput(e.target.value)}
           />
         </Field>
       </div>
       <div className="flex justify-end gap-2">
-        <Button
-          size="sm"
-          disabled={upsertOpenaiOrgKey.isPending}
-          onClick={onClose}
-        >
+        <Button size="sm" disabled={busy} onClick={onClose}>
           Cancel
         </Button>
         <Button
           size="sm"
           variant="primary"
-          loading={upsertOpenaiOrgKey.isPending}
+          loading={busy}
           data-testid="openai-org-key-drawer-save"
           onClick={() => void saveOpenaiOrgReportingKey()}
         >
@@ -521,12 +557,14 @@ export function ApiUsageCard({
   setupAction,
   creditGrant = null,
   upstreamId,
+  upstreamSpecRevision,
   canEditBudget = false,
   openaiOrgId = null,
   isVertexWif = false,
 }: Props) {
   const can = useOrdinaryPermission();
   const canUpdateOpenaiOrgKey = can('openai_org_credential:update');
+  const canBindOpenaiOrgScope = can('upstreams:update');
   const [openaiDrawerOpen, setOpenaiDrawerOpen] = useState(false);
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
@@ -771,6 +809,9 @@ export function ApiUsageCard({
         {openaiDrawerOpen && showOpenaiOrgCta ? (
           <OpenAiOrgKeyDrawer
             initialOrgId={openaiOrgId}
+            upstreamId={upstreamId}
+            upstreamSpecRevision={upstreamSpecRevision}
+            canBindScope={canBindOpenaiOrgScope}
             onClose={() => setOpenaiDrawerOpen(false)}
           />
         ) : null}

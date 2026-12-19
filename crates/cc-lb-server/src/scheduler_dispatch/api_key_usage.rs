@@ -767,7 +767,7 @@ impl SchedulerDispatch {
         mut outcome: ApiKeyUsagePollOutcome,
     ) -> PollLabel {
         let scoped_org_id = details.and_then(|row| row.openai_org_id.as_deref());
-        let (credential, credential_revision, scoped_org_revision) = if let Some(org_id) =
+        let (credential, credential_revision, scoped_org_fence) = if let Some(org_id) =
             scoped_org_id
         {
             match self
@@ -783,7 +783,11 @@ impl SchedulerDispatch {
                                 Ok(secret) if !secret.is_empty() => (
                                     Zeroizing::new(secret),
                                     None,
-                                    Some((org_id, record.revision)),
+                                    Some((
+                                        org_id,
+                                        record.revision,
+                                        record.encrypted_secret_ciphertext,
+                                    )),
                                 ),
                                 _ => {
                                     outcome.provider_report_state =
@@ -1110,11 +1114,12 @@ impl SchedulerDispatch {
                     Err(error) => {
                         if matches!(error, OpenAiOrgApiError::Denied { .. }) {
                             let denied_at = unix_secs(self.clock.now());
-                            if let Some((org_id, revision)) = scoped_org_revision {
+                            if let Some((org_id, revision, ciphertext)) = scoped_org_fence.as_ref()
+                            {
                                 let _ = self
                                     .storage
                                     .mark_openai_org_reporting_credential_denied_for_org(
-                                        org_id, revision, denied_at,
+                                        org_id, *revision, ciphertext, denied_at,
                                     )
                                     .await;
                             } else if let Some(revision) = credential_revision {
@@ -1204,11 +1209,12 @@ impl SchedulerDispatch {
                     Err(error) => {
                         if matches!(error, OpenAiOrgApiError::Denied { .. }) {
                             let denied_at = unix_secs(self.clock.now());
-                            if let Some((org_id, revision)) = scoped_org_revision {
+                            if let Some((org_id, revision, ciphertext)) = scoped_org_fence.as_ref()
+                            {
                                 let _ = self
                                     .storage
                                     .mark_openai_org_reporting_credential_denied_for_org(
-                                        org_id, revision, denied_at,
+                                        org_id, *revision, ciphertext, denied_at,
                                     )
                                     .await;
                             } else if let Some(revision) = credential_revision {

@@ -1640,6 +1640,56 @@ async fn openai_scoped_org_never_falls_back_to_singleton_and_marks_org_denied_on
         details_denied.provider_report_state,
         Some(cc_lb_storage_api::ProviderReportState::Denied)
     );
+
+    // 4. Delete + recreate resets revision to 1, but a stale ciphertext fence must NOT deny the replacement.
+    let stale_ciphertext = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_ciphertext_for_org(org_id)
+        .await
+        .expect("read denied org row")
+        .expect("denied org row exists")
+        .encrypted_secret_ciphertext;
+    fixture_deny
+        .storage
+        .delete_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("delete old org credential");
+    let replacement_ct = fixture_deny
+        .aead
+        .encrypt(b"sk-admin-org-replacement", &aad)
+        .expect("seal replacement credential");
+    fixture_deny
+        .storage
+        .upsert_openai_org_reporting_credential_for_org(
+            &cc_lb_storage_api::OpenAiOrgReportingCredentialUpsert {
+                organization_id: org_id.to_owned(),
+                label: Some("Scoped Org Replaced".to_owned()),
+                encrypted_secret_ciphertext: replacement_ct,
+                redacted_hint: "sk-...ment".to_owned(),
+                status: OpenAiOrganizationReportingCredentialStatus::Configured,
+                updated_at_unix_secs: NOW + 1,
+            },
+        )
+        .await
+        .expect("recreate org credential at revision 1");
+    let stale_err = fixture_deny
+        .storage
+        .mark_openai_org_reporting_credential_denied_for_org(org_id, 1, &stale_ciphertext, NOW + 2)
+        .await;
+    assert!(
+        stale_err.is_err(),
+        "stale revision-1 ciphertext must not deny recreated replacement credential"
+    );
+    let replacement_row = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("read replacement row")
+        .expect("replacement row exists");
+    assert_eq!(
+        replacement_row.status,
+        OpenAiOrganizationReportingCredentialStatus::Configured
+    );
 }
 
 #[tokio::test]

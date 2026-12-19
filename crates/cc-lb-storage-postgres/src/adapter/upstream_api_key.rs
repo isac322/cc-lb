@@ -192,6 +192,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
         &self,
         org_id: &str,
         expected_revision: u64,
+        expected_ciphertext: &[u8],
         updated_at_unix_secs: u64,
     ) -> StorageResult<()> {
         let changed = sqlx::query(
@@ -200,7 +201,10 @@ impl UpstreamApiKeyStore for PostgresStorage {
                     revision = revision + 1,
                     updated_at_unix_secs = $1,
                     poll_claim_lease_until_unix_secs = NULL
-              WHERE organization_id = $2 AND status = 'configured' AND revision = $3",
+              WHERE organization_id = $2
+                AND status = 'configured'
+                AND revision = $3
+                AND encrypted_secret_ciphertext = $4",
         )
         .bind(u64_to_i64(
             updated_at_unix_secs,
@@ -208,6 +212,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
         )?)
         .bind(org_id)
         .bind(u64_to_i64(expected_revision, "credential revision")?)
+        .bind(expected_ciphertext)
         .execute(&self.pool)
         .await
         .map_err(map_sqlx_error)?;

@@ -135,6 +135,8 @@ pub(super) struct PutWifCredentialBody {
     pub(super) project_id: Option<String>,
     #[serde(default)]
     pub(super) clear_project_id: bool,
+    pub(super) vertex_project_id: Option<String>,
+    pub(super) vertex_location: Option<String>,
     #[serde(default)]
     pub(super) skip_preflight: bool,
     #[serde(default)]
@@ -1220,13 +1222,56 @@ async fn install_upstream_wif_credential(
     } else {
         None
     };
+    let vertex_project_update = body
+        .vertex_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let vertex_location_update = body
+        .vertex_location
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if (vertex_project_update.is_some() || vertex_location_update.is_some())
+        && current.kind != UpstreamKind::VertexCredential
+    {
+        return Err(UpstreamError::InvalidInput {
+            field: if vertex_project_update.is_some() {
+                "vertex_project_id".to_owned()
+            } else {
+                "vertex_location".to_owned()
+            },
+            reason: "vertex target updates apply only to vertex_credential upstreams".to_owned(),
+        });
+    }
+    let effective_vertex = if vertex_project_update.is_some() || vertex_location_update.is_some() {
+        current.vertex.clone().map(|mut v| {
+            if let cc_lb_domain::VertexTarget::Regional {
+                project_id,
+                location,
+            } = &mut v.target
+            {
+                if let Some(ref p) = vertex_project_update {
+                    *project_id = p.clone().into();
+                }
+                if let Some(ref l) = vertex_location_update {
+                    *location = l.clone().into();
+                }
+            }
+            v
+        })
+    } else {
+        current.vertex.clone()
+    };
     let verdict = validate_and_preflight_wif(
         &state,
         current.kind,
         &body.wif_config,
         effective_base_url,
         current.workspace_id.as_deref(),
-        current.vertex.as_ref(),
+        effective_vertex.as_ref(),
         WifPreflightOptions {
             skip_preflight: body.skip_preflight,
             allow_unverified: body.allow_unverified,
@@ -1234,15 +1279,26 @@ async fn install_upstream_wif_credential(
     )
     .await?;
 
+    let openai_reporting_scope = (openai_org_id_update.is_some()
+        || openai_project_id_update.is_some())
+    .then_some(cc_lb_storage_api::OpenAiReportingScopeUpdate {
+        openai_org_id: openai_org_id_update.clone(),
+        project_id: openai_project_id_update.clone(),
+    });
     let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        let updated = match UpstreamStore::set_wif_credential_with_destination(
+        let updated = match UpstreamStore::set_wif_credential_with_options(
             storage.as_ref(),
             current.id,
             current.revision,
             body.wif_config,
-            base_url_update,
+            cc_lb_storage_api::WifCredentialWriteOptions {
+                base_url_update,
+                vertex_project_id: vertex_project_update.clone(),
+                vertex_location: vertex_location_update.clone(),
+                openai_reporting_scope,
+            },
         )
         .await
         {
@@ -1259,18 +1315,13 @@ async fn install_upstream_wif_credential(
             Err(error) => return Err(error.into()),
         };
 
-        if openai_org_id_update.is_some() || openai_project_id_update.is_some() {
-            storage
-                .set_upstream_openai_reporting_scope(
-                    updated.id,
-                    openai_org_id_update.as_ref().map(|v| v.as_deref()),
-                    openai_project_id_update.as_ref().map(|v| v.as_deref()),
-                    cc_lb_clock::unix_secs(state.clock.now()),
-                )
-                .await?;
-        }
-
         let mut fields_changed = vec!["wif_config"];
+        if vertex_project_update.is_some() && updated.vertex != current.vertex {
+            fields_changed.push("project_id");
+        }
+        if vertex_location_update.is_some() && updated.vertex != current.vertex {
+            fields_changed.push("location");
+        }
         if openai_org_id_update.is_some() {
             fields_changed.push("openai_org_id");
         }
