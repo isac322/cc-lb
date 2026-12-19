@@ -331,6 +331,174 @@ where
     .await
 }
 
+pub async fn gemini_prefixes<B>(backend: Arc<B>, clock: ClockHandle) -> Result<()>
+where
+    B: ConformanceBackend,
+    B::Storage: PromptCacheObservationStore,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let now = unix_secs(clock.now());
+        let model = "gemini-3-flash";
+        let a = upstream_id(41);
+        let b = upstream_id(42);
+        let candidates = [(a, "east".to_owned()), (b, "west".to_owned())];
+        let hashes = ["sha256:deep".to_owned(), "sha256:base".to_owned()];
+        let placement = cc_lb_storage_api::ProviderPromptCacheObservationRecord {
+            upstream_id: a,
+            provider: "gemini".into(),
+            canonical_model_id: model.into(),
+            mode: "implicit".into(),
+            isolation_scope: "east".into(),
+            identity_hash: hashes[1].clone(),
+            boundary: "input-v2".into(),
+            evidence_source: "placement".into(),
+            observed_cached_tokens: Some(0),
+            observed_write_tokens: None,
+            retention_secs: None,
+            expires_at_unix_secs: Some(now + 10),
+            last_observed_at_unix_secs: now,
+        };
+        let mut hit = placement.clone();
+        hit.observed_cached_tokens = Some(2048);
+        hit.evidence_source = "provider_usage_metadata".into();
+        hit.expires_at_unix_secs = Some(now + 300);
+        // The same second can arrive in either order from different replicas.
+        for row in [&placement, &hit, &placement] {
+            storage.upsert_provider_observation(row).await?;
+        }
+        let mut deep = placement.clone();
+        deep.upstream_id = b;
+        deep.isolation_scope = "west".into();
+        deep.identity_hash = hashes[0].clone();
+        storage.upsert_provider_observation(&deep).await?;
+
+        // Neither the candidate IDs nor their scopes are independent sets.
+        let mut crossed = deep.clone();
+        crossed.upstream_id = a;
+        storage.upsert_provider_observation(&crossed).await?;
+        let mut other = deep.clone();
+        other.upstream_id = upstream_id(43);
+        storage.upsert_provider_observation(&other).await?;
+
+        let mut excluded = placement.clone();
+        excluded.identity_hash = hashes[0].clone();
+        let mut legacy = excluded.clone();
+        legacy.boundary = "minimum_input_tokens=1024".into();
+        let mut other_provider = excluded.clone();
+        other_provider.provider = "openai".into();
+        let mut explicit = excluded.clone();
+        explicit.mode = "explicit".into();
+        let mut other_model = excluded.clone();
+        other_model.canonical_model_id = "gemini-2.5-pro".into();
+        let mut other_hash = excluded.clone();
+        other_hash.identity_hash = "sha256:other".into();
+        // Retention and expiry aren't key fields. Give each case a distinct hash.
+        let mut unknown = excluded.clone();
+        unknown.expires_at_unix_secs = None;
+        let mut expired = excluded.clone();
+        expired.identity_hash = "sha256:expired".into();
+        expired.expires_at_unix_secs = Some(now);
+        let mut retained = excluded;
+        retained.identity_hash = "sha256:retained".into();
+        retained.retention_secs = Some(300);
+        let mut keys = hashes.to_vec();
+        keys.extend([
+            expired.identity_hash.clone(),
+            retained.identity_hash.clone(),
+        ]);
+        for row in [
+            legacy,
+            other_provider,
+            explicit,
+            other_model,
+            other_hash,
+            unknown,
+            expired,
+            retained,
+        ] {
+            storage.upsert_provider_observation(&row).await?;
+        }
+        let rows = storage
+            .list_active_gemini_prefixes(&candidates, model, &keys, now)
+            .await?;
+        ensure!(
+            rows.len() == 2 && rows.contains(&hit) && rows.contains(&deep),
+            "{rows:?}"
+        );
+        ensure!(
+            storage
+                .list_active_gemini_prefixes(&candidates, model, &keys, now + 10)
+                .await?
+                == vec![hit.clone()]
+        );
+        ensure!(
+            storage
+                .list_active_gemini_prefixes(&[], model, &keys, u64::MAX)
+                .await?
+                .is_empty()
+        );
+        ensure!(
+            storage
+                .list_active_gemini_prefixes(&candidates, model, &[], u64::MAX)
+                .await?
+                .is_empty()
+        );
+
+        let mut pairs = vec![candidates[0].clone(); 256];
+        let mut prefixes = vec![hashes[1].clone(); 40];
+        ensure!(
+            storage
+                .list_active_gemini_prefixes(&pairs, model, &prefixes, now)
+                .await?
+                == vec![hit.clone()]
+        );
+        pairs.push(candidates[1].clone());
+        prefixes.push(hashes[0].clone());
+        for (input, identities) in [(&pairs[..], &keys[..]), (&candidates[..], &prefixes[..])] {
+            ensure!(matches!(
+                storage
+                    .list_active_gemini_prefixes(input, model, identities, now)
+                    .await,
+                Err(cc_lb_storage_api::StorageError::InvalidInput { .. })
+            ));
+        }
+
+        let mut control = placement.clone();
+        control.provider = "openai".into();
+        control.canonical_model_id = "gpt-5.6".into();
+        storage.upsert_provider_observation(&control).await?;
+        let mut tied = control.clone();
+        tied.observed_cached_tokens = Some(4096);
+        storage.upsert_provider_observation(&tied).await?;
+        let unchanged = storage
+            .list_active_provider_observations_for_candidates(
+                &[a],
+                "openai",
+                "gpt-5.6",
+                "implicit",
+                "east",
+                &hashes[1],
+                None,
+                now,
+            )
+            .await?;
+        ensure!(unchanged == vec![control]);
+
+        let mut newer = placement;
+        newer.last_observed_at_unix_secs += 1;
+        storage.upsert_provider_observation(&newer).await?;
+        storage.upsert_provider_observation(&hit).await?;
+        ensure!(
+            storage
+                .list_active_gemini_prefixes(&candidates, model, &hashes[1..], now)
+                .await?
+                == vec![newer]
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Populate a store, drop the first storage handle, reopen the same backing
 /// storage, and verify hydration/listing at the injected clock timestamp returns
 /// only non-expired observations. This covers persistence across restart,

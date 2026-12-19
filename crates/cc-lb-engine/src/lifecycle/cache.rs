@@ -274,12 +274,6 @@ pub(super) fn provider_native_lookup_params<'a>(
         .as_deref()
         .filter(|identity| is_provider_native_identity(identity))?;
     let (scope, retention_secs) = match native.provider.as_str() {
-        "gemini"
-            if gemini_has_implicit_affinity(native)
-                && matches!(request_kind, RequestKind::GeminiGenerateContent) =>
-        {
-            ("", None)
-        }
         "openai"
             if !provider_cache::supports_modern_openai_cache(canonical_model)
                 && (request_kind.matches_upstream(StorageUpstreamKind::OpenaiApiKey)
@@ -301,25 +295,10 @@ pub(super) fn provider_native_lookup_params<'a>(
     ))
 }
 
-fn gemini_has_implicit_affinity(native: &cc_lb_request_log::RequestNativeCacheObservation) -> bool {
-    native.provider == "gemini"
-        && native.mode == "implicit"
-        && native.scope.is_none()
-        && native.retention_secs.is_none()
-        && native.evidence_source.as_deref() == Some("provider_usage_metadata")
-        && native.identity_hash.is_some()
-}
-
 fn native_observation_expiry(
     native: &cc_lb_request_log::RequestNativeCacheObservation,
-    observed_cached_tokens: Option<u64>,
     now_unix_secs: u64,
 ) -> Option<u64> {
-    if gemini_has_implicit_affinity(native) && observed_cached_tokens.is_some_and(|read| read > 0) {
-        // Local routing freshness, not a provider TTL. A hit is evidence
-        // that the prefix was warm, not a guarantee that it remains warm.
-        return Some(now_unix_secs.saturating_add(prompt_cache_ttl_secs(TtlClass::Ephemeral5m)));
-    }
     native.expires_at_unix_secs.or_else(|| {
         native
             .retention_secs
@@ -1169,6 +1148,7 @@ pub struct PromptCacheObservationContext {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PromptCacheUsage {
+    pub(crate) completed_gemini_tokens: Option<u64>,
     pub(crate) cache_creation_input_tokens: u64,
     pub(crate) cache_read_input_tokens: u64,
     pub(crate) cache_read_evidence: cc_lb_request_log::RequestCacheEvidence,
@@ -1182,6 +1162,7 @@ pub(crate) struct PromptCacheUsage {
 impl From<&UsageCounts> for PromptCacheUsage {
     fn from(usage: &UsageCounts) -> Self {
         Self {
+            completed_gemini_tokens: usage.gross_input_tokens.filter(|_| usage.gemini_finished),
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_read_evidence: request_cache_evidence(usage.cache_read_evidence),
@@ -1414,6 +1395,17 @@ pub(super) fn publish_provider_cache_observation(
         usage.cache_write_evidence,
         usage.cache_write_input_tokens,
     );
+    let implicit = native.provider == "gemini" && native.mode == "implicit";
+    let expires_at_unix_secs = if implicit {
+        let Some(expiry) =
+            gemini_cache::expiry(native, &context.canonical_model_id, usage, now_unix_secs)
+        else {
+            return;
+        };
+        Some(expiry)
+    } else {
+        native_observation_expiry(native, now_unix_secs)
+    };
     let record = ProviderPromptCacheObservationRecord {
         upstream_id: context.upstream_id,
         provider: native.provider.clone(),
@@ -1421,16 +1413,16 @@ pub(super) fn publish_provider_cache_observation(
         mode: native.mode.clone(),
         isolation_scope: native.scope.clone().unwrap_or_default(),
         identity_hash: native.identity_hash.clone().unwrap_or_default(),
-        boundary: native.boundary.clone().unwrap_or_default(),
+        boundary: if implicit {
+            gemini_cache::BOUNDARY.to_owned()
+        } else {
+            native.boundary.clone().unwrap_or_default()
+        },
         evidence_source: native.evidence_source.clone().unwrap_or_default(),
         observed_cached_tokens,
         observed_write_tokens,
         retention_secs: native.retention_secs,
-        expires_at_unix_secs: native_observation_expiry(
-            native,
-            observed_cached_tokens,
-            now_unix_secs,
-        ),
+        expires_at_unix_secs,
         last_observed_at_unix_secs: now_unix_secs,
     };
     if let Err(error) = context.sink.enqueue_provider(record) {
@@ -1684,6 +1676,7 @@ pub(crate) struct RequestCacheMetadata {
     pub(crate) cache_prefix_hash: Option<String>,
     pub(crate) bundles: PromptCacheBundles,
     pub(crate) native_cache: Option<cc_lb_request_log::RequestNativeCacheObservation>,
+    pub(super) gemini_prefixes: Vec<String>,
     pub(super) canonical_model_id: String,
 }
 
@@ -2105,6 +2098,7 @@ pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
     } else {
         None
     };
+    let mut gemini_prefixes = Vec::new();
     let native_cache = capability.and_then(|capability| {
         provider_cache::analyze_with_openai_interpretation(
             capability,
@@ -2112,6 +2106,7 @@ pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
             &canonical_model_id,
             headers,
             modern_openai_interpretation.as_ref().map(Option::as_ref),
+            &mut gemini_prefixes,
         )
     });
     let requested_service_tier = request_service_tier(value, capability).map(str::to_owned);
@@ -2260,6 +2255,7 @@ pub(super) fn request_cache_metadata_from_value_with_routing_analysis(
             literal: literal_bundle,
         },
         native_cache,
+        gemini_prefixes,
         canonical_model_id,
     }
 }
@@ -3762,7 +3758,7 @@ fn gemini_contents_and_snake_case_thinking_are_observed_without_rewriting() {
 mod provider_native_cache_tests {
     use super::{
         RequestKind, extract_request_affinity_keys, native_cache_score_from_record,
-        native_observation_expiry, provider_native_lookup_params,
+        provider_native_lookup_params,
     };
     use cc_lb_request_log::{RequestCacheEvidence, RequestNativeCacheObservation};
     use cc_lb_storage_api::ProviderPromptCacheObservationRecord;
@@ -3934,29 +3930,21 @@ mod provider_native_cache_tests {
     fn gemini_native_affinity_requires_an_implicit_prefix_and_keeps_explicit_ownership() {
         let implicit = crate::provider_cache::analyze(
             super::ProviderCapability::GeminiGenerateContent,
-            &json!({"systemInstruction": {"parts": [{"text": "system"}]}}),
+            &json!({"contents": [{"parts": [{"text": "question"}]}]}),
             "gemini-4",
             &super::HeaderMap::new(),
         )
         .unwrap();
-        assert_eq!(
+        assert!(implicit.identity_hash.is_some());
+        // Never reuse the legacy unscoped single-key lookup.
+        assert!(
             provider_native_lookup_params(
                 Some(&implicit),
                 "gemini-4",
                 RequestKind::GeminiGenerateContent
-            ),
-            implicit
-                .identity_hash
-                .as_deref()
-                .map(|hash| ("gemini", "implicit", "", hash, None))
+            )
+            .is_none()
         );
-        assert!(implicit.identity_hash.is_some());
-        assert_eq!(
-            native_observation_expiry(&implicit, Some(1024), 1000),
-            Some(1300)
-        );
-        assert_eq!(native_observation_expiry(&implicit, Some(0), 1000), None);
-        assert_eq!(native_observation_expiry(&implicit, None, 1000), None);
         for mode in ["implicit", "explicit"] {
             let request = native(
                 "gemini",

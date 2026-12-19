@@ -244,7 +244,7 @@ fn native_cache_gemini_url_model_is_authoritative() {
                     );
                 } else {
                     assert_eq!(native.mode, "implicit");
-                    assert_eq!(native.identity_hash, None);
+                    assert!(native.identity_hash.is_some());
                     assert_eq!(native.scope, None);
                     assert_eq!(
                         native.boundary.as_deref(),
@@ -636,8 +636,13 @@ async fn native_cache_gemini_url_model_reaches_lifecycle_observations() {
             assert_eq!(record.evidence_source, "provider_usage_metadata");
             assert_eq!(record.observed_cached_tokens, Some(64));
             assert_eq!(record.observed_write_tokens, None);
-            assert!(record.identity_hash.is_empty());
-            assert_eq!(record.expires_at_unix_secs, None);
+            assert_eq!(Some(&record.identity_hash), native.identity_hash.as_ref());
+            assert!(record.isolation_scope.starts_with("sha256:"));
+            assert_eq!(record.boundary, "input-v2");
+            assert_eq!(
+                record.expires_at_unix_secs,
+                Some(record.last_observed_at_unix_secs + 300)
+            );
         }
     }
 }

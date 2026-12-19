@@ -56,6 +56,8 @@ pub(crate) struct UsageCounts {
     pub(crate) thinking_progress_present: bool,
     pub(crate) input_tokens: u64,
     pub(crate) gross_input_tokens: Option<u64>,
+    /// A usage-only frame does not prove the generation finished.
+    pub(crate) gemini_finished: bool,
     pub(crate) input_includes_cached: bool,
     pub(crate) output_tokens: u64,
     pub(crate) cache_creation_input_tokens: u64,
@@ -1268,6 +1270,9 @@ fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
     let Some(candidates) = gemini_candidates(value) else {
         return;
     };
+    usage.gemini_finished |= candidates
+        .iter()
+        .any(|candidate| candidate.get("finishReason").and_then(Value::as_str) == Some("STOP"));
     let prior_query_count = usage.gemini_search_query_digests.len();
     let mut query_list_present = false;
     let mut grounded = false;
@@ -2997,6 +3002,33 @@ mod tests {
             assert_eq!(usage.input_image_tokens, Some(16));
             assert_eq!(usage.output_tokens, 20);
             assert_eq!(usage.output_image_tokens, Some(9));
+        }
+    }
+
+    #[test]
+    fn gemini_usage_only_and_blocked_streams_do_not_establish_completion() {
+        let mut usage = UsageCounts::default();
+        for (data, finished) in [
+            (
+                b"data: {\"usageMetadata\":{\"promptTokenCount\":8192}}\n\n".as_slice(),
+                false,
+            ),
+            (
+                b"data: {\"candidates\":[{\"finishReason\":\"SAFETY\"}]}\n\n".as_slice(),
+                false,
+            ),
+            (
+                b"data: {\"response\":{\"candidates\":[{\"finishReason\":\"STOP\"}]}}\n\n"
+                    .as_slice(),
+                true,
+            ),
+        ] {
+            accumulate_sse_usage_for_shape(
+                &parse_sse_event(data),
+                &mut usage,
+                UsageShape::GeminiGenerateContent,
+            );
+            assert_eq!(usage.gemini_finished, finished);
         }
     }
 

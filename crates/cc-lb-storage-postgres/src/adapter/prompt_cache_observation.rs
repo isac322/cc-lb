@@ -3,7 +3,7 @@ use cc_lb_domain::TtlClass;
 use cc_lb_storage_api::{
     PromptCacheObservationRecord, PromptCacheObservationStore,
     ProviderPromptCacheObservationRecord, StorageError, StorageResult,
-    prompt_cache_observation::MAX_PROVIDER_NATIVE_CANDIDATES,
+    prompt_cache_observation::{MAX_GEMINI_PREFIX_HASHES, MAX_PROVIDER_NATIVE_CANDIDATES},
 };
 use sqlx::{Row, postgres::PgRow};
 
@@ -59,7 +59,14 @@ impl PromptCacheObservationStore for PostgresStorage {
         record: &ProviderPromptCacheObservationRecord,
     ) -> StorageResult<()> {
         sqlx::query(
-            "INSERT INTO provider_native_cache_observations (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary, evidence_source, observed_cached_tokens, observed_write_tokens, retention_secs, expires_at, last_observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary) DO UPDATE SET evidence_source = EXCLUDED.evidence_source, observed_cached_tokens = EXCLUDED.observed_cached_tokens, observed_write_tokens = EXCLUDED.observed_write_tokens, retention_secs = EXCLUDED.retention_secs, expires_at = EXCLUDED.expires_at, last_observed_at = EXCLUDED.last_observed_at WHERE EXCLUDED.last_observed_at > provider_native_cache_observations.last_observed_at",
+            "INSERT INTO provider_native_cache_observations (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary, evidence_source, observed_cached_tokens, observed_write_tokens, retention_secs, expires_at, last_observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary) DO UPDATE SET evidence_source = EXCLUDED.evidence_source, observed_cached_tokens = EXCLUDED.observed_cached_tokens, observed_write_tokens = EXCLUDED.observed_write_tokens, retention_secs = EXCLUDED.retention_secs, expires_at = EXCLUDED.expires_at, last_observed_at = EXCLUDED.last_observed_at WHERE EXCLUDED.last_observed_at > provider_native_cache_observations.last_observed_at \
+                OR (excluded.provider = 'gemini' AND excluded.mode = 'implicit' \
+                    AND excluded.boundary = 'input-v2' AND excluded.retention_secs IS NULL \
+                    AND provider_native_cache_observations.retention_secs IS NULL \
+                    AND excluded.last_observed_at = provider_native_cache_observations.last_observed_at \
+                    AND (COALESCE(excluded.observed_cached_tokens, -1), COALESCE(excluded.expires_at, -1)) \
+                      > (COALESCE(provider_native_cache_observations.observed_cached_tokens, -1), \
+                         COALESCE(provider_native_cache_observations.expires_at, -1)))",
         )
         .bind(record.upstream_id)
         .bind(&record.provider)
@@ -154,46 +161,60 @@ impl PromptCacheObservationStore for PostgresStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(ProviderPromptCacheObservationRecord {
-                    upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
-                    provider: row.try_get("provider").map_err(map_sqlx_error)?,
-                    canonical_model_id: row
-                        .try_get("canonical_model_id")
-                        .map_err(map_sqlx_error)?,
-                    mode: row.try_get("mode").map_err(map_sqlx_error)?,
-                    isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
-                    identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
-                    boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
-                    evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
-                    observed_cached_tokens: row
-                        .try_get::<Option<i64>, _>("observed_cached_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native cached tokens"))
-                        .transpose()?,
-                    observed_write_tokens: row
-                        .try_get::<Option<i64>, _>("observed_write_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native write tokens"))
-                        .transpose()?,
-                    retention_secs: row
-                        .try_get::<Option<i64>, _>("retention_secs")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native retention"))
-                        .transpose()?,
-                    expires_at_unix_secs: row
-                        .try_get::<Option<i64>, _>("expires_at")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native expiry"))
-                        .transpose()?,
-                    last_observed_at_unix_secs: i64_to_u64(
-                        row.try_get("last_observed_at").map_err(map_sqlx_error)?,
-                        "native observed_at",
-                    )?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(row_to_provider_record).collect()
+    }
+
+    async fn list_active_gemini_prefixes(
+        &self,
+        candidates: &[(uuid::Uuid, String)],
+        canonical_model_id: &str,
+        identity_hashes: &[String],
+        not_expired_at_unix_secs: u64,
+    ) -> StorageResult<Vec<ProviderPromptCacheObservationRecord>> {
+        if candidates.is_empty() || identity_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (field, len, limit) in [
+            (
+                "candidates",
+                candidates.len(),
+                MAX_PROVIDER_NATIVE_CANDIDATES,
+            ),
+            (
+                "identity_hashes",
+                identity_hashes.len(),
+                MAX_GEMINI_PREFIX_HASHES,
+            ),
+        ] {
+            if len > limit {
+                return Err(StorageError::InvalidInput {
+                    field: field.to_owned(),
+                    reason: format!("Gemini prefix lookup supports at most {limit} {field}"),
+                });
+            }
+        }
+        let (ids, scopes): (Vec<_>, Vec<_>) = candidates
+            .iter()
+            .map(|(id, scope)| (*id, scope.as_str()))
+            .unzip();
+        let rows = sqlx::query(
+            "SELECT o.* FROM provider_native_cache_observations o \
+             JOIN (SELECT DISTINCT id, scope FROM unnest($1::uuid[], $2::text[]) AS pairs(id, scope)) c \
+               ON o.upstream_id = c.id AND o.isolation_scope = c.scope \
+             WHERE o.identity_hash = ANY($3) \
+               AND o.canonical_model_id = $4 AND o.expires_at > $5 \
+               AND o.provider = 'gemini' AND o.mode = 'implicit' \
+               AND o.retention_secs IS NULL AND o.boundary = 'input-v2'",
+        )
+        .bind(ids)
+        .bind(scopes)
+        .bind(identity_hashes)
+        .bind(canonical_model_id)
+        .bind(u64_to_i64(not_expired_at_unix_secs, "native lookup cutoff")?)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        rows.into_iter().map(row_to_provider_record).collect()
     }
 
     async fn list_active_for_candidates(
@@ -301,6 +322,42 @@ impl PromptCacheObservationStore for PostgresStorage {
     }
 }
 
+fn row_to_provider_record(row: PgRow) -> StorageResult<ProviderPromptCacheObservationRecord> {
+    Ok(ProviderPromptCacheObservationRecord {
+        upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
+        provider: row.try_get("provider").map_err(map_sqlx_error)?,
+        canonical_model_id: row.try_get("canonical_model_id").map_err(map_sqlx_error)?,
+        mode: row.try_get("mode").map_err(map_sqlx_error)?,
+        isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
+        identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
+        boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
+        evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
+        observed_cached_tokens: row
+            .try_get::<Option<i64>, _>("observed_cached_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native cached tokens"))
+            .transpose()?,
+        observed_write_tokens: row
+            .try_get::<Option<i64>, _>("observed_write_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native write tokens"))
+            .transpose()?,
+        retention_secs: row
+            .try_get::<Option<i64>, _>("retention_secs")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native retention"))
+            .transpose()?,
+        expires_at_unix_secs: row
+            .try_get::<Option<i64>, _>("expires_at")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native expiry"))
+            .transpose()?,
+        last_observed_at_unix_secs: i64_to_u64(
+            row.try_get("last_observed_at").map_err(map_sqlx_error)?,
+            "native observed_at",
+        )?,
+    })
+}
 fn row_to_record(row: PgRow) -> StorageResult<PromptCacheObservationRecord> {
     Ok(PromptCacheObservationRecord {
         upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,

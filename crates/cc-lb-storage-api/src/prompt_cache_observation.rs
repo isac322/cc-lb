@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const MAX_PROVIDER_NATIVE_CANDIDATES: usize = 256;
+pub const MAX_GEMINI_PREFIX_HASHES: usize = 40;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptCacheObservationRecord {
     pub upstream_id: Uuid,
@@ -85,6 +87,10 @@ pub trait PromptCacheObservationStore: Send + Sync + 'static {
         })
     }
 
+    /// Newer observations replace the entire row. For Gemini implicit `input-v2`
+    /// with no provider retention, equal seconds favor the larger reported read
+    /// count (unreported ranks below zero), then later expiry. Other ties keep
+    /// the stored row.
     async fn upsert_provider_observation(
         &self,
         _record: &ProviderPromptCacheObservationRecord,
@@ -123,6 +129,25 @@ pub trait PromptCacheObservationStore: Send + Sync + 'static {
                 "PromptCacheObservationStore::list_active_provider_observations_for_candidates \
                  is not implemented"
                     .to_owned(),
+        })
+    }
+
+    /// Look up Gemini implicit `input-v2` rows with NULL retention and expiry
+    /// strictly after the cutoff. Each upstream must match its paired scope.
+    /// Hashes already include tenant isolation. Results are a set, not ranked:
+    /// callers recover prefix rank by identity hash, not by row position.
+    /// Empty inputs return no rows; otherwise at most [`MAX_PROVIDER_NATIVE_CANDIDATES`]
+    /// pairs and [`MAX_GEMINI_PREFIX_HASHES`] hashes are accepted.
+    async fn list_active_gemini_prefixes(
+        &self,
+        _candidates: &[(Uuid, String)],
+        _canonical_model_id: &str,
+        _identity_hashes: &[String],
+        _not_expired_at_unix_secs: u64,
+    ) -> StorageResult<Vec<ProviderPromptCacheObservationRecord>> {
+        Err(StorageError::Unavailable {
+            message: "PromptCacheObservationStore::list_active_gemini_prefixes is not implemented"
+                .to_owned(),
         })
     }
 

@@ -771,6 +771,10 @@ prompt_cache_observation_postgres_test!(
     provider_newer_unreported_counts_replace_prior_counts
 );
 prompt_cache_observation_postgres_test!(
+    prompt_cache_observation_gemini_prefixes_postgres,
+    gemini_prefixes
+);
+prompt_cache_observation_postgres_test!(
     prompt_cache_observation_hydrate_after_restart_filters_expired_postgres,
     hydrate_after_restart_filters_expired
 );

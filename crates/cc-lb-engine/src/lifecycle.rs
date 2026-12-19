@@ -1,6 +1,7 @@
 mod compat_realtime;
 mod compat_request;
 mod compat_response;
+mod gemini_cache;
 mod gemini_native;
 mod protocol_codec;
 pub(crate) use compat_request::CompatResponsePlan;
@@ -5583,15 +5584,32 @@ impl Lifecycle {
             &*self.clock,
         )
         .await;
-        let native_cache_scores = fetch_provider_native_cache_scores(
-            &view,
-            &principal.id,
-            request_kind,
-            &ctx.canonical_model_id,
-            cache_metadata.native_cache.as_ref(),
-            &*self.clock,
-        )
-        .await;
+        let gemini_matches =
+            if request_kind == RequestKind::GeminiGenerateContent && request_affinity.is_none() {
+                gemini_cache::lookup(
+                    &view,
+                    &principal.id,
+                    &ctx.canonical_model_id,
+                    &cache_metadata.gemini_prefixes,
+                    unix_secs(self.clock.now()),
+                )
+                .await
+            } else {
+                gemini_cache::Matches::default()
+            };
+        let native_cache_scores = if request_kind == RequestKind::GeminiGenerateContent {
+            gemini_matches.scores
+        } else {
+            fetch_provider_native_cache_scores(
+                &view,
+                &principal.id,
+                request_kind,
+                &ctx.canonical_model_id,
+                cache_metadata.native_cache.as_ref(),
+                &*self.clock,
+            )
+            .await
+        };
         // Synchronous routing region: no .await is permitted while `route_guard` is held.
         let route_span = tracing::info_span!(
             "proxy.route",
@@ -6682,6 +6700,32 @@ impl Lifecycle {
                     (*tokens, std::cmp::Reverse(candidate.upstream_id))
                 })
                 .map(|(candidate, _)| candidate.clone())
+        });
+        let hinted_candidate = hinted_candidate.or_else(|| {
+            // A successful placement is only a tie-breaker among eligible random
+            // finalists. Preserve explicit ordering and all retry candidates.
+            if gemini_matches.placements.is_empty()
+                || !session_hint_keys.is_empty()
+                || request_affinity.is_some()
+                || !matches!(router_pipeline.terminal, TerminalStrategy::Random)
+                || pipeline_result.candidates.len() < 2
+            {
+                return None;
+            }
+            pipeline_result
+                .candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let rank = gemini_matches.placements.get(&candidate.upstream_id)?;
+                    (!self.is_upstream_degraded_or_rate_limited(
+                        candidate.upstream_id,
+                        now_unix_secs,
+                        now_unix_millis,
+                    ))
+                    .then_some((rank, candidate))
+                })
+                .max_by_key(|(rank, _)| *rank)
+                .map(|(_, candidate)| candidate.clone())
         });
         let terminal_decision = match hinted_candidate {
             Some(hinted) => self.select_terminal_upstream(
@@ -8529,7 +8573,10 @@ impl Lifecycle {
             &routed.cache_bundle.cache_breakpoints,
             &routed.cache_bundle.cacheable_breakpoint_prefix_keys,
             routed.selected_cache_match.take(),
-            cache_metadata.native_cache.clone(),
+            cache_metadata
+                .native_cache
+                .clone()
+                .map(|native| gemini_cache::for_dispatch(native, &principal.id, routed.record)),
         );
         cache_metadata.cache_control_message_indices = routed
             .cache_bundle
@@ -10121,7 +10168,7 @@ impl Lifecycle {
                     .saturating_add(usage.cache_creation_input_tokens),
             );
         }
-        if !body_collect_failed
+        let completed_successfully = !body_collect_failed
             && parts.status.is_success()
             && !non_error_status_response_failed
             && !native_response_failed
@@ -10129,9 +10176,8 @@ impl Lifecycle {
             && !vertex_translation_failed
             && abnormal_stop.is_none()
             && !affinity_bind_failed
-            && buffered_transform_error.is_none()
-            && !response_affinity_context.session_hint_keys.is_empty()
-        {
+            && buffered_transform_error.is_none();
+        if completed_successfully && !response_affinity_context.session_hint_keys.is_empty() {
             self.record_provider_session_hint_keys(
                 response_affinity_context.capability.provider(),
                 &response_affinity_context.principal_id,
@@ -10140,6 +10186,8 @@ impl Lifecycle {
             );
         }
         if parts.status.is_success()
+            && (response_affinity_context.capability != ProviderCapability::GeminiGenerateContent
+                || completed_successfully)
             && let Some(context) = prompt_cache_observation_context.as_ref()
         {
             let now_unix_secs = unix_secs(self.clock.now());
@@ -14138,6 +14186,7 @@ impl Lifecycle {
                 && stream_upstream_error.is_none()
                 && stream_transform_error.is_none()
                 && !stream_provider_error_seen
+                && (response_affinity_context.capability != ProviderCapability::GeminiGenerateContent || !downstream_drop_guard.has_abnormal_stop())
                 && let Some(context) = prompt_cache_observation_context.as_ref()
             {
                 publish_provider_cache_observation(

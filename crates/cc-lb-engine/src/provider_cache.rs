@@ -26,7 +26,7 @@ pub(crate) fn analyze(
     model: &str,
     headers: &http::HeaderMap,
 ) -> Option<RequestNativeCacheObservation> {
-    analyze_with_openai_interpretation(capability, body, model, headers, None)
+    analyze_with_openai_interpretation(capability, body, model, headers, None, &mut Vec::new())
 }
 
 pub(crate) fn analyze_with_openai_interpretation(
@@ -35,13 +35,16 @@ pub(crate) fn analyze_with_openai_interpretation(
     model: &str,
     headers: &http::HeaderMap,
     modern_interpretation: Option<Option<&crate::cache_keepalive::openai::Interpretation>>,
+    gemini_prefixes: &mut Vec<String>,
 ) -> Option<RequestNativeCacheObservation> {
     let started = Instant::now();
     let mut observation = match capability {
         ProviderCapability::OpenaiResponses => {
             analyze_openai(body, model, headers, modern_interpretation)?
         }
-        ProviderCapability::GeminiGenerateContent => analyze_gemini(body, model),
+        ProviderCapability::GeminiGenerateContent => {
+            analyze_gemini_prefixes(body, model, gemini_prefixes)
+        }
         _ => return None,
     };
     observation.analysis_ms = Some(started.elapsed().as_secs_f64() * 1_000.0);
@@ -172,10 +175,27 @@ fn analyze_openai(
     })
 }
 
+#[cfg(test)]
 fn analyze_gemini(body: &Value, model: &str) -> RequestNativeCacheObservation {
-    let explicit_resource = body
-        .get("cachedContent")
-        .or_else(|| body.pointer("/request/cachedContent"))
+    analyze_gemini_prefixes(body, model, &mut Vec::new())
+}
+
+fn analyze_gemini_prefixes(
+    body: &Value,
+    model: &str,
+    prefixes: &mut Vec<String>,
+) -> RequestNativeCacheObservation {
+    let request = body
+        .get("request")
+        .filter(|v| v.is_object())
+        .unwrap_or(body);
+    let explicit_resource = [body, request]
+        .into_iter()
+        .find_map(|value| {
+            value
+                .get("cachedContent")
+                .or_else(|| value.get("cached_content"))
+        })
         .and_then(Value::as_str)
         .filter(|resource| !resource.is_empty());
     let supported_model = if explicit_resource.is_some() {
@@ -206,7 +226,10 @@ fn analyze_gemini(body: &Value, model: &str) -> RequestNativeCacheObservation {
                 .map(|project| truncate(project, MAX_SCOPE_BYTES));
             (project, Some(hash_identity(resource)))
         })
-        .unwrap_or_else(|| (None, gemini_implicit_prefix_hash(body)));
+        .unwrap_or_else(|| {
+            gemini_input_prefixes(request, prefixes);
+            (None, prefixes.last().cloned())
+        });
     RequestNativeCacheObservation {
         provider: "gemini".to_owned(),
         mode: mode.to_owned(),
@@ -246,14 +269,21 @@ fn supports_gemini_cache(model: &str) -> bool {
 fn gemini_supports_implicit_cache(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     let family = lower.rsplit('/').next().unwrap_or(&lower);
-    family == "gemini-4" || family.starts_with("gemini-4-") || supports_gemini_cache(model)
+    matches!(family, "gemini-helium" | "gemini-4")
+        || family.starts_with("gemini-4-")
+        || supports_gemini_cache(model)
 }
 
-fn gemini_implicit_prefix_hash(body: &Value) -> Option<String> {
-    let request = body
-        .get("request")
-        .filter(|request| request.is_object())
-        .unwrap_or(body);
+// A previous request ends at a content boundary. Hash the input once, retaining
+// the last eight boundaries and 1, 3, 7, ... for older branches. A u32 history
+// therefore needs at most 40 keys. Do not route on a shared tool template alone.
+fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<String>) {
+    let Some(contents) = request.get("contents").and_then(Value::as_array) else {
+        return;
+    };
+    if contents.is_empty() || contents.len() > u32::MAX as usize {
+        return;
+    }
     let system = request
         .get("systemInstruction")
         .or_else(|| request.get("system_instruction"))
@@ -262,22 +292,26 @@ fn gemini_implicit_prefix_hash(body: &Value) -> Option<String> {
         .get("tools")
         .and_then(Value::as_array)
         .filter(|tools| !tools.is_empty());
-    let leading_content = request
-        .get("contents")
-        .and_then(Value::as_array)
-        .and_then(|contents| {
-            // A lone user turn without an explicit fixed prefix is not a reliable
-            // affinity anchor. Once history exists, use its first turn so suffix
-            // edits and appended turns do not disturb affinity.
-            (contents.len() > 1).then(|| contents.first()).flatten()
-        });
-    if system.is_none() && tools.is_none() && leading_content.is_none() {
-        return None;
-    }
+    let tool_config = request
+        .get("toolConfig")
+        .or_else(|| request.get("tool_config"));
     let mut digest = Sha256::new();
-    digest.update(b"cc-lb-gemini-implicit-prefix-v1\0");
-    serde_json::to_writer(DigestWriter(&mut digest), &(system, tools, leading_content)).ok()?;
-    Some(encode_identity(digest))
+    digest.update(b"cc-lb-gemini-input-v2\0");
+    if serde_json::to_writer(DigestWriter(&mut digest), &(system, tools, tool_config)).is_err() {
+        return;
+    }
+    for (index, content) in contents.iter().enumerate() {
+        digest.update([0]);
+        if !content.is_object()
+            || serde_json::to_writer(DigestWriter(&mut digest), content).is_err()
+        {
+            prefixes.clear();
+            return;
+        }
+        if contents.len() - index <= 8 || (index + 2).is_power_of_two() {
+            prefixes.push(encode_identity(digest.clone()));
+        }
+    }
 }
 
 struct DigestWriter<'a>(&'a mut Sha256);
@@ -299,9 +333,25 @@ fn supports_older_openai_cache(model: &str) -> bool {
         .iter()
         .any(|prefix| lower.starts_with(prefix))
 }
-fn gemini_minimum_tokens(model: &str) -> u64 {
-    if model.to_ascii_lowercase().contains("gemini-2.5") {
+pub(crate) fn gemini_minimum_tokens(model: &str) -> u64 {
+    let model = model.rsplit('/').next().unwrap_or(model);
+    if model.starts_with("gemini-2.5") {
         2_048
+    } else if [
+        "gemini-3-flash-preview",
+        "gemini-3.0-flash-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+    ]
+    .iter()
+    .any(|prefix| {
+        model == *prefix
+            || model
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('-'))
+    }) {
+        6_144
     } else {
         4_096
     }
@@ -367,15 +417,16 @@ fn hash_identity(value: &str) -> String {
     encode_identity(digest)
 }
 
-fn encode_identity(digest: Sha256) -> String {
+pub(crate) fn encode_identity(digest: Sha256) -> String {
     let digest = digest.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
+    let mut encoded = String::with_capacity(7 + digest.len() * 2);
+    encoded.push_str("sha256:");
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for byte in digest {
         encoded.push(char::from(HEX[usize::from(byte >> 4)]));
         encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    format!("sha256:{encoded}")
+    encoded
 }
 
 fn truncate(value: &str, max_bytes: usize) -> String {
@@ -600,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_implicit_cache_hash_tracks_the_leading_prefix_not_the_tail() {
+    fn gemini_implicit_cache_distinguishes_branches_and_matches_shared_history() {
         let original: Value = serde_json::from_str(
             r#"{"systemInstruction":{"parts":[{"text":"system"}]},"tools":[{"a":1,"b":2}],"contents":[{"role":"user","parts":[{"text":"first"}]},{"parts":[{"text":"old tail"}]}]}"#,
         )
@@ -614,18 +665,28 @@ mod tests {
             "gemini-3-flash",
             "gemini-4",
             "gemini-4-argon",
+            "gemini-helium",
         ] {
-            let observed = analyze_gemini(&original, model);
+            let mut prior = Vec::new();
+            let observed = analyze_gemini_prefixes(&original, model, &mut prior);
             let hash = observed.identity_hash.expect("implicit prefix hash");
             assert_eq!(hash.len(), 71);
             assert_eq!(observed.mode, "implicit");
             assert_eq!(observed.retention_secs, None);
             assert_eq!(observed.evidence, RequestCacheEvidence::Unreported);
             let wrapped = json!({"request": &extended});
-            assert_eq!(
-                analyze_gemini(&wrapped, model).identity_hash.as_deref(),
-                Some(hash.as_str())
-            );
+            let mut branch = Vec::new();
+            analyze_gemini_prefixes(&wrapped, model, &mut branch);
+            assert_eq!(prior[0], branch[0]);
+            assert!(!branch.contains(&hash));
+            let mut continued = original.clone();
+            continued["contents"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"parts":[{"text":"next"}]}));
+            let mut continuation = Vec::new();
+            analyze_gemini_prefixes(&continued, model, &mut continuation);
+            assert_eq!(continuation[1], hash);
 
             for (pointer, changed) in [
                 ("/systemInstruction/parts/0/text", json!("new system")),
@@ -643,6 +704,24 @@ mod tests {
         for model in ["gemini-1.5-pro", "gemini-40"] {
             assert_eq!(analyze_gemini(&original, model).identity_hash, None);
         }
+    }
+
+    #[test]
+    fn gemini_long_history_retains_first_and_recent_inputs_without_unbounded_keys() {
+        let contents: Vec<_> = (0..1000)
+            .map(|n| json!({"parts":[{"text":n.to_string()}]}))
+            .collect();
+        let mut keys = Vec::new();
+        gemini_input_prefixes(&json!({"contents":contents}), &mut keys);
+        assert!(keys.len() <= 40);
+        for end in [1, 3, 7, 998, 1000] {
+            let id = analyze_gemini(&json!({"contents":&contents[..end]}), "gemini-helium")
+                .identity_hash
+                .unwrap();
+            assert!(keys.contains(&id));
+        }
+        assert_eq!(gemini_minimum_tokens("gemini-3.1-pro-preview"), 6144);
+        assert_eq!(gemini_minimum_tokens("gemini-helium"), 4096);
     }
 
     #[test]

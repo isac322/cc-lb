@@ -593,6 +593,10 @@ prompt_cache_observation_sqlite_test!(
     provider_newer_unreported_counts_replace_prior_counts
 );
 prompt_cache_observation_sqlite_test!(
+    prompt_cache_observation_gemini_prefixes_sqlite,
+    gemini_prefixes
+);
+prompt_cache_observation_sqlite_test!(
     prompt_cache_observation_hydrate_after_restart_filters_expired_sqlite,
     hydrate_after_restart_filters_expired
 );

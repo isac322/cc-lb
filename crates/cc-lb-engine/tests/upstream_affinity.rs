@@ -1,5 +1,7 @@
 #[path = "upstream_affinity/codex_compaction.rs"]
 mod codex_compaction;
+#[path = "upstream_affinity/gemini_implicit.rs"]
+mod gemini_implicit;
 
 use crate::common::{TestAuthn, TestLifecycleBus, TestState, collect_body, messages_request};
 use crate::lifecycle_client_disconnect::client_disconnect_support::{
@@ -7545,10 +7547,15 @@ impl cc_lb_control::SubscriptionQuotaCacheLike for QaSubscriptionQuotaCache {
 }
 
 fn sub_pref_principal_view() -> Arc<cc_lb_control::api_keys::principal_view::PrincipalView> {
+    sub_pref_view_with_terminal(cc_lb_domain::TerminalStrategy::FirstPick)
+}
+
+fn sub_pref_view_with_terminal(
+    terminal: cc_lb_domain::TerminalStrategy,
+) -> Arc<cc_lb_control::api_keys::principal_view::PrincipalView> {
     use cc_lb_control::api_keys::principal_view::{
         DialectCache, PrincipalView, RouterPipelineCache,
     };
-    use cc_lb_domain::TerminalStrategy;
     use cc_lb_engine::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
     use cc_lb_routing::FilterPlugin;
 
@@ -7557,7 +7564,7 @@ fn sub_pref_principal_view() -> Arc<cc_lb_control::api_keys::principal_view::Pri
     ));
     let pipeline = Arc::new(RouterPipelineCache {
         user_filters: vec![filter],
-        terminal: TerminalStrategy::FirstPick,
+        terminal,
         instantiation_error: None,
         provider_filters: None,
     });
