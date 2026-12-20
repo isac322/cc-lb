@@ -88,6 +88,7 @@ export function UsageReportSetupProgress({
 }: {
   upstream: Pick<Upstream, 'wif_principal'>;
 }) {
+  if (!upstream.wif_principal) return null;
   const { steps, done, total } = usageReportSetup(upstream);
   const firstOpen = steps.findIndex((s) => !s.done);
   return (

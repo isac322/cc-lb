@@ -775,7 +775,9 @@ function ConnectDialogBody({
             <ProviderStep
               provider={provider}
               wifIdentityId={initialWifIdentityId}
-              loading={Boolean(initialWifIdentityId) && catalogQ.isLoading}
+              loading={
+                Boolean(initialWifIdentityId) && Boolean(catalogQ?.isLoading)
+              }
               allowedProviders={(() => {
                 if (!initialWifIdentityId) return undefined;
                 const entry = catalogQ?.data?.wif_runtime?.identities.find(

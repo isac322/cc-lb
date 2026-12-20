@@ -30,7 +30,9 @@ function CopyIdButton({ value, label }: { value: string; label: string }) {
       size="sm"
       variant="ghost"
       aria-label={`Copy ${label}`}
-      iconLeft={copied ? <Check className="text-ok" /> : <Copy />}
+      iconLeft={
+        copied ? <Check className="text-traffic-success-text" /> : <Copy />
+      }
       onClick={() => void copy(value)}
     >
       {copied ? 'Copied' : 'Copy'}
@@ -136,7 +138,6 @@ function exchangeSummary(wif: WifConfig): {
 export function WifDetailSection({
   upstream,
   canEdit,
-  canUpdateTarget = false,
   canRecheck = false,
   canSwitchToStoredSecret = false,
   applyErrorOverride,
@@ -149,7 +150,6 @@ export function WifDetailSection({
 }: {
   upstream: Upstream;
   canEdit: boolean;
-  canUpdateTarget?: boolean;
   canRecheck?: boolean;
   canSwitchToStoredSecret?: boolean;
   applyErrorOverride?: string | null;
@@ -285,8 +285,6 @@ export function WifDetailSection({
         null)
       : (upstream.vertex?.quota_project_id ?? null);
 
-  const allowEditAction =
-    canEdit || (upstream.kind === 'vertex_credential' && canUpdateTarget);
   const workspaceIdValue =
     principal?.workspace?.id ?? configuredAnthropicWorkspace;
 
@@ -307,7 +305,7 @@ export function WifDetailSection({
         </>
       }
       action={
-        allowEditAction ||
+        canEdit ||
         canRecheck ||
         (canSwitchToStoredSecret && onSwitchToStoredSecret) ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -322,7 +320,7 @@ export function WifDetailSection({
                 {recheck.isPending ? 'Checking…' : 'Re-check'}
               </Button>
             ) : null}
-            {allowEditAction ? (
+            {canEdit ? (
               <Button size="sm" iconLeft={<ShieldCheck />} onClick={onEditWif}>
                 Edit WIF
               </Button>
@@ -408,10 +406,13 @@ export function WifDetailSection({
         ) : null}
       </DetailFacts>
 
-      {!principal && !missingCred ? (
+      {!isVerified && !missingCred ? (
         <p className="mt-2 text-caption text-text-faint">
-          Not yet verified — run Re-check to inspect granted scopes and account
-          details.
+          Not yet verified — run Re-check to verify credentials
+          {upstream.kind === 'anthropic_api_key'
+            ? ' and inspect granted scopes'
+            : ''}
+          .
         </p>
       ) : null}
 

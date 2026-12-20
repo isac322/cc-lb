@@ -68,6 +68,7 @@ import {
   ConfirmDialog,
   cx,
   EmptyState,
+  Hint,
   IconButton,
   Notice,
   SegmentedControl,
@@ -1715,6 +1716,7 @@ export function DetailView({
   const canEdit = can('upstreams:update');
   const canDelete = can('upstreams:delete');
   const canReplace = can('upstream_credentials:update');
+  const canUpdateOpenaiOrgKey = can('openai_org_credential:update');
   const canEditVertexTarget = canEdit && upstream.vertex?.express === false;
   const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
@@ -3671,7 +3673,6 @@ export function DetailView({
             <WifDetailSection
               upstream={upstream}
               canEdit={canReplace}
-              canUpdateTarget={canEditVertexTarget}
               canRecheck={canRecheck}
               canSwitchToStoredSecret={canReplace}
               applyErrorOverride={
@@ -3686,7 +3687,7 @@ export function DetailView({
                 usageScopeMissing ? () => setUsageLinkOpen(true) : undefined
               }
               onOpenOpenaiReporting={
-                upstream.kind === 'openai_api_key'
+                upstream.kind === 'openai_api_key' && canUpdateOpenaiOrgKey
                   ? () => setOpenaiDrawerOpen(true)
                   : undefined
               }
@@ -3736,15 +3737,23 @@ export function DetailView({
                           : 'Install credential'}
                       </Button>
                     ) : null}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      disabled={Boolean(wifSwitchDisabledHint)}
-                      title={wifSwitchDisabledHint}
-                      onClick={() => setWifSwitchOpen(true)}
-                    >
-                      Switch to WIF
-                    </Button>
+                    {wifSwitchDisabledHint ? (
+                      <Hint label={wifSwitchDisabledHint}>
+                        <span>
+                          <Button size="sm" variant="ghost" disabled>
+                            Switch to WIF
+                          </Button>
+                        </span>
+                      </Hint>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setWifSwitchOpen(true)}
+                      >
+                        Switch to WIF
+                      </Button>
+                    )}
                   </div>
                 ) : !canReplace && canEditVertexTarget ? (
                   <Button size="sm" onClick={() => setReplaceOpen(true)}>
@@ -3799,7 +3808,7 @@ export function DetailView({
               }
               wifSwitchDisabledHint={wifSwitchDisabledHint}
               onOpenOpenaiReporting={
-                upstream.kind === 'openai_api_key'
+                upstream.kind === 'openai_api_key' && canUpdateOpenaiOrgKey
                   ? () => setOpenaiDrawerOpen(true)
                   : undefined
               }

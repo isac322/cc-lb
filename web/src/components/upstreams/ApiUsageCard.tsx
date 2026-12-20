@@ -1,5 +1,5 @@
 import { Check, Copy, Fingerprint, KeyRound } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -192,7 +192,10 @@ function CreditMeterBar({ grant }: { grant: CreditGrantUsage }) {
       aria-label={`Credit usage ${fmtUsdCents(spent)} of ${fmtUsdCents(total)}`}
     >
       <div className="h-1.5 w-full overflow-hidden bg-progress-track">
-        <div className="h-full bg-ok" style={{ width: `${usedPct}%` }} />
+        <div
+          className="h-full bg-text-muted"
+          style={{ width: `${usedPct}%` }}
+        />
       </div>
       <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-text-faint tabular-nums">
         <span>{fmtUsdCents(spent)} used</span>
@@ -314,20 +317,30 @@ function CreditBudgetEditor({
     setBudgetOpen(true);
   };
 
-  // Seed draft when parent opens editor externally.
-  if (budgetOpen && budgetTotal === '' && creditGrant) {
-    setBudgetTotal(String(creditGrant.total_amount_usd_micros / 1_000_000));
-    setBudgetBaseline(
-      creditGrant.baseline_spent_usd_micros > 0
-        ? String(creditGrant.baseline_spent_usd_micros / 1_000_000)
-        : '',
-    );
-    setBudgetLabel(creditGrant.label ?? '');
-    setBudgetTrackingStart(
-      unixSecsToDateInput(creditGrant.tracking_start_unix_secs),
-    );
-    setBudgetExpires(unixSecsToDateInput(creditGrant.expires_at_unix_secs));
-  }
+  // Seed draft once whenever the editor transitions closed -> open.
+  const prevOpenRef = useRef(false);
+  useEffect(() => {
+    if (budgetOpen && !prevOpenRef.current) {
+      setBudgetTotal(
+        creditGrant
+          ? String(creditGrant.total_amount_usd_micros / 1_000_000)
+          : '',
+      );
+      setBudgetBaseline(
+        creditGrant && creditGrant.baseline_spent_usd_micros > 0
+          ? String(creditGrant.baseline_spent_usd_micros / 1_000_000)
+          : '',
+      );
+      setBudgetLabel(creditGrant?.label ?? '');
+      setBudgetTrackingStart(
+        unixSecsToDateInput(creditGrant?.tracking_start_unix_secs),
+      );
+      setBudgetExpires(unixSecsToDateInput(creditGrant?.expires_at_unix_secs));
+      setBudgetError(null);
+      setConfirmRemove(false);
+    }
+    prevOpenRef.current = budgetOpen;
+  }, [budgetOpen, creditGrant]);
 
   const saveBudget = async () => {
     const totalUsd = Number(budgetTotal.trim());
@@ -640,10 +653,11 @@ function OpenAiReportingDrawer({
         });
       }
       const needsScopeBind =
-        trimmedOrg !== (initialOrgId ?? '') ||
-        trimmedProject !== (initialProjectId ?? '');
+        canBindScope &&
+        (trimmedOrg !== (initialOrgId ?? '') ||
+          trimmedProject !== (initialProjectId ?? ''));
       if (needsScopeBind) {
-        if (upstreamId && upstreamSpecRevision !== undefined && canBindScope) {
+        if (upstreamId && upstreamSpecRevision !== undefined) {
           await updateUpstream.mutateAsync({
             id: upstreamId,
             spec_revision: upstreamSpecRevision,
@@ -664,6 +678,11 @@ function OpenAiReportingDrawer({
         }
       } else if (trimmedKey) {
         toast.success(`Saved reporting key for ${trimmedOrg}`);
+      } else {
+        setOrgError(
+          'Enter an OpenAI organization admin key (sk-admin-...) to save.',
+        );
+        return;
       }
       setOrgKeyInput('');
       onOpenChange(false);
@@ -711,20 +730,31 @@ function OpenAiReportingDrawer({
             {orgError}
           </Notice>
         ) : null}
-        <Field label="OpenAI organization ID">
+        <Field
+          label="OpenAI organization ID"
+          hint={
+            !canBindScope
+              ? 'Read-only without upstreams:update permission.'
+              : undefined
+          }
+        >
           <input
             aria-label="OpenAI organization ID"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="org-..."
             spellCheck={false}
             value={orgInput}
-            disabled={busy}
+            disabled={busy || !canBindScope}
             onChange={(e) => setOrgInput(e.target.value)}
           />
         </Field>
         <Field
           label="Project ID (optional)"
-          hint="Restrict reported usage and costs to a single OpenAI project."
+          hint={
+            !canBindScope
+              ? 'Read-only without upstreams:update permission.'
+              : 'Restrict reported usage and costs to a single OpenAI project.'
+          }
         >
           <input
             aria-label="OpenAI project ID"
@@ -732,7 +762,7 @@ function OpenAiReportingDrawer({
             placeholder="proj_..."
             spellCheck={false}
             value={projectInput}
-            disabled={busy}
+            disabled={busy || !canBindScope}
             onChange={(e) => setProjectInput(e.target.value)}
           />
         </Field>
@@ -1154,7 +1184,7 @@ export function ApiUsageCard({
       action={estimated && setupAction ? setupAction : action}
     >
       <div className="flex flex-col gap-4">
-        {openaiDrawerOpen && showOpenaiOrgCta && canUpdateOpenaiOrgKey ? (
+        {openaiDrawerOpen && canUpdateOpenaiOrgKey ? (
           <OpenAiReportingDrawer
             open={openaiDrawerOpen}
             onOpenChange={setOpenaiDrawerOpen}
@@ -1257,7 +1287,7 @@ export function ApiUsageCard({
           provider={effectiveProvider}
           month={month}
           provenance={provenance}
-          creditGrant={canEditBudget && upstreamId ? null : creditGrant}
+          creditGrant={null}
           isLoading={monthLoading}
           loadError={monthError}
           vertexBillingHref={vertexBillingHref}
@@ -1280,20 +1310,13 @@ export function ApiUsageCard({
             serviceAccountEmail={vertexServiceAccountEmail}
           />
         ) : null}
-        {creditGrant &&
-        !creditGrant.superseded_by_billing_stop &&
-        canEditBudget &&
-        upstreamId ? (
+        {creditGrant && !creditGrant.superseded_by_billing_stop ? (
           <CreditGrantWell
             grant={creditGrant}
             sourceLabel={reported ? 'Reported' : 'Estimated'}
             canEdit={canEditBudget && Boolean(upstreamId) && !isBudgetOpen}
             onEdit={() => setBudgetOpen(true)}
           />
-        ) : creditGrant &&
-          !creditGrant.superseded_by_billing_stop &&
-          !nativeProvider ? (
-          <CreditMeterBar grant={creditGrant} />
         ) : null}
         {canEditBudget &&
         upstreamId &&

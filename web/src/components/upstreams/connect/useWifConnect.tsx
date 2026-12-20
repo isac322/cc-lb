@@ -1904,7 +1904,7 @@ export function useWifConnect({
                         loading={inspectLoading && !splitMode}
                         iconLeft={
                           promptCopied ? (
-                            <Check className="text-ok" />
+                            <Check className="text-traffic-success-text" />
                           ) : (
                             <Copy />
                           )
@@ -1965,7 +1965,7 @@ export function useWifConnect({
                   >
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-body-sm">
                       <Check
-                        className="size-3.5 shrink-0 text-ok"
+                        className="size-3.5 shrink-0 text-traffic-success-text"
                         aria-hidden="true"
                       />
                       {parsedSummaryTokens(parsedHandoff).map((token) => (
@@ -2213,7 +2213,7 @@ export function useWifConnect({
                 busy={busy}
                 hideIdentitySelector
                 hideGoogleExchangeSelector
-                showAnthropicQuickFill
+                showAnthropicQuickFill={!isReplace}
                 enforcePreflight
               />
 
