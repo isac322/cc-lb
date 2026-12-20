@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const PRINCIPAL_PROD = 'prn-prod';
 const PRINCIPAL_HUMAN = 'prn-human';
@@ -229,6 +229,15 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
 
     await page.getByTestId('principal-filter-trigger').click();
     await expect(page.getByTestId('principal-filter-popover')).toBeVisible();
+    await expect
+      .poll(() =>
+        uiSdkFor(page).read({
+          component: 'popover',
+          label: 'Filter',
+          state: { open: true },
+        }),
+      )
+      .toHaveLength(1);
     await page.getByRole('button', { name: /Disabled only/ }).click();
     await expect(page.getByTestId('principal-active-filter-pill')).toContainText('Disabled');
     await expect(page.locator('aside button', { hasText: 'ci-eval-runner' })).toBeVisible();
@@ -284,7 +293,15 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     await page.getByTestId('open-openai-compat-drawer').click();
     await expect(page.getByTestId('openai-oauth-compat-drawer')).toBeVisible();
     await expect(page.getByTestId('openai-oauth-compat-overrides-toggle')).toContainText('Overrides only (2)');
+    const readCompatDrawer = () =>
+      uiSdkFor(page).read({
+        component: 'dialog',
+        label: 'Public OpenAI API compatibility',
+        state: { open: true },
+      });
+    await expect.poll(readCompatDrawer).toHaveLength(1);
     await page.getByRole('dialog', { name: 'Public OpenAI API compatibility' }).getByRole('button', { name: 'Close' }).click();
+    await expect.poll(readCompatDrawer).toHaveLength(0);
 
     // 5. Exception-first Access on unrestricted principal
     await page.locator('aside button', { hasText: 'isac-macbook' }).click();
@@ -332,8 +349,12 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
 
     await page.getByTestId('upstream-sort-trigger').click();
     await expect(page.getByTestId('upstream-sort-popover')).toBeVisible();
+    const readOpenSort = () =>
+      uiSdkFor(page).read({ component: 'popover', state: { open: true } });
+    await expect.poll(readOpenSort).toHaveLength(1);
     await page.getByRole('button', { name: 'Name (A–Z)' }).click();
     await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
+    await expect.poll(readOpenSort).toHaveLength(0);
 
     expect(errors).toEqual([]);
   });

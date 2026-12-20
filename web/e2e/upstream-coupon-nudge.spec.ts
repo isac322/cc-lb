@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const NOW = Date.parse('2026-12-10T12:00:00Z') / 1000;
 
@@ -275,8 +275,10 @@ async function installProviderFixture(
         scopes: [],
       });
     }
-    if (path === '/admin/v1/upstreams/limit-resets') {
-      return json({
+    const couponDetail =
+      /^\/admin\/v1\/upstreams\/([^/]+)\/limit-resets$/.exec(path);
+    if (path === '/admin/v1/upstreams/limit-resets' || couponDetail) {
+      const payload = {
         upstreams: fleet.map((entry) =>
           entry.coupon.provider === 'openai'
             ? {
@@ -348,7 +350,12 @@ async function installProviderFixture(
                 },
               },
         ),
-      });
+      };
+      if (!couponDetail) return json(payload);
+      const coupon = payload.upstreams.find(
+        (entry) => entry.upstream_id === couponDetail[1],
+      );
+      if (coupon) return json(coupon);
     }
     if (path === '/admin/v1/principals') {
       return json({ principals: [{ id: 'p1', name: 'Main principal' }] });
@@ -595,11 +602,10 @@ test('Anthropic Upstreams table highlights before-reset and 24h expiry coupons',
   await expect(
     page.getByRole('button', { name: /^Coupons for Claude Max · full:/ }),
   ).toHaveAttribute('data-nudge', 'quiet');
-  await expect(
-    page.getByRole('button', {
-      name: /^Coupons for Claude Max · before reset:/,
-    }),
-  ).toHaveAttribute('data-expires-soon', 'true');
+  const beforeReset = page.getByRole('button', {
+    name: /^Coupons for Claude Max · before reset:/,
+  });
+  await expect(beforeReset).toHaveAttribute('data-expires-soon', 'true');
   await expect(
     page.getByRole('button', { name: /^Coupons for Claude Max · 4h expiry:/ }),
   ).toHaveAttribute('data-expires-soon', 'true');
@@ -613,4 +619,23 @@ test('Anthropic Upstreams table highlights before-reset and 24h expiry coupons',
   await table.screenshot({
     path: testInfo.outputPath('anthropic-table-1440-dark.png'),
   });
+
+  // The highlighted entry opens the coupon review for its own upstream.
+  await beforeReset.click();
+  const couponDialog = page.getByRole('dialog', { name: 'Use a reset coupon?' });
+  await expect(
+    couponDialog.getByText('Claude Max · before reset', { exact: true }),
+  ).toBeVisible();
+  await expect(
+    couponDialog.getByText('Expires', { exact: true }),
+  ).toBeVisible();
+  const sdk = uiSdkFor(page);
+  const openCouponDialog = {
+    component: 'dialog',
+    label: 'Use a reset coupon?',
+    state: { open: true },
+  };
+  await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(1);
+  await couponDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(0);
 });

@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/queries';
 import * as queries from '../../lib/queries';
 import { idleMutation } from '../../lib/test-utils/hook-results';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { InlineNameEditor } from './InlineNameEditor';
 
 vi.mock('../../lib/queries', async () => {
@@ -41,14 +42,30 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe('InlineNameEditor commit boundary', () => {
-  test('submits one rename when Enter is followed by blur', () => {
-    render(<InlineNameEditor upstream={upstream} />);
+  test('submits one rename when Enter is followed by blur', async () => {
+    const user = createSdkUser();
+    const { sdk: agent } = user;
+    render(
+      <>
+        <InlineNameEditor upstream={upstream} />
+        <button type="button">Next control</button>
+      </>,
+    );
 
-    fireEvent.click(screen.getByText(upstream.name));
-    const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'Renamed upstream' } });
-    fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
-    fireEvent.blur(input);
+    await user.click(screen.getByText(upstream.name));
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    expect(document.activeElement).toBe(input);
+    const [editor] = await agent.query({ kind: 'input' });
+    if (!editor) throw new Error('Expected the SDK name editor');
+    await agent.act([
+      { ref: editor.ref, action: 'setValue', args: ['Renamed upstream'] },
+    ]);
+    expect(input.value).toBe('Renamed upstream');
+    await user.keyboard('{Enter}');
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Next control' }),
+    );
 
     expect(mutate).toHaveBeenCalledTimes(1);
     expect(mutate).toHaveBeenCalledWith(
@@ -61,13 +78,23 @@ describe('InlineNameEditor commit boundary', () => {
     );
   });
 
-  test('still saves a changed name on blur', () => {
-    render(<InlineNameEditor upstream={upstream} />);
+  test('still saves a changed name on blur', async () => {
+    const user = createSdkUser();
+    render(
+      <>
+        <InlineNameEditor upstream={upstream} />
+        <button type="button">Next control</button>
+      </>,
+    );
 
-    fireEvent.click(screen.getByText(upstream.name));
+    await user.click(screen.getByText(upstream.name));
     const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'Blurred rename' } });
-    fireEvent.blur(input);
+    await user.clear(input);
+    await user.type(input, 'Blurred rename');
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Next control' }),
+    );
 
     expect(mutate).toHaveBeenCalledTimes(1);
     expect(mutate).toHaveBeenCalledWith(
@@ -80,23 +107,32 @@ describe('InlineNameEditor commit boundary', () => {
     );
   });
 
-  test('cancels an edited name with Escape without saving on blur', () => {
-    render(<InlineNameEditor upstream={upstream} />);
+  test('cancels an edited name with Escape without saving on blur', async () => {
+    const user = createSdkUser();
+    render(
+      <>
+        <InlineNameEditor upstream={upstream} />
+        <button type="button">Next control</button>
+      </>,
+    );
 
-    fireEvent.click(screen.getByText(upstream.name));
+    await user.click(screen.getByText(upstream.name));
     const input = screen.getByRole('textbox');
-    fireEvent.change(input, { target: { value: 'Do not save' } });
-    fireEvent.keyDown(input, { key: 'Escape', code: 'Escape' });
-    fireEvent.blur(input);
+    await user.clear(input);
+    await user.type(input, 'Do not save');
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: 'Next control' }));
+    expect(screen.queryByRole('textbox')).toBeNull();
 
     expect(mutate).not.toHaveBeenCalled();
     expect(screen.getByText(upstream.name)).toBeDefined();
   });
 
-  test('keeps the page-title typography instead of boxed input chrome', () => {
+  test('keeps the page-title typography instead of boxed input chrome', async () => {
+    const user = createSdkUser();
     render(<InlineNameEditor upstream={upstream} />);
 
-    fireEvent.click(screen.getByText(upstream.name));
+    await user.click(screen.getByText(upstream.name));
     const input = screen.getByRole('textbox');
 
     expect(input.className).toContain('text-title-page');

@@ -1,12 +1,10 @@
 import {
   cleanup,
-  fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../lib/api';
 import { deriveCouponNudge } from '../../lib/couponNudge';
@@ -27,6 +25,7 @@ import {
   pendingQuery,
   successQuery,
 } from '../../lib/test-utils/hook-results';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { makeOauthUpstream } from '../../lib/test-utils/warmup-fixtures';
 import { type CouponNudgeState, useCouponNudge } from './CouponNudge';
 import { LimitResetAction } from './LimitResetAction';
@@ -263,6 +262,7 @@ for (const provider of ['anthropic', 'openai'] as const) {
     });
 
     it('keeps late credential and inventory discovery on History until explicitly opened', async () => {
+      const user = createSdkUser();
       observe(undefined, [], { pending: true });
       const view = render(
         <LimitResetAction
@@ -292,7 +292,7 @@ for (const provider of ['anthropic', 'openai'] as const) {
       expect(
         screen.getByRole('dialog', { name: 'Reset activity' }),
       ).toBeDefined();
-      fireEvent.click(screen.getByRole('button', { name: 'View coupons' }));
+      await user.click(screen.getByRole('button', { name: 'View coupons' }));
       expect(
         await screen.findByRole('dialog', { name: 'Use a reset coupon?' }),
       ).toBeDefined();
@@ -331,6 +331,7 @@ for (const provider of ['anthropic', 'openai'] as const) {
     );
 
     it('prioritizes an unresolved operation over empty or disconnected inventory', async () => {
+      const user = createSdkUser();
       vi.mocked(loadPendingLimitResetOp).mockReturnValue({
         upstream_id: upstream.id,
         account_id: 'account',
@@ -352,11 +353,11 @@ for (const provider of ['anthropic', 'openai'] as const) {
         await screen.findByRole('dialog', { name: 'Reset not confirmed' }),
       ).toBeDefined();
       expect(screen.queryByRole('button', { name: 'Use coupon' })).toBeNull();
-      fireEvent.click(screen.getByRole('button', { name: 'History' }));
+      await user.click(screen.getByRole('button', { name: 'History' }));
       expect(
         await screen.findByRole('dialog', { name: 'Reset activity' }),
       ).toBeDefined();
-      fireEvent.click(
+      await user.click(
         screen.getByRole('button', { name: 'Review pending reset' }),
       );
       expect(
@@ -369,6 +370,7 @@ for (const provider of ['anthropic', 'openai'] as const) {
 
 describe('approved nonblocking guidance', () => {
   it('keeps caution guidance enabled and frozen during a claim', async () => {
+    const user = createSdkUser();
     const data = inventory('anthropic');
     const windows = quota(100, 8 * 60);
     observe(data, windows);
@@ -388,7 +390,7 @@ describe('approved nonblocking guidance', () => {
     const guidance = group.textContent;
     const confirm = screen.getByRole('button', { name: 'Use coupon' });
     expect((confirm as HTMLButtonElement).disabled).toBe(false);
-    fireEvent.click(confirm);
+    await user.click(confirm);
     expect(mutate).toHaveBeenCalledTimes(1);
     observe(inventory('anthropic', []), quota(0), { inFlight: true });
     view.rerender(surface(quota(0)));
@@ -398,12 +400,13 @@ describe('approved nonblocking guidance', () => {
     expect(
       screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
     ).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'Use coupon' }));
+    await user.click(screen.getByRole('button', { name: 'Use coupon' }));
     expect(mutate).toHaveBeenCalledTimes(1);
   });
 
   it('updates advice and exact expiry when selecting another type', async () => {
-    const user = userEvent.setup();
+    const user = createSdkUser();
+    const { sdk: agent } = user;
     const expiry = new Date(NOW + 10 * 86400000).toISOString();
     const data = inventory('anthropic', [
       grant(),
@@ -430,8 +433,14 @@ describe('approved nonblocking guidance', () => {
     const before = (
       await screen.findByRole('group', { name: 'Coupon guidance' })
     ).textContent;
-    await user.click(screen.getByRole('combobox', { name: 'Coupon type' }));
+    const trigger = screen.getByRole('combobox', { name: 'Coupon type' });
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    const [couponType] = await agent.query({ kind: 'select' });
+    if (!couponType) throw new Error('Expected the SDK coupon selector');
+    await agent.act([{ ref: couponType.ref, action: 'setOpen', args: [true] }]);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
     await user.click(await screen.findByRole('option', { name: /Weekly/ }));
+    expect(trigger.textContent).toContain('Weekly');
     expect(
       screen.getByRole('group', { name: 'Coupon guidance' }).textContent,
     ).not.toBe(before);
@@ -554,7 +563,7 @@ describe('coupon workflow focus ownership', () => {
   it.each([true, false])(
     'returns detail focus after closing History with positive inventory %s',
     async (positive) => {
-      const user = userEvent.setup();
+      const user = createSdkUser();
       observe(inventory('anthropic', positive ? [grant()] : []), quota());
       render(
         <LimitResetAction
@@ -577,8 +586,7 @@ describe('coupon workflow focus ownership', () => {
       );
       expect(document.activeElement).not.toBe(opener);
       await user.tab();
-      // A single-control drawer wraps through Base UI's focus guard, whose
-      // enqueueFocus settles on the next animation frame.
+      // A single-control drawer wraps focus back inside the dialog.
       await waitFor(() =>
         expect(history.contains(document.activeElement)).toBe(true),
       );
@@ -590,7 +598,7 @@ describe('coupon workflow focus ownership', () => {
   );
 
   it('keeps focus in the workflow when returning from History to confirmation', async () => {
-    const user = userEvent.setup();
+    const user = createSdkUser();
     observe(inventory('anthropic'), quota());
     render(
       <LimitResetAction
@@ -624,6 +632,7 @@ describe('OpenAI coupon submission', () => {
   it.each([0, 10, 20, null])(
     'submits with %s percent reported usage',
     async (used) => {
+      const user = createSdkUser();
       const data = inventory('openai');
       if (!data.openai) throw new Error('Missing native fixture');
       data.openai.manual_redemption =
@@ -653,7 +662,7 @@ describe('OpenAI coupon submission', () => {
         />,
       );
       const confirm = await screen.findByRole('button', { name: 'Use coupon' });
-      fireEvent.click(confirm);
+      await user.click(confirm);
       expect(mutate).toHaveBeenCalledTimes(1);
       expect(mutate).toHaveBeenCalledWith(
         {
@@ -677,7 +686,7 @@ describe('OpenAI coupon submission', () => {
   ])(
     'keeps definite provider rejection in the confirmation (%s)',
     async (reason, text) => {
-      const user = userEvent.setup();
+      const user = createSdkUser();
       observe(inventory('openai'));
       mutate.mockImplementationOnce((_request, callbacks) => {
         callbacks.onError(
@@ -738,6 +747,7 @@ describe('OpenAI coupon submission', () => {
     ['not_limited', 'No reset was needed'],
     ['unavailable', 'Reset not applied'],
   ])('reports a definite %s result without closing', async (result, title) => {
+    const user = createSdkUser();
     observe(inventory('openai'));
     mutate.mockImplementationOnce((_request, callbacks) => {
       callbacks.onSuccess({ result, reason: 'Provider confirmed no use.' });
@@ -746,7 +756,7 @@ describe('OpenAI coupon submission', () => {
     render(
       <LimitResetAction upstream={upstream} credentialsStored defaultOpen />,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Use coupon' }));
+    await user.click(await screen.findByRole('button', { name: 'Use coupon' }));
     const dialog = screen.getByRole('dialog', { name: 'Use a reset coupon?' });
     expect(within(dialog).getByText(title)).toBeDefined();
     expect(
@@ -756,6 +766,7 @@ describe('OpenAI coupon submission', () => {
   });
 
   it('highlights and submits only the earliest selected credit at zero usage', async () => {
+    const user = createSdkUser();
     const soon = new Date(NOW + 4 * HOUR * 1000).toISOString();
     const later = new Date(NOW + 3 * 86400000).toISOString();
     const data = inventory('openai', [
@@ -781,7 +792,9 @@ describe('OpenAI coupon submission', () => {
       'text-warn-text',
     );
     expect(within(dialog).queryByText(later)).toBeNull();
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Use coupon' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Use coupon' }),
+    );
     expect(mutate).toHaveBeenCalledWith(
       expect.objectContaining({
         body: expect.objectContaining({ grant_id: 'earliest' }),

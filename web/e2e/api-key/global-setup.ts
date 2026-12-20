@@ -25,9 +25,9 @@ const repoRoot = path.resolve(webDir, '..');
 
 const ADMIN_TOKEN = 'e2e-admin-token-api-key-suite';
 const MASTER_KEY = '0'.repeat(64);
-/** PRE-01: strings only the deleted preview code carried. */
+/** PRE-01: preview and QA code must stay out of the production bundle. */
 const PREVIEW_MARKERS =
-  /preview-scenario-key|apiKeyScenarios|registerPreviewTransport|wrkspc_01Preview/;
+  /preview-scenario-key|apiKeyScenarios|registerPreviewTransport|wrkspc_01Preview|__ccLbQaUiSdk/;
 
 function freePort(): Promise<number> {
   const { promise, resolve, reject } = Promise.withResolvers<number>();
@@ -63,17 +63,21 @@ function filesUnder(dir: string): string[] {
 }
 
 function buildAndCheckBundle(): void {
-  const build = spawnSync('bunx', ['--bun', 'vite', 'build'], {
-    cwd: webDir,
-    stdio: 'inherit',
-  });
-  if (build.status !== 0) throw new Error('vite build failed');
+  buildBundle({ ...process.env, VITE_UI_SDK_QA: '0' });
   const offenders = filesUnder(path.join(webDir, 'dist')).filter((file) =>
     PREVIEW_MARKERS.test(readFileSync(file, 'latin1')),
   );
   if (offenders.length > 0) {
-    throw new Error(`PRE-01: preview code in dist/: ${offenders.join(', ')}`);
+    throw new Error(`PRE-01: preview or QA code in dist/: ${offenders.join(', ')}`);
   }
+}
+
+function buildBundle(env: NodeJS.ProcessEnv, outDir?: string): void {
+  const args = ['--bun', 'vite', 'build'];
+  if (outDir) args.push('--outDir', outDir);
+  const build = spawnSync('bunx', args, { cwd: webDir, env, stdio: 'inherit' });
+  if (build.error) throw build.error;
+  if (build.status !== 0) throw new Error(`vite build failed for ${outDir ?? 'dist/'}`);
 }
 
 function start(
@@ -217,17 +221,21 @@ export default async function globalSetup(): Promise<void> {
   writeFileSync(statePath, JSON.stringify(state));
   process.env.CCLB_E2E_STATE = statePath;
 
+  const env = { ...process.env };
+  delete env.VITE_UI_SDK_QA;
+  const qaBundle = path.join(dir, 'ui-sdk-qa');
   try {
+    buildBundle({ ...env, VITE_UI_SDK_QA: '1' }, qaBundle);
     register(
       start('fake-anthropic', fakeBin, ['--port', String(fakePort)], {
-        env: process.env,
+        env,
         logDir: dir,
       }),
     );
     register(
       start('cc-lb', ccLbBin, ['serve', '--config', configPath], {
         env: {
-          ...process.env,
+          ...env,
           CC_LB_ADMIN_TOKEN: ADMIN_TOKEN,
           CC_LB_MASTER_KEY: MASTER_KEY,
           RUST_LOG: 'info,hyper=warn,hyper_util=warn',
@@ -243,6 +251,8 @@ export default async function globalSetup(): Promise<void> {
           '--bun',
           'vite',
           'preview',
+          '--outDir',
+          qaBundle,
           '--host',
           '127.0.0.1',
           '--port',
@@ -251,7 +261,7 @@ export default async function globalSetup(): Promise<void> {
         ],
         {
           cwd: webDir,
-          env: { ...process.env, CC_LB_ADMIN_URL: adminUrl },
+          env: { ...env, CC_LB_ADMIN_URL: adminUrl },
           logDir: dir,
         },
       ),

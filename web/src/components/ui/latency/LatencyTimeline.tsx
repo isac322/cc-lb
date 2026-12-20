@@ -1,12 +1,17 @@
-import { Popover as BasePopover } from '@base-ui/react/popover';
+import { popover } from '@ui-sdk/core/popover';
+import { portalTarget, renderedAt } from '@ui-sdk/core/renderer';
+import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { ChevronRight, Star, Triangle } from 'lucide-react';
 import {
   type ReactElement,
   type ReactNode,
   useCallback,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import type { ApiKeyProvider } from '../../../lib/api';
 import {
   fmtBytes,
@@ -635,27 +640,113 @@ function InfoPopover({
   side?: 'top' | 'right' | 'bottom' | 'left';
   children: ReactElement;
 }) {
+  const hoveredAt = useRef<number | undefined>(undefined);
+  const lastPointer = useRef<PointerEvent | undefined>(undefined);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const [hoverEnabled, setHoverEnabled] = useState(false);
+  const handle = usePrimitive(popover, {
+    openOnHover: hoverEnabled,
+    delay: 60,
+    closeDelay: 80,
+    onOpenChange(next, details) {
+      const preview = next && details.reason === 'trigger-hover';
+      // A drawer can move the trigger under a stationary pointer. Only the
+      // SDK's hover intent started by an actual move may open the preview.
+      if (preview && details.event?.type !== 'pointermove') {
+        details.cancel();
+        return;
+      }
+      lastPointer.current = undefined;
+      hoveredAt.current = preview ? performance.now() : undefined;
+      if (!preview) setHoverEnabled(false);
+    },
+  });
+
+  const { api } = handle;
+  const startHover = useCallback(
+    (event: PointerEvent) => {
+      const key = api.internal.firstTrigger();
+      if (key !== undefined && !api.isOpen()) {
+        api.internal.hover.enter(event, key);
+      }
+    },
+    [api],
+  );
+  const linkPopup = useCallback((element: HTMLDivElement | null) => {
+    if (element) renderedAt(element, () => anchor.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    // Start the first rest delay after the SDK commits openOnHover.
+    const event = lastPointer.current;
+    if (hoverEnabled && event?.type === 'pointermove') startHover(event);
+  }, [hoverEnabled, startHover]);
+
+  const trigger = usePart(
+    handle,
+    'trigger',
+    {},
+    {
+      ref: anchor,
+      render: children,
+      onPointerEnter: (event) => {
+        if (event.pointerType !== 'touch' && !api.isOpen()) {
+          lastPointer.current = event.nativeEvent;
+        }
+      },
+      onPointerMove: ({ nativeEvent: event }) => {
+        const previous = lastPointer.current;
+        if (!previous || event.pointerId !== previous.pointerId) return;
+        if (
+          !event.movementX &&
+          !event.movementY &&
+          event.clientX === previous.clientX &&
+          event.clientY === previous.clientY
+        ) {
+          return;
+        }
+        lastPointer.current = event;
+        if (hoverEnabled) startHover(event);
+        else setHoverEnabled(true);
+      },
+      onPointerLeave: () => {
+        lastPointer.current = undefined;
+        if (!api.isOpen()) setHoverEnabled(false);
+      },
+      onClick: (event) => {
+        const at = hoveredAt.current;
+        hoveredAt.current = undefined;
+        // A quick press pins the preview; a late first press dismisses it.
+        if (at !== undefined && performance.now() - at >= 500) {
+          event.preventDefault();
+          api.close({
+            reason: 'trigger-press',
+            event: event.nativeEvent,
+          });
+        }
+      },
+    },
+    'button',
+  );
+  const popup = usePart(
+    handle,
+    'content',
+    { side, sideOffset: 6, align: 'center', collisionPadding: 5 },
+    {
+      ref: linkPopup,
+      className:
+        'z-[60] px-2.5 py-1.5 text-caption rounded-md bg-bg-sub border border-subtle-strong text-text shadow-overlay max-w-[280px]',
+      children: content,
+    },
+    'div',
+  );
+  const target =
+    popup && typeof document !== 'undefined' && portalTarget(document.body);
   return (
-    <BasePopover.Root>
-      <BasePopover.Trigger
-        delay={60}
-        closeDelay={80}
-        openOnHover
-        render={children}
-      />
-      <BasePopover.Portal>
-        <BasePopover.Positioner
-          side={side}
-          sideOffset={6}
-          align="center"
-          className="z-[60]"
-        >
-          <BasePopover.Popup className="z-[60] px-2.5 py-1.5 text-caption rounded-md bg-bg-sub border border-subtle-strong text-text shadow-overlay max-w-[280px]">
-            {content}
-          </BasePopover.Popup>
-        </BasePopover.Positioner>
-      </BasePopover.Portal>
-    </BasePopover.Root>
+    <>
+      {trigger}
+      {target ? createPortal(popup, target) : popup}
+    </>
   );
 }
 

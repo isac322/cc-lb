@@ -10,6 +10,7 @@ import type {
 } from '../../src/lib/api';
 import type { LimitResetsResponse } from '../../src/lib/limitResets';
 import type { WarmupSummary } from '../../src/lib/queries';
+import { uiSdkFor } from '../ui-sdk';
 import { expect, openUpstream, openUpstreams, test } from './harness';
 
 type RouteEnvelope = (
@@ -74,9 +75,11 @@ async function serveOAuth(routeEnvelope: RouteEnvelope, upstream: Upstream) {
     ],
   };
   const limitResets: LimitResetsResponse = {
+    provider: 'anthropic',
     account_id: null,
     organization_id: null,
     cedar_ember: null,
+    openai: null,
   };
   await routeEnvelope(/\/admin\/v1\/upstreams$/, 200, { upstreams: [upstream] }, 'GET');
   await routeEnvelope(
@@ -231,15 +234,24 @@ test.describe('OAuth pane', () => {
 
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
     const dialog = page.getByRole('dialog', { name: 'New upstream' });
+    const sdk = uiSdkFor(page);
+    const openWizard = () =>
+      sdk.read({ component: 'dialog', label: 'New upstream', state: { open: true } });
+    const connect = () => sdk.read({ component: 'button', label: 'Connect' });
+    await expect.poll(openWizard).toHaveLength(1);
     await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(
-      dialog.getByRole('radio', { name: /Subscription/ }),
-    ).toBeChecked();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.getByRole('button', { name: /^Subscription\b/ }).click();
+    await expect(dialog.getByRole('link', { name: 'Sign in with Claude' })).toHaveAttribute(
+      'href',
+      'https://claude.ai/oauth/authorize?state=draft-state',
+    );
     await dialog.getByRole('button', { name: 'I already have a code' }).click();
     const code = dialog.getByRole('textbox', { name: 'Authorization code' });
+    await expect.poll(connect).toMatchObject([{ disabled: true }]);
     await code.fill('oauthcode-1234567890abcdef');
+    await expect.poll(connect).toMatchObject([
+      { actions: expect.arrayContaining(['press']) },
+    ]);
     await code.press('Enter');
 
     const opener = dialog.getByRole('button', { name: 'Use a custom endpoint' });
@@ -251,13 +263,17 @@ test.describe('OAuth pane', () => {
     await field.fill('https://proxy.example.com');
 
     await serveOAuth(routeEnvelope, created);
-    const create = page.waitForRequest((r) =>
-      r.url().endsWith('/admin/v1/upstreams/from-oauth-draft'),
+    const create = page.waitForRequest(
+      (r) => r.method() === 'POST' && r.url().endsWith('/admin/v1/upstreams/from-oauth-draft'),
     );
-    await dialog.getByRole('button', { name: 'Add upstream' }).click();
+    await dialog.getByRole('button', { name: 'Add upstream', exact: true }).click();
     expect((await create).postDataJSON()).toMatchObject({
+      state_token: draft.state_token,
+      name: draft.suggested_name,
       base_url: 'https://proxy.example.com',
     });
+    await expect(dialog).toBeHidden();
+    await expect.poll(openWizard).toHaveLength(0);
     await expect(endpointRow(page)).toContainText('https://proxy.example.com');
   });
 });

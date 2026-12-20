@@ -1,5 +1,6 @@
-import { Radio as BaseRadio } from '@base-ui/react/radio';
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
+import { createListbox, definePrimitive } from '@ui-sdk/core';
+import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
+import { Radio, RadioGroup } from '@ui-sdk/react/radio';
 import {
   ChevronDown,
   ChevronRight,
@@ -24,6 +25,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react';
 import { toast } from 'sonner';
 import type {
@@ -2072,6 +2074,24 @@ function CategoryTabs({
   );
 }
 
+const configSearchList = definePrimitive({
+  name: 'config-search-list',
+  options: { paths: 'value' },
+  state: (_options: { paths: string[] }) => ({
+    highlighted: null as string | null,
+  }),
+  api: (context) =>
+    createListbox(context, {
+      key: 'highlighted',
+      focus: 'virtual',
+      items: () => context.options().paths,
+      filter: () => false,
+    }),
+  // Keep the list in the toolbar's existing absolute overlay and let the
+  // SDK navigate its ranked results without binding or scrolling their DOM.
+  slots: (slot) => ({ root: slot({}) }),
+});
+
 /**
  * Compact header search: the input lives in the header action row and the
  * result list is an absolute overlay anchored to the wrapper, so opening or
@@ -2111,32 +2131,29 @@ function ConfigSearch({
       suppressNextFocusOpenRef.current = true;
     input.focus();
   };
-  // Combobox active descendant: index into `results`, or null when no option
-  // is active. Kept in state so ArrowUp/ArrowDown moves re-render the highlight.
-  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const paths = useMemo(() => results.map((result) => result.path), [results]);
+  const searchList = usePrimitive(configSearchList, { paths });
+  const { api: listbox, instance } = searchList;
+  const { highlighted } = useSyncExternalStore(
+    instance.subscribe,
+    instance.get,
+    instance.get,
+  );
   const keyboardNavigationRef = useRef(false);
   const optionId = (path: string) =>
     `${CONFIG_SEARCH_RESULTS_ID}-option-${path}`;
-  // Render-clamped index: a results update can shrink the list before the
-  // reset effect below runs, so aria-activedescendant never sees a stale id.
-  const activeOptionIndex =
-    showOverlay && activeIndex !== null && activeIndex < results.length
-      ? activeIndex
+  const activePath =
+    showOverlay && highlighted !== null && paths.includes(highlighted)
+      ? highlighted
       : null;
-  const activeOptionId =
-    activeOptionIndex !== null
-      ? optionId(results[activeOptionIndex].path)
-      : null;
-  // Close or any results change drops the active option — a new query must not
-  // leave a highlight (or a stale descendant id) on a different result set.
-  // Arrow-key/hover updates only touch activeIndex, which is not a dep here,
-  // so they never trigger the reset.
+  const activeOptionId = activePath === null ? null : optionId(activePath);
+  // Close or any results change drops the active option.
   const prevResultsRef = useRef(results);
   useEffect(() => {
     const resultsChanged = prevResultsRef.current !== results;
     prevResultsRef.current = results;
-    if (!showOverlay || resultsChanged) setActiveIndex(null);
-  }, [showOverlay, results]);
+    if (!showOverlay || resultsChanged) listbox.highlight(null);
+  }, [listbox, showOverlay, results]);
   // Keep the active option visible only after keyboard navigation. Pointer hover
   // updates the highlight without changing the list's scroll position.
   // scrollIntoView is absent in jsdom, so guard the call itself.
@@ -2153,21 +2170,13 @@ function ConfigSearch({
     if (!open) onOpenChange(true);
     if (!results.length) return;
     keyboardNavigationRef.current = true;
-    setActiveIndex((current) =>
-      current === null
-        ? delta === 1
-          ? 0
-          : results.length - 1
-        : (current + delta + results.length) % results.length,
-    );
+    listbox.move(delta);
   };
-  const activateOption = (index: number) => {
-    const result = results[index];
-    if (!result) return;
+  const activateOption = (path: string) => {
     onOpenChange(false);
-    onActivate(result.path);
+    onActivate(path);
   };
-  return (
+  const search = (
     <div
       ref={wrapperRef}
       className="relative w-full sm:w-64 lg:w-80"
@@ -2234,9 +2243,9 @@ function ConfigSearch({
               moveActive(-1);
               break;
             case 'Enter':
-              if (activeOptionIndex !== null) {
+              if (activePath !== null) {
                 event.preventDefault();
-                activateOption(activeOptionIndex);
+                activateOption(activePath);
               }
               break;
           }
@@ -2276,28 +2285,30 @@ function ConfigSearch({
           className="glass-strong absolute left-0 right-0 top-full z-50 mt-1 max-h-72 overflow-y-auto rounded-md p-1"
         >
           {results.length ? (
-            results.map((result, index) => (
+            results.map((result) => (
               <button
                 key={result.path}
                 id={optionId(result.path)}
                 type="button"
                 role="option"
-                aria-selected={index === activeOptionIndex}
+                aria-selected={result.path === activePath}
                 tabIndex={-1}
                 className={cx(
                   'flex min-h-[44px] w-full min-w-0 items-center justify-between gap-3 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-overlay-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent',
-                  index === activeOptionIndex &&
-                    'bg-selected hover:bg-selected',
+                  result.path === activePath && 'bg-selected hover:bg-selected',
                 )}
                 // Keep focus on the input: preventing the default mousedown
                 // focus shift means the option is still mounted when the
                 // click arrives, so pointer selection never races a
                 // focusout-driven unmount.
                 onMouseDown={(event) => event.preventDefault()}
-                onMouseMove={() => {
-                  if (index !== activeIndex) setActiveIndex(index);
+                onMouseMove={(event) => {
+                  if (result.path !== activePath)
+                    listbox.highlight(result.path, {
+                      event: event.nativeEvent,
+                    });
                 }}
-                onClick={() => activateOption(index)}
+                onClick={() => activateOption(result.path)}
               >
                 <span className="min-w-0">
                   <span className="block truncate text-body-sm text-text">
@@ -2328,6 +2339,7 @@ function ConfigSearch({
       ) : null}
     </div>
   );
+  return usePart(searchList, 'root', {}, { render: search });
 }
 
 /** Body placeholder while the editor loads; mirrors the section layout. */
@@ -3639,25 +3651,27 @@ function TaggedUnionEditor({
                 <span aria-hidden="true" className="text-label text-text-muted">
                   Backend
                 </span>
-                <BaseRadioGroup
+                <RadioGroup
                   aria-label="Storage backend"
                   data-config-path={`${path}.${selected.property}`}
                   required
                   className="inline-flex w-fit items-center gap-0.5 rounded-sm border border-subtle bg-overlay-2 p-0.5 max-md:w-full"
                   value={selected.kind}
-                  onValueChange={(kind) => selectKind(kind)}
+                  onValueChange={(kind) => {
+                    if (kind !== null) selectKind(kind);
+                  }}
                 >
                   {variants.map((variant) => (
-                    <BaseRadio.Root
+                    <Radio
                       key={variant.kind}
                       value={variant.kind}
                       className="inline-flex h-7 cursor-pointer items-center rounded-sm px-2.5 text-label text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent data-[checked]:bg-panel-strong data-[checked]:text-text data-[checked]:shadow-[inset_0_0_0_1px_var(--color-border)] data-[checked]:hover:bg-panel-strong max-md:h-10 max-md:flex-1 max-md:justify-center max-md:px-4"
                     >
                       {STORAGE_KIND_LABELS[variant.kind] ??
                         configKeyLabel(variant.kind)}
-                    </BaseRadio.Root>
+                    </Radio>
                   ))}
-                </BaseRadioGroup>
+                </RadioGroup>
               </div>
             ) : (
               <div className="flex min-w-40 flex-col gap-1.5">

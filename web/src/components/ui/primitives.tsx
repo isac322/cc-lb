@@ -1,7 +1,23 @@
-import { AlertDialog as BaseAlertDialog } from '@base-ui/react/alert-dialog';
-import { Button as BaseButton } from '@base-ui/react/button';
-import { Dialog as BaseDialog } from '@base-ui/react/dialog';
-import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip';
+import { switchPrimitive } from '@ui-sdk/core/switch';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  type DialogFinalFocus,
+  type DialogOpenChangeDetails,
+  DialogTitle,
+  DialogViewport,
+} from '@ui-sdk/react/dialog';
+import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
+import {
+  createRadioGroupController,
+  Radio,
+  RadioGroup,
+} from '@ui-sdk/react/radio';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip';
 import {
   CircleAlert,
   CircleCheck,
@@ -18,11 +34,14 @@ import {
   type HTMLAttributes,
   type InputHTMLAttributes,
   isValidElement,
-  type KeyboardEvent,
   type ReactNode,
+  type Ref,
+  type RefObject,
+  useCallback,
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -57,6 +76,7 @@ type ButtonVariant =
   'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-solid';
 type ButtonSize = 'sm' | 'md' | 'lg';
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  ref?: Ref<HTMLButtonElement>;
   variant?: ButtonVariant;
   size?: ButtonSize;
   fullWidth?: boolean;
@@ -112,6 +132,7 @@ export function Button({
   type,
   disabled,
   'aria-busy': ariaBusy,
+  onClick,
   ...rest
 }: ButtonProps) {
   // A disabled primary is not the commit action yet: it renders as a
@@ -121,7 +142,7 @@ export function Button({
   // `disabled` and `aria-busy` are applied after the prop spread so a loading
   // Button can never be re-enabled or stripped of its busy state by callers.
   return (
-    <BaseButton
+    <SdkButton
       type={type ?? 'button'}
       className={cx(
         buttonClassName(look, size),
@@ -130,12 +151,14 @@ export function Button({
       )}
       {...rest}
       disabled={loading || disabled}
-      aria-busy={loading ? true : ariaBusy}
+      render={
+        <button onClick={onClick} aria-busy={loading ? true : ariaBusy} />
+      }
     >
       {loading ? <Spinner className="w-3 h-3" /> : iconLeft}
       {children}
       {iconRight}
-    </BaseButton>
+    </SdkButton>
   );
 }
 
@@ -149,10 +172,11 @@ export function IconButton({
   children,
   label,
   type,
+  onClick,
   ...rest
 }: Omit<ButtonProps, 'loading'> & { label: string }) {
   return (
-    <BaseButton
+    <SdkButton
       type={type ?? 'button'}
       aria-label={label}
       className={cx(
@@ -163,9 +187,10 @@ export function IconButton({
         className,
       )}
       {...rest}
+      render={<button onClick={onClick} />}
     >
       {children}
-    </BaseButton>
+    </SdkButton>
   );
 }
 
@@ -346,7 +371,75 @@ export function EmptyState({
   );
 }
 
-// ─── Modal (Base UI Dialog) ────────────────────────────────────────────────────
+// ─── Modal ────────────────────────────────────────────────────────────────────
+type DialogInteraction = 'mouse' | 'touch' | 'pen' | 'keyboard' | '';
+type DialogFinalFocusOption =
+  | boolean
+  | RefObject<HTMLElement | null>
+  | ((
+      interaction: DialogInteraction,
+    ) => boolean | HTMLElement | null | undefined)
+  | ((interaction: DialogInteraction) => void);
+
+function useDialogFinalFocus(target: DialogFinalFocusOption | undefined) {
+  const latestTarget = useRef(target);
+  const interaction = useRef<DialogInteraction>('');
+  useLayoutEffect(() => {
+    latestTarget.current = target;
+  }, [target]);
+
+  const captureInteraction = (details: DialogOpenChangeDetails) => {
+    const { source } = details;
+    interaction.current =
+      source === 'mouse' ||
+      source === 'touch' ||
+      source === 'pen' ||
+      source === 'keyboard'
+        ? source
+        : '';
+  };
+
+  // An SDK focus function can pick an element but cannot dynamically opt out
+  // of restoration. Window swaps use that opt-out so the next dialog can take
+  // focus without sending it through the underlying trigger.
+  const ref = useCallback((content: HTMLDivElement | null) => {
+    if (!content) return;
+    const doc = content.ownerDocument;
+    const opener = doc.activeElement;
+    interaction.current = '';
+    return () => {
+      const active = doc.activeElement;
+      if (active && active !== doc.body && !content.contains(active)) return;
+      const callback = latestTarget.current;
+      if (typeof callback !== 'function') return;
+      const result = callback(interaction.current);
+      if (result === false || result === undefined) return;
+      const next = result === true || result === null ? opener : result;
+      queueMicrotask(() => {
+        if (
+          !content.isConnected &&
+          doc.activeElement === doc.body &&
+          next instanceof HTMLElement &&
+          next.isConnected
+        ) {
+          next.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, []);
+
+  const finalFocus: DialogFinalFocus | undefined =
+    typeof target === 'function' || target === false
+      ? 'none'
+      : target && target !== true
+        ? () => target.current
+        : undefined;
+  return {
+    finalFocus,
+    ref: typeof target === 'function' ? ref : undefined,
+    captureInteraction,
+  };
+}
 const MODAL_AUTO_SIZE_CLASS = {
   sm: 'max-w-[25rem]',
   md: 'max-w-[32rem]',
@@ -378,10 +471,7 @@ export function Modal({
   finalFocus,
 }: {
   open: boolean;
-  onOpenChange: (
-    open: boolean,
-    eventDetails: BaseDialog.Root.ChangeEventDetails,
-  ) => void;
+  onOpenChange: (open: boolean, eventDetails: DialogOpenChangeDetails) => void;
   title: ReactNode;
   description?: ReactNode;
   children: ReactNode;
@@ -391,9 +481,10 @@ export function Modal({
   scrollResetKey?: string | number;
   preventDismiss?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
-  finalFocus?: BaseDialog.Popup.Props['finalFocus'];
+  finalFocus?: DialogFinalFocusOption;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
+  const focus = useDialogFinalFocus(finalFocus);
   useEffect(() => {
     if (!open || scrollResetKey === undefined) return;
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -412,88 +503,91 @@ export function Modal({
         );
 
   return (
-    <BaseDialog.Root
+    <Dialog
       open={open}
-      onOpenChange={(nextOpen, eventDetails) => {
-        // Swallow close requests while dismissal is locked: backdrop clicks,
-        // Escape and the X control must not interrupt in-flight work.
-        if (preventDismiss && !nextOpen) return;
-        onOpenChange(nextOpen, eventDetails);
+      container={typeof document === 'undefined' ? undefined : document.body}
+      dismissible={!preventDismiss}
+      onOpenChange={(nextOpen, details) => {
+        if (!nextOpen && preventDismiss) {
+          details.cancel();
+          return;
+        }
+        focus.captureInteraction(details);
+        onOpenChange(nextOpen, details);
       }}
     >
-      <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseDialog.Viewport
-          data-slot="dialog-viewport"
+      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+      <DialogViewport
+        data-slot="dialog-viewport"
+        className={cx(
+          'fixed inset-0 z-50 flex items-center justify-center',
+          layout === 'wizard' ? 'p-0 md:p-6' : 'p-4 md:p-6',
+        )}
+      >
+        <DialogContent
+          ref={focus.ref}
+          finalFocus={focus.finalFocus}
+          data-dialog-layout={layout}
+          data-dialog-size={size}
           className={cx(
-            'fixed inset-0 z-50 flex items-center justify-center',
-            layout === 'wizard' ? 'p-0 md:p-6' : 'p-4 md:p-6',
+            'relative outline-none bg-bg-sub border-subtle-strong shadow-overlay',
+            'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+            'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+            'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+            positionClass,
           )}
         >
-          <BaseDialog.Popup
-            finalFocus={finalFocus}
-            data-dialog-layout={layout}
-            data-dialog-size={size}
-            className={cx(
-              'relative outline-none bg-bg-sub border-subtle-strong shadow-overlay',
-              'grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
-              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
-              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
-              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
-              positionClass,
-            )}
+          <div
+            data-slot="dialog-header"
+            className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle"
           >
-            <div
-              data-slot="dialog-header"
-              className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle"
-            >
-              <div className="min-w-0">
-                <BaseDialog.Title className="text-title-section text-text">
-                  {title}
-                </BaseDialog.Title>
-                {description ? (
-                  <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
-                    {description}
-                  </BaseDialog.Description>
-                ) : null}
-              </div>
-              <BaseDialog.Close
-                aria-label="Close dialog"
-                disabled={preventDismiss}
-                aria-disabled={preventDismiss || undefined}
-                className={cx(
-                  'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
-                  'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
-                  'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                  'disabled:control-disabled',
-                )}
-              >
-                <X className="w-4 h-4" />
-              </BaseDialog.Close>
+            <div className="min-w-0">
+              <DialogTitle className="text-title-section text-text">
+                {title}
+              </DialogTitle>
+              {description ? (
+                <DialogDescription className="mt-0.5 text-body-sm text-text-muted">
+                  {description}
+                </DialogDescription>
+              ) : null}
             </div>
-            <div
-              ref={bodyRef}
-              data-slot="dialog-body"
-              className={
-                layout === 'wizard'
-                  ? 'min-h-0 flex flex-col md:flex-row overflow-hidden'
-                  : 'min-h-0 overflow-y-auto p-4'
-              }
+            <DialogClose
+              aria-label="Close dialog"
+              disabled={preventDismiss}
+              aria-disabled={preventDismiss || undefined}
+              className={cx(
+                'inline-flex shrink-0 items-center justify-center text-text-muted hover:text-text rounded-sm',
+                'h-11 w-11 -mr-2 md:mr-0 md:h-8 md:w-8 hover:bg-overlay-5',
+                'focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                'disabled:control-disabled',
+              )}
             >
-              {children}
+              <X className="w-4 h-4" />
+            </DialogClose>
+          </div>
+          <div
+            ref={bodyRef}
+            data-slot="dialog-body"
+            className={
+              layout === 'wizard'
+                ? 'min-h-0 flex flex-col md:flex-row overflow-hidden'
+                : 'min-h-0 overflow-y-auto p-4'
+            }
+          >
+            {children}
+          </div>
+          {footer ? (
+            <div
+              data-slot="dialog-footer"
+              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+            >
+              {footer}
             </div>
-            {footer ? (
-              <div
-                data-slot="dialog-footer"
-                className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
-              >
-                {footer}
-              </div>
-            ) : null}
-          </BaseDialog.Popup>
-        </BaseDialog.Viewport>
-      </BaseDialog.Portal>
-    </BaseDialog.Root>
+          ) : null}
+        </DialogContent>
+      </DialogViewport>
+    </Dialog>
   );
 }
 
@@ -527,87 +621,92 @@ export function ConfirmDialog({
   confirmDisabled?: boolean;
   pending?: boolean;
   closeOnConfirm?: boolean;
-  finalFocus?: BaseAlertDialog.Popup.Props['finalFocus'];
+  finalFocus?: DialogFinalFocusOption;
 }) {
-  // While the confirmed action is in flight the dialog owns the interaction:
-  // no backdrop click, Escape or Cancel may tear it down mid-request.
-  const requestClose = () => {
-    if (pending) return;
-    onOpenChange(false);
-  };
+  const actionFocusRef = useRef<HTMLButtonElement>(null);
+  const focus = useDialogFinalFocus(finalFocus);
+  // The SDK only provides a viewport for Dialog, so use its modal behavior
+  // with the alertdialog role and no outside dismissal.
   return (
-    <BaseAlertDialog.Root
+    <Dialog
       open={open}
-      onOpenChange={(nextOpen: boolean) => {
-        if (pending && !nextOpen) return;
+      container={typeof document === 'undefined' ? undefined : document.body}
+      closeOnOutsidePress={false}
+      dismissible={!pending}
+      onOpenChange={(nextOpen, details) => {
+        if (!nextOpen && pending) {
+          details.cancel();
+          return;
+        }
+        focus.captureInteraction(details);
         onOpenChange(nextOpen);
       }}
     >
-      <BaseAlertDialog.Portal>
-        <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseAlertDialog.Viewport
-          data-slot="dialog-viewport"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
+      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+      <DialogViewport
+        data-slot="dialog-viewport"
+        className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
+      >
+        <DialogContent
+          render={<div role="alertdialog" />}
+          initialFocus={() => actionFocusRef.current}
+          ref={focus.ref}
+          finalFocus={focus.finalFocus}
+          data-dialog-size={size}
+          className={cx(
+            'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
+            'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
+            'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
+            'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
+            'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
+            CONFIRM_SIZE_CLASS[size],
+          )}
         >
-          <BaseAlertDialog.Popup
-            finalFocus={finalFocus}
-            data-dialog-size={size}
-            className={cx(
-              'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
-              'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay grid grid-rows-[auto_minmax(0,1fr)_auto] overflow-hidden',
-              'transition-[opacity,transform] duration-150 ease-out motion-reduce:transition-none',
-              'data-[ending-style]:opacity-0 data-[starting-style]:opacity-0',
-              'motion-safe:data-[ending-style]:scale-95 motion-safe:data-[starting-style]:scale-95',
-              CONFIRM_SIZE_CLASS[size],
-            )}
+          <div data-slot="dialog-header" className="px-4 pt-4">
+            <DialogTitle className="text-title-card text-text">
+              {title}
+            </DialogTitle>
+          </div>
+          <div
+            data-slot="dialog-body"
+            className="min-h-0 px-4 pt-2 pb-4 overflow-y-auto"
           >
-            <div data-slot="dialog-header" className="px-4 pt-4">
-              <BaseAlertDialog.Title className="text-title-card text-text">
-                {title}
-              </BaseAlertDialog.Title>
-            </div>
-            <div
-              data-slot="dialog-body"
-              className="min-h-0 px-4 pt-2 pb-4 overflow-y-auto"
+            {description ? (
+              <DialogDescription className="text-body text-text-muted">
+                {description}
+              </DialogDescription>
+            ) : null}
+            {children ? <div className="mt-3">{children}</div> : null}
+          </div>
+          <div
+            data-slot="dialog-footer"
+            className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+          >
+            {/* A destructive confirm must not be one stray Enter away: focus
+              lands on Cancel, and on the confirm button otherwise. */}
+            <DialogClose
+              className={buttonClassName()}
+              disabled={pending}
+              render={<button ref={destructive ? actionFocusRef : undefined} />}
             >
-              {description ? (
-                <BaseAlertDialog.Description className="text-body text-text-muted">
-                  {description}
-                </BaseAlertDialog.Description>
-              ) : null}
-              {children ? <div className="mt-3">{children}</div> : null}
-            </div>
-            <div
-              data-slot="dialog-footer"
-              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
+              {cancelLabel}
+            </DialogClose>
+            <Button
+              ref={!destructive ? actionFocusRef : undefined}
+              disabled={confirmDisabled}
+              loading={pending}
+              onClick={() => {
+                onConfirm();
+                if (closeOnConfirm) onOpenChange(false);
+              }}
+              variant={destructive ? 'danger-solid' : 'primary'}
             >
-              {/* A destructive confirm must not be one stray Enter away: focus
-                lands on Cancel, and on the confirm button otherwise. */}
-              <Button
-                autoFocus={destructive}
-                variant="secondary"
-                disabled={pending}
-                onClick={requestClose}
-              >
-                {cancelLabel}
-              </Button>
-              <Button
-                autoFocus={!destructive}
-                disabled={confirmDisabled}
-                loading={pending}
-                onClick={() => {
-                  onConfirm();
-                  if (closeOnConfirm) onOpenChange(false);
-                }}
-                variant={destructive ? 'danger-solid' : 'primary'}
-              >
-                {confirmLabel}
-              </Button>
-            </div>
-          </BaseAlertDialog.Popup>
-        </BaseAlertDialog.Viewport>
-      </BaseAlertDialog.Portal>
-    </BaseAlertDialog.Root>
+              {confirmLabel}
+            </Button>
+          </div>
+        </DialogContent>
+      </DialogViewport>
+    </Dialog>
   );
 }
 
@@ -633,8 +732,32 @@ export function Hint({
   openOnActivate?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const tooltipId = useId();
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const mouseOnlyHover = useRef(false);
+  const touchPointer = useRef(false);
   const enabled = Boolean(label);
+  const hoverDelay = 200;
+
+  const cancelPendingHover = useCallback(() => {
+    clearTimeout(hoverTimer.current);
+    hoverTimer.current = undefined;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (enabled) return cancelPendingHover;
+    cancelPendingHover();
+  }, [enabled, cancelPendingHover]);
+
+  function scheduleHover(mouseOnly: boolean) {
+    if (!enabled || open || hoverTimer.current !== undefined) return;
+    mouseOnlyHover.current = mouseOnly;
+    hoverTimer.current = setTimeout(() => {
+      hoverTimer.current = undefined;
+      setOpen(true);
+    }, hoverDelay);
+  }
 
   const trigger =
     isValidElement<Pick<HTMLAttributes<HTMLElement>, 'aria-describedby'>>(
@@ -645,58 +768,80 @@ export function Hint({
       <span>{children}</span>
     );
 
-  // Mount the trigger once. Focus can open its hint between mouse down and up.
-  // Base UI mounts the portal contents only while the hint is open.
+  // Keep the same trigger mounted when focus opens its hint mid-press.
   return (
-    <BaseTooltip.Root
-      open={open}
+    <Tooltip
+      open={enabled && open}
+      container={typeof document === 'undefined' ? undefined : document.body}
       disabled={!enabled}
+      delay={hoverDelay}
+      closeOnPress={false}
+      type="description"
       onOpenChange={(next, details) => {
-        // Blurring a closed trigger must not cancel an in-progress hover.
+        // The SDK skips its delay for a warm group. Hint always waits.
         if (
-          details.reason === 'trigger-focus' &&
-          (next ? !openOnFocus : !open)
+          next &&
+          (details.reason === 'trigger-hover' ||
+            (details.reason === 'trigger-focus' && !openOnFocus))
         ) {
           details.cancel();
           return;
         }
+        cancelPendingHover();
+        mouseOnlyHover.current = false;
         setOpen(next);
       }}
     >
-      <BaseTooltip.Trigger
-        delay={200}
-        closeOnClick={false}
-        onFocus={enabled && openOnFocus ? () => setOpen(true) : undefined}
+      <TooltipTrigger
+        render={trigger}
+        onPointerEnter={(event) => {
+          touchPointer.current = event.pointerType === 'touch';
+          if (!touchPointer.current) scheduleHover(false);
+        }}
+        onPointerLeave={cancelPendingHover}
+        onMouseEnter={() => {
+          if (!touchPointer.current) scheduleHover(true);
+        }}
+        onMouseLeave={() => {
+          if (!mouseOnlyHover.current) return;
+          cancelPendingHover();
+          mouseOnlyHover.current = false;
+          setOpen(false);
+        }}
+        onBlur={cancelPendingHover}
+        onFocus={
+          enabled && openOnFocus
+            ? () => {
+                cancelPendingHover();
+                mouseOnlyHover.current = false;
+                setOpen(true);
+              }
+            : undefined
+        }
         onClick={
           enabled
             ? (event) => {
                 if (stopClickPropagation) event.stopPropagation();
-                if (!openOnFocus) setOpen((current) => !current);
-                else if (openOnActivate) setOpen(true);
+                if (!openOnFocus || openOnActivate) {
+                  cancelPendingHover();
+                  mouseOnlyHover.current = false;
+                  setOpen((current) => openOnFocus || !current);
+                }
               }
             : undefined
         }
-        render={
-          enabled && open && !trigger.props['aria-describedby']
-            ? cloneElement(trigger, { 'aria-describedby': tooltipId })
-            : trigger
-        }
       />
       {enabled ? (
-        <BaseTooltip.Portal>
-          <BaseTooltip.Positioner className="z-50" side={side} sideOffset={4}>
-            {/* Tall breakdowns scroll inside the popup instead of running past the viewport edge. */}
-            <BaseTooltip.Popup
-              id={tooltipId}
-              role="tooltip"
-              className="max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
-            >
-              {label}
-            </BaseTooltip.Popup>
-          </BaseTooltip.Positioner>
-        </BaseTooltip.Portal>
+        <TooltipContent
+          side={side}
+          sideOffset={4}
+          collisionPadding={5}
+          className="z-50 max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
+        >
+          {open ? label : null}
+        </TooltipContent>
       ) : null}
-    </BaseTooltip.Root>
+    </Tooltip>
   );
 }
 
@@ -892,6 +1037,12 @@ function FieldLabelHelp({
   );
 }
 
+const FieldLabelContext = createContext<string | undefined>(undefined);
+
+export function useFieldLabelId(): string | undefined {
+  return useContext(FieldLabelContext);
+}
+
 export function Field({
   label,
   hint,
@@ -912,6 +1063,7 @@ export function Field({
   required?: boolean;
 }) {
   const generatedId = useId();
+  const labelId = `${generatedId}-label`;
   const resolvedErrorId = errorId ?? `${generatedId}-error`;
   const resolvedHintId = hintId ?? `${generatedId}-hint`;
   const resolvedControlId = `${generatedId}-control`;
@@ -938,6 +1090,12 @@ export function Field({
     });
   }
 
+  const labeledControl = (
+    <FieldLabelContext.Provider value={labelId}>
+      {control}
+    </FieldLabelContext.Provider>
+  );
+
   const labelContent = (
     <>
       {label}
@@ -959,16 +1117,20 @@ export function Field({
                 {labelContent}
               </label>
             ) : (
-              <span className="text-label text-text-muted">{labelContent}</span>
+              <span id={labelId} className="text-label text-text-muted">
+                {labelContent}
+              </span>
             )}
             <FieldLabelHelp label={`${label} info`} text={labelHelp} />
           </div>
-          {control}
+          {labeledControl}
         </div>
       ) : (
         <label className="flex flex-col gap-1.5">
-          <span className="text-label text-text-muted">{labelContent}</span>
-          {control}
+          <span id={labelId} className="text-label text-text-muted">
+            {labelContent}
+          </span>
+          {labeledControl}
         </label>
       )}
       {hint && !error ? (
@@ -1002,6 +1164,9 @@ export function ToggleSwitch({
   variant = 'card',
   size = 'md',
   id,
+  checked,
+  defaultChecked,
+  onChange,
   ...rest
 }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'aria-label' | 'size'> &
   ToggleSwitchName & {
@@ -1020,11 +1185,97 @@ export function ToggleSwitch({
      */
     size?: 'md' | 'sm';
   }) {
+  const inputRef = useRef<HTMLInputElement>(null);
   const autoId = useId();
   const inputId = id ?? autoId;
+  const controlId = labelHelp ? inputId : id;
   const compact = variant === 'compact';
   const small = size === 'sm';
   const hasText = label != null || description != null;
+  const control = usePrimitive(switchPrimitive, {
+    checked,
+    defaultChecked,
+    disabled: rest.disabled,
+    onCheckedChange: (next, details) => {
+      if (details.reason !== 'imperative') return;
+      const input = inputRef.current;
+      if (!input || input.matches(':disabled')) {
+        details.cancel();
+      } else if (input.checked !== next) {
+        input.click();
+      }
+    },
+  });
+  const reset = control.api.internal.reset;
+  const resetChecked = checked ?? defaultChecked ?? false;
+
+  // Let the browser reset the actual checkbox, then mirror an uncontrolled
+  // reset to the SDK without dispatching input or change events.
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (input && input.defaultChecked !== resetChecked) {
+      input.defaultChecked = resetChecked;
+    }
+  });
+  useLayoutEffect(() => {
+    if (checked !== undefined) return;
+    const document = inputRef.current?.ownerDocument;
+    if (!document) return;
+    const onReset = (event: Event) => {
+      const input = inputRef.current;
+      if (!input || event.target !== input.form) return;
+      queueMicrotask(() => {
+        if (!event.defaultPrevented && inputRef.current === input) reset();
+      });
+    };
+    document.addEventListener('reset', onReset, true);
+    return () => document.removeEventListener('reset', onReset, true);
+  }, [checked, reset]);
+
+  // Bind the SDK root to the native checkbox without the button behavior
+  // or the separate form input that the SDK's React Switch supplies.
+  const checkbox = usePart(
+    control,
+    'root',
+    {},
+    {
+      id: controlId,
+      ref: inputRef,
+      render: ({ ref }, state) => (
+        <input
+          {...rest}
+          id={controlId}
+          ref={ref}
+          data-slot="switch"
+          type="checkbox"
+          className="peer sr-only"
+          checked={state.checked}
+          onChange={(event) => {
+            control.api.setChecked(event.currentTarget.checked, {
+              reason: 'press',
+              event: event.nativeEvent,
+            });
+            onChange?.(event);
+          }}
+        />
+      ),
+    },
+    'input',
+  );
+  const thumb = usePart(
+    control,
+    'thumb',
+    {},
+    {
+      className: cx(
+        'pointer-events-none absolute left-0.5 top-0.5 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled',
+        small
+          ? 'h-3 w-3 peer-checked:translate-x-3'
+          : 'h-4 w-4 peer-checked:translate-x-4',
+      ),
+    },
+    'span',
+  );
   const rowClassName = cx(
     compact
       ? cx(
@@ -1046,21 +1297,9 @@ export function ToggleSwitch({
         compact || !description ? undefined : 'mt-0.5',
       )}
     >
-      <input
-        {...rest}
-        id={labelHelp ? inputId : id}
-        type="checkbox"
-        className="peer sr-only"
-      />
+      {checkbox}
       <span className="absolute inset-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2" />
-      <span
-        className={cx(
-          'pointer-events-none absolute left-0.5 top-0.5 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled',
-          small
-            ? 'h-3 w-3 peer-checked:translate-x-3'
-            : 'h-4 w-4 peer-checked:translate-x-4',
-        )}
-      />
+      {thumb}
     </span>
   );
   if (labelHelp) {
@@ -1173,78 +1412,58 @@ export function SegmentedControl<T extends string | number>({
   size?: 'sm' | 'md';
   className?: string;
 }) {
-  const buttonsRef = useRef<(HTMLButtonElement | null)[]>([]);
-  const selectedIndex = options.findIndex((option) => option.value === value);
-  const tabbableIndex = selectedIndex === -1 ? 0 : selectedIndex;
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    const last = options.length - 1;
-    const from = selectedIndex === -1 ? 0 : selectedIndex;
-    let next: number;
-    switch (event.key) {
-      case 'ArrowRight':
-      case 'ArrowDown':
-        next = from >= last ? 0 : from + 1;
-        break;
-      case 'ArrowLeft':
-      case 'ArrowUp':
-        next = from <= 0 ? last : from - 1;
-        break;
-      case 'Home':
-        next = 0;
-        break;
-      case 'End':
-        next = last;
-        break;
-      default:
-        return;
-    }
-    event.preventDefault();
-    const option = options[next];
-    if (!option) return;
-    buttonsRef.current[next]?.focus();
-    if (option.value !== value) onChange(option.value);
-  };
-
+  const [controller] = useState(createRadioGroupController);
   return (
-    <div
-      role="radiogroup"
+    <RadioGroup
+      value={
+        options.some((option) => option.value === value) ? String(value) : null
+      }
+      controller={controller}
+      onValueChange={(next) => {
+        if (next === null) return;
+        const option = options.find((option) => String(option.value) === next);
+        if (option && option.value !== value) onChange(option.value);
+      }}
+      onKeyDown={(event) => {
+        // The SDK owns arrow navigation. Home and End also select an endpoint
+        // in this control rather than scrolling the surrounding page.
+        if (event.key !== 'Home' && event.key !== 'End') return;
+        event.preventDefault();
+        const end = event.key === 'Home' ? 0 : -1;
+        const option = options.at(end);
+        if (!option) return;
+        const radios =
+          event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]');
+        radios[end === 0 ? 0 : radios.length - 1]?.focus();
+        controller.setValue(String(option.value), {
+          reason: 'list-navigation',
+          event: event.nativeEvent,
+        });
+      }}
+      loop
       aria-label={ariaLabel}
       className={cx(
         'inline-flex items-center gap-0.5 rounded-sm border border-subtle-strong p-0.5',
         className,
       )}
     >
-      {options.map((option, index) => {
-        const selected = index === selectedIndex;
-        return (
-          <button
-            key={String(option.value)}
-            ref={(node) => {
-              buttonsRef.current[index] = node;
-            }}
-            type="button"
-            role="radio"
-            aria-checked={selected}
-            tabIndex={index === tabbableIndex ? 0 : -1}
-            onClick={() => {
-              if (!selected) onChange(option.value);
-            }}
-            onKeyDown={handleKeyDown}
-            className={cx(
-              'inline-flex items-center justify-center whitespace-nowrap rounded-sm font-medium transition-colors',
-              'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-              SEGMENT_SIZES[size],
-              selected
-                ? 'bg-panel-strong text-text shadow-[inset_0_0_0_1px_var(--color-border)]'
-                : 'text-text-muted hover:bg-hover-bg hover:text-text',
-            )}
-          >
-            {option.label}
-          </button>
-        );
-      })}
-    </div>
+      {options.map((option) => (
+        <Radio
+          key={option.value}
+          value={String(option.value)}
+          className={cx(
+            'inline-flex items-center justify-center whitespace-nowrap rounded-sm font-medium transition-colors',
+            'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+            SEGMENT_SIZES[size],
+            option.value === value
+              ? 'bg-panel-strong text-text shadow-[inset_0_0_0_1px_var(--color-border)]'
+              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+          )}
+        >
+          {option.label}
+        </Radio>
+      ))}
+    </RadioGroup>
   );
 }
 
@@ -1256,7 +1475,7 @@ const DRAWER_WIDTHS = {
 } as const;
 
 /**
- * Right-hand sheet on Base UI Dialog: full width on mobile, `width` from `sm`.
+ * Right-hand sheet: full width on mobile, `width` from `sm`.
  * Slides in; with reduced motion it fades instead.
  */
 export function Drawer({
@@ -1271,10 +1490,7 @@ export function Drawer({
   finalFocus,
 }: {
   open: boolean;
-  onOpenChange: (
-    open: boolean,
-    eventDetails: BaseDialog.Root.ChangeEventDetails,
-  ) => void;
+  onOpenChange: (open: boolean, eventDetails: DialogOpenChangeDetails) => void;
   title: ReactNode;
   description?: ReactNode;
   width: 'md' | 'lg' | 'xl';
@@ -1283,60 +1499,67 @@ export function Drawer({
   /** Set false when the drawer content owns its scroll containers. */
   bodyScroll?: boolean;
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
-  finalFocus?: BaseDialog.Popup.Props['finalFocus'];
+  finalFocus?: DialogFinalFocusOption;
 }) {
+  const focus = useDialogFinalFocus(finalFocus);
   return (
-    <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
-      <BaseDialog.Portal>
-        <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-drawer-backdrop transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
-        <BaseDialog.Popup
-          finalFocus={finalFocus}
-          className={cx(
-            'fixed inset-y-0 right-0 z-50 flex w-full flex-col overflow-x-hidden bg-bg-sub border-l border-subtle-strong shadow-overlay outline-none',
-            'duration-200 ease-out',
-            'motion-safe:transition-transform motion-safe:data-[ending-style]:translate-x-full motion-safe:data-[starting-style]:translate-x-full',
-            'motion-reduce:transition-opacity motion-reduce:data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:opacity-0',
-            DRAWER_WIDTHS[width],
-          )}
-        >
-          <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
-            <div className="min-w-0">
-              <BaseDialog.Title className="text-title-section text-text">
-                {title}
-              </BaseDialog.Title>
-              {description ? (
-                <BaseDialog.Description className="mt-0.5 text-body-sm text-text-muted">
-                  {description}
-                </BaseDialog.Description>
-              ) : null}
-            </div>
-            <BaseDialog.Close
-              aria-label="Close"
-              className={cx(
-                'inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors',
-                'h-11 w-11 md:h-8 md:w-8 -mr-2 md:mr-0 hover:bg-overlay-5 hover:text-text',
-                'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-              )}
-            >
-              <X className="w-4 h-4" aria-hidden="true" />
-            </BaseDialog.Close>
+    <Dialog
+      open={open}
+      container={typeof document === 'undefined' ? undefined : document.body}
+      onOpenChange={(nextOpen, details) => {
+        focus.captureInteraction(details);
+        onOpenChange(nextOpen, details);
+      }}
+    >
+      <DialogBackdrop className="fixed inset-0 z-40 bg-drawer-backdrop transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+      <DialogContent
+        ref={focus.ref}
+        finalFocus={focus.finalFocus}
+        className={cx(
+          'fixed inset-y-0 right-0 z-50 flex w-full flex-col overflow-x-hidden bg-bg-sub border-l border-subtle-strong shadow-overlay outline-none',
+          'duration-200 ease-out',
+          'motion-safe:transition-transform motion-safe:data-[ending-style]:translate-x-full motion-safe:data-[starting-style]:translate-x-full',
+          'motion-reduce:transition-opacity motion-reduce:data-[ending-style]:opacity-0 motion-reduce:data-[starting-style]:opacity-0',
+          DRAWER_WIDTHS[width],
+        )}
+      >
+        <div className="flex items-start justify-between gap-3 px-4 py-3 border-b border-subtle">
+          <div className="min-w-0">
+            <DialogTitle className="text-title-section text-text">
+              {title}
+            </DialogTitle>
+            {description ? (
+              <DialogDescription className="mt-0.5 text-body-sm text-text-muted">
+                {description}
+              </DialogDescription>
+            ) : null}
           </div>
-          <div
+          <DialogClose
+            aria-label="Close"
             className={cx(
-              'flex-1 min-h-0',
-              bodyScroll ? 'overflow-y-auto' : 'overflow-hidden',
+              'inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors',
+              'h-11 w-11 md:h-8 md:w-8 -mr-2 md:mr-0 hover:bg-overlay-5 hover:text-text',
+              'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
             )}
           >
-            {children}
+            <X className="w-4 h-4" aria-hidden="true" />
+          </DialogClose>
+        </div>
+        <div
+          className={cx(
+            'flex-1 min-h-0',
+            bodyScroll ? 'overflow-y-auto' : 'overflow-hidden',
+          )}
+        >
+          {children}
+        </div>
+        {footer ? (
+          <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
+            {footer}
           </div>
-          {footer ? (
-            <div className="px-4 py-3 border-t border-subtle flex flex-wrap items-center justify-end gap-2">
-              {footer}
-            </div>
-          ) : null}
-        </BaseDialog.Popup>
-      </BaseDialog.Portal>
-    </BaseDialog.Root>
+        ) : null}
+      </DialogContent>
+    </Dialog>
   );
 }
 

@@ -17,12 +17,15 @@ import type {
   UpstreamKeyUsageResponse,
   UsageBucket,
 } from '../src/lib/api';
+import { UI_SDK_QA_OUT_DIR, uiSdkFor } from './ui-sdk-browser';
 
+const args = process.argv.slice(2);
+const legacyBaseline = args.includes('--legacy-baseline');
 const [appRoot, outputRoot, sourceSha, portArg = '5176', ciMergeSha = sourceSha, prHeadSha = sourceSha] =
-  process.argv.slice(2);
+  args.filter((arg) => arg !== '--legacy-baseline');
 if (!appRoot || !outputRoot || !sourceSha) {
   throw new Error(
-    'Usage: bun qa/capture-issue-1280-baseline.ts <web-root> <output-root> <served-tree-sha> [port] [ci-merge-sha] [pr-head-sha]',
+    'Usage: bun qa/capture-issue-1280-baseline.ts <web-root> <output-root> <served-tree-sha> [port] [ci-merge-sha] [pr-head-sha] [--legacy-baseline]',
   );
 }
 
@@ -252,6 +255,11 @@ const port = Number(portArg);
 const vite = (await import(
   pathToFileURL(resolve(appRoot, 'node_modules/vite/dist/node/index.js')).href
 )) as { createServer: typeof CreateViteServer; preview?: typeof PreviewViteServer };
+const outDir = legacyBaseline ? 'dist' : UI_SDK_QA_OUT_DIR;
+const hasBundle = existsSync(resolve(appRoot, outDir, 'index.html'));
+if (!legacyBaseline && (!hasBundle || typeof vite.preview !== 'function')) {
+  throw new Error(`Build the selected web root with VITE_UI_SDK_QA=1 and --outDir ${UI_SDK_QA_OUT_DIR}, or pass --legacy-baseline for a historical capture.`);
+}
 let server: ViteDevServer | PreviewServer | undefined;
 let browser: Browser | undefined;
 const deadline = Promise.withResolvers<never>();
@@ -261,9 +269,9 @@ const readyTimer = setTimeout(
 );
 
 try {
-  if (typeof vite.preview === 'function' && existsSync(resolve(appRoot, 'dist/index.html'))) {
+  if (typeof vite.preview === 'function' && hasBundle) {
     server = await Promise.race([
-      vite.preview({ root: appRoot, preview: { host: '127.0.0.1', port, strictPort: true } }),
+      vite.preview({ root: appRoot, build: { outDir }, preview: { host: '127.0.0.1', port, strictPort: true } }),
       deadline.promise,
     ]);
   } else {
@@ -333,6 +341,7 @@ try {
         for (const { idx, task } of items) {
           const page = await context.newPage();
           try {
+            const sdk = legacyBaseline ? undefined : uiSdkFor(page);
             const origin = `http://127.0.0.1:${port}`;
             const { width, height } = viewport;
             if (task.kind === 'overview') {
@@ -371,6 +380,11 @@ try {
               const cost = page.getByTestId('overview-kpi-cost');
               await expect(cost.locator('[data-slot="value"]')).not.toBeEmpty();
               await expect(page.getByTestId('top-principal-row')).toHaveCount(1);
+              if (sdk) {
+                await expect.poll(() => sdk.read({ component: 'radio', label: 'Usage range', selectedLabel: '24h' }), {
+                  message: 'The SDK Usage range should match the 24h URL filter',
+                }).toHaveLength(1);
+              }
               await page.evaluate(() => document.fonts.ready);
               const costText = await cost.innerText();
               await centerAndAssertUsableViewport(page, cost, `Cost KPI ${scenario.name} ${width}px ${theme}`);
@@ -387,6 +401,11 @@ try {
               await page.getByRole('row', { name: 'View request pricing-event' }).getByText('pricing-model', { exact: true }).click();
               const drawer = page.getByRole('dialog', { name: 'Request detail' });
               await expect(drawer).toBeVisible();
+              if (sdk) {
+                await expect.poll(() => sdk.read({ component: 'dialog', label: 'Request detail', state: { open: true } }), {
+                  message: 'The SDK should report the request detail drawer as open',
+                }).toHaveLength(1);
+              }
               const drawerFile = `drawer-${scenario.name}-${width}-${theme}.png`;
               await page.screenshot({ path: resolve(outputRoot, drawerFile), animations: 'disabled' });
               captures[idx] = { surface: 'overview', scenario: scenario.name, width, height, theme, overviewFile, principalsFile, drawerFile, costText, drawerText: await drawer.innerText() };
@@ -414,6 +433,11 @@ try {
               const usageCard = page.getByTestId('api-usage-card');
               await expect(usageCard).toBeVisible();
               await usageCard.getByRole('radiogroup', { name: 'Metric' }).getByRole('radio', { name: 'Cost' }).click();
+              if (sdk) {
+                await expect.poll(() => sdk.read({ component: 'radio', label: 'Metric', selectedLabel: 'Cost' }), {
+                  message: 'The SDK Metric control should report the selected Cost view',
+                }).toHaveLength(1);
+              }
               await page.evaluate(() => document.fonts.ready);
               const credits = usageCard.locator('[data-cell="Credits used"]');
               await expect(credits).toBeVisible();

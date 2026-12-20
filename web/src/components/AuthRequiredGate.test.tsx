@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
 import { qk } from '../lib/queries';
 import { queryClient } from '../lib/queryClient';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
+import { createSdkUser } from '../lib/test-utils/ui-sdk';
 import { clearViewAsRoleId, setViewAsRoleId } from '../lib/viewAsRole';
 import { AuthRequiredGate } from './AuthRequiredGate';
 import { RequestEventDrawer } from './ui/RequestEventDrawer';
@@ -180,7 +181,9 @@ describe('AuthRequiredGate', () => {
     await screen.findByText('secret-detail-payload');
 
     mayReadDetail = false;
-    fireEvent.focus(window);
+    act(() => {
+      window.dispatchEvent(new FocusEvent('focus'));
+    });
     await vi.waitFor(() =>
       expect(screen.queryByText('secret-detail-payload')).toBeNull(),
     );
@@ -239,7 +242,9 @@ describe('AuthRequiredGate', () => {
     };
     seedCache();
     mayReadAccount = false;
-    fireEvent.focus(window);
+    act(() => {
+      window.dispatchEvent(new FocusEvent('focus'));
+    });
     await vi.waitFor(() =>
       expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined(),
     );
@@ -252,7 +257,9 @@ describe('AuthRequiredGate', () => {
 
     seedCache();
     signedOut = true;
-    fireEvent.focus(window);
+    act(() => {
+      window.dispatchEvent(new FocusEvent('focus'));
+    });
     await screen.findByRole('heading', {
       name: 'External authentication required',
     });
@@ -321,23 +328,44 @@ describe('AuthRequiredGate', () => {
   });
 
   it('shows feedback when a submitted token is rejected', async () => {
+    const user = createSdkUser();
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation(() => unauthorizedResponse('static_token')),
     );
 
-    render(
+    const { container } = render(
       <AuthRequiredGate>
         <div>Protected content</div>
       </AuthRequiredGate>,
     );
 
-    const input = await screen.findByLabelText('Bearer token');
-    fireEvent.change(input, { target: { value: 'wrong-token' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    const gate = within(container);
+    const input = await gate.findByLabelText('Bearer token');
+    const signIn = gate.getByRole('button', {
+      name: 'Sign in',
+    }) as HTMLButtonElement;
+    expect(signIn.disabled).toBe(true);
+    await user.type(input, 'wrong-token');
+    expect(signIn.disabled).toBe(false);
+    await user.click(signIn);
 
-    expect(await screen.findByText('Admin token was rejected')).toBeDefined();
+    // The SDK also announces errors in a live region outside the gate.
+    const error = await gate.findByText('Admin token was rejected');
+    expect(error).toBeDefined();
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(input.getAttribute('aria-describedby')?.split(/\s+/)).toContain(
+      error.id,
+    );
+    expect(document.activeElement).toBe(input);
     expect(screen.queryByText('Protected content')).toBeNull();
+
+    await user.type(input, 'new-token');
+    expect(gate.queryByText('Admin token was rejected')).toBeNull();
+    expect(input.getAttribute('aria-invalid')).not.toBe('true');
+    expect(
+      input.getAttribute('aria-describedby')?.split(/\s+/) ?? [],
+    ).not.toContain(error.id);
   });
 
   it('explains a rejected saved token instead of the first-visit prompt', async () => {
@@ -347,7 +375,7 @@ describe('AuthRequiredGate', () => {
       vi.fn().mockImplementation(() => unauthorizedResponse('static_token')),
     );
 
-    render(
+    const { container } = render(
       <AuthRequiredGate>
         <div>Protected content</div>
       </AuthRequiredGate>,
@@ -359,8 +387,12 @@ describe('AuthRequiredGate', () => {
       }),
     ).toBeDefined();
     expect(screen.getByText(/may have been rotated/)).toBeDefined();
-    expect(screen.getByText('Saved token no longer works')).toBeDefined();
-    const input = screen.getByLabelText('Bearer token');
+    const gate = within(container);
+    const error = gate.getByText('Saved token no longer works');
+    const input = gate.getByLabelText('Bearer token');
+    expect(input.getAttribute('aria-describedby')?.split(/\s+/)).toContain(
+      error.id,
+    );
     expect(input).toBeInstanceOf(HTMLInputElement);
     expect((input as HTMLInputElement).value).toBe('');
     expect(document.activeElement).toBe(input);

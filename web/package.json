@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "bunx --bun vite",
     "typecheck": "tsgo -b --noEmit",
-    "build": "bunx --bun vite build",
+    "build": "VITE_UI_SDK_QA=0 bunx --bun vite build",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
     "check:ui": "bun ../scripts/check-web-ui.mjs",
@@ -15,16 +15,16 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "@base-ui/react": "1.10.0",
     "@fontsource-variable/geist-mono": "5.3.1",
     "@fontsource-variable/hanken-grotesk": "5.3.1",
     "@tanstack/react-query": "5.108.8",
     "@tanstack/react-router": "1.171.0",
+    "@ui-sdk/core": "0.1.0-beta.26",
+    "@ui-sdk/react": "0.1.0-beta.26",
     "cmdk": "1.1.1",
     "eventsource-client": "^1.2.0",
     "lucide-react": "1.94.0",
     "react": "19.3.1",
-    "react-day-picker": "10.0.3",
     "react-dom": "19.3.1",
     "react-timeago": "8.3.0",
     "recharts": "3.11.3",

@@ -1,8 +1,8 @@
-import { expect, type Page, test } from '@playwright/test';
 import {
   installFixtures,
   RETAINED_FLEET,
 } from './overviewSharedQuotaColumnsFixture';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const VIEWPORTS = [
   { width: 390, height: 844 },
@@ -31,6 +31,18 @@ async function expectNoHorizontalOverflow(page: Page) {
 const headerLabels = (page: Page) =>
   page.getByTestId('upstream-usage-header').locator(':scope > span').allTextContents();
 
+async function expectDefaultUsageRange(page: Page) {
+  await expect
+    .poll(() =>
+      uiSdkFor(page).read({
+        component: 'radio',
+        label: 'Usage range',
+        selectedLabel: '7d',
+      }),
+    )
+    .toHaveLength(1);
+}
+
 test('all-provider Overview omits Upstreams table and renders max-2-col Pool quota usage', async ({ page }) => {
   await page.setViewportSize(VIEWPORTS[2]);
   await installFixtures(page, { theme: 'dark' });
@@ -38,6 +50,7 @@ test('all-provider Overview omits Upstreams table and renders max-2-col Pool quo
   await expect(page.getByTestId('multi-provider-overview')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Pool quota usage' })).toBeVisible();
   await expect(page.getByTestId('upstream-usage-row')).toHaveCount(0);
+  await expectDefaultUsageRange(page);
   await expectNoHorizontalOverflow(page);
 });
 
@@ -52,6 +65,7 @@ for (const provider of ['gemini', 'anthropic'] as const) {
         ? ['Upstream', 'Gemini 5h', 'Gemini 7d', 'Claude·OSS 5h', 'Claude·OSS 7d']
         : ['Upstream', '5h', '7d', '7d (Fable)', 'Coupons'],
     );
+    await expectDefaultUsageRange(page);
     await expect(page.locator('[data-testid="usage-cell-group"]')).toHaveCount(0);
     if (provider !== 'gemini') return;
     await expect(page.getByTestId('upstream-coupons')).toHaveCount(0);

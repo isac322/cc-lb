@@ -1,4 +1,10 @@
-import { Popover as BasePopover } from '@base-ui/react/popover';
+import { Checkbox, CheckboxIndicator } from '@ui-sdk/react/checkbox';
+import {
+  Popover,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from '@ui-sdk/react/popover';
 import {
   Check,
   Plus,
@@ -44,6 +50,11 @@ type BindingEditor = {
   pending: boolean;
   can: (permission: string) => boolean;
   onChange: (change: RbacUpdate) => void;
+};
+
+type RolePickerState = {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 };
 
 export function roleRank(roleId: string): number {
@@ -142,13 +153,14 @@ function RoleMultiPopover({
   pending,
   can,
   onChange,
+  rolePicker,
 }: BindingEditor & {
   record: ActorAssignment;
   roles: readonly RbacRole[];
   roleLabels: Map<string, string>;
   starred: ReadonlySet<string>;
+  rolePicker?: RolePickerState;
 }) {
-  const [open, setOpen] = useState(false);
   const { actor, bindings } = record;
   const disabled = actor.disabled_at_unix_secs !== null;
   if (!editable || disabled || roles.length === 0) return null;
@@ -190,8 +202,8 @@ function RoleMultiPopover({
   };
 
   return (
-    <BasePopover.Root open={open} onOpenChange={setOpen}>
-      <BasePopover.Trigger
+    <Popover open={rolePicker?.open} onOpenChange={rolePicker?.onOpenChange}>
+      <PopoverTrigger
         type="button"
         disabled={pending}
         aria-label={`Manage roles for ${name}`}
@@ -199,79 +211,79 @@ function RoleMultiPopover({
       >
         <Plus className="size-3" aria-hidden="true" />
         <span>Role</span>
-      </BasePopover.Trigger>
-      <BasePopover.Portal>
-        <BasePopover.Positioner sideOffset={6} align="start" className="z-50">
-          <BasePopover.Popup className="flex max-h-[min(20rem,var(--available-height))] w-64 flex-col rounded-md border border-subtle-strong bg-panel p-1.5 shadow-overlay outline-none">
-            <div className="shrink-0 truncate px-2 py-1 text-caption font-medium text-text-faint">
-              Roles · {name}
-            </div>
-            <div className="mt-0.5 min-h-0 space-y-0.5 overflow-y-auto">
-              {ordered.map((role) => {
-                const checked = bindingByRoleId.has(role.id);
-                const allowed = checked || mayAssign(role, can);
-                const label = roleLabels.get(role.id) ?? role.name;
-                const willReplace =
-                  !checked &&
-                  role.kind === 'builtin' &&
-                  heldBuiltInLabel !== null;
-                const risk = analyzeDefaultRoleRisk(role, starred);
-                return (
-                  <button
-                    key={role.id}
-                    type="button"
-                    role="checkbox"
-                    aria-checked={checked}
-                    disabled={pending || !allowed}
-                    onClick={() => toggleRole(role)}
-                    className="flex w-full cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent disabled:control-disabled"
-                  >
-                    <span
-                      className={cx(
-                        'mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-xs border',
-                        checked
-                          ? 'border-accent bg-accent text-accent-ink'
-                          : 'border-subtle-strong bg-bg-sub',
-                      )}
-                    >
-                      {checked ? (
-                        <Check className="size-3" strokeWidth={2.5} />
-                      ) : null}
+      </PopoverTrigger>
+      <PopoverContent
+        sideOffset={6}
+        align="start"
+        collisionPadding={5}
+        className="z-50 flex max-h-[min(20rem,var(--available-height))] w-64 flex-col rounded-md border border-subtle-strong bg-panel p-1.5 shadow-overlay outline-none data-closed:hidden"
+      >
+        <PopoverTitle
+          render={<div />}
+          className="shrink-0 truncate px-2 py-1 text-caption font-medium text-text-faint"
+        >
+          Roles · {name}
+        </PopoverTitle>
+        <div className="mt-0.5 min-h-0 space-y-0.5 overflow-y-auto">
+          {ordered.map((role) => {
+            const checked = bindingByRoleId.has(role.id);
+            const allowed = checked || mayAssign(role, can);
+            const label = roleLabels.get(role.id) ?? role.name;
+            const willReplace =
+              !checked && role.kind === 'builtin' && heldBuiltInLabel !== null;
+            const risk = analyzeDefaultRoleRisk(role, starred);
+            return (
+              <Checkbox
+                key={role.id}
+                checked={checked}
+                disabled={pending || !allowed}
+                onCheckedChange={() => toggleRole(role)}
+                className="flex w-full cursor-pointer items-start gap-2 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent disabled:control-disabled"
+              >
+                <span
+                  className={cx(
+                    'mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-xs border',
+                    checked
+                      ? 'border-accent bg-accent text-accent-ink'
+                      : 'border-subtle-strong bg-bg-sub',
+                  )}
+                >
+                  <CheckboxIndicator className="contents">
+                    <Check className="size-3" strokeWidth={2.5} />
+                  </CheckboxIndicator>
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5">
+                    <span className="text-body-sm font-medium text-text wrap-anywhere">
+                      {label}
                     </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5">
-                        <span className="text-body-sm font-medium text-text wrap-anywhere">
-                          {label}
-                        </span>
-                        <span className="text-caption tabular-nums text-text-faint">
-                          {role.permissions.length}
-                        </span>
-                        {risk.accessManagement.length > 0 ? (
-                          <ShieldAlert
-                            className="size-3 shrink-0 text-danger-text"
-                            aria-hidden="true"
-                          />
-                        ) : risk.starred.length > 0 ? (
-                          <Star
-                            className="size-3 shrink-0 fill-current text-warn-text"
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                      </span>
-                      {willReplace ? (
-                        <span className="block text-caption text-text-faint">
-                          Replaces {heldBuiltInLabel}
-                        </span>
-                      ) : null}
+                    <span className="text-caption tabular-nums text-text-faint">
+                      {role.permissions.length}
                     </span>
-                  </button>
-                );
-              })}
-            </div>
-          </BasePopover.Popup>
-        </BasePopover.Positioner>
-      </BasePopover.Portal>
-    </BasePopover.Root>
+                    {risk.accessManagement.length > 0 ? (
+                      <ShieldAlert
+                        className="size-3 shrink-0 text-danger-text"
+                        aria-hidden="true"
+                      />
+                    ) : risk.starred.length > 0 ? (
+                      <Star
+                        className="size-3 shrink-0 fill-current text-warn-text"
+                        aria-hidden="true"
+                      />
+                    ) : null}
+                  </span>
+                  {willReplace ? (
+                    <span className="block text-caption text-text-faint">
+                      Replaces {heldBuiltInLabel}
+                    </span>
+                  ) : null}
+                </span>
+              </Checkbox>
+            );
+          })}
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
@@ -283,10 +295,12 @@ export function AccessActorRow({
   pending,
   can,
   onChange,
+  rolePicker,
 }: BindingEditor & {
   record: ActorAssignment;
   roles: readonly RbacRole[];
   starred: ReadonlySet<string>;
+  rolePicker?: RolePickerState;
 }) {
   const { actor, bindings } = record;
   const name = actorLabel(actor);
@@ -388,6 +402,7 @@ export function AccessActorRow({
               pending={pending}
               can={can}
               onChange={onChange}
+              rolePicker={rolePicker}
             />
           </div>
         </TableCell>
@@ -459,6 +474,7 @@ export function AccessPeopleTable({
 }) {
   const [query, setQuery] = useState('');
   const [roleFilter, setRoleFilter] = useState('');
+  const [openRolePickerId, setOpenRolePickerId] = useState<string | null>(null);
   const roleLabels = useMemo(() => buildRoleLabels(roles), [roles]);
   const orderedRoles = useMemo(() => sortRoles(roles), [roles]);
 
@@ -482,6 +498,18 @@ export function AccessPeopleTable({
       );
     });
   }, [actors, query, roleFilter]);
+
+  if (
+    openRolePickerId !== null &&
+    (!editable ||
+      roles.length === 0 ||
+      !filteredActors.some(
+        ({ actor }) =>
+          actor.id === openRolePickerId && actor.disabled_at_unix_secs === null,
+      ))
+  ) {
+    setOpenRolePickerId(null);
+  }
 
   return (
     <div className="space-y-3">
@@ -543,6 +571,17 @@ export function AccessPeopleTable({
                   pending={pending}
                   can={can}
                   onChange={onChange}
+                  rolePicker={{
+                    open: openRolePickerId === record.actor.id,
+                    onOpenChange: (open) =>
+                      setOpenRolePickerId((current) =>
+                        open
+                          ? record.actor.id
+                          : current === record.actor.id
+                            ? null
+                            : current,
+                      ),
+                  }}
                 />
               ))}
               {filteredActors.length === 0 ? (
@@ -577,6 +616,7 @@ export function AccessDefaultRole({
   starred: ReadonlySet<string>;
 }) {
   const riskCaptionId = useId();
+  const defaultRoleControlId = useId();
   const [riskReview, setRiskReview] = useState<{
     role: RbacRole;
     risk: DefaultRoleRisk;
@@ -637,6 +677,7 @@ export function AccessDefaultRole({
       </div>
       <div className="w-40 shrink-0">
         <Select
+          id={defaultRoleControlId}
           aria-label="Default role"
           aria-describedby={riskBadge ? riskCaptionId : undefined}
           size="sm"
@@ -680,6 +721,7 @@ export function AccessDefaultRole({
         <ConfirmDialog
           open={riskReview.open}
           onOpenChange={(open) => setRiskReview({ ...riskReview, open })}
+          finalFocus={() => document.getElementById(defaultRoleControlId)}
           size="md"
           title={`Set ${riskReview.role.name} as default role?`}
           description={`Every newly enrolled human identity will automatically receive ${riskReview.role.name} on first sign-in.`}

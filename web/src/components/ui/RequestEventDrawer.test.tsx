@@ -12,6 +12,7 @@ import {
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { RequestEventDrawer } from './RequestEventDrawer';
 
 function render(ui: ReactElement, options?: RenderOptions) {
@@ -681,13 +682,17 @@ describe('RequestEventDrawer', () => {
       />,
     );
 
-    const shapeButton = screen.getByRole('button', { name: /^Shape 25 ms$/ });
-    fireEvent.click(shapeButton);
+    const user = createSdkUser();
+    const shapeButton = () =>
+      screen.getByRole('button', { name: /^Shape 25 ms$/ });
+    await user.click(shapeButton());
     const shapeDescription = await screen.findByText(
       /shape the outbound body for OpenAI/i,
     );
     expect(shapeDescription.textContent).not.toMatch(/Anthropic/i);
-    fireEvent.click(shapeButton);
+    expect(shapeButton().getAttribute('aria-expanded')).toBe('true');
+    await user.click(shapeButton());
+    expect(shapeButton().getAttribute('aria-expanded')).toBe('false');
     await waitFor(() =>
       expect(
         screen.queryByText(/shape the outbound body for OpenAI/i),
@@ -697,7 +702,7 @@ describe('RequestEventDrawer', () => {
     const markerButton = screen.getByRole('button', {
       name: /^First content delta \(TTFT\) \d+ ms$/,
     });
-    fireEvent.click(markerButton);
+    await user.click(markerButton);
     const markerDescription = await screen.findByText(
       /First streamed content delta/i,
     );

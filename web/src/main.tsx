@@ -4,7 +4,8 @@ import './index.css';
 
 import { QueryClientProvider } from '@tanstack/react-query';
 import { createRouter, RouterProvider } from '@tanstack/react-router';
-import { StrictMode } from 'react';
+import { bindPersistentLayer } from '@ui-sdk/core';
+import { StrictMode, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster } from 'sonner';
 
@@ -33,21 +34,47 @@ declare module '@tanstack/react-router' {
 
 function App() {
   const { effective } = useTheme();
+  const toasterLayer = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const layer = toasterLayer.current;
+    if (!layer?.showPopover) return;
+    layer.showPopover();
+    const release = bindPersistentLayer(layer);
+
+    return () => {
+      release();
+      layer.hidePopover();
+    };
+  }, []);
+
   return (
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
-      <Toaster
-        theme={effective}
-        position="bottom-right"
-        closeButton
-        richColors={false}
-        duration={4000}
-        // Clear the phone/tablet tab bar (`--shell-bottom` is 0 from `lg`).
-        offset={{ bottom: 'calc(var(--shell-bottom) + 24px)', right: 24 }}
-        mobileOffset={{ bottom: 'calc(var(--shell-bottom) + 16px)' }}
-      />
+      <div
+        ref={toasterLayer}
+        popover="manual"
+        className="inset-auto m-0 size-0 overflow-visible border-0 bg-transparent p-0"
+      >
+        <Toaster
+          theme={effective}
+          position="bottom-right"
+          closeButton
+          richColors={false}
+          duration={4000}
+          // Clear the phone/tablet tab bar (`--shell-bottom` is 0 from `lg`).
+          offset={{ bottom: 'calc(var(--shell-bottom) + 24px)', right: 24 }}
+          mobileOffset={{ bottom: 'calc(var(--shell-bottom) + 16px)' }}
+        />
+      </div>
     </QueryClientProvider>
   );
+}
+
+// Load the browser-only QA module only in an explicitly enabled build.
+if (import.meta.env.VITE_UI_SDK_QA === '1') {
+  const { startUiSdkBrowser } = await import('../qa/ui-sdk-browser');
+  startUiSdkBrowser();
 }
 
 createRoot(document.getElementById('root')!).render(

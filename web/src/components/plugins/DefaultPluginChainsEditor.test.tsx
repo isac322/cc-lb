@@ -5,7 +5,6 @@ import {
 } from '@tanstack/react-query';
 import {
   cleanup,
-  fireEvent,
   render,
   screen,
   waitFor,
@@ -26,6 +25,7 @@ vi.mock('sonner', () => ({
 
 import { toast } from 'sonner';
 import type { DefaultPluginChainEntry, PluginEntry } from '../../lib/queries';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import {
   DefaultPluginChainsEditor,
   DefaultPluginChainsSummary,
@@ -367,6 +367,7 @@ afterEach(() => {
 });
 
 test('renders Router and Shape sections and inserts, reorders, and removes default router entries', async () => {
+  const user = createSdkUser();
   const client = makeClient();
   render(
     <QueryClientProvider client={client}>
@@ -377,13 +378,17 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
   await screen.findByText('subscription-preference');
   expect(screen.getByText('Step 1')).toBeTruthy();
 
-  fireEvent.click(screen.getByRole('button', { name: 'Add filter' }));
-  const cacheOption = await screen.findByRole('button', {
+  await user.click(screen.getByRole('button', { name: 'Add filter' }));
+  const picker = await screen.findByRole('dialog', { name: 'Add filter' });
+  const cacheOption = within(picker).getByRole('button', {
     name: /cache-aware-router/,
   });
-  fireEvent.click(cacheOption);
+  await user.click(cacheOption);
 
   await screen.findByText('Step 2');
+  await waitFor(() => {
+    expect(screen.queryByRole('dialog', { name: 'Add filter' })).toBeNull();
+  });
   const insertCall = recordedCalls.find(
     (c) => c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
   );
@@ -396,7 +401,7 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
   const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
   const secondUp = upButtons[1];
   expect(secondUp).toBeTruthy();
-  if (secondUp) fireEvent.click(secondUp);
+  if (secondUp) await user.click(secondUp);
 
   await waitFor(() => {
     const reorderCall = recordedCalls.find(
@@ -409,6 +414,9 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
         { id: 'default-r1', order: 200, expected_revision: 0 },
       ],
     });
+    expect(screen.getByText('Step 1').closest('li')?.textContent).toContain(
+      'cache-aware-router',
+    );
   });
 
   const removeButtons = screen.getAllByRole('button', {
@@ -416,7 +424,7 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
   });
   const firstRemove = removeButtons[0];
   expect(firstRemove).toBeTruthy();
-  if (firstRemove) fireEvent.click(firstRemove);
+  if (firstRemove) await user.click(firstRemove);
 
   await waitFor(() => {
     const deleteCall = recordedCalls.find(
@@ -426,10 +434,13 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
     );
     expect(deleteCall).toBeTruthy();
     expect(deleteCall?.ifMatch).not.toBeNull();
+    expect(screen.queryByText('cache-aware-router')).toBeNull();
   });
 });
 
 test('selects, replaces, and clears default shape plugin atomically via PUT', async () => {
+  const user = createSdkUser();
+  const { sdk: agent } = user;
   const client = makeClient();
   render(
     <QueryClientProvider client={client}>
@@ -442,8 +453,12 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   expect(shapeSection).toBeTruthy();
   if (!shapeSection) return;
 
-  const multiRadio = await within(shapeSection).findByText('multi-slot-shaper');
-  fireEvent.click(multiRadio);
+  await within(shapeSection).findByText('multi-slot-shaper');
+  const [shapePicker] = await agent.query({ kind: 'radio' });
+  if (!shapePicker) throw new Error('Expected the SDK shape picker');
+  await agent.act([
+    { ref: shapePicker.ref, action: 'setValue', args: [MULTI_SLOT.id] },
+  ]);
 
   await waitFor(() => {
     const putCall = recordedCalls.find(
@@ -460,6 +475,10 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
 
   await waitFor(() => {
     expect(shapeEntries).toHaveLength(1);
+    expect(
+      within(shapeSection).getByText('Active default:', { exact: false })
+        .textContent,
+    ).toContain('multi-slot-shaper');
   });
 
   expect(
@@ -494,7 +513,7 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
       c.method === 'GET',
   ).length;
   const noneRadio = within(shapeSection).getByText('None');
-  fireEvent.click(noneRadio);
+  await user.click(noneRadio);
 
   await waitFor(() => {
     const shapeGetCountAfter = recordedCalls.filter(
@@ -514,7 +533,8 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   for (const radio of within(shapeSection).getAllByRole('radio')) {
     expect(radio.hasAttribute('data-disabled')).toBe(true);
   }
-  fireEvent.click(noneRadio);
+  // Exercise the interaction guard even if styles already block pointer input.
+  await createSdkUser({ pointerEventsCheck: 0 }).click(noneRadio);
   expect(
     recordedCalls.filter(
       (c) =>
@@ -534,7 +554,7 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   expect(shapeEntries).toHaveLength(1);
 
   // Next click uses the refreshed server entry's precondition and clears cleanly without DELETE.
-  fireEvent.click(noneRadio);
+  await user.click(noneRadio);
 
   await waitFor(() => {
     const putCalls = recordedCalls.filter(
@@ -548,10 +568,15 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
       wasm_registry_id: null,
     });
     expect(shapeEntries).toHaveLength(0);
+    expect(
+      within(shapeSection).getByText('Active default:', { exact: false })
+        .textContent,
+    ).toContain('None');
   });
 });
 
-function clickLatestToastUndo() {
+async function clickLatestToastUndo() {
+  const user = createSdkUser();
   const calls = vi.mocked(toast.success).mock.calls;
   const lastCall = calls.at(-1);
   const action = lastCall?.[1]?.action;
@@ -564,11 +589,12 @@ function clickLatestToastUndo() {
       Invoke Undo
     </button>,
   );
-  fireEvent.click(undoRender.getByRole('button', { name: 'Invoke Undo' }));
+  await user.click(undoRender.getByRole('button', { name: 'Invoke Undo' }));
   undoRender.unmount();
 }
 
 test('restores removed router filter at original neighbor position on Undo and reports conflict', async () => {
+  const user = createSdkUser();
   routerEntries = [
     {
       id: 'default-r1',
@@ -609,12 +635,12 @@ test('restores removed router filter at original neighbor position on Undo and r
   // Remove the first entry (`subscription-preference`).
   const firstBtn = removeButtons[0];
   expect(firstBtn).toBeTruthy();
-  if (firstBtn) fireEvent.click(firstBtn);
+  if (firstBtn) await user.click(firstBtn);
 
   await waitFor(() => {
     expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(0);
   });
-  clickLatestToastUndo();
+  await clickLatestToastUndo();
 
   await waitFor(() => {
     const restoreCall = recordedCalls.find(
@@ -644,7 +670,7 @@ test('restores removed router filter at original neighbor position on Undo and r
   const lastBtn = latestRemoves[2];
   expect(lastBtn).toBeTruthy();
   const prevUndoCount = vi.mocked(toast.success).mock.calls.length;
-  if (lastBtn) fireEvent.click(lastBtn);
+  if (lastBtn) await user.click(lastBtn);
 
   await waitFor(() => {
     expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(
@@ -652,7 +678,7 @@ test('restores removed router filter at original neighbor position on Undo and r
     );
   });
   nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
-  clickLatestToastUndo();
+  await clickLatestToastUndo();
 
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalled();
@@ -693,6 +719,7 @@ test('renders DefaultPluginChainsSummary and PluginDetail default template refer
 });
 
 test('surfaces global errors on Router write failure and refreshes on concurrent removal', async () => {
+  const user = createSdkUser();
   routerEntries = [
     {
       id: 'default-r1',
@@ -735,7 +762,7 @@ test('surfaces global errors on Router write failure and refreshes on concurrent
   const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
   const secondUp = upButtons[1];
   expect(secondUp).toBeTruthy();
-  if (secondUp) fireEvent.click(secondUp);
+  if (secondUp) await user.click(secondUp);
 
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalled();
@@ -763,7 +790,7 @@ test('surfaces global errors on Router write failure and refreshes on concurrent
   routerEntries = [];
 
   const removeBtn = screen.getByRole('button', { name: 'Remove filter' });
-  fireEvent.click(removeBtn);
+  await user.click(removeBtn);
 
   await waitFor(() => {
     expect(vi.mocked(toast.error).mock.calls.length).toBeGreaterThanOrEqual(2);

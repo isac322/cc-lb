@@ -10,12 +10,6 @@
 
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import {
-  test as base,
-  expect,
-  type Locator,
-  type Page,
-} from '@playwright/test';
 import type {
   AnthropicWorkspace,
   ApiKeyClass,
@@ -26,6 +20,13 @@ import type {
   RemediationCode,
   Upstream,
 } from '../../src/lib/api';
+import {
+  expect,
+  type Locator,
+  type Page,
+  test as base,
+  uiSdkFor,
+} from '../ui-sdk';
 
 export { expect };
 
@@ -472,11 +473,13 @@ export async function openUpstream(page: Page, id: string): Promise<void> {
 export async function openApiKeyDialog(page: Page): Promise<Locator> {
   await openUpstreams(page);
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
-  const dialog = page.getByRole('dialog');
+  const dialog = page.getByRole('dialog', { name: 'New upstream' });
+  await expect(dialog).toBeVisible();
+  await expect.poll(() =>
+    uiSdkFor(page).read({ component: 'dialog', label: 'New upstream' }),
+  ).toEqual([expect.objectContaining({ open: true })]);
   await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
-  await dialog.getByRole('button', { name: 'Continue' }).click();
-  await dialog.getByRole('radio', { name: /API key/ }).click();
-  await dialog.getByRole('button', { name: 'Continue' }).click();
+  await dialog.getByRole('button', { name: /^API key\b/ }).click();
   await expect(dialog.getByPlaceholder('sk-ant-…')).toBeFocused();
   return dialog;
 }

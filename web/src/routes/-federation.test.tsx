@@ -11,7 +11,6 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import {
   ApiError,
@@ -26,6 +25,11 @@ import {
   pendingQuery,
   successQuery,
 } from '../lib/test-utils/hook-results';
+import {
+  createSdkTestAgent,
+  createSdkUser,
+  focusSdk,
+} from '../lib/test-utils/ui-sdk';
 import { type FederationTab, Route } from './federation';
 
 const routeMocks = vi.hoisted(() => ({
@@ -979,14 +983,18 @@ test('suppresses Empty/zero claims on error or paused pending state, keeps unfil
     successQuery({ issuers: twoIssuers }, { refetch: refetchIssuers }),
   );
   routeMocks.search = {};
-  const user = userEvent.setup();
+  const user = createSdkUser();
   renderPage();
 
-  // First issuer (Google) is selected by default, scoping out Okta Rule
+  // First issuer (Google) is selected by default, scoping out Okta Rule.
   expect(screen.queryByText('Okta Rule')).toBeNull();
 
-  // Switch to Automated setup -> Live state still reports unfiltered 2 rules.
-  await user.click(screen.getByRole('tab', { name: 'Automated setup' }));
+  // Automated setup still reports the unfiltered rule total after a keyboard switch.
+  focusSdk(screen.getByRole('tab', { name: /Configuration/ }));
+  await user.keyboard('{ArrowRight}');
+  expect(document.activeElement).toBe(
+    screen.getByRole('tab', { name: 'Automated setup' }),
+  );
   expect(
     screen.getByText('Live state: 2 issuers · 2 rules currently registered.'),
   ).toBeDefined();
@@ -1278,7 +1286,7 @@ test('supports selecting JIT principal name source on create/edit and displays n
   expect(screen.queryByText(/name: email\b/)).toBeNull();
   expect(screen.getByText('prefix: warp · name: email_local')).toBeDefined();
 
-  const user = userEvent.setup();
+  const user = createSdkUser();
   await user.click(screen.getByRole('button', { name: 'Add rule' }));
   fireEvent.change(screen.getByLabelText('Rule name'), {
     target: { value: 'warp-users' },
@@ -1286,7 +1294,6 @@ test('supports selecting JIT principal name source on create/edit and displays n
   fireEvent.change(screen.getByLabelText('email domain'), {
     target: { value: 'runbear.io' },
   });
-  // Select Email local part (user) via Base UI Select trigger + option
   const sourceTrigger = document.getElementById('fed-rule-jit-name-source');
   expect(sourceTrigger).not.toBeNull();
   await user.click(sourceTrigger as HTMLElement);
@@ -1447,6 +1454,7 @@ test('explicit_principal rule targeting a deleted or missing principal renders u
 });
 
 test('gates Allow fallback subject claim behind explicit_principal + sub_exact and renders fallback sub badge', async () => {
+  const sdk = createSdkTestAgent();
   const createRuleMutate = vi.fn().mockResolvedValue({
     id: 'rule_fallback',
     issuer_id: 'fdis_cf',
@@ -1530,7 +1538,7 @@ test('gates Allow fallback subject claim behind explicit_principal + sub_exact a
   renderPage();
   expect(screen.getByText('fallback sub')).toBeDefined();
 
-  const user = userEvent.setup();
+  const user = createSdkUser();
   await user.click(screen.getByRole('button', { name: 'Add rule' }));
   fireEvent.change(screen.getByLabelText('Rule name'), {
     target: { value: 'homelab-svc' },
@@ -1554,8 +1562,15 @@ test('gates Allow fallback subject claim behind explicit_principal + sub_exact a
   );
   expect(fallbackSwitch.disabled).toBe(false);
 
-  // Enabling without sub_exact shows inline error and blocks submit.
-  await user.click(fallbackSwitch);
+  // The SDK's name includes the adjacent description, which can run into
+  // the label in jsdom. Match the full label prefix instead of whole words.
+  const switches = (await sdk.query({ kind: 'switch' })).filter(({ label }) =>
+    label?.startsWith('Allow fallback subject claim'),
+  );
+  expect(switches).toHaveLength(1);
+  const [fallback] = switches;
+  expect(fallback?.actions).toContain('setChecked');
+  await sdk.act([{ ref: fallback!.ref, action: 'setChecked', args: [true] }]);
   expect(fallbackSwitch.checked).toBe(true);
   await user.click(screen.getByRole('button', { name: 'Create rule' }));
   expect(
@@ -1631,7 +1646,7 @@ test('keeps issuer filter accessible when filtered issuer has zero rules and let
     })) as never);
 
   renderPage();
-  const user = userEvent.setup();
+  const user = createSdkUser();
 
   // Selecting an issuer with zero rules shows its scoped empty state with a single Add rule CTA
   await user.click(screen.getByRole('button', { name: /Issuer Empty/i }));
@@ -1683,7 +1698,7 @@ test('surfaces unmatched external identities in the rail so orphan bindings rema
   );
 
   renderPage();
-  const user = userEvent.setup();
+  const user = createSdkUser();
   await user.click(
     screen.getByRole('button', { name: /Unmatched identities/i }),
   );
@@ -1762,7 +1777,7 @@ test('rule modal allows editing exact_claims, allowed_upstreams, default_limits,
   );
 
   renderPage();
-  const user = userEvent.setup();
+  const user = createSdkUser();
   await user.click(screen.getByRole('button', { name: 'Edit Editable JIT' }));
 
   // Expand Advanced claims & JIT defaults and edit exact_claims, allowed_upstreams, default_limits.
@@ -1832,7 +1847,7 @@ test('rule modal distinguishes upstream load failure from empty upstream configu
   );
 
   renderPage();
-  const user = userEvent.setup();
+  const user = createSdkUser();
   await user.click(
     screen.getAllByRole('button', { name: 'Add rule' })[0] as HTMLElement,
   );
@@ -1886,7 +1901,7 @@ test('configuration tab pins viewport height with independent scroll panes and r
   );
 
   renderPage();
-  const user = userEvent.setup();
+  const user = createSdkUser();
 
   const issuerScroll = screen.getByTestId('federation-issuer-list-scroll');
   const detailScroll = screen.getByTestId('federation-detail-scroll');

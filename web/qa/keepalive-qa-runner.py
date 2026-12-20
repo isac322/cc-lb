@@ -137,6 +137,7 @@ class SessionRow:
     error: str | None
     config_snapshot: str | None
     last_message_at_ms: int
+    cycle_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ class DecisionRow:
     error: str | None
     ttl: str
     config_snapshot: str | None
-    last_message_at_ms: int | None
+    last_message_at_ms: int
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,35 @@ class TurnRow:
     cost_micros: int
     hit_miss: str
     ts: int
+    cycle_id: str | None = None
+
+
+RENEWAL_COLUMNS = (
+    "evidence_id", "cycle_id", "evidence_kind", "request_start_ms", "session_key_hash",
+    "prefix_policy_version", "prefix_schema_version", "principal_id", "upstream_id",
+    "model", "ttl", "hit_miss", "cache_read_input_tokens", "cost_micros", "event_ref",
+    "created_at_ms", "cycle_anchor_ms",
+)
+
+
+def fixture_cycle_id(session_key: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_OID, f"keepalive-qa:{session_key}"))
+
+
+def fixture_renewals(sessions: Sequence[SessionRow], turns: Sequence[TurnRow]) -> list[tuple[Any, ...]]:
+    cycle_sessions = {row.cycle_id: row for row in sessions if row.cycle_id is not None}
+    renewals = []
+    for turn in turns:
+        if turn.cycle_id is None:
+            continue
+        owner = cycle_sessions[turn.cycle_id]
+        renewals.append((
+            f"renewal:{turn.source_ref_id}", turn.cycle_id, "renewal", turn.ts * 1_000,
+            turn.session_key_hash, "fixture-policy", "fixture-schema", turn.principal_id,
+            turn.upstream_id, turn.model, owner.ttl, turn.hit_miss, turn.cache_read_input_tokens,
+            turn.cost_micros, turn.source_ref_id, turn.ts * 1_000, owner.cache_anchor_at * 1_000,
+        ))
+    return renewals
 
 
 def utc_now() -> str:
@@ -466,6 +496,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
         error: str | None = None,
         generation: int = 1,
         reason: str = "agent-in-turn (tool_use: `bash`)",
+        cycle_id: str | None = None,
     ) -> SessionRow:
         message_ms = anchor_ms - offset_ms
         message_s = message_ms // 1_000
@@ -494,6 +525,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
             error=error,
             config_snapshot=snapshot,
             last_message_at_ms=message_ms,
+            cycle_id=cycle_id,
         )
 
     def decision(
@@ -501,7 +533,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
         identifier: str,
         offset_ms: int,
         *,
-        nullable_timestamp: bool = False,
+        second_precision: bool = False,
         error: str | None = None,
         linked_session: str | None = None,
         generation: int = 1,
@@ -519,15 +551,18 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
             error=error,
             ttl="5m",
             config_snapshot=snapshot,
-            last_message_at_ms=None if nullable_timestamp else message_ms,
+            # Legacy decision rows are backfilled to whole seconds by migration.
+            last_message_at_ms=message_ms // 1_000 * 1_000 if second_precision else message_ms,
         )
 
     low = PRINCIPALS["low"]
+    active_cycle = fixture_cycle_id(LOW_IDS["active"])
+    terminal_cycle = fixture_cycle_id(LOW_IDS["terminal"])
     sessions.extend(
         [
-            session(low, LOW_IDS["active"], 20_000, refresh_count=3),
+            session(low, LOW_IDS["active"], 20_000, refresh_count=3, ttl="1h", cycle_id=active_cycle),
             session(low, LOW_IDS["scheduled"], 30_000, refresh_count=0),
-            session(low, LOW_IDS["terminal"], 40_000, refresh_count=12, status="terminal", terminal_reason="max_refreshes"),
+            session(low, LOW_IDS["terminal"], 600_000, refresh_count=12, status="terminal", terminal_reason="max_refreshes", cycle_id=terminal_cycle),
             session(low, LOW_IDS["expired"], 50_000, refresh_count=2, status="terminal", terminal_reason="expired", ttl="1h"),
             session(low, LOW_IDS["collision"], 70_000, refresh_count=1),
             session(low, LOW_IDS["cleanup"], 80_000, refresh_count=1, status="terminal", terminal_reason="expired"),
@@ -535,7 +570,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
     )
     decisions.extend(
         [
-            decision(low, LOW_IDS["decision"], 10_000, nullable_timestamp=True),
+            decision(low, LOW_IDS["decision"], 10_000, second_precision=True),
             decision(low, LOW_IDS["collision"], 60_000),
             decision(low, LOW_IDS["transition_decision"], 15_000, linked_session=LOW_IDS["transition_session"]),
             decision(low, "low-error-decision", 25_000, error="classifier unavailable"),
@@ -559,6 +594,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
                 cost_micros=14_400,
                 hit_miss="hit" if turn_number < 3 else "miss",
                 ts=anchor_s - 20 + turn_number,
+                cycle_id=active_cycle,
             )
         )
     turns.append(
@@ -577,14 +613,17 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
             cache_read_input_tokens=8_000,
             cost_micros=14_400,
             hit_miss="miss",
-            ts=anchor_s - 40,
+            ts=anchor_s - 599,
+            cycle_id=terminal_cycle,
         )
     )
 
     for principal_key, prefix, count in (("high_ui", "ui", ui_count), ("d100k", "perf", ui_count)):
         principal = PRINCIPALS[principal_key]
         for index in range(count):
-            offset_ms = 3_600_000 + index * 1_000
+            # The first 50-row page splits a shared timestamp across sources.
+            sort_index = 49 if 48 <= index <= 50 else index
+            offset_ms = 3_600_000 + sort_index * 1_000
             kind = index % 7
             identifier = f"{prefix}-{index:06d}"
             if kind == 0:
@@ -596,7 +635,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
             elif kind == 3:
                 sessions.append(session(principal, identifier, offset_ms, refresh_count=2, status="terminal", terminal_reason="expired", ttl="1h"))
             elif kind == 4:
-                decisions.append(decision(principal, identifier, offset_ms, nullable_timestamp=index % 14 == 4))
+                decisions.append(decision(principal, identifier, offset_ms, second_precision=index % 14 == 4))
             elif kind == 5:
                 sessions.append(session(principal, identifier, offset_ms, refresh_count=1, error="renewal dispatch unavailable", reason="renewal dispatch unavailable"))
             else:
@@ -646,7 +685,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
                     high_principal,
                     identifier,
                     offset_ms,
-                    nullable_timestamp=index % 11 == 0,
+                    second_precision=index % 11 == 0,
                 )
             )
 
@@ -667,7 +706,7 @@ def fixture_rows(anchor_ms: int, d_count: int, ui_count: int, st_sessions: int, 
                 error=None,
                 ttl="5m",
                 config_snapshot=snapshot,
-                last_message_at_ms=None if index % 101 == 0 else message_ms,
+                last_message_at_ms=message_ms // 1_000 * 1_000 if index % 101 == 0 else message_ms,
             )
         )
     sessions.append(session(d_principal, "perf-detail-session", 3_000_000, refresh_count=3))
@@ -744,6 +783,7 @@ def assert_sqlite_target(path: Path) -> sqlite3.Connection:
         "cache_keepalive_sessions",
         "cache_keepalive_decisions",
         "cache_keepalive_turns",
+        "cache_keepalive_evidence",
     }
     existing = {
         row[0]
@@ -785,12 +825,13 @@ def sqlite_session_values(row: SessionRow) -> tuple[Any, ...]:
         row.error,
         row.config_snapshot,
         row.last_message_at_ms,
+        row.cycle_id,
     )
 
 
 
 
-def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisions: Sequence[DecisionRow], turns: Sequence[TurnRow], principals: Sequence[dict[str, Any]]) -> None:
+def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisions: Sequence[DecisionRow], turns: Sequence[TurnRow], renewals: Sequence[tuple[Any, ...]], principals: Sequence[dict[str, Any]]) -> None:
     connection = assert_sqlite_target(Path(args.sqlite_db))
     try:
         total_existing = sum(
@@ -801,6 +842,7 @@ def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisi
                 "cache_keepalive_sessions",
                 "cache_keepalive_decisions",
                 "cache_keepalive_turns",
+                "cache_keepalive_evidence",
             )
         )
         if total_existing and not args.replace_fixture:
@@ -817,7 +859,7 @@ def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisi
             )
         connection.execute("BEGIN IMMEDIATE")
         if args.replace_fixture:
-            for table, column in (("cache_keepalive_turns", "principal_id"), ("cache_keepalive_decisions", "principal_id"), ("cache_keepalive_sessions", "principal_id"), ("principals_v1", "id")):
+            for table, column in (("cache_keepalive_evidence", "principal_id"), ("cache_keepalive_turns", "principal_id"), ("cache_keepalive_decisions", "principal_id"), ("cache_keepalive_sessions", "principal_id"), ("principals_v1", "id")):
                 connection.execute(f"DELETE FROM {table} WHERE {column} IN ({','.join('?' for _ in PRINCIPALS)})", tuple(PRINCIPALS.values()))
             connection.execute("DELETE FROM upstream_spec_v1 WHERE id = ?", (UPSTREAM_ID,))
         now_s = args.anchor_ms // 1_000
@@ -839,7 +881,7 @@ def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisi
             ],
         )
         connection.executemany(
-            "INSERT INTO cache_keepalive_sessions (session_key_hash,principal_id,accounting_key_id,upstream_id,generation,refresh_count,first_scheduled_at,cache_anchor_at,run_at,ttl,status,enqueue_state,running_since_unix_secs,current_job_key,encrypted_payload,terminal_reason,expires_at,created_at,updated_at,display_reason,error,config_snapshot,last_message_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO cache_keepalive_sessions (session_key_hash,principal_id,accounting_key_id,upstream_id,generation,refresh_count,first_scheduled_at,cache_anchor_at,run_at,ttl,status,enqueue_state,running_since_unix_secs,current_job_key,encrypted_payload,terminal_reason,expires_at,created_at,updated_at,display_reason,error,config_snapshot,last_message_at_ms,cycle_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [sqlite_session_values(row) for row in sessions],
         )
         connection.executemany(
@@ -847,8 +889,12 @@ def sqlite_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisi
             [tuple(asdict(row).values()) for row in decisions],
         )
         connection.executemany(
-            "INSERT INTO cache_keepalive_turns (source_ref_id,session_key_hash,principal_id,accounting_key_id,upstream_id,model,input_tokens,output_tokens,cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,cost_micros,hit_miss,ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO cache_keepalive_turns (source_ref_id,session_key_hash,principal_id,accounting_key_id,upstream_id,model,input_tokens,output_tokens,cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,cost_micros,hit_miss,ts,cycle_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             [tuple(asdict(row).values()) for row in turns],
+        )
+        connection.executemany(
+            f"INSERT INTO cache_keepalive_evidence ({','.join(RENEWAL_COLUMNS)}) VALUES ({','.join('?' for _ in RENEWAL_COLUMNS)})",
+            renewals,
         )
         connection.commit()
     except Exception:
@@ -894,7 +940,7 @@ def insert_sql(table: str, columns: Sequence[str], rows: Iterable[Sequence[Any]]
         yield f"INSERT INTO {table} ({','.join(columns)}) VALUES " + ",".join("(" + ",".join(pg_quote(value) for value in item) + ")" for item in chunk) + ";\n"
 
 
-def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisions: Sequence[DecisionRow], turns: Sequence[TurnRow], principals: Sequence[dict[str, Any]]) -> None:
+def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], decisions: Sequence[DecisionRow], turns: Sequence[TurnRow], renewals: Sequence[tuple[Any, ...]], principals: Sequence[dict[str, Any]]) -> None:
     container, database = args.pg_container, args.pg_database
     table_check = pg_command(
         container,
@@ -904,9 +950,9 @@ def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], deci
         "AND table_name IN "
         "('principals_v1','upstream_spec_v1','managed_api_keys_v1',"
         "'cache_keepalive_sessions','cache_keepalive_decisions',"
-        "'cache_keepalive_turns');",
+        "'cache_keepalive_turns','cache_keepalive_evidence');",
     ).stdout.strip()
-    if table_check != "6":
+    if table_check != "7":
         raise HarnessError("PostgreSQL schema must already have current cc-lb migrations")
     ids = ",".join(pg_quote(value) + "::uuid" for value in PRINCIPALS.values())
     total_existing = pg_command(
@@ -916,7 +962,8 @@ def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], deci
         "+(SELECT COUNT(*) FROM upstream_spec_v1)"
         "+(SELECT COUNT(*) FROM cache_keepalive_sessions)"
         "+(SELECT COUNT(*) FROM cache_keepalive_decisions)"
-        "+(SELECT COUNT(*) FROM cache_keepalive_turns);",
+        "+(SELECT COUNT(*) FROM cache_keepalive_turns)"
+        "+(SELECT COUNT(*) FROM cache_keepalive_evidence);",
     ).stdout.strip()
     if total_existing != "0" and not args.replace_fixture:
         raise HarnessError(
@@ -928,7 +975,7 @@ def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], deci
     now = datetime.fromtimestamp(args.anchor_ms / 1_000, timezone.utc).isoformat()
     statements = ["BEGIN;\n"]
     if args.replace_fixture:
-        for table, column in (("cache_keepalive_turns", "principal_id"), ("cache_keepalive_decisions", "principal_id"), ("cache_keepalive_sessions", "principal_id")):
+        for table, column in (("cache_keepalive_evidence", "principal_id"), ("cache_keepalive_turns", "principal_id"), ("cache_keepalive_decisions", "principal_id"), ("cache_keepalive_sessions", "principal_id")):
             statements.append(f"DELETE FROM {table} WHERE {column} IN ({','.join(pg_quote(value) for value in PRINCIPALS.values())});\n")
         statements.append(f"DELETE FROM principals_v1 WHERE id IN ({ids});\n")
         statements.append(f"DELETE FROM upstream_spec_v1 WHERE id={pg_quote(UPSTREAM_ID)}::uuid;\n")
@@ -957,6 +1004,7 @@ def postgres_seed(args: argparse.Namespace, sessions: Sequence[SessionRow], deci
     statements.extend(insert_sql("cache_keepalive_sessions", session_columns, (tuple(asdict(row).values()) for row in sessions)))
     statements.extend(insert_sql("cache_keepalive_decisions", decision_columns, (tuple(asdict(row).values()) for row in decisions)))
     statements.extend(insert_sql("cache_keepalive_turns", turn_columns, (tuple(asdict(row).values()) for row in turns)))
+    statements.extend(insert_sql("cache_keepalive_evidence", RENEWAL_COLUMNS, renewals))
     statements.append("COMMIT;\n")
     pg_command(container, database, "".join(statements), tuples_only=False)
 
@@ -1003,16 +1051,17 @@ def prepare(args: argparse.Namespace) -> None:
         }
 
     sessions, decisions, turns = fixture_rows(args.anchor_ms, args.d_count, args.ui_count, args.st_sessions, args.turns_per_session)
+    renewals = fixture_renewals(sessions, turns)
     principals = principal_rows(args.anchor_ms)
     if args.engine == "sqlite":
         if not args.sqlite_db:
             raise HarnessError("--sqlite-db is required for SQLite")
-        sqlite_seed(args, sessions, decisions, turns, principals)
+        sqlite_seed(args, sessions, decisions, turns, renewals, principals)
         database = {"sqlite_db": str(Path(args.sqlite_db).resolve())}
     else:
         if not args.pg_database:
             raise HarnessError("--pg-database is required for PostgreSQL")
-        postgres_seed(args, sessions, decisions, turns, principals)
+        postgres_seed(args, sessions, decisions, turns, renewals, principals)
         database = {"pg_container": args.pg_container, "pg_database": args.pg_database}
 
     manifest["fixture_version"] = FIXTURE_VERSION
@@ -1040,6 +1089,7 @@ def prepare(args: argparse.Namespace) -> None:
             "sessions": len(sessions),
             "decisions": len(decisions),
             "turns": len(turns),
+            "renewal_evidence": len(renewals),
             "d_old_decisions": args.d_count,
             "ui_entries": args.ui_count,
             "ui_history_entries": 120,
@@ -1057,6 +1107,7 @@ def prepare(args: argparse.Namespace) -> None:
             "sessions": [asdict(row) | {"encrypted_payload": sha256_bytes(row.encrypted_payload)} for row in sessions],
             "decisions": [asdict(row) for row in decisions],
             "turns": [asdict(row) for row in turns],
+            "renewal_evidence": renewals,
         }),
     }
     atomic_json(manifest_path, manifest)
@@ -1774,8 +1825,8 @@ def compare(args: argparse.Namespace) -> None:
     print(f"comparison complete: {output}")
 
 
-def dataset_from_manifest(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
-    _, manifest = load_fixture_manifest(args.manifest)
+def dataset_from_manifest(args: argparse.Namespace) -> tuple[Path, dict[str, Any]]:
+    path, manifest = load_fixture_manifest(args.manifest)
     key = f"{args.engine}:{args.phase}"
     try:
         dataset = manifest["datasets"][key]
@@ -1784,7 +1835,7 @@ def dataset_from_manifest(args: argparse.Namespace) -> tuple[dict[str, Any], dic
     if not isinstance(dataset, dict) or not dataset:
         raise HarnessError(f"manifest dataset {key} is empty")
     validate_dataset_lifecycle(dataset, key)
-    return manifest, dataset
+    return path, dataset
 
 
 def mutate_sqlite(path: Path, mutation: str, anchor_ms: int) -> dict[str, Any]:
@@ -1793,10 +1844,14 @@ def mutate_sqlite(path: Path, mutation: str, anchor_ms: int) -> dict[str, Any]:
     try:
         connection.execute("BEGIN IMMEDIATE")
         if mutation == "bump-summary":
+            # Update only Sessions (last 5m); renewals and spend come from turns.
+            now_ms = time.time_ns() // 1_000_000
             changed = connection.execute(
-                "UPDATE cache_keepalive_sessions SET refresh_count=refresh_count+1,updated_at=? WHERE principal_id=? AND session_key_hash=?",
-                (anchor_ms // 1_000, PRINCIPALS["high_ui"], "ui-000000"),
+                "UPDATE cache_keepalive_sessions SET last_message_at_ms=?,updated_at=? WHERE principal_id=? AND session_key_hash=?",
+                (now_ms, now_ms // 1_000, PRINCIPALS["high_ui"], "ui-000000"),
             ).rowcount
+            if changed != 1:
+                raise HarnessError("summary mutation must update exactly one fixture session")
         elif mutation == "reorder":
             pair = connection.execute(
                 "SELECT session_key_hash,last_message_at_ms FROM cache_keepalive_sessions WHERE principal_id=? AND session_key_hash IN ('ui-000000','ui-000001')",
@@ -1815,11 +1870,11 @@ def mutate_sqlite(path: Path, mutation: str, anchor_ms: int) -> dict[str, Any]:
             ).rowcount
         elif mutation == "late-turn":
             session_row = fixture_rows(anchor_ms, 0, 0, 0, 0)[0][0]
-            transition = SessionRow(**(asdict(session_row) | {"session_key_hash": LOW_IDS["transition_session"], "principal_id": PRINCIPALS["low"], "current_job_key": f"cache_keepalive:{LOW_IDS['transition_session']}:1", "last_message_at_ms": anchor_ms + 90_000, "created_at": (anchor_ms + 90_000) // 1_000, "updated_at": anchor_ms // 1_000}))
-            connection.execute("INSERT OR IGNORE INTO cache_keepalive_sessions (session_key_hash,principal_id,accounting_key_id,upstream_id,generation,refresh_count,first_scheduled_at,cache_anchor_at,run_at,ttl,status,enqueue_state,running_since_unix_secs,current_job_key,encrypted_payload,terminal_reason,expires_at,created_at,updated_at,display_reason,error,config_snapshot,last_message_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", sqlite_session_values(transition))
+            transition = SessionRow(**(asdict(session_row) | {"session_key_hash": LOW_IDS["transition_session"], "principal_id": PRINCIPALS["low"], "current_job_key": f"cache_keepalive:{LOW_IDS['transition_session']}:1", "last_message_at_ms": anchor_ms + 90_000, "created_at": (anchor_ms + 90_000) // 1_000, "updated_at": anchor_ms // 1_000, "cycle_id": None}))
+            connection.execute("INSERT OR IGNORE INTO cache_keepalive_sessions (session_key_hash,principal_id,accounting_key_id,upstream_id,generation,refresh_count,first_scheduled_at,cache_anchor_at,run_at,ttl,status,enqueue_state,running_since_unix_secs,current_job_key,encrypted_payload,terminal_reason,expires_at,created_at,updated_at,display_reason,error,config_snapshot,last_message_at_ms,cycle_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", sqlite_session_values(transition))
             changed += connection.execute("INSERT OR IGNORE INTO cache_keepalive_turns (source_ref_id,session_key_hash,principal_id,accounting_key_id,upstream_id,model,input_tokens,output_tokens,cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,cost_micros,hit_miss,ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (LOW_IDS["transition_decision"], LOW_IDS["transition_session"], PRINCIPALS["low"], None, UPSTREAM_ID, "claude-3-5-sonnet-20241022", 1000, 10, 0, 0, 0, 1000, 1800, "hit", (anchor_ms + 90_000) // 1_000)).rowcount
         elif mutation == "reactivate":
-            changed = connection.execute("UPDATE cache_keepalive_sessions SET generation=generation+1,refresh_count=0,status='active',terminal_reason=NULL,error=NULL,enqueue_state='enqueued',run_at=?,expires_at=?,last_message_at_ms=?,updated_at=? WHERE principal_id=? AND session_key_hash=?", (anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS - 300, anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS, anchor_ms + 100_000, anchor_ms // 1_000, PRINCIPALS["low"], LOW_IDS["terminal"])).rowcount
+            changed = connection.execute("UPDATE cache_keepalive_sessions SET generation=generation+1,refresh_count=0,status='active',terminal_reason=NULL,error=NULL,enqueue_state='enqueued',run_at=?,expires_at=?,last_message_at_ms=?,updated_at=?,cycle_id=? WHERE principal_id=? AND session_key_hash=?", (anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS - 300, anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS, anchor_ms + 100_000, anchor_ms // 1_000, fixture_cycle_id(f"{LOW_IDS['terminal']}:reactivated"), PRINCIPALS["low"], LOW_IDS["terminal"])).rowcount
         elif mutation == "cleanup":
             changed = connection.execute("DELETE FROM cache_keepalive_sessions WHERE principal_id=? AND session_key_hash=?", (PRINCIPALS["low"], LOW_IDS["cleanup"])).rowcount
             if changed != 1:
@@ -1843,7 +1898,8 @@ def mutate_sqlite(path: Path, mutation: str, anchor_ms: int) -> dict[str, Any]:
 
 def mutate_postgres(container: str, database: str, mutation: str, anchor_ms: int) -> dict[str, Any]:
     if mutation == "bump-summary":
-        sql = f"UPDATE cache_keepalive_sessions SET refresh_count=refresh_count+1,updated_at={anchor_ms // 1_000} WHERE principal_id={pg_quote(PRINCIPALS['high_ui'])} AND session_key_hash='ui-000000';"
+        now_ms = time.time_ns() // 1_000_000
+        sql = f"UPDATE cache_keepalive_sessions SET last_message_at_ms={now_ms},updated_at={now_ms // 1_000} WHERE principal_id={pg_quote(PRINCIPALS['high_ui'])} AND session_key_hash='ui-000000';"
     elif mutation == "reorder":
         sql = f"""WITH current_values AS (
             SELECT session_key_hash,last_message_at_ms
@@ -1860,11 +1916,12 @@ def mutate_postgres(container: str, database: str, mutation: str, anchor_ms: int
           AND target.session_key_hash IN ('ui-000000','ui-000001');"""
     elif mutation == "late-turn":
         template = fixture_rows(anchor_ms, 0, 0, 0, 0)[0][0]
-        transition = SessionRow(**(asdict(template) | {"session_key_hash": LOW_IDS["transition_session"], "principal_id": PRINCIPALS["low"], "current_job_key": f"cache_keepalive:{LOW_IDS['transition_session']}:1", "last_message_at_ms": anchor_ms + 90_000, "created_at": (anchor_ms + 90_000) // 1_000, "updated_at": anchor_ms // 1_000}))
+        transition = SessionRow(**(asdict(template) | {"session_key_hash": LOW_IDS["transition_session"], "principal_id": PRINCIPALS["low"], "current_job_key": f"cache_keepalive:{LOW_IDS['transition_session']}:1", "last_message_at_ms": anchor_ms + 90_000, "created_at": (anchor_ms + 90_000) // 1_000, "updated_at": anchor_ms // 1_000, "cycle_id": None}))
         sql = next(insert_sql("cache_keepalive_sessions", list(SessionRow.__dataclass_fields__), [tuple(asdict(transition).values())])).replace("INSERT INTO", "INSERT INTO", 1).rstrip(";\n") + " ON CONFLICT DO NOTHING;"
         sql += f" INSERT INTO cache_keepalive_turns (source_ref_id,session_key_hash,principal_id,accounting_key_id,upstream_id,model,input_tokens,output_tokens,cache_creation_input_tokens,cache_creation_input_tokens_5m,cache_creation_input_tokens_1h,cache_read_input_tokens,cost_micros,hit_miss,ts) VALUES ({pg_quote(LOW_IDS['transition_decision'])},{pg_quote(LOW_IDS['transition_session'])},{pg_quote(PRINCIPALS['low'])},NULL,{pg_quote(UPSTREAM_ID)}::uuid,'claude-3-5-sonnet-20241022',1000,10,0,0,0,1000,1800,'hit',{(anchor_ms + 90_000) // 1_000}) ON CONFLICT DO NOTHING;"
     elif mutation == "reactivate":
-        sql = f"UPDATE cache_keepalive_sessions SET generation=generation+1,refresh_count=0,status='active',terminal_reason=NULL,error=NULL,enqueue_state='enqueued',run_at={anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS - 300},expires_at={anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS},last_message_at_ms={anchor_ms + 100_000},updated_at={anchor_ms // 1_000} WHERE principal_id={pg_quote(PRINCIPALS['low'])} AND session_key_hash={pg_quote(LOW_IDS['terminal'])};"
+        cycle_id = fixture_cycle_id(f"{LOW_IDS['terminal']}:reactivated")
+        sql = f"UPDATE cache_keepalive_sessions SET generation=generation+1,refresh_count=0,status='active',terminal_reason=NULL,error=NULL,enqueue_state='enqueued',run_at={anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS - 300},expires_at={anchor_ms // 1_000 + FIXTURE_LIFETIME_SECONDS},last_message_at_ms={anchor_ms + 100_000},updated_at={anchor_ms // 1_000},cycle_id={pg_quote(cycle_id)} WHERE principal_id={pg_quote(PRINCIPALS['low'])} AND session_key_hash={pg_quote(LOW_IDS['terminal'])};"
     elif mutation == "cleanup":
         sql = f"WITH deleted AS (DELETE FROM cache_keepalive_sessions WHERE principal_id={pg_quote(PRINCIPALS['low'])} AND session_key_hash={pg_quote(LOW_IDS['cleanup'])} RETURNING 1) SELECT COUNT(*) FROM deleted;"
         completed = pg_command(container, database, sql)
@@ -1884,13 +1941,13 @@ def capture_plans(args: argparse.Namespace, dataset: dict[str, Any], output_dir:
     cursor_ms = int(dataset["anchor_ms"]) - 4_100_000
     queries = {
         "summary_sessions": f"SELECT session_key_hash,last_message_at_ms FROM cache_keepalive_sessions WHERE principal_id='{principal}' ORDER BY last_message_at_ms DESC,'session:' || session_key_hash ASC",
-        "summary_decisions": f"SELECT COUNT(*) FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND COALESCE(last_message_at_ms,ts*1000)>={cutoff} AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id)",
+        "summary_decisions": f"SELECT COUNT(*) FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND last_message_at_ms>={cutoff} AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id)",
         "list_sessions_first": f"SELECT session_key_hash,last_message_at_ms FROM cache_keepalive_sessions WHERE principal_id='{principal}' AND last_message_at_ms>={horizon_start} ORDER BY last_message_at_ms DESC,'session:' || session_key_hash ASC LIMIT 51",
-        "list_decisions_first": f"SELECT source_ref_id,COALESCE(last_message_at_ms,ts*1000) AS effective_ms FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND COALESCE(last_message_at_ms,ts*1000)>={horizon_start} AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id) ORDER BY effective_ms DESC,'decision:' || source_ref_id ASC LIMIT 51",
+        "list_decisions_first": f"SELECT source_ref_id,last_message_at_ms FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND last_message_at_ms>={horizon_start} AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id) ORDER BY last_message_at_ms DESC,'decision:' || source_ref_id ASC LIMIT 51",
         "list_sessions_cursor": f"SELECT session_key_hash,last_message_at_ms FROM cache_keepalive_sessions WHERE principal_id='{principal}' AND last_message_at_ms>={horizon_start} AND (last_message_at_ms<{cursor_ms} OR (last_message_at_ms={cursor_ms} AND 'session:' || session_key_hash>'session:perf-000500')) ORDER BY last_message_at_ms DESC,'session:' || session_key_hash ASC LIMIT 51",
-        "list_decisions_cursor": f"SELECT source_ref_id,COALESCE(last_message_at_ms,ts*1000) AS effective_ms FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND COALESCE(last_message_at_ms,ts*1000)>={horizon_start} AND (COALESCE(last_message_at_ms,ts*1000)<{cursor_ms} OR (COALESCE(last_message_at_ms,ts*1000)={cursor_ms} AND 'decision:' || source_ref_id>'decision:perf-000500')) AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id) ORDER BY effective_ms DESC,'decision:' || source_ref_id ASC LIMIT 51",
+        "list_decisions_cursor": f"SELECT source_ref_id,last_message_at_ms FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND last_message_at_ms>={horizon_start} AND (last_message_at_ms<{cursor_ms} OR (last_message_at_ms={cursor_ms} AND 'decision:' || source_ref_id>'decision:perf-000500')) AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id) ORDER BY last_message_at_ms DESC,'decision:' || source_ref_id ASC LIMIT 51",
         "detail_session": f"SELECT session_key_hash,last_message_at_ms FROM cache_keepalive_sessions WHERE principal_id='{principal}' AND session_key_hash='perf-detail-session'",
-        "detail_decision": f"SELECT source_ref_id,COALESCE(last_message_at_ms,ts*1000) FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND source_ref_id='perf-detail-decision' AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id)",
+        "detail_decision": f"SELECT source_ref_id,last_message_at_ms FROM cache_keepalive_decisions d WHERE principal_id='{principal}' AND source_ref_id='perf-detail-decision' AND NOT EXISTS (SELECT 1 FROM cache_keepalive_turns t WHERE t.source_ref_id=d.source_ref_id)",
     }
     artifacts: list[str] = []
     output_dir.mkdir(parents=True, exist_ok=True)

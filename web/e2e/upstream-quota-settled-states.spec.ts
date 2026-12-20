@@ -1,8 +1,8 @@
-import { expect, type Locator, type Page, test } from '@playwright/test';
 import {
   absentWindows, ID, installQuotaSettledFixtures, latestRow, LONG_MODEL,
   NAME, NOW, quotaSnapshot, rawMeter,
 } from './quotaSettledStatesFixture';
+import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 function quota(page: Page) {
   return page.getByRole('region', { name: 'Quota', exact: true });
@@ -205,6 +205,13 @@ for (const { width, hasUsage } of [
     await expect(dialog.getByText('Selected coupon expires', { exact: true })).toBeVisible();
     await expect(guidance.getByRole('status')).toContainText('Check coupon expiry');
     await expect(submit).toBeEnabled();
+    const sdk = uiSdkFor(page);
+    const openCouponDialog = {
+      component: 'dialog',
+      label: 'Use a reset coupon?',
+      state: { open: true },
+    };
+    await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(1);
     expect(claims).toHaveLength(0);
 
     if (hasUsage) {
@@ -223,6 +230,7 @@ for (const { width, hasUsage } of [
 
     await fixtures.poll(null);
     await expect(rejection.getByText(reason, { exact: true })).toBeVisible();
+    await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(1);
     expect(claims).toEqual([{
       account_id: accountId,
       organization_id: null,

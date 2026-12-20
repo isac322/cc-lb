@@ -2,7 +2,7 @@
 // and API key), so the paths differ in choreography, not in how a single
 // concept is rendered.
 
-import { Radio as BaseRadio } from '@base-ui/react/radio';
+import { Radio, RadioIndicator } from '@ui-sdk/react/radio';
 import {
   Check,
   CheckCircle2,
@@ -885,7 +885,7 @@ export function SuccessHeader({
   );
 }
 
-/** Radio card; render inside a Base UI `RadioGroup`. */
+/** Radio card; render inside a `RadioGroup`. */
 export function KindOption({
   value,
   selected,
@@ -932,12 +932,16 @@ export function KindOption({
           {description}
         </span>
       </span>
-      <BaseRadio.Root
+      <Radio
         value={value}
+        onKeyDown={(event) => {
+          // Space selects this option; Enter must not submit the wizard.
+          if (event.key === 'Enter') event.preventDefault();
+        }}
         className="mt-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-subtle-strong bg-bg transition-colors data-[checked]:border-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
       >
-        <BaseRadio.Indicator className="h-2 w-2 rounded-full bg-accent" />
-      </BaseRadio.Root>
+        <RadioIndicator className="h-2 w-2 rounded-full bg-accent" />
+      </Radio>
     </label>
   );
 }

@@ -1,6 +1,5 @@
-import { Popover as BasePopover } from '@base-ui/react/popover';
-import { Radio as BaseRadio } from '@base-ui/react/radio';
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
+import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
+import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -41,7 +40,7 @@ function DefaultRadioMark({ isMutating }: { isMutating: boolean }) {
   }
   return (
     <span className="flex size-4 items-center justify-center rounded-full border border-subtle-strong">
-      <BaseRadio.Indicator className="size-2 rounded-full bg-accent" />
+      <RadioIndicator className="size-2 rounded-full bg-accent" />
     </span>
   );
 }
@@ -72,13 +71,13 @@ function DefaultShapeRadioCard({
           disabled ? 'pointer-events-none control-disabled' : '',
         )}
       >
-        <BaseRadio.Root
+        <Radio
           className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center focus-visible:outline-2 focus-visible:outline-accent"
           disabled={disabled}
           value={value}
         >
           <DefaultRadioMark isMutating={isMutating} />
-        </BaseRadio.Root>
+        </Radio>
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <span
@@ -232,14 +231,17 @@ function DefaultRouterChainEditor({
 
   const addFilterAction =
     !initialError && !loading ? (
-      <BasePopover.Root
+      <Popover
         open={pickerOpen}
-        onOpenChange={(open) => {
-          if (!open && insert.isPending) return;
+        onOpenChange={(open, details) => {
+          if (!open && insert.isPending) {
+            details.cancel();
+            return;
+          }
           setPickerOpen(open);
         }}
       >
-        <BasePopover.Trigger
+        <PopoverTrigger
           disabled={isBusy}
           className={cx(
             buttonClassName('secondary', 'sm'),
@@ -258,68 +260,68 @@ function DefaultRouterChainEditor({
               <span>Add filter</span>
             </>
           )}
-        </BasePopover.Trigger>
+        </PopoverTrigger>
 
-        <BasePopover.Portal>
-          <BasePopover.Positioner align="end" className="z-50" sideOffset={6}>
-            <BasePopover.Popup
-              className="glass-strong z-50 w-72 rounded-md p-1"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {routerPlugins.length === 0 ? (
-                <div className="px-2 py-2 text-body-sm text-text-muted">
-                  No router plugins available.
-                </div>
-              ) : (
-                routerPlugins.map((plugin) => {
-                  const inChain = entries.some(
-                    (e) => e.wasm_registry_id === plugin.id,
-                  );
-                  const isInserting = insertingPluginId === plugin.id;
-                  const disabled = inChain || isBusy;
-                  return (
-                    <button
-                      key={plugin.id}
-                      type="button"
-                      disabled={disabled}
-                      onClick={() => addFilter(plugin)}
+        <PopoverContent
+          align="end"
+          sideOffset={6}
+          collisionPadding={5}
+          aria-label="Add filter"
+          className="glass-strong z-50 w-72 rounded-md p-1"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {routerPlugins.length === 0 ? (
+            <div className="px-2 py-2 text-body-sm text-text-muted">
+              No router plugins available.
+            </div>
+          ) : (
+            routerPlugins.map((plugin) => {
+              const inChain = entries.some(
+                (e) => e.wasm_registry_id === plugin.id,
+              );
+              const isInserting = insertingPluginId === plugin.id;
+              const disabled = inChain || isBusy;
+              return (
+                <button
+                  key={plugin.id}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => addFilter(plugin)}
+                  className={cx(
+                    'flex w-full flex-col gap-0.5 rounded-sm px-2 py-1.5 text-left text-body transition-colors',
+                    'hover:bg-overlay-2 disabled:control-disabled focus-visible:outline-2 focus-visible:outline-accent',
+                    isInserting && 'cursor-progress',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span
                       className={cx(
-                        'flex w-full flex-col gap-0.5 rounded-sm px-2 py-1.5 text-left text-body transition-colors',
-                        'hover:bg-overlay-2 disabled:control-disabled focus-visible:outline-2 focus-visible:outline-accent',
-                        isInserting && 'cursor-progress',
+                        'truncate font-medium',
+                        disabled ? 'text-text-faint' : 'text-text',
                       )}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span
-                          className={cx(
-                            'truncate font-medium',
-                            disabled ? 'text-text-faint' : 'text-text',
-                          )}
-                        >
-                          {plugin.name}
-                        </span>
-                        {isInserting ? (
-                          <Spinner className="size-3 text-text-faint" />
-                        ) : inChain ? (
-                          <span className="shrink-0 text-caption text-text-faint">
-                            In chain
-                          </span>
-                        ) : null}
-                      </div>
-                      <span className="truncate text-caption text-text-faint">
-                        {plugin.metadata?.purpose ??
-                          (plugin.description ||
-                            plugin.label ||
-                            'Custom router filter')}
+                      {plugin.name}
+                    </span>
+                    {isInserting ? (
+                      <Spinner className="size-3 text-text-faint" />
+                    ) : inChain ? (
+                      <span className="shrink-0 text-caption text-text-faint">
+                        In chain
                       </span>
-                    </button>
-                  );
-                })
-              )}
-            </BasePopover.Popup>
-          </BasePopover.Positioner>
-        </BasePopover.Portal>
-      </BasePopover.Root>
+                    ) : null}
+                  </div>
+                  <span className="truncate text-caption text-text-faint">
+                    {plugin.metadata?.purpose ??
+                      (plugin.description ||
+                        plugin.label ||
+                        'Custom router filter')}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </PopoverContent>
+      </Popover>
     ) : null;
 
   return (
@@ -569,8 +571,9 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
         </Card>
       ) : (
         <Card>
-          <BaseRadioGroup
+          <RadioGroup
             className="divide-y divide-row"
+            aria-label="Default shape plugin"
             aria-busy={shapeWritePending || undefined}
             disabled={!canEdit || shapeWritePending}
             name="default-shape-slot"
@@ -602,7 +605,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
                 disabled={!canEdit || shapeWritePending}
               />
             ))}
-          </BaseRadioGroup>
+          </RadioGroup>
         </Card>
       )}
     </Section>

@@ -1,6 +1,5 @@
-import { Field as BaseField } from '@base-ui/react/field';
-import { Form as BaseForm } from '@base-ui/react/form';
-import { Input as BaseInput } from '@base-ui/react/input';
+import { Field, FieldError, FieldLabel } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
 import {
   type ReactNode,
   useCallback,
@@ -96,7 +95,8 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   });
   const [value, setValue] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [tokenError, setTokenError] = useState<string>();
+  const tokenInputRef = useRef<HTMLInputElement>(null);
   const requestSequence = useRef(0);
   const previousOAuthScope = useRef<string | null>(null);
   const previousViewAsRole = useRef<string | null | undefined>(undefined);
@@ -114,7 +114,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     setSessionState({ status: 'required', storedTokenRejected });
     if (storedTokenRejected) {
       setValue('');
-      setErrors({ token: 'Saved token no longer works' });
+      setTokenError('Saved token no longer works');
     }
   }, []);
 
@@ -374,23 +374,34 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     );
   }
 
+  function showTokenError(message: string) {
+    setTokenError(message);
+    tokenInputRef.current?.focus();
+    tokenInputRef.current?.select();
+  }
+
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    // A field error blocks submission until the token changes.
+    if (tokenError) {
+      showTokenError(tokenError);
+      return;
+    }
+
     const trimmed = value.trim();
     if (!trimmed) {
-      setErrors({ token: 'Token cannot be empty' });
+      showTokenError('Token cannot be empty');
       return;
     }
 
     setSubmitting(true);
     try {
-      setErrors({});
       setAdminToken(trimmed);
       const result = await loadSession(false, 'submitted');
       if (result === 'authenticated') {
         setValue('');
       } else if (result === 'required' || result === 'loading') {
-        setErrors({ token: 'Admin token was rejected' });
+        showTokenError('Admin token was rejected');
       }
     } finally {
       setSubmitting(false);
@@ -409,28 +420,39 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
             ? 'The admin token saved in this browser no longer works. It may have been rotated. Paste the current admin Bearer token to continue.'
             : 'Paste the admin Bearer token to continue.'}
         </p>
-        <BaseForm
+        <form
           className="mt-5 flex flex-col gap-5"
-          errors={errors}
+          noValidate
           onSubmit={handleSubmit}
         >
-          <BaseField.Root className="flex flex-col gap-1.5" name="token">
-            <BaseField.Label className="text-label text-text-muted">
+          <Field
+            className="flex flex-col gap-1.5"
+            invalid={tokenError ? true : undefined}
+            name="token"
+          >
+            <FieldLabel className="text-label text-text-muted">
               Bearer token
-            </BaseField.Label>
-            <BaseField.Control
+            </FieldLabel>
+            <Input
               autoComplete="current-password"
               autoFocus
               className={cx(INPUT_CLASS, 'font-mono max-sm:h-11')}
-              onChange={(event) => setValue(event.target.value)}
+              onChange={(event) => {
+                setValue(event.target.value);
+                setTokenError(undefined);
+              }}
               placeholder="paste token"
-              render={<BaseInput />}
+              ref={tokenInputRef}
               spellCheck={false}
               type="password"
               value={value}
             />
-            <BaseField.Error className="text-caption text-danger-text" />
-          </BaseField.Root>
+            {tokenError && (
+              <FieldError className="text-caption text-danger-text" match>
+                {tokenError}
+              </FieldError>
+            )}
+          </Field>
           <div className="flex justify-end">
             <Button
               disabled={submitting || !value.trim()}
@@ -442,7 +464,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
               Sign in
             </Button>
           </div>
-        </BaseForm>
+        </form>
       </div>
     </AuthGateFrame>
   );

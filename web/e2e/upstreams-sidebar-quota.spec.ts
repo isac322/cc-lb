@@ -1,4 +1,4 @@
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { AuthSession, QuotaSnapshot } from '../src/lib/api';
 
@@ -344,10 +344,16 @@ test.describe('Upstreams Sidebar Quota', () => {
       await expect(upstreamList.getByText('No reading', { exact: true })).toHaveCount(0);
       await expect(upstreamList.getByText(/^0%(?: used)?$/)).toHaveCount(0);
 
+      const enabledSwitch = () =>
+        uiSdkFor(page).read({ component: 'switch', label: 'Enabled' });
+      if (viewport.width < 768) {
+        await expect.poll(enabledSwitch).toHaveLength(0);
+      }
       await Promise.all([
         page.waitForURL(/selectedId=oauth-healthy/),
         upstreamList.getByRole('button', { name: /oauth-healthy/ }).click(),
       ]);
+      await expect.poll(enabledSwitch).toMatchObject([{ checked: true }]);
       await reloadSelectedUpstream(page);
       await expect(page).toHaveURL(/selectedId=oauth-healthy/);
 

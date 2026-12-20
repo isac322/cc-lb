@@ -1,5 +1,5 @@
-import { expect, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, test, uiSdkFor } from './ui-sdk';
 
 test('errors pages contain matching rows even behind newer successes', async ({
   page,
@@ -94,11 +94,19 @@ test('errors pages contain matching rows even behind newer successes', async ({
   const pagination = page.getByRole('navigation', { name: 'Log pagination' });
   await expect(pagination).toContainText('Showing 1–50 of 50+');
   await expect(page.getByRole('row')).toHaveCount(51);
+  const nextPage = () => uiSdkFor(page).read({
+    component: 'button',
+    label: 'Next page',
+  });
+  await expect.poll(nextPage).toMatchObject([
+    { actions: expect.arrayContaining(['press']) },
+  ]);
   await page.screenshot({ path: testInfo.outputPath('errors-first-page.png') });
   await page.getByRole('button', { name: 'Next page' }).click();
   await expect(pagination).toContainText('Showing 51–51 of 51');
   await expect(page.getByRole('row')).toHaveCount(2);
   await expect(page.getByRole('button', { name: 'Next page' })).toBeDisabled();
+  await expect.poll(nextPage).toMatchObject([{ actions: [], disabled: true }]);
   await page.screenshot({ path: testInfo.outputPath('errors-second-page.png') });
 
   errors.unshift({

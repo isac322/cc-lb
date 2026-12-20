@@ -117,6 +117,7 @@ export function PluginUploadCard({
     <div
       ref={browseRef}
       role="button"
+      data-autofocus={autoFocus && !uploading ? '' : undefined}
       tabIndex={uploading ? -1 : 0}
       aria-disabled={uploading || undefined}
       aria-label={uploading ? 'Uploading plugin' : 'Choose .wasm file'}

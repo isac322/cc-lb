@@ -1,4 +1,4 @@
-import { expect, type Page, type Request, test } from '@playwright/test';
+import { expect, type Page, type Request, test, uiSdkFor } from './ui-sdk';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { AuthSession, QuotaSnapshot, Upstream } from '../src/lib/api';
 import { COPY } from '../src/lib/copy/warmup';
@@ -389,6 +389,9 @@ test.describe('WarmupCard', () => {
 
     await expect(page.getByTestId('warmup-card')).toBeVisible();
     await expect(page.getByTestId('warmup-switch')).toBeChecked();
+    await expect
+      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Toggle warmup' }))
+      .toMatchObject([{ checked: true }]);
     await expect(page.getByTestId('warmup-last')).toContainText('Success');
     await expect(page.getByTestId('warmup-last')).toContainText(/\d+[mhd] ago/);
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
@@ -451,6 +454,9 @@ test.describe('WarmupCard', () => {
     await page.getByTestId('warmup-history-button').click();
     await expect(page.getByTestId('warmup-history-drawer')).toBeVisible();
     await expect.poll(() => fixtures.warmupAttemptRequests()).toBe(1);
+    await expect
+      .poll(() => uiSdkFor(page).read({ component: 'dialog', label: 'Warm-up history' }))
+      .toMatchObject([{ open: true }]);
   });
 
   test('Scenario 2: Fire-now confirm + 200 success', async ({ page }, testInfo) => {
@@ -630,6 +636,9 @@ test.describe('WarmupCard', () => {
 
     await expect(page.locator('[data-testid="warmup-card"]')).toHaveCount(0);
     await expect(page.getByTestId('api-usage-card')).toBeVisible();
+    await expect
+      .poll(() => uiSdkFor(page).read({ component: 'switch', label: 'Toggle warmup' }))
+      .toHaveLength(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-10-api-key-hidden.png'), fullPage: true });
   });
 
@@ -662,18 +671,27 @@ test.describe('WarmupCard', () => {
     });
     await openUpstreams(page);
 
+    const sdk = uiSdkFor(page);
+    const pluginSelect = () =>
+      sdk.read({ component: 'select', label: COPY.dialectPluginLabel });
     const selector = page.getByTestId('warmup-plugin-select');
     await selector.focus();
     await page.keyboard.press('Enter');
     await expect(page.getByRole('option', { name: 'anthropic-shape-v2', exact: true })).toBeVisible();
+    await expect.poll(pluginSelect).toMatchObject([{ open: true }]);
     await page.keyboard.press('Escape');
     await expect(selector).toBeFocused();
+    await expect.poll(pluginSelect).toMatchObject([{ open: false }]);
 
     await page.getByTestId('warmup-fire-now').click();
     const dialog = page.getByRole('alertdialog', { name: COPY.confirmFireTitle });
+    const openConfirmation = () =>
+      sdk.read({ component: 'dialog', label: COPY.confirmFireTitle, state: { open: true } });
     await expect(dialog.getByRole('button', { name: COPY.confirmFireConfirmLabel, exact: true })).toBeFocused();
+    await expect.poll(openConfirmation).toHaveLength(1);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('warmup-fire-now')).toBeFocused();
+    await expect.poll(openConfirmation).toHaveLength(0);
     const violations = await noSeriousA11yViolations(page);
     await testInfo.attach('scenario-13-axe-results.json', { body: JSON.stringify(violations, null, 2), contentType: 'application/json' });
     expect(violations).toEqual([]);

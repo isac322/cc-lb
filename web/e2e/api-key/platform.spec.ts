@@ -5,6 +5,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
+import { uiSdkFor } from '../ui-sdk';
 import {
   apiKey,
   expect,
@@ -18,6 +19,14 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(here, '../..');
+
+function openWizard(page: Page) {
+  return uiSdkFor(page).read({
+    component: 'dialog',
+    label: 'New upstream',
+    state: { open: true },
+  });
+}
 
 function filesUnder(dir: string): string[] {
   return readdirSync(dir).flatMap((entry) => {
@@ -106,6 +115,9 @@ test('SEC-11: the key never lands in web storage, the URL, the title or the cons
   page.on('pageerror', (error) => consoleLines.push(String(error)));
 
   const saved = apiKey('sec11saved');
+  await fake.setKeyPolicies({
+    [saved]: { bound_workspace: 'wrkspc_01BoundWorkspaceZZ9q' },
+  });
   const dialog = await openApiKeyDialog(page);
   const field = keyField(dialog);
   await expect(field).toHaveAttribute('type', 'password');
@@ -114,8 +126,12 @@ test('SEC-11: the key never lands in web storage, the URL, the title or the cons
   await useCustomEndpoint(dialog, fake.url);
   await pasteInto(field, saved);
   await expect(dialog.getByText('Key verified')).toBeVisible();
-  await dialog.getByRole('button', { name: 'Add upstream' }).click();
+  await expect(dialog.getByText('Fixed by the key')).toBeVisible();
+  await expect(dialog.getByText('wrkspc_…ZZ9q')).toBeVisible();
+  await expect.poll(() => openWizard(page)).toHaveLength(1);
+  await dialog.getByRole('button', { name: 'Add upstream', exact: true }).click();
   await expect(dialog).toBeHidden();
+  await expect.poll(() => openWizard(page)).toHaveLength(0);
   expectNoKey(await clientTrace(page), consoleLines, saved);
 
   // A pasted-then-cancelled key leaves nothing behind either.
@@ -126,6 +142,7 @@ test('SEC-11: the key never lands in web storage, the URL, the title or the cons
   await expect(again.getByText('Key verified')).toBeVisible();
   await again.getByRole('button', { name: 'Cancel' }).click();
   await expect(again).toBeHidden();
+  await expect.poll(() => openWizard(page)).toHaveLength(0);
   expectNoKey(await clientTrace(page), consoleLines, cancelled);
 
   const reopened = await openApiKeyDialog(page);
@@ -142,15 +159,15 @@ test('OAU-01: the default path is still Sign in with Claude, custom endpoint inc
       new URL(response.url()).pathname === '/admin/v1/oauth/draft/start',
   );
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
-  const dialog = page.getByRole('dialog');
-  await expect(
-    dialog.getByRole('button', { name: /^Anthropic\b/ }),
-  ).toHaveAttribute('aria-pressed', 'true');
-  await dialog.getByRole('button', { name: 'Continue' }).click();
-  await expect(
-    dialog.getByRole('radio', { name: /Subscription/ }),
-  ).toBeChecked();
-  await dialog.getByRole('button', { name: 'Continue' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New upstream' });
+  await expect.poll(() => openWizard(page)).toHaveLength(1);
+  // The choice buttons highlight the default and advance on click.
+  const anthropic = dialog.getByRole('button', { name: /^Anthropic\b/ });
+  await expect(anthropic).toHaveClass(/\bborder-accent\b/);
+  await anthropic.click();
+  const subscription = dialog.getByRole('button', { name: /^Subscription\b/ });
+  await expect(subscription).toHaveClass(/\bborder-accent\b/);
+  await subscription.click();
 
   // The real server's draft-start body (startOauthDraft's return type).
   const start = (await (await draftStart).json()) as {
@@ -220,17 +237,16 @@ test('OAU-01: the default path is still Sign in with Claude, custom endpoint inc
 
   const opener = dialog.getByRole('button', { name: 'Use a custom endpoint' });
   await expect(opener).toHaveAttribute('aria-expanded', 'false');
-  await opener.click();
-  await dialog
-    .getByRole('textbox', { name: /Base URL/ })
-    .fill('http://127.0.0.1:9');
-  await dialog.getByRole('button', { name: 'Add upstream' }).click();
+  await useCustomEndpoint(dialog, 'http://127.0.0.1:9');
+  await dialog.getByRole('button', { name: 'Add upstream', exact: true }).click();
   await expect.poll(() => createBodies.length).toBe(1);
   expect(createBodies[0]).toEqual({
     state_token: start.state_token,
     name: 'Claude Max',
     base_url: 'http://127.0.0.1:9',
   });
+  await expect(dialog).toBeHidden();
+  await expect.poll(() => openWizard(page)).toHaveLength(0);
 });
 
 test('FLK-06: the suite runs with reduced motion and no fixed waits', async ({

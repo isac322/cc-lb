@@ -24,38 +24,74 @@ import {
   test,
   useCustomEndpoint,
 } from './harness';
-import type { Locator } from '@playwright/test';
+import { type Locator, uiSdkFor } from '../ui-sdk';
 
 const PREFLIGHT = '/admin/v1/upstreams/preflight';
 const BOUND_ID = 'wrkspc_01BoundWorkspaceZZ9q';
 
 test.describe('kind step and rail', () => {
-  test('UI-D-01 / UI-CP-05: Anthropic kind choices and one primary per step', async ({
+  test('UI-D-01 / UI-CP-05: Anthropic cards advance directly; Key has one primary action', async ({
     page,
   }) => {
     await openUpstreams(page);
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
-    const dialog = page.getByRole('dialog');
-    await expect(dialog.getByText('Choose provider')).toBeVisible();
-    await expect(dialog.getByRole('button', { name: /^Anthropic\b/ })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+    const dialog = page.getByRole('dialog', { name: 'New upstream' });
+    const providerHeading = dialog.getByRole('heading', {
+      name: 'Choose provider',
+    });
+    const kindHeading = dialog.getByRole('heading', { name: 'How to connect' });
+    const anthropic = dialog.getByRole('button', { name: /^Anthropic\b/ });
+    const apiKeyCard = dialog.getByRole('button', { name: /^API key\b/ });
+    const back = dialog.getByRole('button', { name: 'Back', exact: true });
+    const continueButton = dialog.getByRole('button', {
+      name: 'Continue',
+      exact: true,
+    });
+    const selectedCard = /(?:^|\s)border-accent(?:\s|$)/;
+
+    await expect(providerHeading).toBeVisible();
+    await expect(anthropic).toHaveClass(selectedCard);
+    await expect(currentRailStep(dialog)).toContainText(
+      /Provider.*Choose a provider/,
     );
-    await expect(primaryButtons(dialog)).toHaveText(['Continue']);
-    await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(dialog.getByRole('radio')).toHaveCount(3);
+    await expect(back).toHaveCount(0);
+    await expect(continueButton).toHaveCount(0);
+    await expect(primaryButtons(dialog)).toHaveCount(0);
+
+    await anthropic.click();
+    await expect(kindHeading).toBeVisible();
+    await expect(currentRailStep(dialog)).toContainText(
+      /Connect.*Choose a credential type/,
+    );
+    const kinds = dialog.getByRole('group', { name: 'How to connect' });
+    await expect(kinds.getByRole('button')).toHaveCount(3);
     await expect(
-      dialog.getByRole('radio', { name: /^Subscription\b/ }),
-    ).toBeChecked();
+      kinds.getByRole('button', { name: /^Subscription\b/ }),
+    ).toHaveClass(selectedCard);
+    await expect(apiKeyCard).toBeVisible();
     await expect(
-      dialog.getByRole('radio', { name: /^Workload identity \(WIF\)/ }),
+      kinds.getByRole('button', { name: /^Workload identity \(WIF\)/ }),
     ).toBeVisible();
-    await expect(primaryButtons(dialog)).toHaveText(['Continue']);
-    await dialog.getByRole('radio', { name: /^API key\b/ }).click();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
-    await expect(currentRailStep(dialog)).toContainText('Key');
+    await expect(continueButton).toHaveCount(0);
+    await expect(primaryButtons(dialog)).toHaveCount(0);
+
+    await back.click();
+    await expect(providerHeading).toBeVisible();
+    await expect(currentRailStep(dialog)).toContainText(
+      /Provider.*Choose a provider/,
+    );
+    await anthropic.click();
+    await apiKeyCard.click();
+    await expect(keyField(dialog)).toBeFocused();
+    await expect(currentRailStep(dialog)).toContainText(/Key.*Paste and check/);
     await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(4);
+    const checkKey = dialog.getByRole('button', {
+      name: 'Check key',
+      exact: true,
+    });
+    await expect(checkKey).toBeDisabled();
     await keyField(dialog).fill(apiKey('cp05'));
+    await expect(checkKey).toBeEnabled();
     await expect(primaryButtons(dialog)).toHaveText(['Check key']);
   });
 
@@ -67,7 +103,7 @@ test.describe('kind step and rail', () => {
     await routeEnvelope(PREFLIGHT, 200, orgNeedsWorkspace('ok'), 'POST');
     const dialog = await openApiKeyDialog(page);
     await expect(dialog.locator('ol[aria-label="Steps"]')).toBeHidden();
-    const line = dialog.locator('[aria-live="polite"]');
+    const line = dialog.locator('[aria-live="polite"][aria-atomic="true"]');
     await expect(line).toHaveText('Step 3 of 4 · Key');
     await pasteInto(keyField(dialog), apiKey('d05'));
     await expect(line).toHaveText('Step 4 of 5 · Workspace');
@@ -454,12 +490,33 @@ test.describe('workspace step and Finish', () => {
     ).toBeVisible();
     // Nothing is preselected: Continue waits for an explicit choice.
     const continueButton = dialog.getByRole('button', { name: 'Continue' });
+    await expect(currentRailStep(dialog)).toContainText(
+      /Workspace.*Where requests bill/,
+    );
     await expect(continueButton).toBeDisabled();
+    const sdk = uiSdkFor(page);
+    const workspaceSelect = { component: 'select', label: 'Workspace' };
     await dialog.getByRole('combobox', { name: 'Workspace' }).click();
+    await expect
+      .poll(() => sdk.read({ ...workspaceSelect, state: { open: true } }))
+      .toHaveLength(1);
     await page.getByRole('option', { name: /Production/ }).click();
+    await expect
+      .poll(() =>
+        sdk.read({
+          ...workspaceSelect,
+          state: { open: false, value: PRODUCTION_WORKSPACE.id },
+        }),
+      )
+      .toHaveLength(1);
+    await expect(primaryButtons(dialog)).toHaveText(['Continue']);
     await routeEnvelope(PREFLIGHT, 200, orgSelected('ok'), 'POST');
     await continueButton.click();
     await expect(dialog.getByText('Key verified')).toBeVisible();
+    await expect(currentRailStep(dialog)).toContainText(
+      /Name & save.*Confirm what it can do/,
+    );
+    await expect(primaryButtons(dialog)).toHaveText(['Add upstream']);
     expect(preflights.at(-1)).toEqual({
       api_key_value: key,
       workspace_id: PRODUCTION_WORKSPACE.id,
@@ -723,17 +780,15 @@ test.describe('workspace step and Finish', () => {
     const steps: Array<(dialog: Locator) => Promise<void>> = [
       async () => {},
       async (dialog) => {
-        await dialog.getByRole('button', { name: 'Continue' }).click();
+        await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
       },
       async (dialog) => {
-        await dialog.getByRole('button', { name: 'Continue' }).click();
-        await dialog.getByRole('radio', { name: /API key/ }).click();
-        await dialog.getByRole('button', { name: 'Continue' }).click();
+        await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
+        await dialog.getByRole('button', { name: /^API key\b/ }).click();
       },
       async (dialog) => {
-        await dialog.getByRole('button', { name: 'Continue' }).click();
-        await dialog.getByRole('radio', { name: /API key/ }).click();
-        await dialog.getByRole('button', { name: 'Continue' }).click();
+        await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
+        await dialog.getByRole('button', { name: /^API key\b/ }).click();
         await useCustomEndpoint(dialog, fake.url);
         await pasteInto(keyField(dialog), apiKey('d30'));
         await expect(dialog.getByText('Key verified')).toBeVisible();
@@ -800,14 +855,8 @@ test.describe('accessibility, toasts, layout', () => {
     const trigger = page.getByRole('button', { name: 'Add upstream' }).first();
     await trigger.click();
     const dialog = page.getByRole('dialog');
-    await dialog.getByRole('button', { name: 'Continue' }).click();
-    const radio = dialog.getByRole('radio', { name: /Subscription/ });
-    await radio.focus();
-    await page.keyboard.press('ArrowDown');
-    await expect(
-      dialog.getByRole('radio', { name: /API key/ }),
-    ).toBeChecked();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
+    await dialog.getByRole('button', { name: /^API key\b/ }).click();
     await expect(keyField(dialog)).toBeFocused();
     await routeEnvelope(PREFLIGHT, 200, orgNeedsWorkspace('denied'), 'POST');
     await pasteInto(keyField(dialog), apiKey('ay01'));
@@ -829,12 +878,13 @@ test.describe('accessibility, toasts, layout', () => {
     await trigger.focus();
     await page.keyboard.press('Enter');
     const dialog = page.getByRole('dialog');
-    await dialog.getByRole('button', { name: 'Continue' }).focus();
-    await page.keyboard.press('Enter');
-    await dialog.getByRole('radio', { name: /Subscription/ }).focus();
-    await page.keyboard.press('ArrowDown');
-    await dialog.getByRole('button', { name: 'Continue' }).focus();
-    await page.keyboard.press('Enter');
+    await dialog.getByRole('button', { name: /^Anthropic\b/ }).press('Enter');
+    await dialog.getByRole('button', { name: /^Subscription\b/ }).focus();
+    await page.keyboard.press('Tab');
+    await expect(
+      dialog.getByRole('button', { name: /^API key\b/ }),
+    ).toBeFocused();
+    await page.keyboard.press('Space');
     await expect(keyField(dialog)).toBeFocused();
     // Reach the disclosure by keyboard: it is the last row of the step.
     await dialog.getByRole('button', { name: 'Use a custom endpoint' }).focus();
@@ -968,10 +1018,9 @@ test.describe('accessibility, toasts, layout', () => {
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
     const dialog = page.getByRole('dialog');
     await fits();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.getByRole('button', { name: /^Anthropic\b/ }).click();
     await fits();
-    await dialog.getByRole('radio', { name: /API key/ }).click();
-    await dialog.getByRole('button', { name: 'Continue' }).click();
+    await dialog.getByRole('button', { name: /^API key\b/ }).click();
     await fits();
     await dialog.getByRole('button', { name: "Don't have a key?" }).click();
     await fits();

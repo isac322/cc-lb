@@ -31,6 +31,11 @@
    *   });
    *   const evidence = await recorder.drain();
    *
+   * For functional QA on a credential-free fixture screen, pass
+   * { observe_sdk: true } as endAction's second argument. The opt-in SDK build
+   * samples counts after the action's timing closes. Leave the option off for
+   * credential screens and performance measurements.
+   *
    * A read-only independent request is started exactly once:
    *
    *   const direct = recorder.independentRead({
@@ -68,7 +73,7 @@
    */
 
   const GLOBAL_KEY = '__ccLbAdminWebQaRecorder';
-  const COLLECTOR_VERSION = '1.0.7';
+  const COLLECTOR_VERSION = '1.1.0';
   const SCHEMA_VERSION = 1;
   const DEFAULT_MAX_RECORDS = 2_000;
   const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
@@ -2137,7 +2142,7 @@
     return actionId;
   }
 
-  async function endAction(oracleValue) {
+  async function endAction(oracleValue, { observe_sdk = false } = {}) {
     ensureInstalled();
     if (!state.active_action) throw new Error('no action is active');
     const oracle = validateOracle(oracleValue);
@@ -2157,7 +2162,29 @@
       'not_generated; equality and PASS/FAIL belong to the Main QA oracle';
     state.active_action = null;
     await flush();
+    if (observe_sdk) {
+      action.public_record.sdk_observation = await observeSdkCounts(
+        action.descriptor.environment,
+      );
+    }
     return jsonCopy(action.public_record);
+  }
+
+  async function observeSdkCounts(environment) {
+    if (
+      PROD_ENVIRONMENT.test(environment) ||
+      !['127.0.0.1', 'localhost', '::1', '[::1]'].includes(location.hostname)
+    ) {
+      return { status: 'not_applicable', reason: 'requires_loopback_fixture' };
+    }
+    // The opt-in bridge exposes counts by SDK kind, never names or values.
+    const bridge = globalThis.__ccLbQaUiSdk;
+    if (typeof bridge?.observe !== 'function') return { status: 'unavailable' };
+    try {
+      return { status: 'observed', counts: await bridge.observe() };
+    } catch {
+      return { status: 'failed' };
+    }
   }
 
   function independentRead(descriptorValue) {

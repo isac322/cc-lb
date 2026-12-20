@@ -1,11 +1,11 @@
-import { expect, type Page, test } from '@playwright/test';
-import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type {
   DashboardSummaryResponse,
   DashboardUsageResponse,
   UsageBucket,
 } from '../src/lib/api';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { activeAnthropicOAuthStatus } from './fixtures/oauthStatus';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const POLL_INTERVAL_MS = 5_000;
 const POLL_UPDATE_TIMEOUT_MS = 2 * POLL_INTERVAL_MS + 1_000;
@@ -483,6 +483,15 @@ test('renders and refreshes principal total and component costs without reloadin
   });
   await expect.poll(() => readCostDetails(page)).toEqual(REFRESHED_COST_DETAILS);
   await expect.poll(() => readCostSegmentColors(page)).toEqual(COST_COLORS);
+  await expect
+    .poll(() =>
+      uiSdkFor(page).read({
+        component: 'tooltip',
+        label: 'Principal Alpha cost $2.0000, show breakdown',
+        state: { open: true },
+      }),
+    )
+    .toHaveLength(1);
   await expect(row).not.toContainText('$1.50');
   await expect(costTrigger).toHaveAttribute(
     'aria-label',
@@ -600,6 +609,15 @@ test('recovers the Top principals totals after an initial usage error', async ({
     REFRESHED_COST_DETAILS,
   );
   await expect.poll(() => readCostSegmentColors(page)).toEqual(COST_COLORS);
+  await expect
+    .poll(() =>
+      uiSdkFor(page).read({
+        component: 'tooltip',
+        label: 'Principal Alpha cost $2.0000, show breakdown',
+        state: { open: true },
+      }),
+    )
+    .toHaveLength(1);
 
   expect(
     await page.evaluate(

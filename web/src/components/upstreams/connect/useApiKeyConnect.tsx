@@ -8,7 +8,7 @@
 // in `replace` mode from an upstream's Access section, where the Kind step and the
 // name are skipped and saving replaces the stored key (and workspace).
 
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
+import { RadioGroup } from '@ui-sdk/react/radio';
 import { KeyRound, Layers } from 'lucide-react';
 import {
   type ClipboardEvent,
@@ -1127,10 +1127,12 @@ function GuideStep({
         title="Create the key"
         subtitle="A few picks in Anthropic Console → paste it back here."
       />
-      <BaseRadioGroup
+      <RadioGroup<GuideTier>
         name="key-coverage"
         value={tier}
-        onValueChange={(value) => onTierChange(value as GuideTier)}
+        onValueChange={(value) => {
+          if (value !== null) onTierChange(value);
+        }}
         className="flex flex-col gap-2"
       >
         <KindOption
@@ -1150,7 +1152,7 @@ function GuideStep({
           description="Bound at creation → inference only, usage stays an estimate."
           onActivate={() => onTierChange('one')}
         />
-      </BaseRadioGroup>
+      </RadioGroup>
       <ol className="flex list-decimal flex-col gap-2 pl-5 text-body-sm text-text marker:text-text-faint">
         <li>
           <ConsoleLink href={CONSOLE_KEYS_URL}>

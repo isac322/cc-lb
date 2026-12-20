@@ -1,11 +1,17 @@
-import { cleanup, render, screen } from '@testing-library/react';
-import { afterEach, describe, expect, it } from 'vitest';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { useState } from 'react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  checkSdkPattern,
+  createSdkUser,
+  settleSdk,
+} from '../../lib/test-utils/ui-sdk';
 import { Button, ConfirmDialog, Modal } from './primitives';
 
 afterEach(cleanup);
 
 describe('Modal geometry and slots (D1-D6)', () => {
-  it('centers auto modals via Base UI Viewport flex layout and renders D3 slots', () => {
+  it('centers auto modals via the SDK viewport and renders D3 slots', () => {
     render(
       <Modal
         open
@@ -81,6 +87,72 @@ describe('Modal geometry and slots (D1-D6)', () => {
 
     expect(body.scrollTop).toBe(0);
   });
+
+  it('contains keyboard focus, dismisses on Escape, and returns focus to its opener', async () => {
+    function Editor() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Edit settings
+          </button>
+          <Modal open={open} onOpenChange={setOpen} title="Edit settings">
+            <input aria-label="Display name" />
+          </Modal>
+        </>
+      );
+    }
+
+    const user = createSdkUser();
+    render(<Editor />);
+    const opener = screen.getByRole('button', { name: 'Edit settings' });
+    await user.tab();
+    expect(document.activeElement).toBe(opener);
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: 'Edit settings' });
+    await settleSdk();
+
+    await checkSdkPattern(dialog, 'dialog');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    });
+  });
+
+  it('blocks Escape, outside press, and the close control until dismissal unlocks', async () => {
+    const onOpenChange = vi.fn();
+    const modal = (preventDismiss: boolean) => (
+      <Modal
+        open
+        onOpenChange={onOpenChange}
+        title="Saving settings"
+        preventDismiss={preventDismiss}
+      >
+        <input aria-label="Display name" />
+      </Modal>
+    );
+
+    const user = createSdkUser();
+    const { rerender } = render(modal(true));
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Saving settings',
+    });
+    await settleSdk();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    const close = screen.getByRole('button', { name: 'Close dialog' });
+    await user.keyboard('{Escape}');
+    await user.click(dialog.parentElement as HTMLElement);
+    await user.click(close);
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Saving settings' })).toBe(
+      dialog,
+    );
+
+    rerender(modal(false));
+    await user.click(close);
+    expect(onOpenChange).toHaveBeenCalledOnce();
+    expect(onOpenChange).toHaveBeenCalledWith(false, expect.anything());
+  });
 });
 
 describe('ConfirmDialog sizing and slots (D1-D3)', () => {
@@ -125,5 +197,48 @@ describe('ConfirmDialog sizing and slots (D1-D3)', () => {
     const mdDialog = screen.getByRole('alertdialog');
     expect(mdDialog.getAttribute('data-dialog-size')).toBe('md');
     expect(mdDialog.className).toContain('max-w-[32rem]');
+  });
+
+  it('puts focus on Cancel so pressing Enter does not confirm a destructive action', async () => {
+    const onConfirm = vi.fn();
+    function DeleteSettings() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Remove settings
+          </button>
+          <ConfirmDialog
+            open={open}
+            onOpenChange={setOpen}
+            title="Remove settings?"
+            description="This cannot be undone."
+            confirmLabel="Remove"
+            onConfirm={onConfirm}
+            destructive
+          />
+        </>
+      );
+    }
+
+    const user = createSdkUser();
+    render(<DeleteSettings />);
+    const opener = screen.getByRole('button', { name: 'Remove settings' });
+    await user.click(opener);
+
+    expect(
+      await screen.findByRole('alertdialog', {
+        name: 'Remove settings?',
+        description: 'This cannot be undone.',
+      }),
+    ).toBeDefined();
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    });
+    expect(onConfirm).not.toHaveBeenCalled();
   });
 });
