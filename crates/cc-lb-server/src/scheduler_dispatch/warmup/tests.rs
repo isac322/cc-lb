@@ -1444,6 +1444,27 @@ fn reconcile_decision_ignores_positive_util_without_reset_and_allows_small_clock
         WarmupQuotaPreflightDecision::Unknown
     );
 
+    let missing_both = quota_snapshot(
+        SubscriptionQuotaWindow::FiveHour,
+        SubscriptionQuotaDataState::Fresh,
+        None,
+        None,
+    );
+    assert_eq!(
+        quota_reconcile_decision_from_snapshots(
+            UpstreamKind::AnthropicOauth,
+            WarmupLane::Primary,
+            &[
+                missing_both,
+                active(SubscriptionQuotaWindow::SevenDay, NOW_UNIX_SECS + 5_000),
+            ],
+            NOW_UNIX_SECS,
+        ),
+        WarmupQuotaPreflightDecision::ActiveWindow {
+            cycle_key: NOW_UNIX_SECS + 5_000,
+        }
+    );
+
     let zero_no_reset = quota_snapshot(
         SubscriptionQuotaWindow::ThirdPartySevenDay,
         SubscriptionQuotaDataState::Fresh,

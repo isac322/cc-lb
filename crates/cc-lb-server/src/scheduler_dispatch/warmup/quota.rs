@@ -261,9 +261,7 @@ fn quota_decision_from_snapshots(
         let Some(reset) = quota_snapshot_future_reset(snapshot, now_unix_secs) else {
             if require_zero_util_when_reset_missing
                 && snapshot.resets_at_unix_secs.is_none()
-                && snapshot
-                    .utilization
-                    .is_some_and(|utilization| utilization > 0.0)
+                && snapshot.utilization != Some(0.0)
             {
                 continue;
             }

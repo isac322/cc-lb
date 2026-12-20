@@ -914,7 +914,7 @@ async fn sqlite_reconcile_pending_adaptive_task_for_prefix(
         .map_err(|error| SchedulerError::Job(format!("encode task metadata: {error}")))?;
     let upper = prefix_upper_bound(prefix);
 
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     if mode == PendingReconcileMode::OnlyIfIdle {
         let busy: Option<i32> = if let Some(upper) = upper.as_deref() {
             sqlx::query_scalar(
@@ -923,7 +923,9 @@ async fn sqlite_reconcile_pending_adaptive_task_for_prefix(
                    AND idempotency_key IS NOT NULL \
                    AND idempotency_key >= ?2 \
                    AND idempotency_key < ?3 \
-                   AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
+                   AND (status IN ('Queued', 'Running') \
+                        OR (status = 'Failed' AND attempts < max_attempts) \
+                        OR (status = 'Pending' AND attempts > 0)) \
                  LIMIT 1",
             )
             .bind(ADAPTIVE_QUEUE)
@@ -937,7 +939,9 @@ async fn sqlite_reconcile_pending_adaptive_task_for_prefix(
                  WHERE job_type = ?1 \
                    AND idempotency_key IS NOT NULL \
                    AND idempotency_key >= ?2 \
-                   AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
+                   AND (status IN ('Queued', 'Running') \
+                        OR (status = 'Failed' AND attempts < max_attempts) \
+                        OR (status = 'Pending' AND attempts > 0)) \
                  LIMIT 1",
             )
             .bind(ADAPTIVE_QUEUE)
@@ -1071,19 +1075,28 @@ async fn postgres_reconcile_pending_adaptive_task_for_prefix(
 
     let mut tx = pool.begin().await?;
     if mode == PendingReconcileMode::OnlyIfIdle {
-        let busy: Option<i32> = sqlx::query_scalar(
-            "SELECT 1 FROM apalis.jobs \
+        // Lock active matching rows in id order so a concurrent Apalis worker
+        // claim (FOR UPDATE SKIP LOCKED) cannot flip a Pending row to Queued or
+        // Running between the idle check and replacement cancellation.
+        let active_rows: Vec<(String, i32, i32)> = sqlx::query_as(
+            "SELECT status, attempts, max_attempts FROM apalis.jobs \
              WHERE job_type = $1 \
                AND idempotency_key IS NOT NULL \
                AND idempotency_key LIKE $2 ESCAPE '\\' \
-               AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
-             LIMIT 1",
+               AND status IN ('Pending', 'Queued', 'Running', 'Failed') \
+             ORDER BY id \
+             FOR UPDATE",
         )
         .bind(ADAPTIVE_QUEUE)
         .bind(&pattern)
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
-        if busy.is_some() {
+        let is_busy = active_rows.iter().any(|(status, attempts, max_attempts)| {
+            matches!(status.as_str(), "Queued" | "Running")
+                || (status == "Failed" && attempts < max_attempts)
+                || (status == "Pending" && *attempts > 0)
+        });
+        if is_busy {
             tx.rollback().await?;
             return Ok(ReconcileTaskOutcome::SkippedBusy);
         }
@@ -1918,15 +1931,39 @@ mod tests {
             }
         );
 
+        // Retry-backoff Pending row (attempts > 0) blocks OnlyIfIdle.
+        sqlx::query("UPDATE Jobs SET status = 'Pending', attempts = 1 WHERE idempotency_key = ?1")
+            .bind(&revived_key)
+            .execute(&pool)
+            .await
+            .expect("mark retrying pending");
+        let extra_job =
+            UpstreamWarmupJob::new_for_lane(upstream_id, now + 600, WarmupLane::Primary);
+        let extra_key = extra_job.idempotency_key(now + 600);
+        assert_eq!(
+            backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(extra_job),
+                        idempotency_key: Some(extra_key.clone()),
+                        run_at_unix_secs: Some(now + 630),
+                        max_attempts: None,
+                    },
+                    now + 20,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await
+                .expect("only_if_idle skips retrying pending"),
+            ReconcileTaskOutcome::SkippedBusy
+        );
+
         // Running job blocks OnlyIfIdle, allows ReplacePending.
         sqlx::query("UPDATE Jobs SET status = 'Running' WHERE idempotency_key = ?1")
             .bind(&revived_key)
             .execute(&pool)
             .await
             .expect("mark running");
-        let extra_job =
-            UpstreamWarmupJob::new_for_lane(upstream_id, now + 600, WarmupLane::Primary);
-        let extra_key = extra_job.idempotency_key(now + 600);
         assert_eq!(
             backend
                 .reconcile_pending_adaptive_task_for_prefix(

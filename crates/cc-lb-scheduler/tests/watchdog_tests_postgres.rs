@@ -263,6 +263,29 @@ async fn postgres_reconcile_pending_adaptive_task_parity() -> TestResult<()> {
                 }
             );
 
+            // Retry-backoff Pending row (attempts > 0) blocks OnlyIfIdle.
+            sqlx::query(
+                "UPDATE apalis.jobs SET status = 'Pending', attempts = 1 WHERE job_type = $1 AND idempotency_key = $2",
+            )
+            .bind(ADAPTIVE_QUEUE)
+            .bind(&revived_key)
+            .execute(&pool)
+            .await?;
+            let skipped_retry = backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(new_job),
+                        idempotency_key: Some(new_job.idempotency_key(now + 600)),
+                        run_at_unix_secs: Some(now + 630),
+                        max_attempts: None,
+                    },
+                    now + 20,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await?;
+            assert_eq!(skipped_retry, ReconcileTaskOutcome::SkippedBusy);
+
             // Running task causes OnlyIfIdle to return SkippedBusy and preserves Pending rows.
             sqlx::query(
                 "UPDATE apalis.jobs SET status = 'Running' WHERE job_type = $1 AND idempotency_key = $2",
