@@ -51,7 +51,9 @@ fn billing(upstream: &UpstreamRecord) -> ApiKeyStop {
     ApiKeyStop {
         upstream_id: upstream.id,
         revision: upstream.revision,
+        billing_identity_revision: upstream.billing_identity_revision,
         reason: ApiKeyStopReason::Billing,
+        billing_kind: None,
         model: "model-a".to_owned(),
         generation: Uuid::new_v4(),
         failures: 0,

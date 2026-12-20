@@ -1,5 +1,7 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { slider } from '@ui-sdk/core/slider';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { ArrowDown, ArrowUp, Coins } from 'lucide-react';
 import {
@@ -802,7 +804,7 @@ function SortableHeadCell({
       className={cx('@4xl/principals:w-36', className)}
       numeric
     >
-      <button
+      <SdkButton
         className={cx(
           'inline-flex items-center gap-1 rounded-sm transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
           // Phones: a 40px touch target inside the 36px header row.
@@ -816,7 +818,7 @@ function SortableHeadCell({
           <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
         ) : null}
         {label}
-      </button>
+      </SdkButton>
     </TableHeadCell>
   );
 }
@@ -1069,7 +1071,7 @@ export function TopPrincipalsSection({
         >
           {showAll ? (
             <div className="border-b border-row px-4 pb-3 md:px-6">
-              <input
+              <Input
                 aria-label="Filter principals by name"
                 className={cx(INPUT_SM_CLASS, 'w-full sm:w-64')}
                 onChange={(event) => setQuery(event.target.value)}

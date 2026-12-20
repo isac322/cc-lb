@@ -1,5 +1,8 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import {
   Check,
   ChevronDown,
@@ -1270,7 +1273,7 @@ export function useWifConnect({
       {effectiveKind === 'vertex_credential' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Project ID">
-            <input
+            <Input
               aria-label="Project ID"
               className={INPUT_CLASS}
               value={projectId}
@@ -1281,7 +1284,7 @@ export function useWifConnect({
             />
           </Field>
           <Field label="Location">
-            <input
+            <Input
               aria-label="Location"
               className={INPUT_CLASS}
               value={location}
@@ -1433,14 +1436,14 @@ export function useWifConnect({
       </div>
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
         <Field label="Total USD">
-          <input
+          <Input
             aria-label="Credit grant total USD"
             type="number"
             step="0.01"
             min="0"
             className={INPUT_SM_CLASS}
             disabled={busy}
-            value={creditGrantDraft.total_amount_usd}
+            value={String(creditGrantDraft.total_amount_usd)}
             onChange={(e) =>
               setCreditGrantDraft((prev) =>
                 prev
@@ -1454,14 +1457,14 @@ export function useWifConnect({
           />
         </Field>
         <Field label="Baseline spent USD">
-          <input
+          <Input
             aria-label="Credit grant baseline spent USD"
             type="number"
             step="0.01"
             min="0"
             className={INPUT_SM_CLASS}
             disabled={busy}
-            value={creditGrantDraft.baseline_spent_usd ?? 0}
+            value={String(creditGrantDraft.baseline_spent_usd ?? 0)}
             onChange={(e) =>
               setCreditGrantDraft((prev) =>
                 prev
@@ -1475,7 +1478,7 @@ export function useWifConnect({
           />
         </Field>
         <Field label="Tracking start">
-          <input
+          <Input
             aria-label="Credit grant tracking start"
             type="date"
             className={INPUT_SM_CLASS}
@@ -1491,7 +1494,7 @@ export function useWifConnect({
           />
         </Field>
         <Field label="Expires at">
-          <input
+          <Input
             aria-label="Credit grant expires at"
             type="date"
             className={INPUT_SM_CLASS}
@@ -1506,7 +1509,7 @@ export function useWifConnect({
         </Field>
       </div>
       <Field label="Label">
-        <input
+        <Input
           aria-label="Credit grant label"
           className={INPUT_SM_CLASS}
           disabled={busy}
@@ -1546,7 +1549,7 @@ export function useWifConnect({
         {effectiveKind === 'vertex_credential' ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Project ID">
-              <input
+              <Input
                 aria-label="Project ID"
                 className={INPUT_CLASS}
                 value={projectId}
@@ -1557,7 +1560,7 @@ export function useWifConnect({
               />
             </Field>
             <Field label="Location">
-              <input
+              <Input
                 aria-label="Location"
                 className={INPUT_CLASS}
                 value={location}
@@ -1582,7 +1585,7 @@ export function useWifConnect({
         />
         {selectedIdentity ? (
           <div className="well">
-            <button
+            <SdkButton
               type="button"
               className="flex w-full max-md:min-h-10 items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
               aria-expanded={editStage1Open}
@@ -1599,7 +1602,7 @@ export function useWifConnect({
               <span className="font-mono text-caption text-text-faint">
                 {selectedIdentity.id}
               </span>
-            </button>
+            </SdkButton>
             {editStage1Open ? (
               <div className="border-t border-subtle p-3">
                 <WifSetupGuide
@@ -1673,7 +1676,7 @@ export function useWifConnect({
       label="Upstream name"
       error={nameConflict ? (error ?? 'Name already exists.') : undefined}
     >
-      <input
+      <Input
         ref={nameInputRef}
         aria-label="Upstream name"
         aria-invalid={nameConflict ? true : undefined}
@@ -1854,7 +1857,7 @@ export function useWifConnect({
                   label="Expected audience"
                   hint="Set the Entra Application ID URI before copying the prompt so the agent uses the matching audience."
                 >
-                  <input
+                  <Input
                     aria-label="Expected audience"
                     className={INPUT_CLASS}
                     value={draft.audienceOverride}
@@ -2016,8 +2019,9 @@ export function useWifConnect({
                   </div>
                 ) : (
                   <div className="flex flex-col gap-1.5">
-                    <textarea
+                    <Textarea
                       aria-label="Agent handoff JSON"
+                      data-agent-secret
                       data-testid="wif-handoff-input"
                       rows={4}
                       className={cx(
@@ -2072,6 +2076,7 @@ export function useWifConnect({
                   <div
                     className="flex flex-wrap items-center justify-between gap-2 text-caption text-danger-text"
                     role="alert"
+                    data-agent-secret
                   >
                     <span>{handoffError}</span>
                     {mismatchSwitch ? (
@@ -2099,7 +2104,7 @@ export function useWifConnect({
                   {effectiveKind === 'vertex_credential' ? (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <Field label="Project ID">
-                        <input
+                        <Input
                           aria-label="Project ID"
                           className={INPUT_CLASS}
                           value={projectId}
@@ -2110,7 +2115,7 @@ export function useWifConnect({
                         />
                       </Field>
                       <Field label="Location">
-                        <input
+                        <Input
                           aria-label="Location"
                           className={INPUT_CLASS}
                           value={location}

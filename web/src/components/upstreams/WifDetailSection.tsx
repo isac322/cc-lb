@@ -1,13 +1,20 @@
+import { Input } from '@ui-sdk/react/input';
 import { Check, Copy, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import type { Upstream, WifConfig, WifDeploymentIdentity } from '../../lib/api';
+import {
+  type Upstream,
+  WIF_RECONFIGURATION_REQUIRED,
+  type WifConfig,
+  type WifDeploymentIdentity,
+  wifRecheckFailureMessage,
+} from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { isMissingCredentialError } from '../../lib/providers';
 import {
-  useRecheckApiKey,
   useUpdateUpstream,
   useUpstreamCatalog,
+  useWifRecheck,
 } from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
 import {
@@ -22,6 +29,7 @@ import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
 import { shortWorkspaceId } from './connect/apiKeyCopy';
 import { EndpointRow } from './EndpointRow';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+import { WIF_AUTH_BLOCKED_LABEL } from './upstreamHealth';
 
 function CopyIdButton({ value, label }: { value: string; label: string }) {
   const { copied, copy } = useCopyButton();
@@ -173,11 +181,10 @@ export function WifDetailSection({
   const [orgDraft, setOrgDraft] = useState('');
   const [projDraft, setProjDraft] = useState('');
   const [scopeError, setScopeError] = useState<string | null>(null);
-  const [recheckError, setRecheckError] = useState<string | null>(null);
 
   const wif = upstream.wif_config;
   const rawApplyError =
-    applyErrorOverride ?? upstream.status.last_apply_error ?? null;
+    upstream.status.last_apply_error ?? applyErrorOverride ?? null;
   const missingCred = isMissingCredentialError(rawApplyError) || !wif;
   const applyError = isMissingCredentialError(rawApplyError)
     ? null
@@ -188,24 +195,18 @@ export function WifDetailSection({
   const legacyStage1 = wif ? legacySubjectSummary(wif) : null;
   const exchange = wif ? exchangeSummary(wif) : null;
   const principal = upstream.wif_principal;
-  const recheck = useRecheckApiKey();
+  const recheck = useWifRecheck();
+  const checkController = useRef<AbortController | null>(null);
+  const [checkMessage, setCheckMessage] = useState<{
+    tone: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+  useEffect(() => () => checkController.current?.abort(), []);
+  const authBlocked = applyError === WIF_RECONFIGURATION_REQUIRED;
+  const showRecheck = canRecheck && !missingCred;
 
   const isVerified =
     Boolean(principal) || upstream.api_key_access?.verified === true;
-  const statusTone = missingCred
-    ? 'warn'
-    : applyError
-      ? 'danger'
-      : isVerified
-        ? 'ok'
-        : 'warn';
-  const statusLabel = missingCred
-    ? 'Missing'
-    : applyError
-      ? 'Apply failed'
-      : isVerified
-        ? 'Verified'
-        : 'Unverified';
 
   const effectiveOpenaiOrg =
     upstream.openai_org_id ?? upstream.api_key_access?.openai_org_id ?? null;
@@ -259,21 +260,34 @@ export function WifDetailSection({
   };
 
   const handleRecheck = async () => {
-    setRecheckError(null);
+    if (checkController.current) return;
+    const controller = new AbortController();
+    checkController.current = controller;
+    const { signal } = controller;
+    setCheckMessage(null);
     try {
-      const res = await recheck.mutateAsync(upstream.id);
-      if (res.verdict === 'ok') {
-        toast.success(`WIF verification succeeded for ${upstream.name}`);
-      } else {
-        const msg = res.detail ?? `WIF verification reported ${res.verdict}`;
-        setRecheckError(msg);
-        toast.error(msg);
-      }
+      const result = await recheck.mutateAsync({ id: upstream.id, signal });
+      if (signal.aborted) return;
+      setCheckMessage(
+        result === 'ok'
+          ? {
+              tone: 'ok',
+              text: 'WIF exchange verified. This check does not confirm billing recovery.',
+            }
+          : { tone: 'error', text: wifRecheckFailureMessage(result) },
+      );
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'WIF verification failed';
-      setRecheckError(msg);
-      toast.error(msg);
+      if (signal.aborted) return;
+      setCheckMessage({
+        tone: 'error',
+        text: isStaleRevision(err)
+          ? wifRecheckFailureMessage('superseded')
+          : err instanceof Error
+            ? err.message
+            : 'WIF verification failed.',
+      });
+    } finally {
+      checkController.current = null;
     }
   };
 
@@ -299,17 +313,28 @@ export function WifDetailSection({
             label="Two-stage Workload Identity Federation"
             text="Binds a deployment-level workload identity (configured in cc-lb.toml or Helm) to this provider exchange. Short-lived tokens are minted dynamically with the audience this upstream needs."
           />
-          <span role="status">
-            <StatusBadge tone={statusTone} label={statusLabel} />
-          </span>
+          {missingCred || applyError ? (
+            <span role="status">
+              <StatusBadge
+                tone={missingCred ? 'warn' : 'danger'}
+                label={
+                  missingCred
+                    ? 'Missing'
+                    : authBlocked
+                      ? WIF_AUTH_BLOCKED_LABEL
+                      : 'Apply failed'
+                }
+              />
+            </span>
+          ) : null}
         </>
       }
       action={
         canEdit ||
-        canRecheck ||
+        showRecheck ||
         (canSwitchToStoredSecret && onSwitchToStoredSecret) ? (
           <div className="flex flex-wrap items-center gap-2">
-            {canRecheck && !missingCred ? (
+            {showRecheck ? (
               <Button
                 size="sm"
                 variant="ghost"
@@ -341,9 +366,31 @@ export function WifDetailSection({
         ) : undefined
       }
     >
-      {recheckError ? (
-        <p role="alert" className="mb-3 text-caption text-danger-text">
-          {recheckError}
+      {authBlocked ? (
+        <p className="mb-3 text-body-sm text-text-muted">
+          The provider rejected the token exchange configuration. Review the
+          federation settings, then re-check before routing can resume.
+        </p>
+      ) : applyError ? (
+        <p className="mb-3 text-body-sm break-words text-danger-text">
+          {applyError}
+        </p>
+      ) : null}
+      {!upstream.enabled ? (
+        <p className="mb-3 text-body-sm text-text-muted">
+          This upstream is disabled and does not receive traffic.
+        </p>
+      ) : null}
+      {checkMessage ? (
+        <p
+          role={checkMessage.tone === 'error' ? 'alert' : 'status'}
+          className={
+            checkMessage.tone === 'error'
+              ? 'mb-3 text-body-sm break-words text-danger-text'
+              : 'mb-3 text-body-sm text-text-muted'
+          }
+        >
+          {checkMessage.text}
         </p>
       ) : null}
 
@@ -399,7 +446,7 @@ export function WifDetailSection({
             </DetailFact>
           </>
         ) : null}
-        {applyError ? (
+        {applyError && !authBlocked ? (
           <DetailFact label="Last error">
             <span className="text-danger-text break-words">{applyError}</span>
           </DetailFact>
@@ -497,7 +544,7 @@ export function WifDetailSection({
             <DetailRow label="OpenAI reporting scope">
               <div className="flex w-full flex-col gap-2">
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <Input
                     aria-label="OpenAI organization ID"
                     className={INPUT_SM_CLASS}
                     placeholder="org-..."
@@ -506,7 +553,7 @@ export function WifDetailSection({
                     disabled={updateUpstream.isPending}
                     onChange={(e) => setOrgDraft(e.target.value)}
                   />
-                  <input
+                  <Input
                     aria-label="OpenAI project ID"
                     className={INPUT_SM_CLASS}
                     placeholder="proj_..."

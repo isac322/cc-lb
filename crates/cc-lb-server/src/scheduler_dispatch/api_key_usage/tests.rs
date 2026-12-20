@@ -281,17 +281,32 @@ async fn anthropic_wif_reports_tokens_by_service_account_and_reuses_exchange() {
         .unwrap();
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].output_tokens, 9);
+    let renamed = UpstreamStore::update(
+        h.storage.as_ref(),
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            name: Some("renamed-wif".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     h.advance(INTERVAL);
     h.tick_with(&dispatch).await;
     assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(requests.lock().unwrap().len(), 7); // two reports per tick; metadata only once
+    let mut config = renamed.wif_config.unwrap();
+    let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+        federation_rule_id, ..
+    } = &mut config.exchange
+    else {
+        panic!("expected an Anthropic exchange");
+    };
+    "fdrl_replacement".clone_into(federation_rule_id);
     let revised = h
         .storage
-        .set_wif_credential(
-            upstream.id,
-            upstream.revision,
-            upstream.wif_config.clone().unwrap(),
-        )
+        .set_wif_credential(upstream.id, renamed.revision, config)
         .await
         .unwrap();
     assert_ne!(revised.revision, upstream.revision);

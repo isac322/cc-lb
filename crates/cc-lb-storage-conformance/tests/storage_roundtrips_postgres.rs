@@ -827,6 +827,30 @@ fn price_catalog_corrupted_payload_hash_is_rejected_postgres() {
     );
 }
 
+#[test]
+fn wif_billing_identity_fence_postgres() {
+    run_postgres_scenario(
+        "wif_billing_identity_fence",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::billing_fence,
+    );
+}
+
+#[test]
+fn wif_vertex_target_parity_postgres() {
+    run_postgres_scenario(
+        "wif_vertex_target_parity",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::vertex_target_parity,
+    );
+}
+
+#[test]
+fn wif_verified_recovery_postgres() {
+    run_postgres_scenario(
+        "wif_verified_recovery",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::verified_recovery,
+    );
+}
+
 macro_rules! upstream_api_key_stop_store_postgres_test {
     ($test_name:ident, $scenario:ident) => {
         #[test]
@@ -874,6 +898,14 @@ upstream_api_key_stop_store_postgres_test!(
 upstream_api_key_stop_store_postgres_test!(
     wif_billing_stop_follows_identity_postgres,
     wif_billing_stop_follows_identity
+);
+upstream_api_key_stop_store_postgres_test!(
+    wif_backfill_is_one_shot_and_identity_fenced_postgres,
+    wif_backfill_is_one_shot_and_identity_fenced
+);
+upstream_api_key_stop_store_postgres_test!(
+    wif_delegated_exchange_restores_only_the_claimed_credential_postgres,
+    wif_delegated_exchange_restores_only_the_claimed_credential
 );
 upstream_api_key_stop_store_postgres_test!(
     wif_terminal_auth_suspends_automated_requests_postgres,

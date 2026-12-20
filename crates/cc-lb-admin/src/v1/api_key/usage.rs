@@ -331,31 +331,70 @@ pub(crate) async fn get_upstream_usage(
 
     // A successful fallback can hide a rejected attempt. A recovery probe
     // can also clear a stop without producing another client request event.
-    let billing_stop = if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+    let wif = record.credential_mode == cc_lb_domain::CredentialMode::Wif;
+    let active = if wif {
         storage
-            .wif_billing_stop_since(record.id, record.revision)
+            .wif_billing_state(record.id, record.revision)
             .await?
-            .map(|observed_at_unix_secs| KeyBillingStop {
-                kind: BillingStopKind::BillingError,
-                observed_at_unix_secs,
-            })
     } else {
-        storage
-            .latest_upstream_request_outcome(record.id, month_start_unix_secs.saturating_mul(1_000))
+        None
+    };
+    let (billing_stop, last_billing_rejection) = if let Some(active) = active {
+        let kind = active
+            .kind
+            .as_deref()
+            .and_then(|kind| {
+                BillingStopKind::deserialize(serde::de::value::StrDeserializer::<
+                    serde::de::value::Error,
+                >::new(kind))
+                .ok()
+            })
+            .unwrap_or(BillingStopKind::BillingError);
+        (
+            Some(KeyBillingStop {
+                kind,
+                observed_at_unix_secs: active.observed_at_unix_secs,
+                last_probe_at_unix_secs: active.last_probe_at_unix_secs,
+                next_probe_at_unix_secs: active.next_probe_at_unix_secs,
+            }),
+            None,
+        )
+    } else {
+        let since = if wif {
+            storage
+                .wif_billing_history_since(record.id)
+                .await?
+                .saturating_add(1)
+        } else {
+            month_start_unix_secs
+        };
+        let last = storage
+            .latest_upstream_request_outcome(
+                record.id,
+                since.saturating_mul(1_000),
+                cc_lb_storage_api::UpstreamOutcomeOrder::RequestStart,
+            )
             .await?
             .and_then(|outcome| {
-                classify_billing_stop(
-                    record.kind,
-                    outcome.status,
-                    outcome.upstream_error_type.as_deref(),
-                    outcome.upstream_error_code.as_deref(),
-                    outcome.upstream_error_message.as_deref(),
-                )
-                .map(|kind| KeyBillingStop {
+                let kind = if wif {
+                    cc_lb_control::api_key_stop::classify_recorded_billing(record.kind, &outcome)
+                } else {
+                    classify_billing_stop(
+                        record.kind,
+                        outcome.status,
+                        outcome.upstream_error_type.as_deref(),
+                        outcome.upstream_error_code.as_deref(),
+                        outcome.upstream_error_message.as_deref(),
+                    )
+                }?;
+                Some(KeyBillingStop {
                     kind,
                     observed_at_unix_secs: outcome.observed_at_unix_ms / 1_000,
+                    last_probe_at_unix_secs: None,
+                    next_probe_at_unix_secs: None,
                 })
-            })
+            });
+        if wif { (None, last) } else { (last, None) }
     };
 
     let cost_usd_micros = usage
@@ -394,6 +433,7 @@ pub(crate) async fn get_upstream_usage(
             tokens: month_totals.tokens,
             cost_usd_micros: month_totals.cost_usd_micros,
             billing_stop,
+            last_billing_rejection,
             pricing_completeness: local_month
                 .then(|| derive_pricing_completeness(month_totals.pricing))
                 .flatten(),

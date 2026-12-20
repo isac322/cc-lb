@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ArrowUpRight, MoreHorizontal, PanelLeft, Star } from 'lucide-react';
 import { useId } from 'react';
 import { useDesignNavigation } from '../../designs/registry';
@@ -468,7 +469,7 @@ export function SidebarTabBar({
           </Link>
         );
       })}
-      <button
+      <SdkButton
         type="button"
         aria-haspopup="dialog"
         aria-expanded={moreOpen}
@@ -482,7 +483,7 @@ export function SidebarTabBar({
           aria-hidden="true"
         />
         <span>More</span>
-      </button>
+      </SdkButton>
     </nav>
   );
 }

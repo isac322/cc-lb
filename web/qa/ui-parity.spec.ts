@@ -827,7 +827,9 @@ for (const width of widths) {
             const documentOrigin = route.path === '/connect'
               ? `${new URL(origin).protocol}//127.0.0.1:65534`
               : origin;
-            const startup = provider ? stageOverview() : undefined;
+            // The standalone Overview also mounts a fallback feed until
+            // inventory arrives. Exercise the same startup order on both builds.
+            const startup = provider || entry === overview ? stageOverview() : undefined;
             return captureBuild(browser, origin, documentOrigin, token, now, width, theme, paired, startup, async (page, api) => {
               let landing: string;
               const checkpoint = async (label: string) => {

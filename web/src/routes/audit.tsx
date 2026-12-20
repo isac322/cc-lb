@@ -4,6 +4,7 @@ import {
   useNavigate,
   useRouter,
 } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import {
   type MouseEvent,
@@ -807,7 +808,7 @@ function AuditPage() {
                     {/* Phone row: what happened and when, then what it hit,
                         then who and how it ended. The machine action name and
                         full timestamp live in the drawer. */}
-                    <button
+                    <SdkButton
                       type="button"
                       className="flex w-full flex-col gap-1 px-4 py-3 text-left hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
                       onClick={() => setSelected(entry)}
@@ -859,7 +860,7 @@ function AuditPage() {
                           </>
                         )}
                       </span>
-                    </button>
+                    </SdkButton>
                   </li>
                 );
               })}

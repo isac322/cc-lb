@@ -274,6 +274,10 @@ describe('LatencyCell timing breakdown', () => {
     fireEvent.pointerMove(trigger, { ...stationaryMouse, clientX: 401 });
     act(() => vi.advanceTimersByTime(59));
     expect(screen.queryByText(description)).toBeNull();
+
+    fireEvent.pointerMove(trigger, { ...stationaryMouse, clientX: 402 });
+    act(() => vi.advanceTimersByTime(59));
+    expect(screen.queryByText(description)).toBeNull();
     act(() => vi.advanceTimersByTime(1));
     expect(screen.getByText(description)).toBeDefined();
 
@@ -284,6 +288,31 @@ describe('LatencyCell timing breakdown', () => {
     act(() => vi.advanceTimersByTime(80));
     expect(screen.getByText(description)).toBeDefined();
 
+    fireEvent.click(trigger);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('dismisses timeline previews after leaving or pressing a settled preview', () => {
+    render(<LatencyTimeline event={{ ...baseEvent, dns_ms: 20 }} />);
+    const trigger = screen.getByRole('button', { name: /^Upstream net,/ });
+    const mouse = { pointerId: 1, pointerType: 'mouse', clientY: 200 };
+    const preview = () => {
+      fireEvent.pointerOver(trigger, { ...mouse, clientX: 400 });
+      fireEvent.pointerMove(trigger, { ...mouse, clientX: 401 });
+      act(() => vi.advanceTimersByTime(60));
+      expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    };
+
+    preview();
+    fireEvent.pointerOut(trigger, { ...mouse, clientX: 450 });
+    fireEvent.pointerLeave(trigger, { ...mouse, clientX: 450 });
+    act(() => vi.advanceTimersByTime(79));
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    act(() => vi.advanceTimersByTime(1));
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    preview();
+    act(() => vi.advanceTimersByTime(500));
     fireEvent.click(trigger);
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
   });

@@ -1,4 +1,7 @@
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type {
@@ -590,7 +593,7 @@ export function WifConfigForm({
                 : `Leave blank to use ${autoAudience}.`
           }
         >
-          <input
+          <Input
             aria-label="Audience override"
             className={INPUT_CLASS}
             value={draft.audienceOverride}
@@ -808,9 +811,10 @@ export function WifConfigForm({
                   </span>
                 ) : null}
               </div>
-              <textarea
+              <Textarea
                 id="anthropic-wif-quick-paste"
                 aria-label="Paste Claude Console Step 4 snippet"
+                data-agent-secret
                 rows={2}
                 className={`${INPUT_CLASS} h-auto py-1.5 font-mono text-data`}
                 value={snippetDraft}
@@ -842,8 +846,9 @@ export function WifConfigForm({
           ) : null}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Federation rule ID">
-              <input
+              <Input
                 aria-label="Federation rule ID"
+                data-agent-secret
                 className={INPUT_CLASS}
                 value={draft.anthropicFederationRuleId}
                 placeholder="fdrl_..."
@@ -868,7 +873,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Organization ID">
-              <input
+              <Input
                 aria-label="Organization ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicOrganizationId}
@@ -879,7 +884,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Service account ID">
-              <input
+              <Input
                 aria-label="Service account ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicServiceAccountId}
@@ -892,7 +897,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Workspace ID (optional)">
-              <input
+              <Input
                 aria-label="Workspace ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicWorkspaceId}
@@ -907,7 +912,7 @@ export function WifConfigForm({
       ) : draft.exchangeKind === 'openai_rfc8693' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Identity provider ID">
-            <input
+            <Input
               aria-label="Identity provider ID"
               className={INPUT_CLASS}
               value={draft.openaiIdentityProviderId}
@@ -918,7 +923,7 @@ export function WifConfigForm({
             />
           </Field>
           <Field label="Service account ID">
-            <input
+            <Input
               aria-label="Service account ID"
               className={INPUT_CLASS}
               value={draft.openaiServiceAccountId}
@@ -932,7 +937,7 @@ export function WifConfigForm({
             label="Organization ID (optional)"
             hint="Non-secret org-... ID for matching your per-org OpenAI admin key."
           >
-            <input
+            <Input
               aria-label="OpenAI Organization ID"
               className={INPUT_CLASS}
               value={draft.openaiOrgId}
@@ -946,7 +951,7 @@ export function WifConfigForm({
             label="Project ID (optional)"
             hint="Scopes OpenAI usage and cost reporting to one project."
           >
-            <input
+            <Input
               aria-label="OpenAI Project ID"
               className={INPUT_CLASS}
               value={draft.openaiProjectId}
@@ -964,7 +969,7 @@ export function WifConfigForm({
               label="Workload Identity Provider"
               hint="//iam.googleapis.com/projects/... (https:// converts automatically)"
             >
-              <input
+              <Input
                 aria-label="Workload Identity Provider"
                 className={`${INPUT_CLASS} font-mono text-data`}
                 value={draft.googleWorkloadIdentityProvider}
@@ -981,7 +986,7 @@ export function WifConfigForm({
             </Field>
           </div>
           <Field label="Service account email (optional)">
-            <input
+            <Input
               aria-label="Service account email"
               className={INPUT_CLASS}
               value={draft.googleServiceAccountEmail}
@@ -999,7 +1004,7 @@ export function WifConfigForm({
                 : undefined
             }
           >
-            <input
+            <Input
               aria-label="Quota project ID"
               className={INPUT_CLASS}
               value={draft.googleQuotaProjectId}
@@ -1021,7 +1026,7 @@ export function WifConfigForm({
                   : undefined
               }
             >
-              <input
+              <Input
                 aria-label="Quota project ID"
                 className={INPUT_CLASS}
                 value={draft.googleDirectQuotaProjectId}
@@ -1040,7 +1045,7 @@ export function WifConfigForm({
       {showPromotedAudience ? audienceField : null}
 
       <div className="border-t border-subtle pt-2">
-        <button
+        <SdkButton
           type="button"
           className="inline-flex min-h-7 max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
           aria-expanded={advancedOpen}
@@ -1058,7 +1063,7 @@ export function WifConfigForm({
               ? `· aud: ${optionalTrim(draft.audienceOverride) ?? 'Auto'}`
               : ''}
           </span>
-        </button>
+        </SdkButton>
 
         {advancedOpen ? (
           <div className="mt-3 flex flex-col gap-3">

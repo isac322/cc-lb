@@ -22,6 +22,7 @@ pub mod preflight;
 pub mod prompt_cache_observation_sink;
 pub mod reconcile;
 pub mod refresh;
+mod wif_billing_backfill;
 pub use cc_lb_runtime_sync::replica;
 pub(crate) mod revision_hash;
 pub(crate) mod scheduler_dispatch;

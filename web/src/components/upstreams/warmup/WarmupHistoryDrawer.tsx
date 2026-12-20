@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { COPY } from '../../../lib/copy/warmup';
@@ -286,7 +287,7 @@ export function WarmupHistoryDrawer({
 
         <div className="px-4 py-2 border-b border-subtle shrink-0 flex flex-wrap gap-1">
           {FILTERS.map((f) => (
-            <button
+            <SdkButton
               key={f.key}
               type="button"
               aria-pressed={filter === f.key}
@@ -303,7 +304,7 @@ export function WarmupHistoryDrawer({
                 <span className={cx('status-dot', OUTCOME_SEVERITY[f.key])} />
               )}
               {f.label}
-            </button>
+            </SdkButton>
           ))}
         </div>
 
@@ -383,7 +384,7 @@ function AttemptListRow({
 }) {
   return (
     <li>
-      <button
+      <SdkButton
         type="button"
         onClick={onSelect}
         className={cx(
@@ -440,7 +441,7 @@ function AttemptListRow({
               ? 'Cycle key advanced — fresh quota window'
               : '—'}
         </p>
-      </button>
+      </SdkButton>
     </li>
   );
 }

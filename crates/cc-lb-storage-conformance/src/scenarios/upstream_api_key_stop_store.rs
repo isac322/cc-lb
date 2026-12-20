@@ -8,9 +8,9 @@ use anyhow::{Result, ensure};
 use cc_lb_domain::{WifExchangeConfig, WifSubjectSource};
 use cc_lb_storage_api::upstream::{UpstreamStatusUpdate, WIF_RECONFIGURATION_REQUIRED};
 use cc_lb_storage_api::{
-    ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, UpstreamApiKeyStore, UpstreamCreate,
-    UpstreamHealthStateStore, UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamUpdate,
-    UpstreamWifCreate, WifConfig,
+    ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, RequestEvent, RequestEventStore,
+    UpstreamApiKeyStore, UpstreamCreate, UpstreamHealthStateStore, UpstreamKind, UpstreamRecord,
+    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WifBillingBackfill, WifConfig,
 };
 use uuid::Uuid;
 
@@ -28,7 +28,9 @@ where
     probe_outcomes_reschedule_recover_and_invalidate(Arc::clone(&backend)).await?;
     expedite_and_clear_invalid_are_guarded(Arc::clone(&backend)).await?;
     wif_billing_stop_follows_identity(Arc::clone(&backend)).await?;
+    wif_backfill_is_one_shot_and_identity_fenced(Arc::clone(&backend)).await?;
     wif_terminal_auth_suspends_automated_requests(Arc::clone(&backend)).await?;
+    wif_delegated_exchange_restores_only_the_claimed_credential(Arc::clone(&backend)).await?;
     stops_survive_restart(backend).await
 }
 
@@ -253,7 +255,10 @@ scenario!(
 scenario!(wif_billing_stop_follows_identity, |storage| async move {
     let store = storage.as_ref();
     let upstream = create_wif_upstream(store, "wif-stop-identity").await?;
-    let stop_before = stop(&upstream, ApiKeyStopReason::Billing);
+    let stop_before = ApiKeyStop {
+        billing_kind: Some("credits_exhausted".into()),
+        ..stop(&upstream, ApiKeyStopReason::Billing)
+    };
     ensure!(
         !store
             .record_api_key_stop(&ApiKeyStop {
@@ -267,16 +272,6 @@ scenario!(wif_billing_stop_follows_identity, |storage| async move {
             .record_api_key_stop(&stop(&upstream, ApiKeyStopReason::Invalid))
             .await?
     );
-    ensure!(store.record_api_key_stop(&stop_before).await?);
-    ensure!(
-        !store
-            .record_api_key_stop(&stop(&upstream, ApiKeyStopReason::Invalid))
-            .await?
-    );
-    let observed = store
-        .wif_billing_stop_since(upstream.id, upstream.revision)
-        .await?;
-    ensure!(observed.is_some_and(|secs| secs > 0));
 
     let renamed = UpstreamStore::update(
         store,
@@ -288,31 +283,25 @@ scenario!(wif_billing_stop_follows_identity, |storage| async move {
         },
     )
     .await?;
-    ensure!(
-        store
-            .wif_billing_stop_since(upstream.id, renamed.revision)
-            .await?
-            == observed
-    );
-    ensure!(
-        store
-            .wif_billing_stop_since(upstream.id, upstream.revision)
-            .await?
-            .is_none()
-    );
-    ensure!(
-        store
-            .expedite_api_key_probe(upstream.id, renamed.revision)
-            .await?
-    );
-
     let disabled = set_enabled(store, &renamed, false).await?;
     ensure!(
-        store
-            .wif_billing_stop_since(upstream.id, disabled.revision)
-            .await?
-            .is_none()
+        store.record_api_key_stop(&stop_before).await?,
+        "an in-flight failure at the same billing identity survives a rename and disable"
     );
+    let paused = store
+        .wif_billing_state(upstream.id, disabled.revision)
+        .await?
+        .unwrap();
+    ensure!(
+        store
+            .wif_billing_state(upstream.id, upstream.revision)
+            .await?
+            == Some(paused.clone()),
+        "a diagnostic read from before a rename or disable follows the same billing identity"
+    );
+    ensure!(paused.kind.as_deref() == Some("credits_exhausted"));
+    ensure!(paused.observed_at_unix_secs > 0);
+    ensure!(paused.last_probe_at_unix_secs.is_none() && paused.next_probe_at_unix_secs.is_none());
     ensure!(store.list_api_key_stops().await?.is_empty());
     ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
     ensure!(
@@ -322,28 +311,60 @@ scenario!(wif_billing_stop_follows_identity, |storage| async move {
     );
 
     let enabled = set_enabled(store, &disabled, true).await?;
+    let scheduled = store
+        .wif_billing_state(upstream.id, enabled.revision)
+        .await?
+        .unwrap();
+    ensure!(scheduled.observed_at_unix_secs == paused.observed_at_unix_secs);
+    ensure!(
+        scheduled.last_probe_at_unix_secs.is_none() && scheduled.next_probe_at_unix_secs.is_some()
+    );
     ensure!(
         store
-            .wif_billing_stop_since(upstream.id, enabled.revision)
+            .expedite_api_key_probe(upstream.id, enabled.revision)
             .await?
-            == observed
     );
     let lease = Uuid::new_v4();
     let claimed = require_claim(store, lease).await?;
     ensure!(claimed.revision == enabled.revision && claimed.generation == stop_before.generation);
+    ensure!(claimed.billing_kind == paused.kind);
     ensure!(
         !store
             .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Invalid)
             .await?
     );
+    ensure!(
+        store
+            .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::RetryAfter(600))
+            .await?
+    );
+    let retried = store
+        .wif_billing_state(upstream.id, enabled.revision)
+        .await?
+        .unwrap();
+    let last = retried.last_probe_at_unix_secs.unwrap();
+    ensure!(last >= scheduled.observed_at_unix_secs);
+    ensure!(retried.next_probe_at_unix_secs == Some(last + 600));
+    ensure!(retried.observed_at_unix_secs == scheduled.observed_at_unix_secs);
+    ensure!(
+        store
+            .expedite_api_key_probe(upstream.id, enabled.revision)
+            .await?
+    );
+    let lease = Uuid::new_v4();
+    let claimed = require_claim(store, lease).await?;
 
     let rotated = store
-        .set_wif_credential(upstream.id, enabled.revision, wif_config("replacement"))
+        .set_wif_credential(
+            upstream.id,
+            enabled.revision,
+            wif_config_for_account("replacement", "svac_replacement"),
+        )
         .await?;
     ensure!(store.list_api_key_stops().await?.is_empty());
     ensure!(
         store
-            .wif_billing_stop_since(upstream.id, rotated.revision)
+            .wif_billing_state(upstream.id, rotated.revision)
             .await?
             .is_none()
     );
@@ -353,16 +374,30 @@ scenario!(wif_billing_stop_follows_identity, |storage| async move {
             .finish_api_key_probe(&claimed, lease, ApiKeyProbeOutcome::Recovered)
             .await?
     );
+    let restored = store
+        .set_wif_credential(upstream.id, rotated.revision, wif_config("original"))
+        .await?;
+    ensure!(
+        !store.record_api_key_stop(&stop_before).await?,
+        "returning to the original billing account must not accept observations from its first tenure"
+    );
     ensure!(
         store
-            .record_api_key_stop(&stop(&rotated, ApiKeyStopReason::Billing))
+            .record_api_key_stop(&stop(&restored, ApiKeyStopReason::Billing))
             .await?
+    );
+    ensure!(
+        store
+            .wif_billing_state(upstream.id, upstream.revision)
+            .await?
+            .is_none(),
+        "an older billing identity does not read the currently active stop"
     );
 
     let moved = UpstreamStore::update(
         store,
-        rotated.id,
-        rotated.revision,
+        restored.id,
+        restored.revision,
         UpstreamUpdate {
             base_url: Some(Some("https://replacement.example.test".parse()?)),
             ..Default::default()
@@ -371,13 +406,190 @@ scenario!(wif_billing_stop_follows_identity, |storage| async move {
     .await?;
     ensure!(
         store
-            .wif_billing_stop_since(moved.id, moved.revision)
+            .wif_billing_state(moved.id, moved.revision)
             .await?
             .is_none()
     );
     ensure!(store.list_api_key_stops().await?.is_empty());
     Ok(())
 });
+
+pub async fn wif_backfill_is_one_shot_and_identity_fenced<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+{
+    let db = Arc::clone(&backend);
+    with_conformance_fixture(backend, move |storage| async move {
+        let store = storage.as_ref();
+        let paused = create_wif_upstream(store, "backfill-paused").await?;
+        let paused = set_enabled(store, &paused, false).await?;
+        let recovered = create_wif_upstream(store, "backfill-recovered").await?;
+        let moved = create_wif_upstream(store, "backfill-moved").await?;
+        let unproven = create_wif_upstream(store, "backfill-unproven").await?;
+        let order_cases = [
+            // Candidate refusal starts at +100ms and finishes at +300ms.
+            (create_wif_upstream(store, "backfill-earlier-tie").await?, 100, 200, "a", 200, true),
+            (create_wif_upstream(store, "backfill-later-tie").await?, 100, 200, "z", 200, true),
+            (create_wif_upstream(store, "backfill-fast-success").await?, 150, 50, "z", 200, true),
+            (create_wif_upstream(store, "backfill-slow-success").await?, 50, 350, "a", 200, true),
+            (create_wif_upstream(store, "backfill-stream").await?, 150, 2_000, "z", 200, true),
+            (create_wif_upstream(store, "backfill-boundary").await?, 300, 200, "z", 200, true),
+            (create_wif_upstream(store, "backfill-after").await?, 301, 10, "a", 200, false),
+            (create_wif_upstream(store, "backfill-unmetered").await?, 301, 10, "free", 200, true),
+            (create_wif_upstream(store, "backfill-later-second").await?, 1_000, 10, "a", 429, false),
+        ];
+        ensure!(
+            store.pending_wif_billing_backfills().await?.is_empty(),
+            "post-migration WIF upstreams are not automatically queued"
+        );
+
+        // Stage the rows the upgrade migration would have captured for legacy upstreams.
+        let snapshotted = db
+            .execute_raw_sql(
+                store,
+                "INSERT INTO upstream_wif_billing_history_v1 (upstream_id, backfill_identity_revision)
+                 SELECT id, billing_identity_revision FROM upstream_spec_v1
+                  WHERE name LIKE 'backfill-%'",
+            )
+            .await?;
+        ensure!(snapshotted == 4 + order_cases.len() as u64);
+        ensure!(store.pending_wif_billing_backfills().await?.contains(&paused.id));
+
+        let history_stop = ApiKeyStop {
+            billing_kind: Some("spend_limit".into()),
+            ..stop(&paused, ApiKeyStopReason::Billing)
+        };
+        let observed = 1_600_000_000;
+        let stale = ApiKeyStop {
+            revision: paused.billing_identity_revision - 1,
+            ..history_stop.clone()
+        };
+        store
+            .finish_wif_billing_backfill(paused.id, stale.revision, fixture_backfill(&stale, observed))
+            .await?;
+        ensure!(store.pending_wif_billing_backfills().await?.contains(&paused.id));
+        ensure!(store.wif_billing_state(paused.id, paused.revision).await?.is_none());
+
+        let renamed = UpstreamStore::update(
+            store,
+            paused.id,
+            paused.revision,
+            UpstreamUpdate {
+                name: Some("backfill-paused-renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let candidate = fixture_backfill(&history_stop, observed);
+        let (first, second) = tokio::join!(
+            store.finish_wif_billing_backfill(paused.id, paused.revision, candidate),
+            store.finish_wif_billing_backfill(paused.id, paused.revision, candidate),
+        );
+        first?;
+        second?;
+        let parked = store.wif_billing_state(paused.id, renamed.revision).await?.unwrap();
+        ensure!(parked.observed_at_unix_secs == observed && parked.kind == history_stop.billing_kind);
+        ensure!(parked.next_probe_at_unix_secs.is_none());
+
+        // A billing failure arrived and recovered independently of a worker that had already
+        // picked up this migration candidate. Finishing the queued backfill must not undo recovery.
+        ensure!(store.pending_wif_billing_backfills().await?.contains(&recovered.id));
+        let fresh = stop(&recovered, ApiKeyStopReason::Billing);
+        ensure!(store.record_api_key_stop(&fresh).await?);
+        ensure!(store.expedite_api_key_probe(recovered.id, recovered.revision).await?);
+        let lease = Uuid::new_v4();
+        let probed = require_claim(store, lease).await?;
+        ensure!(store.finish_api_key_probe(&probed, lease, ApiKeyProbeOutcome::Recovered).await?);
+        let cutoff = store.wif_billing_history_since(recovered.id).await?;
+        ensure!(cutoff >= observed);
+        store
+            .finish_wif_billing_backfill(recovered.id, recovered.revision, fixture_backfill(&fresh, cutoff + 1))
+            .await?;
+        ensure!(store.wif_billing_state(recovered.id, recovered.revision).await?.is_none());
+
+        let moved = UpstreamStore::update(
+            store,
+            moved.id,
+            moved.revision,
+            UpstreamUpdate {
+                base_url: Some(Some("https://new-billing-target.example.test/".parse()?)),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let old_target = stop(&moved, ApiKeyStopReason::Billing);
+        let cutoff = store.wif_billing_history_since(moved.id).await?;
+        ensure!(cutoff >= observed);
+        store
+            .finish_wif_billing_backfill(moved.id, moved.revision, fixture_backfill(&old_target, cutoff + 1))
+            .await?;
+        ensure!(store.wif_billing_state(moved.id, moved.revision).await?.is_none());
+
+        store
+            .finish_wif_billing_backfill(unproven.id, unproven.revision, None)
+            .await?;
+        let evidence = stop(&unproven, ApiKeyStopReason::Billing);
+        store
+            .finish_wif_billing_backfill(unproven.id, unproven.revision, fixture_backfill(&evidence, observed))
+            .await?;
+        ensure!(store.wif_billing_state(unproven.id, unproven.revision).await?.is_none());
+
+        for (target, competing_offset_ms, duration, competing_key, status, should_stop) in order_cases {
+            let event = |offset_ms, duration_ms, key: &str, status| {
+                let ts_ms = observed * 1_000 + offset_ms;
+                let request_id = format!("{key}-{}", target.id);
+                RequestEvent {
+                    ts: ts_ms / 1_000,
+                    ts_ms: Some(ts_ms),
+                    request_id: request_id.clone(),
+                    event_id: Some(request_id),
+                    duration_ms,
+                    input_tokens: (status == 200 && key != "free").then_some(3),
+                    upstream_id: Some(target.id),
+                    upstream_name: Some(target.name.clone()),
+                    model: Some("model-a".into()),
+                    status,
+                    ..Default::default()
+                }
+            };
+            store.append_request_event(&event(100, 200, "m", 400)).await?;
+            let latest = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::UpgradeEvidence).await?.unwrap();
+            // A success with the same completion millisecond cannot prove
+            // recovery, even when its request ID happens to sort later.
+            store.append_request_event(&event(competing_offset_ms, duration, competing_key, status)).await?;
+            let winner = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::UpgradeEvidence).await?.unwrap();
+            ensure!((winner.status == 400) == should_stop);
+            let historical = stop(&target, ApiKeyStopReason::Billing);
+            let candidate = WifBillingBackfill {
+                stop: &historical,
+                observed_at_unix_ms: latest.observed_at_unix_ms,
+                list_event_key: &latest.list_event_key,
+            };
+            store
+                .finish_wif_billing_backfill(target.id, target.revision, Some(candidate))
+                .await?;
+            ensure!(
+                store.wif_billing_state(target.id, target.revision).await?.is_some() == should_stop,
+                "wrong backfill decision for {}",
+                target.name,
+            );
+        }
+        ensure!(store.pending_wif_billing_backfills().await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+fn fixture_backfill(
+    stop: &ApiKeyStop,
+    observed_at_unix_secs: u64,
+) -> Option<WifBillingBackfill<'_>> {
+    Some(WifBillingBackfill {
+        stop,
+        observed_at_unix_ms: observed_at_unix_secs * 1_000,
+        list_event_key: "fixture-event",
+    })
+}
 
 scenario!(
     wif_terminal_auth_suspends_automated_requests,
@@ -400,6 +612,8 @@ scenario!(
                 .await?
         );
         ensure!(store.expedite_api_key_probe(id, upstream.revision).await?);
+        let suspended_lease = Uuid::new_v4();
+        let suspended_probe = require_claim(store, suspended_lease).await?;
         ensure!(store.set_status(id, terminal_status(None)).await.is_err());
         ensure!(
             store
@@ -407,11 +621,37 @@ scenario!(
                 .await
                 .is_err()
         );
-        store
-            .set_status(id, terminal_status(Some(upstream.revision)))
-            .await?;
+        ensure!(
+            !store
+                .finish_api_key_probe(
+                    &suspended_probe,
+                    Uuid::new_v4(),
+                    ApiKeyProbeOutcome::WifTerminal
+                )
+                .await?,
+            "a losing prober cannot latch terminal status"
+        );
+        ensure!(
+            store
+                .finish_api_key_probe(
+                    &suspended_probe,
+                    suspended_lease,
+                    ApiKeyProbeOutcome::WifTerminal
+                )
+                .await?
+        );
         let latched = UpstreamStore::get_by_id(store, id).await?.unwrap();
         ensure!(latched.revision == upstream.revision + 1);
+        ensure!(
+            !store
+                .finish_api_key_probe(
+                    &suspended_probe,
+                    suspended_lease,
+                    ApiKeyProbeOutcome::Recovered
+                )
+                .await?,
+            "a successful old probe cannot clear the stop after terminal auth is latched"
+        );
         ensure!(
             !store
                 .clear_wif_credential_failure(id, upstream.revision)
@@ -433,36 +673,40 @@ scenario!(
             .set_wif_credential(id, latched.revision, wif_config("original"))
             .await?;
         ensure!(upstream.last_apply_error.as_deref() == Some(WIF_RECONFIGURATION_REQUIRED));
-        ensure!(
-            store
-                .wif_billing_stop_since(id, upstream.revision)
-                .await?
-                .is_some()
-        );
+        let suspended = store
+            .wif_billing_state(id, upstream.revision)
+            .await?
+            .unwrap();
+        ensure!(suspended.last_probe_at_unix_secs.is_some());
+        ensure!(suspended.next_probe_at_unix_secs.is_none());
 
         let disabled = set_enabled(store, &upstream, false).await?;
         ensure!(
-            !store
+            store
                 .clear_wif_credential_failure(id, disabled.revision)
                 .await?
         );
-        let enabled = set_enabled(store, &disabled, true).await?;
+        let restored = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(restored.revision == disabled.revision + 1 && restored.last_apply_error.is_none());
+        ensure!(!restored.enabled);
+        ensure!(
+            store.wif_billing_state(id, restored.revision).await? == Some(suspended),
+            "verified recheck clears terminal auth without changing the paused billing stop"
+        );
         ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+        ensure!(poll_count(id).await?.is_empty());
+        upstream = set_enabled(store, &restored, true).await?;
+        let previous_revision = upstream.revision;
         ensure!(
             store
-                .clear_wif_credential_failure(id, enabled.revision)
+                .clear_wif_credential_failure(id, previous_revision)
                 .await?
         );
         upstream = UpstreamStore::get_by_id(store, id).await?.unwrap();
-        ensure!(upstream.revision == enabled.revision + 1 && upstream.last_apply_error.is_none());
-        ensure!(
-            !store
-                .clear_wif_credential_failure(id, upstream.revision)
-                .await?
-        );
+        ensure!(upstream.revision == previous_revision + 1);
         ensure!(
             store
-                .set_status(id, terminal_status(Some(enabled.revision)))
+                .set_status(id, terminal_status(Some(restored.revision)))
                 .await
                 .is_err()
         );
@@ -478,7 +722,7 @@ scenario!(
         );
         ensure!(
             store
-                .wif_billing_stop_since(id, upstream.revision)
+                .wif_billing_state(id, upstream.revision)
                 .await?
                 .is_none()
         );
@@ -496,19 +740,96 @@ scenario!(
 );
 
 scenario!(
+    wif_delegated_exchange_restores_only_the_claimed_credential,
+    |storage| async move {
+        use cc_lb_storage_api::{WifRecheckOutcome, WifRecheckState, WifRecheckStore};
+        let store = storage.as_ref();
+        let record = create_wif_upstream(store, "wif-delegated").await?;
+        let id = record.id;
+        let first = store
+            .enqueue_wif_recheck(id, record.revision, "operator")
+            .await?;
+        ensure!(
+            store
+                .enqueue_wif_recheck(id, record.revision, "operator")
+                .await?
+                == first
+        );
+        let lease = store.claim_wif_recheck(Uuid::new_v4()).await?.unwrap();
+        ensure!(lease.recheck_id == first);
+        ensure!(store.claim_wif_recheck(Uuid::new_v4()).await?.is_none());
+        ensure!(
+            store
+                .finish_wif_recheck(lease, WifRecheckOutcome::Terminal)
+                .await?
+        );
+        let blocked = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(blocked.last_apply_error.as_deref() == Some(WIF_RECONFIGURATION_REQUIRED));
+        ensure!(
+            store.get_wif_recheck(id, None).await?.unwrap().status == WifRecheckState::Rejected
+        );
+        store
+            .enqueue_wif_recheck(id, blocked.revision, "operator")
+            .await?;
+        let stale = store.claim_wif_recheck(Uuid::new_v4()).await?.unwrap();
+        let newer = set_enabled(store, &blocked, false).await?;
+        store
+            .finish_wif_recheck(stale, WifRecheckOutcome::Exchanged)
+            .await?;
+        ensure!(
+            store.get_wif_recheck(id, None).await?.unwrap().status == WifRecheckState::Superseded
+        );
+        ensure!(
+            UpstreamStore::get_by_id(store, id)
+                .await?
+                .unwrap()
+                .last_apply_error
+                == blocked.last_apply_error
+        );
+        let latest = store
+            .enqueue_wif_recheck(id, newer.revision, "operator")
+            .await?;
+        let fresh = store.claim_wif_recheck(Uuid::new_v4()).await?.unwrap();
+        ensure!(
+            store
+                .finish_wif_recheck(fresh, WifRecheckOutcome::Exchanged)
+                .await?
+        );
+        let status = store.get_wif_recheck(id, None).await?.unwrap();
+        ensure!(
+            store
+                .get_wif_recheck(id, Some(stale.recheck_id))
+                .await?
+                .unwrap()
+                .status
+                == WifRecheckState::Superseded
+        );
+        ensure!(
+            store
+                .get_wif_recheck(Uuid::new_v4(), Some(latest))
+                .await?
+                .is_none()
+        );
+        ensure!(status.recheck_id == latest && status.status == WifRecheckState::Ok);
+        let restored = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(!restored.enabled && restored.last_apply_error.is_none());
+        Ok(())
+    }
+);
+
+scenario!(
     disabled_upstream_keeps_stop_but_skips_probes,
     |storage| async move {
         let store = storage.as_ref();
         let upstream = create_api_key_upstream(store, "stop-disabled").await?;
         let billing = stop(&upstream, ApiKeyStopReason::Billing);
+        let disabled = set_enabled(store, &upstream, false).await?;
         ensure!(store.record_api_key_stop(&billing).await?);
         ensure!(
             store
-                .expedite_api_key_probe(upstream.id, upstream.revision)
+                .expedite_api_key_probe(upstream.id, disabled.revision)
                 .await?
         );
-
-        let disabled = set_enabled(store, &upstream, false).await?;
         ensure!(
             store.list_api_key_stops().await?.is_empty(),
             "disabled upstreams are not listed"
@@ -521,7 +842,7 @@ scenario!(
             !store
                 .record_api_key_stop(&stop(&disabled, ApiKeyStopReason::Invalid))
                 .await?,
-            "a disabled upstream accepts no new stop"
+            "a disabled upstream accepts no new invalid stop"
         );
 
         let enabled = set_enabled(store, &disabled, true).await?;
@@ -617,6 +938,35 @@ scenario!(
             listed.len() == 1 && listed[0].revision == renamed.revision,
             "fenced outcomes leave the stop in place: {listed:?}"
         );
+        let current_token = Uuid::new_v4();
+        let current = require_claim(store, current_token).await?;
+        ensure!(
+            current == listed[0],
+            "stale finish releases the lease without changing the stop"
+        );
+        ensure!(
+            !store
+                .finish_api_key_probe(&claimed, token, ApiKeyProbeOutcome::Superseded)
+                .await?,
+            "an old token cannot release the next probe's lease"
+        );
+        ensure!(
+            !store
+                .finish_api_key_probe(
+                    &wrong_generation,
+                    current_token,
+                    ApiKeyProbeOutcome::Superseded
+                )
+                .await?,
+            "the original stop generation must also match"
+        );
+        ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+        ensure!(
+            store
+                .finish_api_key_probe(&current, current_token, ApiKeyProbeOutcome::Superseded)
+                .await?
+        );
+        ensure!(require_claim(store, Uuid::new_v4()).await? == current);
         Ok(())
     }
 );
@@ -818,7 +1168,9 @@ fn stop(upstream: &UpstreamRecord, reason: ApiKeyStopReason) -> ApiKeyStop {
     ApiKeyStop {
         upstream_id: upstream.id,
         revision: upstream.revision,
+        billing_identity_revision: upstream.billing_identity_revision,
         reason,
+        billing_kind: None,
         model: "model-a".to_owned(),
         generation: Uuid::new_v4(),
         failures: 0,
@@ -877,6 +1229,10 @@ fn api_key_create(name: &str) -> UpstreamCreate {
 }
 
 fn wif_config(source_name: &str) -> WifConfig {
+    wif_config_for_account(source_name, "svac_conformance")
+}
+
+fn wif_config_for_account(source_name: &str, service_account_id: &str) -> WifConfig {
     WifConfig::inline(
         WifSubjectSource::File {
             path: format!("/var/run/secrets/tokens/{source_name}"),
@@ -884,7 +1240,7 @@ fn wif_config(source_name: &str) -> WifConfig {
         WifExchangeConfig::AnthropicRfc7523 {
             federation_rule_id: "fdrl_conformance".to_owned(),
             organization_id: "org_conformance".to_owned(),
-            service_account_id: "svac_conformance".to_owned(),
+            service_account_id: service_account_id.to_owned(),
             workspace_id: None,
             expected_audience: "https://api.anthropic.com".to_owned(),
         },

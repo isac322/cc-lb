@@ -1,3 +1,5 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { Check, Copy, Fingerprint, KeyRound } from 'lucide-react';
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -56,7 +58,12 @@ import {
   SegmentedControl,
   Skeleton,
 } from '../ui/primitives';
-import { CreditStrip, formatCreditGrantSub } from './CreditStrip';
+import {
+  CreditStrip,
+  formatCreditGrantSub,
+  LastBillingRejection,
+  type WifBillingRecovery,
+} from './CreditStrip';
 import { CONSOLE_MEMBERS_URL } from './connect/apiKeyCopy';
 import { ConsoleLink, copyText } from './connect/parts';
 
@@ -132,6 +139,7 @@ type Props = {
    * the console link for the upstream's project.
    */
   vertexBillingHref?: string;
+  wifBillingRecovery?: WifBillingRecovery;
   /**
    * Anthropic WIF without `org:admin`: replaces the Estimated badge with the
    * setup progress (`UsageReportSetupProgress`).
@@ -458,7 +466,7 @@ function CreditBudgetEditor({
       ) : null}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Grant total (USD)">
-          <input
+          <Input
             aria-label="Grant total (USD)"
             type="number"
             min="0"
@@ -477,7 +485,7 @@ function CreditBudgetEditor({
             />
           }
         >
-          <input
+          <Input
             aria-label="Already spent (USD)"
             type="number"
             min="0"
@@ -486,6 +494,15 @@ function CreditBudgetEditor({
             value={budgetBaseline}
             placeholder="0"
             onChange={(e) => setBudgetBaseline(e.target.value)}
+          />
+        </Field>
+        <Field label="Label (optional)">
+          <Input
+            aria-label="Credit grant label"
+            className={INPUT_SM_CLASS}
+            value={budgetLabel}
+            placeholder="Monthly credit"
+            onChange={(e) => setBudgetLabel(e.target.value)}
           />
         </Field>
         <Field
@@ -497,7 +514,7 @@ function CreditBudgetEditor({
             />
           }
         >
-          <input
+          <Input
             aria-label="Tracking start (UTC)"
             type="date"
             className={INPUT_SM_CLASS}
@@ -507,7 +524,7 @@ function CreditBudgetEditor({
         </Field>
         <Field label="Expires (UTC, optional)">
           <div className="flex items-center gap-1.5">
-            <input
+            <Input
               aria-label="Expires (UTC)"
               type="date"
               className={INPUT_SM_CLASS}
@@ -738,7 +755,7 @@ function OpenAiReportingDrawer({
               : undefined
           }
         >
-          <input
+          <Input
             aria-label="OpenAI organization ID"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="org-..."
@@ -756,7 +773,7 @@ function OpenAiReportingDrawer({
               : 'Restrict reported usage and costs to a single OpenAI project.'
           }
         >
-          <input
+          <Input
             aria-label="OpenAI project ID"
             className={`${INPUT_SM_CLASS} font-mono`}
             placeholder="proj_..."
@@ -774,7 +791,7 @@ function OpenAiReportingDrawer({
               : undefined
           }
         >
-          <input
+          <Input
             aria-label="OpenAI admin API key"
             type="password"
             className={`${INPUT_SM_CLASS} font-mono`}
@@ -875,6 +892,7 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
+  wifBillingRecovery,
   setupProgress,
   setupAction,
   creditGrant = null,
@@ -1078,14 +1096,14 @@ export function ApiUsageCard({
 
   const action = showOpenaiOrgCta ? (
     canUpdateOpenaiOrgKey ? (
-      <button
+      <SdkButton
         type="button"
         className={buttonClassName('ghost', 'sm')}
         data-testid="openai-get-reported-usage-btn"
         onClick={() => setOpenaiDrawerOpen(!openaiDrawerOpen)}
       >
         Get reported usage
-      </button>
+      </SdkButton>
     ) : (
       <Hint label="Requires openai_org_credential:update permission to configure OpenAI reported usage.">
         <span>
@@ -1106,13 +1124,13 @@ export function ApiUsageCard({
     reportState !== 'not_applicable' &&
     effectiveProvider !== 'xai' &&
     effectiveProvider !== 'gemini' ? (
-    <button
+    <SdkButton
       type="button"
       className={buttonClassName('ghost', 'sm')}
       onClick={handleGetReportedUsage}
     >
       Get reported usage
-    </button>
+    </SdkButton>
   ) : undefined;
 
   // What the figures are and whose they are. Key status and the fix that
@@ -1290,20 +1308,24 @@ export function ApiUsageCard({
           creditGrant={null}
           isLoading={monthLoading}
           loadError={monthError}
+          wifRecovery={wifBillingRecovery}
           vertexBillingHref={vertexBillingHref}
           balanceAction={
             canEditBudget && upstreamId && !creditGrant && !isBudgetOpen ? (
-              <button
+              <SdkButton
                 type="button"
                 className="text-caption text-accent-text underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent"
                 data-testid="edit-credit-budget-btn"
                 onClick={() => setBudgetOpen(true)}
               >
                 Track credit grant
-              </button>
+              </SdkButton>
             ) : undefined
           }
         />
+        {!month?.billing_stop && month?.last_billing_rejection ? (
+          <LastBillingRejection rejection={month.last_billing_rejection} />
+        ) : null}
         {isVertexWif && !reported ? (
           <VertexMonitoringHint
             projectId={vertexProjectId}

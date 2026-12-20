@@ -86,7 +86,9 @@ A key created for one workspace is bound to it: Anthropic reports the workspace 
 
 Credits used are an estimate at list price. Anthropic reports token counts and has no API for the credit balance. For stored keys, the month summary shows a billing refusal until the next request finishes with a different outcome.
 
-For workload identity federation (WIF), the summary shows the active billing stop even if another upstream served the request. A worker uses a fresh credential to check recovery with a small, potentially billable inference request. If the issuer rejects the configured grant or scope, cc-lb stops automatic requests. Fix the WIF settings or provider permissions and run **Re-check**.
+For workload identity federation (WIF), the summary shows the billing stop, reason and recovery schedule even if another upstream served the request. On upgrade, cc-lb restores a refusal it can attribute to the current configuration. Older errors with uncertain ownership appear as history. A worker checks recovery with a small, potentially billable inference request.
+
+If the issuer rejects the configured grant or scope, cc-lb stops automatic requests. Fix the WIF settings or provider permissions and run **Re-check**. In split deployments a worker verifies the saved credential. A successful exchange allows billing checks to resume. The upstream stays out of rotation until inference succeeds.
 
 ### Endpoint and security
 

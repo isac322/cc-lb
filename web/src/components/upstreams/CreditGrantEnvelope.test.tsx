@@ -165,8 +165,13 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   });
   expect(screen.getByTestId('credit-grant-meter')).toBeTruthy();
 
-  // Clear expiry date -> sends expires_at_unix_secs: null
   fireEvent.click(await screen.findByTestId('edit-credit-budget-btn'));
+  fireEvent.change(screen.getByLabelText('Already spent (USD)'), {
+    target: { value: '50.25' },
+  });
+  fireEvent.change(screen.getByLabelText('Tracking start (UTC)'), {
+    target: { value: '2026-10-02' },
+  });
   fireEvent.change(screen.getByLabelText('Expires (UTC)'), {
     target: { value: '' },
   });
@@ -178,10 +183,13 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
         c.url.endsWith('/admin/v1/upstreams/u-vertex-1/credit-grant'),
     );
     expect(puts.length).toBe(2);
-    expect(
-      (puts[1]?.body as { expires_at_unix_secs: unknown } | undefined)
-        ?.expires_at_unix_secs,
-    ).toBeNull();
+    expect(puts[1]?.body).toEqual(
+      expect.objectContaining({
+        baseline_spent_usd_micros: 50_250_000,
+        tracking_start_unix_secs: Date.UTC(2026, 9, 2) / 1000,
+        expires_at_unix_secs: null,
+      }),
+    );
   });
 
   await screen.findByTestId('edit-credit-budget-btn');

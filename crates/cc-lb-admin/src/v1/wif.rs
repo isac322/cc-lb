@@ -1318,7 +1318,7 @@ async fn install_upstream_wif_credential(
     let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        let mut updated = match UpstreamStore::set_wif_credential_with_options(
+        let updated = match UpstreamStore::set_wif_credential_with_options(
             storage.as_ref(),
             current.id,
             current.revision,
@@ -1328,6 +1328,7 @@ async fn install_upstream_wif_credential(
                 vertex_project_id: vertex_project_update.clone(),
                 vertex_location: vertex_location_update.clone(),
                 openai_reporting_scope,
+                verified_exchange: verdict == "wif_verified",
             },
         )
         .await
@@ -1345,21 +1346,6 @@ async fn install_upstream_wif_credential(
             Err(error) => return Err(error.into()),
         };
 
-        // A verified save can restore an unchanged identity after the operator
-        // repairs the provider's policy. A skipped check cannot prove that.
-        if !body.skip_preflight
-            && cc_lb_storage_api::credential_failure_is_terminal_for_mode(
-                updated.kind,
-                updated.credential_mode,
-                updated.last_apply_error.as_deref(),
-            )
-            && storage
-                .clear_wif_credential_failure(updated.id, updated.revision)
-                .await?
-        {
-            updated.revision += 1;
-            updated.last_apply_error = None;
-        }
         let mut fields_changed = vec!["wif_config"];
         if vertex_project_update.is_some() && updated.vertex != current.vertex {
             fields_changed.push("project_id");

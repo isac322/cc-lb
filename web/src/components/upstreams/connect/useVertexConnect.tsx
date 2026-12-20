@@ -1,3 +1,6 @@
+import { Field as SdkField } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import { KeyRound, UserRound } from 'lucide-react';
 import { type ReactNode, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -14,6 +17,7 @@ import {
   usePreflightApiKey,
   useUpdateUpstream,
 } from '../../../lib/queries';
+import { FileInput } from '../../ui/NativeControls';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { ChoiceCard, StepHeading } from './parts';
@@ -53,7 +57,7 @@ export function useVertexConnect({
   const installKey = useInstallUpstreamApiKey();
   const installCredential = useInstallUpstreamGoogleCredential();
   const credentialRead = useRef(0);
-  const fileInput = useRef<HTMLInputElement>(null);
+  const [pickerRevision, setPickerRevision] = useState(0);
   const saveInFlight = useRef(false);
   const [opened] = useState(replace);
   const [savedUpstream, setSavedUpstream] = useState(replace);
@@ -383,7 +387,7 @@ export function useVertexConnect({
         ) : null}
         {!opened ? (
           <Field label="Upstream name">
-            <input
+            <Input
               className={INPUT_CLASS}
               value={name}
               readOnly={lockedSpec || busy}
@@ -428,15 +432,14 @@ export function useVertexConnect({
             }
             error={fieldError ?? undefined}
           >
-            <input
-              type="file"
+            <FileInput
               accept=".json,application/json"
               aria-label="Credential JSON file"
-              ref={fileInput}
+              data-agent-secret
+              key={pickerRevision}
               disabled={busy}
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (!file) return;
+              name="vertex-credential"
+              onFile={(file) => {
                 setCredential(null);
                 setFieldError(null);
                 setReading(true);
@@ -455,19 +458,23 @@ export function useVertexConnect({
                 reader.readAsText(file);
               }}
             />
-            <textarea
-              className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
-              aria-label="Paste credential JSON"
-              placeholder="Paste the JSON; its contents stay hidden"
-              readOnly
-              value=""
-              onPaste={(event) => {
-                event.preventDefault();
-                if (busy) return;
-                credentialRead.current += 1;
-                loadCredential(event.clipboardData.getData('text'));
-              }}
-            />
+            {/* Keep the outer label bound to the file picker. */}
+            <SdkField className="contents">
+              <Textarea
+                className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
+                aria-label="Paste credential JSON"
+                data-agent-secret
+                placeholder="Paste the JSON; its contents stay hidden"
+                readOnly
+                value=""
+                onPaste={(event) => {
+                  event.preventDefault();
+                  if (busy) return;
+                  credentialRead.current += 1;
+                  loadCredential(event.clipboardData.getData('text'));
+                }}
+              />
+            </SdkField>
             {credential ? (
               <p className="mt-1 text-caption text-text-muted">
                 Credential loaded: {CREDENTIAL_LABEL[credential.type]}
@@ -479,7 +486,8 @@ export function useVertexConnect({
                 variant="ghost"
                 disabled={busy}
                 onClick={() => {
-                  if (fileInput.current) fileInput.current.value = '';
+                  // Reset the SDK selection and the native FileList together.
+                  setPickerRevision((previous) => previous + 1);
                   setCredential(null);
                   setFieldError(null);
                 }}
@@ -498,7 +506,7 @@ export function useVertexConnect({
             }
             error={fieldError ?? undefined}
           >
-            <input
+            <Input
               className={INPUT_CLASS}
               type="password"
               value={key}
@@ -535,7 +543,7 @@ export function useVertexConnect({
         ) : !isExpress ? (
           <>
             <Field label="Project ID">
-              <input
+              <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? project : projectId}
                 readOnly={!canEditTarget || busy}
@@ -543,7 +551,7 @@ export function useVertexConnect({
               />
             </Field>
             <Field label="Location" hint="Defaults to global.">
-              <input
+              <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? location : region}
                 readOnly={!canEditTarget || busy}

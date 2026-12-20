@@ -302,10 +302,15 @@ where
         [(API_KEY_ID, true)]
     );
 
-    let outcome = UpstreamApiKeyStore::latest_upstream_request_outcome(storage, API_KEY_ID, 0)
-        .await
-        .expect("latest outcome")
-        .expect("seeded event is visible");
+    let outcome = UpstreamApiKeyStore::latest_upstream_request_outcome(
+        storage,
+        API_KEY_ID,
+        0,
+        cc_lb_storage_api::UpstreamOutcomeOrder::RequestStart,
+    )
+    .await
+    .expect("latest outcome")
+    .expect("seeded event is visible");
     assert_eq!(outcome.status, 402);
     assert_eq!(
         outcome.upstream_error_type.as_deref(),

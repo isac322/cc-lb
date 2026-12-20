@@ -2,7 +2,10 @@ use sqlx::Row as _;
 use uuid::Uuid;
 
 use crate::error::Result;
-use crate::worker::{ADAPTIVE_QUEUE, AdaptiveJob, CronJob, SchedulerBackend, SchedulerPushTask};
+use crate::worker::{
+    ADAPTIVE_QUEUE, AdaptiveJob, CronJob, PendingReconcileMode, ReconcileTaskOutcome,
+    SchedulerBackend, SchedulerPushTask,
+};
 
 #[derive(Clone, Debug)]
 pub struct SchedulerAdminHandle {
@@ -20,6 +23,24 @@ impl SchedulerAdminHandle {
 
     pub async fn push_cron_task(&self, task: SchedulerPushTask<CronJob>) -> Result<()> {
         self.backend.push_cron_task(task).await
+    }
+
+    pub async fn cancel_pending_adaptive_tasks_by_prefix(&self, prefix: &str) -> Result<u64> {
+        self.backend
+            .cancel_pending_adaptive_tasks_by_prefix(prefix)
+            .await
+    }
+
+    pub async fn reconcile_pending_adaptive_task_for_prefix(
+        &self,
+        prefix: &str,
+        task: SchedulerPushTask<AdaptiveJob>,
+        now_unix_secs: u64,
+        mode: PendingReconcileMode,
+    ) -> Result<ReconcileTaskOutcome> {
+        self.backend
+            .reconcile_pending_adaptive_task_for_prefix(prefix, task, now_unix_secs, mode)
+            .await
     }
 
     pub async fn next_run_for_upstream(

@@ -1806,6 +1806,19 @@ test('Vertex connects by creating the typed spec then installing credentials', a
   await pasteInto(pasteField, GOOGLE_CREDENTIAL_JSON);
   expect((pasteField as HTMLTextAreaElement).value).toBe('');
   expect(dialog.textContent).not.toContain('fixture-client-id');
+  const agent = createSdkTestAgent();
+  expect(
+    await agent.query({ kind: 'textarea', text: 'Paste credential JSON' }),
+  ).toEqual([
+    expect.objectContaining({
+      component: 'textarea',
+      label: 'Paste credential JSON',
+      actions: [],
+    }),
+  ]);
+  expect(JSON.stringify(agent.snapshot()).includes('fixture-private-')).toBe(
+    false,
+  );
   await fillField(
     within(dialog).getByLabelText('Project ID'),
     'fixture-project',
@@ -1872,12 +1885,25 @@ test('Vertex changes credential type through the dedicated install route', async
     within(dialog).getByText('Choose a supported Google credential type.'),
   ).toBeDefined();
   expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
-  await user.upload(
-    within(dialog).getByLabelText('Credential JSON file'),
-    new File([GOOGLE_CREDENTIAL_JSON], 'credential.json', {
-      type: 'application/json',
-    }),
+  const file = new File([GOOGLE_CREDENTIAL_JSON], 'credential.json', {
+    type: 'application/json',
+  });
+  const picker = () =>
+    within(dialog).getByLabelText<HTMLInputElement>('Credential JSON file');
+  expect(
+    within(dialog).getByText('Credential JSON').closest('label')?.control,
+  ).toBe(picker());
+  await user.upload(picker(), file);
+  await within(dialog).findByText('Credential loaded: Authorized user');
+  expect(picker().files?.[0]).toBe(file);
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Discard selection' }),
   );
+  expect(picker().files?.length).toBe(0);
+  expect(
+    within(dialog).queryByText('Credential loaded: Authorized user'),
+  ).toBeNull();
+  await user.upload(picker(), file);
   await within(dialog).findByText('Credential loaded: Authorized user');
   await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
   await user.click(
@@ -3026,8 +3052,28 @@ test('With AI agent mode hides single-identity dropdown, shows org:admin toggle 
     within(dialog).getByText('Include org:admin for reported usage'),
   ).toBeTruthy();
 
+  const handoff =
+    within(dialog).getByLabelText<HTMLTextAreaElement>('Agent handoff JSON');
+  const syntheticCredential = 'synthetic-wif-credential';
+  const invalidHandoff = JSON.stringify({ schema: syntheticCredential });
+  await pasteInto(handoff, invalidHandoff);
+  expect(handoff.value).toBe(invalidHandoff);
+  expect(
+    within(dialog).getByText(`Unsupported schema: ${syntheticCredential}`),
+  ).toBeDefined();
+  const agent = createSdkTestAgent();
+  const [handoffControl] = await agent.query({
+    kind: 'textarea',
+    text: 'Agent handoff JSON',
+  });
+  expect(handoffControl?.value === '[redacted]').toBe(true);
+  expect(JSON.stringify(agent.snapshot()).includes(syntheticCredential)).toBe(
+    false,
+  );
+
+  await user.clear(handoff);
   await pasteInto(
-    within(dialog).getByTestId('wif-handoff-input'),
+    handoff,
     JSON.stringify({
       schema: 'cc-lb.wif.handoff.v1',
       provider: 'anthropic',

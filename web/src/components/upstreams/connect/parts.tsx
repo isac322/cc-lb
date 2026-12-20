@@ -3,6 +3,7 @@
 // concept is rendered.
 
 import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { Radio, RadioIndicator } from '@ui-sdk/react/radio';
 import {
   Check,
@@ -128,7 +129,10 @@ export function DeviceCodePanel({
       <div className="flex flex-col gap-1.5">
         <span className="text-label text-text-muted">Your one-time code</span>
         <div className="flex items-center gap-2">
-          <code className="min-w-0 flex-1 rounded-sm border border-subtle bg-bg px-3 py-2 text-center font-mono text-lg tracking-[0.12em] text-text">
+          <code
+            data-agent-secret
+            className="min-w-0 flex-1 rounded-sm border border-subtle bg-bg px-3 py-2 text-center font-mono text-lg tracking-[0.12em] text-text"
+          >
             {session.userCode}
           </code>
           <Button
@@ -164,13 +168,13 @@ export function DeviceCodePanel({
             : 'Open the link and enter the code to continue.'}
       </p>
       {session.provider === 'openai' ? (
-        <button
+        <SdkButton
           type="button"
           onClick={() => void session.startBrowser()}
           className="w-fit text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
         >
           Device sign-in turned off by your workspace? Use browser sign-in
-        </button>
+        </SdkButton>
       ) : null}
     </div>
   );
@@ -253,7 +257,7 @@ export function CopyLinkButton({
   }, [copied]);
   if (!authorizeUrl) return null;
   return (
-    <button
+    <SdkButton
       type="button"
       title="Open it in the browser profile where the right Claude account is signed in"
       className="inline-flex items-center gap-1 text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
@@ -269,7 +273,7 @@ export function CopyLinkButton({
     >
       {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
       {copied ? 'Link copied' : label}
-    </button>
+    </SdkButton>
   );
 }
 
@@ -291,14 +295,14 @@ export function SessionTimer({
       >
         <Clock className="w-3.5 h-3.5" />
         Sign-in link expired
-        <button
+        <SdkButton
           type="button"
           onClick={() => void session.restart()}
           className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-text"
         >
           <RotateCw className="w-3 h-3" />
           Get a new link
-        </button>
+        </SdkButton>
       </span>
     );
   }
@@ -424,9 +428,10 @@ export function CodePasteField({
   return (
     <div className="flex flex-col gap-1.5">
       <div className="flex items-center gap-2">
-        <input
+        <Input
           ref={inputRef}
           aria-label="Authorization code"
+          data-agent-secret
           aria-describedby={feedbackId}
           aria-invalid={invalid || undefined}
           className={cx(compact ? INPUT_SM_CLASS : INPUT_CLASS, 'font-mono')}
@@ -805,7 +810,7 @@ export function CustomEndpointDisclosure({
 
   if (!open) {
     return (
-      <button
+      <SdkButton
         type="button"
         ref={(el) => {
           if (el && focusNext.current === 'trigger') {
@@ -823,13 +828,13 @@ export function CustomEndpointDisclosure({
         }}
       >
         Use a custom endpoint
-      </button>
+      </SdkButton>
     );
   }
   return (
     <div className="mt-1 flex flex-col gap-1.5">
       <Field label="Base URL" hint={hint}>
-        <input
+        <Input
           id={fieldId}
           ref={(el) => {
             if (el && focusNext.current === 'field') {
@@ -848,7 +853,7 @@ export function CustomEndpointDisclosure({
           onChange={(e) => onChange(e.target.value)}
         />
       </Field>
-      <button
+      <SdkButton
         type="button"
         className={QUIET_LINK_CLASS}
         // The fold side of the same disclosure: it controls the open field.
@@ -861,7 +866,7 @@ export function CustomEndpointDisclosure({
         }}
       >
         Use the default endpoint
-      </button>
+      </SdkButton>
     </div>
   );
 }

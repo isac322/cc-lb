@@ -1,4 +1,10 @@
 import { useNavigate, useRouterState } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import {
+  createSelectController,
+  Select,
+  SelectTrigger,
+} from '@ui-sdk/react/select';
 import { Eye } from 'lucide-react';
 import {
   createContext,
@@ -172,7 +178,7 @@ const SUBSETS = [
   { value: 'gemini', label: 'Gemini only' },
   { value: 'xai', label: 'xAI only' },
   { value: 'anthropic,openai', label: 'Anthropic + OpenAI' },
-] as const;
+];
 const SELECT_CLASS =
   'h-10 md:h-9 min-w-0 rounded-sm border border-subtle-strong bg-bg px-2 text-body-sm text-text focus-visible:outline-2 focus-visible:outline-accent';
 
@@ -180,6 +186,7 @@ const SELECT_CLASS =
 export function PreviewControls({ embedded = false }: { embedded?: boolean }) {
   const { previewProviders } = usePreviewControls();
   const navigate = useNavigate();
+  const [inventory] = useState(() => createSelectController<string>());
   const [open, setOpen] = useState(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -223,39 +230,58 @@ export function PreviewControls({ embedded = false }: { embedded?: boolean }) {
     >
       {open ? (
         <>
-          <button
+          <SdkButton
             type="button"
             className="flex min-h-10 items-center text-body-sm font-medium text-text focus-visible:outline-2 focus-visible:outline-accent md:min-h-6"
             onClick={() => setOpen(false)}
           >
             Preview
-          </button>
+          </SdkButton>
           <div className="mt-3 grid grid-cols-2 gap-2">
             <label className="grid gap-1 text-caption text-text-muted">
               Inventory
-              <select
-                className={SELECT_CLASS}
+              <Select<string>
+                controller={inventory}
+                items={SUBSETS}
                 value={subset}
-                onChange={(event) => {
-                  const next = event.target.value || undefined;
+                onValueChange={(value) =>
                   setPreviewSearch({
-                    previewProviders: next,
+                    previewProviders: value || undefined,
                     provider: undefined,
                     selectedId: undefined,
                     upstream_id: undefined,
-                  });
-                }}
+                  })
+                }
               >
-                {SUBSETS.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-                {subset &&
-                !SUBSETS.some((option) => option.value === subset) ? (
-                  <option value={subset}>{label}</option>
-                ) : null}
-              </select>
+                {/* Keep the browser picker in the owner-only toolbar. The SDK
+                    handles the value and exposes the same selection to QA. */}
+                <SelectTrigger
+                  render={({ ref }) => (
+                    <select
+                      ref={ref}
+                      aria-label="Inventory"
+                      className={SELECT_CLASS}
+                      value={subset}
+                      onChange={(event) =>
+                        inventory.setValue(event.target.value, {
+                          reason: 'item-press',
+                          event: event.nativeEvent,
+                        })
+                      }
+                    >
+                      {SUBSETS.map((option) => (
+                        <option key={option.value} value={option.value}>
+                          {option.label}
+                        </option>
+                      ))}
+                      {subset &&
+                      !SUBSETS.some((option) => option.value === subset) ? (
+                        <option value={subset}>{label}</option>
+                      ) : null}
+                    </select>
+                  )}
+                />
+              </Select>
             </label>
             <div aria-hidden="true" />
           </div>
@@ -264,7 +290,7 @@ export function PreviewControls({ embedded = false }: { embedded?: boolean }) {
           </p>
         </>
       ) : (
-        <button
+        <SdkButton
           type="button"
           className={
             embedded
@@ -281,7 +307,7 @@ export function PreviewControls({ embedded = false }: { embedded?: boolean }) {
           <span className={embedded ? undefined : 'max-lg:sr-only'}>
             Preview
           </span>
-        </button>
+        </SdkButton>
       )}
     </aside>
   );

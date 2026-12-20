@@ -5857,6 +5857,8 @@ fn default_upstream_record() -> UpstreamRecord {
         credential_mode: Default::default(),
         wif_config: None,
         wif_config_hash: None,
+        billing_identity_revision: 0,
+        wif_auth_revision: 0,
     }
 }
 

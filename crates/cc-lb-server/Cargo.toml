@@ -100,7 +100,6 @@ serde_json.workspace = true
 sonic-rs.workspace = true
 zstd.workspace = true
 sha2.workspace = true
-siphasher = "1"
 thiserror.workspace = true
 tikv-jemallocator = "0.8"
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

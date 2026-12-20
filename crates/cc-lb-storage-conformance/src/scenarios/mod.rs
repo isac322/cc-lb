@@ -28,3 +28,4 @@ pub mod usage_rollup_pricing_completeness;
 pub mod usage_rollup_principal_costs;
 mod warmup_attempts_fixture;
 pub mod warmup_attempts_store;
+pub mod wif_identity_fences;

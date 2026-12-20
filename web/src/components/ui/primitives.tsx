@@ -11,12 +11,20 @@ import {
   DialogTitle,
   DialogViewport,
 } from '@ui-sdk/react/dialog';
+import {
+  FieldDescription,
+  FieldError,
+  FieldLabel,
+  Field as SdkField,
+} from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
 import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import {
   createRadioGroupController,
   Radio,
   RadioGroup,
 } from '@ui-sdk/react/radio';
+import { Textarea } from '@ui-sdk/react/textarea';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@ui-sdk/react/tooltip';
 import {
   CircleAlert,
@@ -978,25 +986,6 @@ export function Spinner({ className }: { className?: string }) {
 }
 
 // ─── Field (label + control container) ───────────────────────────────────────
-const NATIVE_FORM_CONTROLS: Record<string, true> = {
-  input: true,
-  select: true,
-  textarea: true,
-};
-type NativeControlProps = {
-  required?: boolean;
-  'aria-required'?: boolean;
-  'aria-invalid'?: boolean;
-  'aria-describedby'?: string;
-};
-
-/**
- * Label + control. When the only child is a native `input`/`select`/`textarea`
- * it receives `required`/`aria-required`, `aria-invalid`, and
- * `aria-describedby` pointing at the hint or error, which render outside the
- * `<label>` so they describe the control instead of joining its name. Custom
- * controls wire `errorId`/`hintId` themselves.
- */
 function FieldLabelHelp({
   label,
   text,
@@ -1026,12 +1015,6 @@ function FieldLabelHelp({
   );
 }
 
-const FieldLabelContext = createContext<string | undefined>(undefined);
-
-export function useFieldLabelId(): string | undefined {
-  return useContext(FieldLabelContext);
-}
-
 export function Field({
   label,
   hint,
@@ -1051,40 +1034,17 @@ export function Field({
   children: ReactNode;
   required?: boolean;
 }) {
-  const generatedId = useId();
-  const labelId = `${generatedId}-label`;
-  const resolvedErrorId = errorId ?? `${generatedId}-error`;
-  const resolvedHintId = hintId ?? `${generatedId}-hint`;
-  const resolvedControlId = `${generatedId}-control`;
-  const describedBy = error ? resolvedErrorId : hint ? resolvedHintId : null;
-
-  let control = children;
-  let hasNativeControl = false;
-  let controlId = resolvedControlId;
-  if (
-    isValidElement<NativeControlProps & { id?: string }>(children) &&
-    typeof children.type === 'string' &&
-    NATIVE_FORM_CONTROLS[children.type]
-  ) {
-    hasNativeControl = true;
-    const only = children;
-    controlId = only.props.id ?? resolvedControlId;
-    const own = only.props['aria-describedby'];
-    const merged = [own, describedBy].filter(Boolean).join(' ');
-    control = cloneElement(only, {
-      ...(labelHelp && !only.props.id ? { id: controlId } : {}),
-      ...(required ? { required: true, 'aria-required': true } : {}),
-      ...(error ? { 'aria-invalid': true } : {}),
-      ...(merged ? { 'aria-describedby': merged } : {}),
-    });
-  }
-
-  const labeledControl = (
-    <FieldLabelContext.Provider value={labelId}>
-      {control}
-    </FieldLabelContext.Provider>
-  );
-
+  const control =
+    required &&
+    isValidElement<{ required?: boolean; 'aria-required'?: boolean }>(
+      children,
+    ) &&
+    (children.type === Input ||
+      children.type === Textarea ||
+      children.type === 'input' ||
+      children.type === 'textarea')
+      ? cloneElement(children, { required: true, 'aria-required': true })
+      : children;
   const labelContent = (
     <>
       {label}
@@ -1097,42 +1057,42 @@ export function Field({
   );
 
   return (
-    <div className="flex flex-col gap-1">
-      {labelHelp ? (
-        <div className="flex flex-col gap-1.5">
+    <SdkField className="flex flex-col gap-1" invalid={Boolean(error)}>
+      <div className="flex flex-col gap-1.5">
+        {labelHelp ? (
           <div className="flex items-center gap-1.5">
-            {hasNativeControl ? (
-              <label htmlFor={controlId} className="text-label text-text-muted">
-                {labelContent}
-              </label>
-            ) : (
-              <span id={labelId} className="text-label text-text-muted">
-                {labelContent}
-              </span>
-            )}
+            <FieldLabel className="text-label text-text-muted">
+              {labelContent}
+            </FieldLabel>
             <FieldLabelHelp label={`${label} info`} text={labelHelp} />
           </div>
-          {labeledControl}
-        </div>
-      ) : (
-        <label className="flex flex-col gap-1.5">
-          <span id={labelId} className="text-label text-text-muted">
+        ) : (
+          <FieldLabel className="text-label text-text-muted">
             {labelContent}
-          </span>
-          {labeledControl}
-        </label>
-      )}
+          </FieldLabel>
+        )}
+        {control}
+      </div>
       {hint && !error ? (
-        <span id={resolvedHintId} className="text-caption text-text-faint">
+        <FieldDescription
+          id={hintId}
+          render={<span />}
+          className="text-caption text-text-faint"
+        >
           {hint}
-        </span>
+        </FieldDescription>
       ) : null}
       {error ? (
-        <span id={resolvedErrorId} className="text-caption text-danger-text">
+        <FieldError
+          match
+          id={errorId}
+          render={<span />}
+          className="text-caption text-danger-text"
+        >
           {error}
-        </span>
+        </FieldError>
       ) : null}
-    </div>
+    </SdkField>
   );
 }
 

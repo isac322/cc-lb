@@ -264,6 +264,33 @@ describe('EntityList', () => {
     expect(onSelect).toHaveBeenLastCalledWith('id-2');
   });
 
+  test('the mobile list still scrolls to keyed rows across highlight changes', async () => {
+    setViewport(false);
+    const user = createSdkUser();
+    const { onSelect } = renderList(items(3), {
+      q: '',
+      filter: 'all',
+      sort: 'name',
+    });
+    const list = screen.getByRole('list', { name: 'Things' });
+    const [first, second] = within(list).getAllByRole('button');
+    first.scrollIntoView = vi.fn();
+    second.scrollIntoView = vi.fn();
+
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+    fireEvent.keyDown(list, { key: 'ArrowDown' });
+
+    expect(first.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: 'nearest',
+    });
+    expect(second.scrollIntoView).toHaveBeenCalledExactlyOnceWith({
+      block: 'nearest',
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+    await user.click(second);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith('id-1');
+  });
+
   test('on phones arrows only highlight and Enter opens the detail', () => {
     setViewport(false);
     const { onSelect } = renderList(items(3), {

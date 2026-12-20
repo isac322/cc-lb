@@ -305,7 +305,7 @@ async fn create_wif_upstream_enforces_deployment_policy_base_url_and_split_prefl
 }
 
 #[tokio::test]
-async fn wif_rejection_survives_unverified_resubmission_and_failed_recheck() {
+async fn wif_rejection_survives_unverified_resubmission_and_pending_recheck() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("subject.jwt");
     std::fs::write(&path, "eyJ.test.sig").unwrap();
@@ -345,12 +345,32 @@ async fn wif_rejection_survives_unverified_resubmission_and_failed_recheck() {
         .await
         .unwrap();
     let route = format!("/admin/v1/upstreams/{id}");
-    let failed = send(&app, "POST", &format!("{route}/preflight"), None, None).await;
-    assert_eq!(
-        failed.body["error"],
-        "wif_preflight_unavailable_in_split_mode"
-    );
+    use cc_lb_storage_api::WifRecheckStore;
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            axum::http::Request::post(format!("{route}/preflight"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert!(storage.get_wif_recheck(id, None).await.unwrap().is_none());
+    let pending = send(&app, "POST", &format!("{route}/preflight"), None, None).await;
+    assert_eq!(pending.status, StatusCode::ACCEPTED, "{}", pending.body);
+    assert_eq!(pending.body["status"], "pending");
+    assert!(pending.body["recheck_id"].is_string());
+    assert_eq!(pending.header("cache-control"), Some("no-store"));
+    let repeated = send(&app, "POST", &format!("{route}/preflight"), None, None).await;
+    assert_eq!(repeated.status, StatusCode::ACCEPTED);
+    assert_eq!(repeated.body, pending.body);
     let rejected = send(&app, "GET", &route, None, None).await;
+    assert_eq!(
+        rejected.body["wif_recheck"]["recheck_id"],
+        pending.body["recheck_id"]
+    );
+    assert_eq!(rejected.body["wif_recheck"]["status"], "pending");
     assert_eq!(rejected.body["status"]["last_apply_error"], reason);
     let credential = format!("{route}/wif-credential");
     let saved = send(
@@ -810,7 +830,9 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     let stop = ApiKeyStop {
         upstream_id: anth_id,
         revision,
+        billing_identity_revision: revision,
         reason: ApiKeyStopReason::Billing,
+        billing_kind: Some("credits_exhausted".into()),
         model: "claude-wif-test".to_owned(),
         generation: uuid::Uuid::new_v4(),
         failures: 0,
@@ -821,13 +843,18 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     assert_eq!(blocked.status, StatusCode::OK);
     assert_eq!(
         blocked.body["month"]["billing_stop"]["kind"],
-        "billing_error"
+        "credits_exhausted"
     );
     assert_eq!(
         blocked.body["month"]["billing_stop"]["observed_at_unix_secs"],
         now
     );
     assert_eq!(blocked.body["month"]["tokens"], 20);
+    assert_eq!(
+        blocked.body["month"]["billing_stop"]["next_probe_at_unix_secs"],
+        now + cc_lb_storage_api::API_KEY_STOP_FIRST_PROBE_DELAY_SECS
+    );
+    assert!(blocked.body["month"]["last_billing_rejection"].is_null());
     assert!(
         storage
             .expedite_api_key_probe(anth_id, revision)
@@ -1117,10 +1144,49 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
         None,
     )
     .await;
-    assert_eq!(recheck.status, StatusCode::BAD_REQUEST, "{}", recheck.body);
+    assert_eq!(recheck.status, StatusCode::ACCEPTED, "{}", recheck.body);
+    assert_eq!(recheck.body["status"], "pending");
+    use cc_lb_storage_api::{WifRecheckOutcome, WifRecheckStore};
+    let job = storage
+        .claim_wif_recheck(uuid::Uuid::new_v4())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.recheck_id.to_string(), recheck.body["recheck_id"]);
+    assert!(
+        storage
+            .finish_wif_recheck(job, WifRecheckOutcome::Exchanged)
+            .await
+            .unwrap()
+    );
+    let checked = send(
+        &app,
+        "GET",
+        &format!("/admin/v1/upstreams/{anth_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(checked.body["wif_recheck"]["status"], "ok");
+    assert_eq!(checked.body["spec_revision"], job.revision + 1);
+    assert!(matches!(
+        storage
+            .set_status(
+                anth_id,
+                cc_lb_storage_api::UpstreamStatusUpdate {
+                    expected_spec_revision: Some(job.revision),
+                    last_apply_error: Some(Some(
+                        cc_lb_storage_api::WIF_RECONFIGURATION_REQUIRED.into()
+                    )),
+                    ..Default::default()
+                }
+            )
+            .await,
+        Err(cc_lb_storage_api::StorageError::Conflict { .. })
+    ));
     assert_eq!(
-        recheck.body["error"],
-        "wif_preflight_unavailable_in_split_mode"
+        checked.body["wif_recheck"]["recheck_id"],
+        recheck.body["recheck_id"]
     );
 
     // 5. Split-mode GET /status validates WIF policy against running config.

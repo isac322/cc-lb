@@ -609,7 +609,7 @@ export function EntityList<T, F extends string, S extends string>({
                       {group}
                     </h2>
                   ) : null}
-                  <button
+                  <SdkButton
                     ref={(node) => {
                       if (node) rowRefs.current.set(id, node);
                       else rowRefs.current.delete(id);
@@ -681,7 +681,7 @@ export function EntityList<T, F extends string, S extends string>({
                     {row.srOnly != null ? (
                       <span className="sr-only">{row.srOnly}</span>
                     ) : null}
-                  </button>
+                  </SdkButton>
                 </li>
               );
             })}

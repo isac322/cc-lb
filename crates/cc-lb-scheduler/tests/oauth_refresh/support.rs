@@ -73,6 +73,8 @@ pub fn refreshable_record(upstream_id: Uuid, generation: u64) -> UpstreamRecord 
         last_apply_at_unix_secs: None,
         deleted_at_unix_secs: None,
         revision: 1,
+        billing_identity_revision: 0,
+        wif_auth_revision: 0,
         oauth_token_generation: generation,
         created_at_unix_secs: 1,
         updated_at_unix_secs: 1,

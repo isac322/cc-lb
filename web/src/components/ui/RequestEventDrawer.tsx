@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
 import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
@@ -228,14 +229,14 @@ function RequestDetail({
           >
             {merged.request_id}
           </span>
-          <button
+          <SdkButton
             type="button"
             aria-label="Copy request id"
             className={COPY_BUTTON_CLASS}
-            onClick={() => copy(merged.request_id, 'Request ID')}
+            onClick={() => void copy(merged.request_id, 'Request ID')}
           >
             <Copy className="w-3 h-3" />
-          </button>
+          </SdkButton>
           {isPartial && (
             <Badge tone="neutral" className="animate-pulse shrink-0">
               Live

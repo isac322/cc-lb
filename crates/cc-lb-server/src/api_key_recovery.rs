@@ -1,6 +1,7 @@
 //! Persist attempt-level API key rejections independently of final request logs.
 //! Probes never borrow client traffic and never compete with the stop writer.
 mod probe;
+mod wif_recheck;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,8 +11,8 @@ use cc_lb_control::anthropic_api_key::AnthropicOrgApi;
 use cc_lb_control::api_key_stops::ApiKeyStops;
 use cc_lb_domain::CredentialMode;
 use cc_lb_storage_api::{
-    ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ChangeEvent, Storage, StorageError,
-    StorageResult, UpstreamHealthStateStore, UpstreamStatusUpdate, UpstreamStore,
+    ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ChangeEvent, Storage, StorageResult,
+    UpstreamHealthStateStore, UpstreamStore,
 };
 use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;
@@ -96,14 +97,17 @@ async fn probe_due_key(
     let Some(record) = UpstreamStore::get_by_id(storage, stop.upstream_id)
         .await?
         .filter(|row| {
-            row.enabled && row.deleted_at_unix_secs.is_none() && row.revision == stop.revision
+            row.enabled
+                && row.deleted_at_unix_secs.is_none()
+                && row.revision == stop.revision
+                && !probe::wif_is_terminal(row)
         })
     else {
+        storage
+            .finish_api_key_probe(&stop, token, ApiKeyProbeOutcome::Superseded)
+            .await?;
         return Ok(true);
     };
-    if probe::wif_is_terminal(&record) {
-        return Ok(true);
-    }
     let result = if record.credential_mode == CredentialMode::Wif {
         probe::check_wif(api, credential_runtime, &record, &stop.model).await
     } else {
@@ -120,28 +124,9 @@ async fn finish_probe(
     result: ProbeResult,
 ) -> StorageResult<()> {
     let outcome = match result {
-        ProbeResult::WifTerminal(reason) => {
-            // Keep the billing stop. An operator recheck clears the credential
-            // failure; only metered inference can clear the billing stop.
-            return match storage
-                .set_status(
-                    stop.upstream_id,
-                    UpstreamStatusUpdate {
-                        last_apply_error: Some(Some(reason.to_owned())),
-                        expected_spec_revision: Some(stop.revision),
-                        ..Default::default()
-                    },
-                )
-                .await
-            {
-                Ok(()) => {
-                    tracing::info!(upstream_id = %stop.upstream_id, reason, "WIF billing check requires reconfiguration");
-                    Ok(())
-                }
-                Err(StorageError::Conflict { .. }) => Ok(()),
-                Err(error) => Err(error),
-            };
-        }
+        // Preserve the billing stop and latch the credential failure only
+        // if this worker still holds the same live probe lease.
+        ProbeResult::WifTerminal(_) => ApiKeyProbeOutcome::WifTerminal,
         ProbeResult::Recovered => ApiKeyProbeOutcome::Recovered,
         ProbeResult::Invalid => ApiKeyProbeOutcome::Invalid,
         ProbeResult::Billing { reset } => {
@@ -169,6 +154,27 @@ pub(crate) async fn run(
     credential_runtime: Arc<CredentialRuntime>,
     cancel: CancellationToken,
 ) {
+    tokio::join!(
+        run_billing_checks(
+            &stops,
+            storage.as_ref(),
+            &api,
+            &aead,
+            &credential_runtime,
+            &cancel
+        ),
+        wif_recheck::run(storage.as_ref(), &credential_runtime, &cancel),
+    );
+}
+
+async fn run_billing_checks(
+    stops: &ApiKeyStops,
+    storage: &dyn Storage,
+    api: &AnthropicOrgApi,
+    aead: &AeadService,
+    credential_runtime: &CredentialRuntime,
+    cancel: &CancellationToken,
+) {
     let mut ticks = tokio::time::interval(Duration::from_secs(30));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
@@ -184,7 +190,7 @@ pub(crate) async fn run(
             if cancel.is_cancelled() {
                 return;
             }
-            match probe_due_key(storage.as_ref(), &api, &aead, &credential_runtime).await {
+            match probe_due_key(storage, api, aead, credential_runtime).await {
                 Ok(true) => (),
                 Ok(false) => break,
                 Err(error) => {
@@ -240,7 +246,9 @@ mod tests {
             db.record_api_key_stop(&ApiKeyStop {
                 upstream_id: record.id,
                 revision: record.revision,
+                billing_identity_revision: record.billing_identity_revision,
                 reason: ApiKeyStopReason::Billing,
+                billing_kind: None,
                 model: "gpt-5-mini".into(),
                 generation: Uuid::new_v4(),
                 failures: 0,
@@ -272,8 +280,23 @@ mod tests {
         assert!(!probe::wif_is_terminal(&updated));
 
         clock.advance_secs(120);
+        let expired_token = Uuid::new_v4();
+        let expired = db
+            .claim_api_key_probe(expired_token)
+            .await
+            .unwrap()
+            .unwrap();
+        clock.advance_secs(120);
         let token = Uuid::new_v4();
         let stop = db.claim_api_key_probe(token).await.unwrap().unwrap();
+        finish_probe(&db, &expired, expired_token, terminal)
+            .await
+            .unwrap();
+        let current = UpstreamStore::get_by_id(&db, record.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!probe::wif_is_terminal(&current));
         finish_probe(&db, &stop, token, terminal).await.unwrap();
 
         let updated = UpstreamStore::get_by_id(&db, record.id)
@@ -358,7 +381,9 @@ mod tests {
         assert!(!check().await.unwrap());
         stops.record(
             &key,
-            ApiKeyStopReason::Billing,
+            cc_lb_control::api_key_stop::ApiKeyStopEvidence::Billing(
+                cc_lb_control::anthropic_api_key::billing::BillingStopKind::CreditsExhausted,
+            ),
             "claude-3-5-sonnet-20241022",
         );
         flush(&stops, &db).await;

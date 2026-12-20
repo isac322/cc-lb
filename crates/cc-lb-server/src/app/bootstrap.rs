@@ -934,6 +934,7 @@ pub(super) async fn build_runtime_with_storage_core(
     } else {
         DynamicViewPluginScope::All
     };
+    crate::wif_billing_backfill::restore(storage.as_ref()).await?;
     let stop_changes = storage.subscribe().await?;
     let stops = Arc::new(cc_lb_control::api_key_stops::ApiKeyStops::with_store(
         storage.clone(),

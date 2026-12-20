@@ -35,7 +35,7 @@ The serving replica excludes an invalid or unfunded API key in memory before sel
 
 A recovery check claims a database lease for a billing stop. The result applies only to the same stop, lease and upstream revision. A late client success cannot clear the stop. Replacing the key clears its stored stop in the credential transaction. A successful manual authentication check can clear an invalid key or schedule an earlier billing check. Routing observes these changes through the shared cache after publication.
 
-For workload identity federation (WIF), a billing stop survives token renewal. The usage API reflects the stored stop after the asynchronous write and clears it after recovery. A definitive token exchange configuration rejection suspends routing and automatic checks until the operator replaces the credential or successfully rechecks it. An earlier check cannot restore a newer configuration.
+A billing stop follows the billing target across renames, enablement changes and token renewal. A delayed rejection can still take effect after those edits. Changing the billing target discards evidence from its predecessor. WIF usage reads reflect the committed stop even when disabled. A successful metered probe clears it. A definitive exchange configuration rejection releases the billing lease and suspends automatic checks until credential repair. A verified repair can bring the next billing check forward. Workers cannot apply results from a superseded configuration or lease.
 
 ## Admin mutations and audit records
 
@@ -96,7 +96,7 @@ Optimistic concurrency: principal, upstream, federation issuer, federation rule,
 | `POST /admin/v1/principals`; `PATCH`, `DELETE /admin/v1/principals/{id}`; `POST /admin/v1/principals/{id}/enable`, `/disable`; `PUT /admin/v1/principals/{id}/allowed_models`, `/router-terminal`, `/cache-keepalive` | Committed | After state | Rebuilt |
 | `POST /admin/v1/principals/{id}/keys` | Committed | After state; on failure, revocation of the key is attempted and evicts the local cache | Not rebuilt (serving replica `KeyStore` positive cache never caches unissued keys; Postgres peers invalidate immediately on `cclb_managed_key_changed`) |
 | `POST /admin/v1/principals/{id}/keys/{key_id}/revoke` | Committed | After state | Not rebuilt (serving replica evicts `KeyStore` positive cache synchronously; Postgres peers invalidate immediately on `cclb_managed_key_changed`) |
-| `POST /admin/v1/upstreams`; `PUT`, `PATCH`, `DELETE /admin/v1/upstreams/{id}`; `DELETE /admin/v1/upstreams/{id}/warmup-dialect-plugin` | Committed (an update that turns warmup on for an OAuth upstream also enqueues one warmup job per lane the credential supports) | After state | Rebuilt |
+| `POST /admin/v1/upstreams`; `PUT`, `PATCH`, `DELETE /admin/v1/upstreams/{id}`; `DELETE /admin/v1/upstreams/{id}/warmup-dialect-plugin` | Committed (turning warmup on replaces stale pending warmup jobs with one bootstrap job per supported lane; turning warmup off or soft-deleting cancels unstarted pending warmup jobs) | After state | Rebuilt |
 | `PUT /admin/v1/upstreams/{id}/api-key`, `/google-credential` | Replacement credential, any requested destination change, and new spec revision committed in one write | After state | Rebuilt |
 | `PUT /admin/v1/upstreams/{id}/oauth-credential` | Replacement bundle, any requested destination change, new spec revision, and invalidation of OpenAI and Gemini current quota committed in one write; OAuth bootstrap jobs enqueued as applicable | After state | Rebuilt |
 | `PUT /admin/v1/upstreams/{id}/destination` | Destination change and new spec revision committed without replacing the credential | After state | Rebuilt |
@@ -111,7 +111,7 @@ Optimistic concurrency: principal, upstream, federation issuer, federation rule,
 | `POST /admin/v1/config/draft/download` | None (returns bytes) | Before the bytes are sent; on audit failure no bytes are sent | Not rebuilt |
 | `POST /admin/v1/config/save` | File replaced, draft cleared | After state; on audit failure it still returns 200 | Not rebuilt |
 | `POST /admin/v1/upstreams/{id}/subscription-metadata/refresh` | Writes metadata using the stored Anthropic OAuth access token. A token expiring within 60 s (or already expired) returns `409 stale_oauth_credential` before the provider call; this route never refreshes or writes the token | After state on success | Not rebuilt |
-| `POST /admin/v1/upstreams/{id}/warmup/fire-now` | Provider call done inline (on DB-only split `cc-lb-admin`, enqueued as `AdaptiveJob::ManualWarmup` and awaited from a proxy scheduler worker, returning `503 warmup_unavailable` if enqueue fails, `503 warmup_expired_before_start` if unstarted at expiry, or `504 warmup_outcome_unknown` if a worker may have started); the warmup attempt row is written best-effort | After state | Not rebuilt |
+| `POST /admin/v1/upstreams/{id}/warmup/fire-now` | Provider call done inline (on DB-only split `cc-lb-admin`, enqueued as `AdaptiveJob::ManualWarmup` and awaited from a proxy scheduler worker, returning `503 warmup_unavailable` if enqueue fails, `503 warmup_expired_before_start` if unstarted at expiry, or `504 warmup_outcome_unknown` if a worker may have started); the warmup attempt row is written best-effort; on success for a warmup-enabled upstream, stale unstarted pending warmup jobs for that lane are replaced using the combined response and fresh target-window schedule | After state | Not rebuilt |
 | `POST /admin/v1/upstreams/{id}/limit-resets/claim` | Provider claim done inline; epoch advanced after any outcome; successful `reset` or `already_used` followed by awaited single-upstream usage refresh (bridged via `AdaptiveJob::OAuthUsageRefresh` to a proxy scheduler worker on DB-only split `cc-lb-admin`, reporting `failed` if no worker settles in time) | Success and failure of the claim, after the upstream lookup | Quota cache published before `usage_refresh: "refreshed"`; reset outcome retained if refresh fails |
 | `POST /admin/v1/federation/issuers`; `PATCH`, `DELETE /admin/v1/federation/issuers/{id}`; `POST /admin/v1/federation/rules`; `PATCH`, `DELETE /admin/v1/federation/rules/{id}`; `DELETE /admin/v1/federation/identities/{id}`; `POST /admin/v1/federation/signing-keys/rotate`; `POST /admin/v1/federation/signing-keys/{kid}/retire` | Committed | After state | Rebuilt |
 
@@ -134,8 +134,12 @@ Anthropic WIF's granted scopes and workspace are visible with `upstreams:read`.
 On both list and detail reads, service account and organization information
 also require `upstreams:read_account`. A monolithic Re-check writes the
 snapshot before responding if the upstream revision still matches. Split admin
-deployments do not run the exchange; the scheduler fills the snapshot after
+deployments return a pending receipt for saved WIF credentials. A worker
+checks the exchange and stores the result. Read the matching receipt on the
+upstream detail endpoint. The scheduler fills the principal snapshot after
 an eligible poll.
+
+Every successful explicit WIF exchange advances the credential and spec revisions, including when no failure was previously visible. Clients should refresh the upstream ETag after verification. A late mint failure from the previous revision cannot suspend the verified credential. Billing and continuation ownership are independent of this refresh.
 
 ## Dynamic routing view
 

@@ -2,6 +2,8 @@
 // Anthropic keeps its workspace controls; other providers show serving-key
 // access separately from administrator reporting capability.
 
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { KeyRound } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { toast } from 'sonner';
@@ -234,20 +236,20 @@ export function ApiKeyAccessSection({
     );
   const changeWorkspace =
     orgScoped && canChangeWorkspace ? (
-      <button
+      <SdkButton
         type="button"
         className={QUIET_LINK_CLASS}
         aria-label="Change workspace"
         onClick={() => setEditing(true)}
       >
         Change
-      </button>
+      </SdkButton>
     ) : undefined;
 
   const inlineLink = (label: string, onClick: () => void) => (
-    <button type="button" className={ANCHOR_CLASS} onClick={onClick}>
+    <SdkButton type="button" className={ANCHOR_CLASS} onClick={onClick}>
       {label}
-    </button>
+    </SdkButton>
   );
   const fix = usageFix(access.key_class);
   const [usageBadge, usageLine]: [ReactNode, ReactNode] = usageReportsStopped
@@ -654,7 +656,7 @@ function WorkspaceEditor({
       <div className="flex max-w-md flex-col gap-1.5">
         {manual ? (
           <>
-            <input
+            <Input
               aria-label="Workspace ID"
               aria-invalid={error ? true : undefined}
               className={cx(
