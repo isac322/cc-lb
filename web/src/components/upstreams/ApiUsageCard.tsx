@@ -496,15 +496,6 @@ function CreditBudgetEditor({
             onChange={(e) => setBudgetBaseline(e.target.value)}
           />
         </Field>
-        <Field label="Label (optional)">
-          <Input
-            aria-label="Credit grant label"
-            className={INPUT_SM_CLASS}
-            value={budgetLabel}
-            placeholder="Monthly credit"
-            onChange={(e) => setBudgetLabel(e.target.value)}
-          />
-        </Field>
         <Field
           label="Tracking start (UTC)"
           labelHelp={
@@ -544,7 +535,7 @@ function CreditBudgetEditor({
         </Field>
         <div className="sm:col-span-2">
           <Field label="Label (optional)">
-            <input
+            <Input
               aria-label="Credit grant label"
               className={INPUT_SM_CLASS}
               value={budgetLabel}

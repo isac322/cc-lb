@@ -22,6 +22,7 @@ import type {
   PeriodUnknownQuotaMeter,
   QuotaSnapshot,
   SubscriptionQuotaWindow,
+  UsageSeries,
 } from '../../lib/api';
 import {
   isPermissionDenied,
@@ -41,7 +42,7 @@ import {
 } from '../../lib/couponNudge';
 import { couponInventory } from '../../lib/couponPresentation';
 import { type CreditMiniData, creditMiniData } from '../../lib/creditHistory';
-import { fmtUsd, sumTokens } from '../../lib/format';
+import { fmtUsdCents, sumTokens } from '../../lib/format';
 import {
   LIMIT_RESET_CLAIM_MUTATION_KEY,
   loadPendingLimitResetOp,
@@ -146,8 +147,24 @@ export const UPSTREAM_LATEST_WINDOWS_BY_PROVIDER: Record<
 export const UPSTREAM_LATEST_WINDOWS = QUOTA_WINDOW_ORDER.join(',');
 
 export interface UpstreamUsage7d {
-  cost_usd: number;
+  cost_usd_micros: number;
   tokens: number;
+}
+
+export function aggregateUpstreamUsage7d(
+  seriesList: readonly UsageSeries[] | undefined,
+): Map<string, UpstreamUsage7d> {
+  const m = new Map<string, UpstreamUsage7d>();
+  for (const series of seriesList ?? []) {
+    let costMicros = 0;
+    let tokens = 0;
+    for (const b of series.buckets) {
+      costMicros += b.virtual_cost_micros ?? 0;
+      tokens += sumTokens(b);
+    }
+    m.set(series.key, { cost_usd_micros: costMicros, tokens });
+  }
+  return m;
 }
 
 export interface UpstreamUsageRow {
@@ -330,19 +347,10 @@ export function useUpstreamUsageData(
     TIME_PRESET_SECONDS[range],
   );
 
-  const usageByUpstreamId = useMemo(() => {
-    const m = new Map<string, UpstreamUsage7d>();
-    for (const series of usageQ.data?.series ?? []) {
-      let cost = 0;
-      let tokens = 0;
-      for (const b of series.buckets) {
-        cost += (b.virtual_cost_micros ?? 0) / 1_000_000;
-        tokens += sumTokens(b);
-      }
-      m.set(series.key, { cost_usd: cost, tokens });
-    }
-    return m;
-  }, [usageQ.data]);
+  const usageByUpstreamId = useMemo(
+    () => aggregateUpstreamUsage7d(usageQ.data?.series),
+    [usageQ.data],
+  );
 
   const rows = useMemo(
     () =>
@@ -740,7 +748,7 @@ function NameCell({ row }: { row: UpstreamUsageRow }) {
           <span>{shortUpstreamAuthLabel(upstream)}</span>
           {usage7d && usage7d.tokens > 0 ? (
             <span className="tabular-nums">
-              · {fmtUsd(usage7d.cost_usd)} / 7d
+              · {fmtUsdCents(usage7d.cost_usd_micros)} / 7d
             </span>
           ) : null}
         </span>

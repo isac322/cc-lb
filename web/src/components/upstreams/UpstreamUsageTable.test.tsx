@@ -12,6 +12,7 @@ import type {
   PeriodUnknownQuotaMeter,
   QuotaSnapshot,
   SubscriptionQuotaWindow,
+  UsageSeries,
 } from '../../lib/api';
 import {
   type CouponInventory,
@@ -25,6 +26,7 @@ import {
 import type { OAuthReconnectNudge } from '../../lib/oauthReconnect';
 import type { Upstream } from '../../lib/queries';
 import {
+  aggregateUpstreamUsage7d,
   buildUpstreamUsageRows,
   countReconnectNudges,
   rowMaxUsedPct,
@@ -1230,5 +1232,84 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
     } finally {
       clearPendingLimitResetOp('claude-b');
     }
+  });
+
+  it('formats 7d cost from virtual_cost_micros without double division', () => {
+    const usageSeries: UsageSeries[] = [
+      {
+        key: 'openai-wif',
+        buckets: [
+          {
+            bucket_start_unix_secs: NOW - 3600,
+            request_count: 10,
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            error_count: 0,
+            virtual_cost_micros: 61_740_000,
+            latency_ms_sum: 1000,
+            latency_count: 10,
+          },
+        ],
+      },
+      {
+        key: 'anthropic-tiny',
+        buckets: [
+          {
+            bucket_start_unix_secs: NOW - 3600,
+            request_count: 1,
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            error_count: 0,
+            virtual_cost_micros: 4_000,
+            latency_ms_sum: 100,
+            latency_count: 1,
+          },
+        ],
+      },
+    ];
+    const upstreams: Upstream[] = [
+      {
+        ...upstream('openai-wif', 'openai_api_key', true),
+        credential_mode: 'wif',
+      } as Upstream,
+      upstream('anthropic-tiny', 'anthropic_api_key', true),
+    ];
+    const usageByUpstreamId = aggregateUpstreamUsage7d(usageSeries);
+    const rows = buildUpstreamUsageRows({
+      upstreams,
+      latest: undefined,
+      status: upstreams.map((u) => ({
+        id: u.id,
+        status: 'active',
+        last_apply_error: null,
+      })),
+      nudges: new Map(),
+      usageByUpstreamId,
+    });
+
+    render(
+      <UpstreamUsageTable
+        data={{
+          rows,
+          isLoading: false,
+          quotaPending: false,
+          statusPending: false,
+          usagePending: false,
+          quotaError: false,
+          quotaDenied: false,
+        }}
+      />,
+    );
+
+    const wifRow = screen.getByRole('link', { name: /openai-wif/ });
+    expect(wifRow.textContent).toContain('$61.74 / 7d');
+    expect(wifRow.textContent).not.toContain('$0.0001 / 7d');
+
+    const tinyRow = screen.getByRole('link', { name: /anthropic-tiny/ });
+    expect(tinyRow.textContent).toContain('<$0.01 / 7d');
   });
 });

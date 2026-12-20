@@ -143,6 +143,7 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   ).toBe('https://console.cloud.google.com/billing');
 
   fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+  expect(screen.getAllByLabelText('Credit grant label')).toHaveLength(1);
   fireEvent.change(screen.getByLabelText('Grant total (USD)'), {
     target: { value: '300' },
   });
