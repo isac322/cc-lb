@@ -5,6 +5,8 @@ use cc_lb_domain::{
 };
 use serde_json::{Map, Value, json};
 
+use crate::cache_keepalive::openai::{breakpoint_field, has_breakpoint};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     Http,
@@ -62,14 +64,96 @@ fn typed_system_message(item: &Value) -> bool {
         && item.get("type").and_then(Value::as_str) == Some("message")
 }
 
-// Codex accepts system instructions in place only without the optional
-// message discriminator. Keep their position, including after tool results.
-pub(super) fn omit_system_message_types(items: &mut [Value]) {
-    for item in items {
-        if typed_system_message(item)
-            && let Some(message) = item.as_object_mut()
-        {
-            message.remove("type");
+// Codex rejects both the options object and explicit block boundaries.
+// Only the default policy is equivalent to omitting the options entirely.
+fn default_cache_policy(options: &Value) -> bool {
+    options.as_object().is_some_and(|obj| {
+        obj.is_empty()
+            || (obj.len() == 1 && obj.get("mode").and_then(Value::as_str) == Some("implicit"))
+    })
+}
+
+fn default_marker(block: &Value, field: &str) -> bool {
+    has_breakpoint(block, field)
+        && block["prompt_cache_breakpoint"]
+            .as_object()
+            .is_some_and(|marker| {
+                marker.is_empty()
+                    || (marker.len() == 1
+                        && marker.get("mode").and_then(Value::as_str) == Some("explicit"))
+            })
+}
+
+pub(crate) fn uses_automatic_boundaries(body: &Value) -> bool {
+    body.get("prompt_cache_options")
+        .is_none_or(default_cache_policy)
+        && body
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().all(|item| {
+                    let Some(field) = breakpoint_field(item) else {
+                        return true;
+                    };
+                    item.get(field)
+                        .and_then(Value::as_array)
+                        .is_none_or(|blocks| {
+                            blocks.iter().all(|block| {
+                                !has_breakpoint(block, field) || default_marker(block, field)
+                            })
+                        })
+                })
+            })
+}
+
+fn needs_input_repair(item: &Value, implicit: bool) -> bool {
+    typed_system_message(item)
+        || (implicit
+            && breakpoint_field(item).is_some_and(|field| {
+                item.get(field)
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| blocks.iter().any(|block| default_marker(block, field)))
+            }))
+}
+
+pub(super) fn normalize_codex_input(obj: &mut Cow<'_, Map<String, Value>>) {
+    let implicit = obj
+        .get("prompt_cache_options")
+        .is_none_or(default_cache_policy);
+    if implicit && obj.contains_key("prompt_cache_options") {
+        obj.to_mut().remove("prompt_cache_options");
+    }
+    // Delay cloning native requests until the first change.
+    let Some(first) = obj
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .position(|item| needs_input_repair(item, implicit))
+        })
+    else {
+        return;
+    };
+    if let Some(items) = obj.to_mut().get_mut("input").and_then(Value::as_array_mut) {
+        for item in &mut items[first..] {
+            if typed_system_message(item)
+                && let Some(message) = item.as_object_mut()
+            {
+                message.remove("type");
+            }
+            if implicit
+                && let Some(field) = breakpoint_field(item)
+                && let Some(blocks) = item.get_mut(field).and_then(Value::as_array_mut)
+            {
+                for block in blocks {
+                    if default_marker(block, field)
+                        && let Some(part) = block.as_object_mut()
+                    {
+                        part.remove("prompt_cache_breakpoint");
+                    }
+                }
+            }
         }
     }
 }
@@ -245,14 +329,7 @@ pub fn normalize_responses_request(
             ));
         }
     }
-    if let Some(first) = obj
-        .get("input")
-        .and_then(Value::as_array)
-        .and_then(|items| items.iter().position(typed_system_message))
-        && let Some(items) = obj.to_mut().get_mut("input").and_then(Value::as_array_mut)
-    {
-        omit_system_message_types(&mut items[first..]);
-    }
+    normalize_codex_input(&mut obj);
     Ok(Normalized {
         body: match obj {
             Cow::Owned(obj) => Some(Value::Object(obj)),
@@ -543,6 +620,66 @@ mod tests {
         })
         .unwrap();
         assert!(n.body.is_none());
+    }
+
+    #[test]
+    fn codex_implicit_cache_preserves_tools_and_conversation() {
+        let marker = json!({"mode":"explicit"});
+        let base = json!({
+            "stream":true,"store":false,"prompt_cache_key":"session",
+            "tools":[{"type":"function","name":"lookup","parameters":{
+                "type":"object","properties":{"prompt_cache_breakpoint":{"type":"string"}}
+            }}],
+            "input":[
+                {"role":"user","content":[{"type":"input_text","text":"question"}]},
+                {"type":"function_call","name":"lookup","call_id":"c","arguments":"{}"},
+                {"type":"function_call_output","call_id":"c","output":[{"type":"input_text","text":"result"}]},
+                {"type":"custom_tool_call_output","call_id":"d","output":[{"type":"input_image","file_id":"img"}]}
+            ]
+        });
+        for transport in [Transport::Http, Transport::WebSocket] {
+            let policy = OpenaiOauthCompatPolicy::default();
+            let normalize = |body: &Value| {
+                normalize_responses_request(NormalizeInput {
+                    body,
+                    policy: &policy,
+                    transport,
+                })
+                .unwrap()
+            };
+            assert!(normalize(&base).body.is_none());
+            for marker in [json!({"ttl":"12h"}), json!({"mode":"future"}), Value::Null] {
+                let mut body = base.clone();
+                body["input"][0]["content"][0]["prompt_cache_breakpoint"] = marker;
+                assert!(normalize(&body).body.is_none());
+            }
+            let mut marked = base.clone();
+            for (i, field) in [(0, "content"), (2, "output"), (3, "output")] {
+                marked["input"][i][field][0]["prompt_cache_breakpoint"] = marker.clone();
+            }
+            let sent = normalize(&marked);
+            assert!(!sent.normalize_response);
+            assert_eq!(sent.body.as_ref(), Some(&base));
+
+            for options in [json!({}), json!({"mode":"implicit"})] {
+                for body in [&base, &marked] {
+                    let mut request = body.clone();
+                    request["prompt_cache_options"] = options.clone();
+                    assert_eq!(normalize(&request).body.as_ref(), Some(&base));
+                }
+            }
+            for options in [
+                json!({"mode":"explicit"}),
+                json!({"mode":"future"}),
+                json!({"mode":42}),
+                json!({"ttl":"12h"}),
+                json!({"mode":"implicit","new_field":true}),
+                Value::Null,
+            ] {
+                marked["prompt_cache_options"] = options;
+                assert!(normalize(&marked).body.is_none());
+            }
+        }
     }
 
     #[test]

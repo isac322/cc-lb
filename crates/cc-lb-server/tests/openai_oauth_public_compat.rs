@@ -617,6 +617,60 @@ async fn oauth_responses_omit_only_the_system_message_type() {
 }
 
 #[tokio::test]
+async fn oauth_responses_use_automatic_caching_only_for_default_policy() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let s = common::spawn_test_server_with_openai_budget("").await;
+    let f = spawn().await;
+    let c = reqwest::Client::new();
+    setup(&s, &f.base, &c).await;
+    for mode in [None, Some("implicit"), Some("explicit")] {
+        let mut body = json!({
+            "model":"gpt-test","store":false,"stream":true,"prompt_cache_key":"session",
+            "input":[{"role":"user","content":[
+                {"type":"input_text","text":"Read this","prompt_cache_breakpoint":{"mode":"explicit"}}
+            ]}]
+        });
+        if let Some(mode) = mode {
+            body["prompt_cache_options"] = json!({"mode":mode});
+        }
+        let response = c
+            .post(format!("http://{}/openai/v1/responses", s.proxy_addr))
+            .bearer_auth(&s.managed_key.plaintext)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("event: response.completed")
+        );
+        let mut records = f.state.0.lock().unwrap();
+        let (_, _, bytes) = records
+            .drain(..)
+            .find(|(path, headers, _)| {
+                path == "/codex/responses" && headers.iter().any(|(key, _)| key == "request-id")
+            })
+            .expect("request reached Codex");
+        let sent: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(sent["prompt_cache_key"], "session");
+        if mode == Some("explicit") {
+            assert_eq!(sent["input"], body["input"]);
+            assert_eq!(sent["prompt_cache_options"], body["prompt_cache_options"]);
+        } else {
+            assert!(sent.get("prompt_cache_options").is_none());
+            assert_eq!(
+                sent["input"][0]["content"][0],
+                json!({"type":"input_text","text":"Read this"})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let s = common::spawn_test_server_with_openai_budget("").await;

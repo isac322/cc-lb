@@ -11,7 +11,14 @@ pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::Compat
         ));
     }
     let mut out = Map::new();
-    for key in ["model", "instructions", "tools", "reasoning"] {
+    for key in [
+        "model",
+        "instructions",
+        "tools",
+        "reasoning",
+        "prompt_cache_key",
+        "prompt_cache_options",
+    ] {
         if let Some(value) = body.get(key) {
             out.insert(key.to_owned(), value.clone());
         }
@@ -25,7 +32,6 @@ pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::Compat
         Some(Value::Array(input)) => {
             let mut items = Vec::with_capacity(input.len() + 1);
             items.extend_from_slice(input);
-            super::request::omit_system_message_types(&mut items);
             items
         }
         _ => Vec::new(),
@@ -34,7 +40,9 @@ pub fn compact_request_to_responses(body: &Value) -> Result<Value, super::Compat
     out.insert("input".into(), Value::Array(items));
     out.insert("store".into(), Value::Bool(false));
     out.insert("stream".into(), Value::Bool(true));
-    Ok(Value::Object(out))
+    let mut out = std::borrow::Cow::Owned(out);
+    super::request::normalize_codex_input(&mut out);
+    Ok(Value::Object(out.into_owned()))
 }
 
 /// Convert an aggregated Responses result into the public compact resource.
@@ -102,6 +110,26 @@ mod tests {
         assert_eq!(
             sent["input"],
             json!([{"role":"system","content":"Be brief."},{"type":"compaction_trigger"}])
+        );
+    }
+
+    #[test]
+    fn compact_respects_the_original_cache_mode() {
+        let mut body = json!({"prompt_cache_key":"stable","input":[
+            {"role":"user","content":[{"type":"input_text","text":"q","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+        ]});
+        let implicit = compact_request_to_responses(&body).unwrap();
+        assert_eq!(
+            implicit["input"][0]["content"][0],
+            json!({"type":"input_text","text":"q"})
+        );
+        assert_eq!(implicit["prompt_cache_key"], "stable");
+        body["prompt_cache_options"] = json!({"mode":"explicit"});
+        let explicit = compact_request_to_responses(&body).unwrap();
+        assert_eq!(explicit["input"][0], body["input"][0]);
+        assert_eq!(
+            explicit["prompt_cache_options"],
+            body["prompt_cache_options"]
         );
     }
 

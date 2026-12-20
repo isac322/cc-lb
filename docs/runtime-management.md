@@ -1193,6 +1193,15 @@ For public `/v1/responses` requests on OpenAI OAuth upstreams, cc-lb omits
 compaction and input-token counting. Each instruction keeps its role, content
 and position, including after tool results.
 
+Codex rejects `prompt_cache_breakpoint` and `prompt_cache_options`. When you
+omit the options, send `{}`, or specify only `{"mode":"implicit"}`, cc-lb
+omits the default options and block breakpoints without a custom policy.
+It preserves breakpoints with a TTL or unknown fields for provider validation.
+Codex chooses cache boundaries automatically. The `prompt_cache_key` stays
+intact, but cache hits and cost can differ. Explicit mode and options with
+a TTL or other fields pass through for the provider to accept or reject.
+API-key requests keep their original cache controls.
+
 #### Gemini OAuth
 
 Use `kind: "gemini_oauth"` for both Gemini CLI enterprise grants and Gemini subscriptions. New subscription sign-ins and reconnects use the Antigravity OAuth client. The operator MUST configure both `[oauth.antigravity]` `client_id` and `client_secret`; cc-lb does not embed or default those credentials. If either key is absent, sign-in and refresh return `oauth_client_not_configured` with the missing configuration path. Google retired Gemini CLI consumer login on June 18, 2026; see the [transition announcement](https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity/).

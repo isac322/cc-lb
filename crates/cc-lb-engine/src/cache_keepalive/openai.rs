@@ -89,9 +89,13 @@ pub(crate) fn interpret_modern(value: &Value) -> Option<Interpretation> {
             explicit_count: explicit.count,
         });
     }
+    implicit_policy(input, request_lifetime)
+}
+
+pub(crate) fn implicit_policy(input: &Value, lifetime: Lifetime) -> Option<Interpretation> {
     let selected_boundary = implicit_boundary(input)?;
     Some(Interpretation {
-        lifetime: Some(request_lifetime),
+        lifetime: Some(lifetime),
         mode: Mode::Implicit,
         selected_boundary: Some(selected_boundary),
         explicit_count: 0,
@@ -138,6 +142,23 @@ struct ExplicitScan {
     too_many: bool,
 }
 
+// Both cache accounting and OAuth wire translation must ignore marker-like
+// keys in tool schemas, metadata, and arbitrary JSON payloads.
+pub(crate) fn breakpoint_field(item: &Value) -> Option<&'static str> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call_output" | "custom_tool_call_output") => Some("output"),
+        _ => match item.get("role").and_then(Value::as_str) {
+            Some("developer" | "system" | "user" | "assistant" | "tool") => Some("content"),
+            _ => None,
+        },
+    }
+}
+
+pub(crate) fn has_breakpoint(block: &Value, field: &str) -> bool {
+    block.get("prompt_cache_breakpoint").is_some()
+        && is_supported_content_block(block, field == "output")
+}
+
 fn explicit_breakpoints(input: &Value) -> Option<ExplicitScan> {
     let mut scan = ExplicitScan {
         count: 0,
@@ -148,28 +169,14 @@ fn explicit_breakpoints(input: &Value) -> Option<ExplicitScan> {
         Value::String(_) => {}
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
-                let tool_output = matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call_output" | "custom_tool_call_output")
-                );
-                let field = if tool_output {
-                    "output"
-                } else {
-                    let Some(role) = item.get("role").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if !matches!(role, "developer" | "system" | "user" | "assistant" | "tool") {
-                        continue;
-                    }
-                    "content"
+                let Some(field) = breakpoint_field(item) else {
+                    continue;
                 };
                 let Some(Value::Array(blocks)) = item.get(field) else {
                     continue;
                 };
                 for (block_index, block) in blocks.iter().enumerate() {
-                    if !is_supported_content_block(block, tool_output)
-                        || block.get("prompt_cache_breakpoint").is_none()
-                    {
+                    if !has_breakpoint(block, field) {
                         continue;
                     }
                     scan.count += 1;

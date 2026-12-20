@@ -163,8 +163,8 @@ async fn wait_for_malformed_event(server: &common::InProcessServer) -> (i64, Opt
 }
 
 fn request_body() -> Vec<u8> {
-    // API-key upstreams accept the explicit system message type on both paths.
-    br#"{"model":"gpt-5","input":[{"type":"message","role":"system","content":"Be brief."},{"role":"user","content":"zstd-regression"}],"stream":true}"#.to_vec()
+    // Both API-key paths retain the system type and explicit cache boundary.
+    br#"{"model":"gpt-5","input":[{"type":"message","role":"system","content":"Be brief."},{"role":"user","content":[{"type":"input_text","text":"zstd-regression","prompt_cache_breakpoint":{"mode":"explicit"}}]}],"stream":true}"#.to_vec()
 }
 
 async fn send_responses(
