@@ -1196,6 +1196,60 @@ mod codex_soft_prefer_tests {
     }
 
     #[test]
+    fn platform_listing_cannot_displace_a_subscription_alias() {
+        let oauth = Uuid::from_u128(1);
+        let api = Uuid::from_u128(2);
+        let records = [
+            (oauth, StorageUpstreamKind::OpenaiOauth),
+            (api, StorageUpstreamKind::OpenaiApiKey),
+        ]
+        .map(|(id, kind)| UpstreamRecord {
+            id,
+            kind,
+            enabled: true,
+            ..Default::default()
+        });
+        let mut cache = CodexModelCatalogCache::default();
+        cache.upsert_snapshot(
+            cc_lb_control::parse_codex_models_snapshot(
+                oauth,
+                None,
+                "https://chatgpt.com/backend-api/codex".into(),
+                1000,
+                &json!({"models":[{"slug":"canonical"}]}),
+            )
+            .unwrap(),
+        );
+        let view = DynamicViewBuilder::from_view(&view_with_cache(cache))
+            .upstream_records(records.to_vec())
+            .build();
+        view.model_support
+            .observe_catalog(&records[1], &json!({"data":[{"id":"alias"}]}), 1000);
+        for path in [
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/responses/compact",
+        ] {
+            let ctx = RequestContext::builder()
+                .path(path.to_owned())
+                .canonical_model_id("alias".to_owned())
+                .build();
+            let mut pool = vec![
+                candidate(oauth, "subscription", CandidateUpstreamKind::OpenaiOauth),
+                candidate(api, "platform", CandidateUpstreamKind::OpenaiApiKey),
+            ];
+            let eligibility =
+                model_support::Eligibility::filter(&view, &ctx, None, &mut pool, 1000);
+            let _ = eligibility.prefer(&mut pool, |_| true);
+            assert_eq!(
+                pool.iter().map(|c| c.upstream_id).collect::<Vec<_>>(),
+                [oauth, api],
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
     fn soft_prefer_selects_tier1_and_falls_back_to_tier2_when_tier1_unusable() {
         let pro = Uuid::new_v4();
         let prolite = Uuid::new_v4();

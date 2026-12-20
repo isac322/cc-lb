@@ -89,17 +89,34 @@ impl Eligibility {
         candidates: &mut Vec<UpstreamCandidate>,
         usable: impl Fn(&UpstreamCandidate) -> bool,
     ) -> Option<Vec<UpstreamCandidate>> {
-        if !self.unknown.is_empty()
-            && !self.confirmed.is_empty()
-            && candidates
-                .iter()
-                .any(|c| self.confirmed.contains(&c.upstream_id) && usable(c))
-        {
-            let all = candidates.clone();
-            candidates.retain(|c| !self.unknown.contains(&c.upstream_id));
-            Some(all)
-        } else {
-            None
+        if self.unknown.is_empty() || self.confirmed.is_empty() {
+            return None;
         }
+        // Listing a model on a paid endpoint cannot establish that a
+        // subscription lacks access to an alias. Compare within each pool.
+        let mut subscription = false;
+        let mut api = false;
+        for candidate in candidates.iter() {
+            let confirmed = match candidate.kind.credential_kind() {
+                CredentialKind::Oauth => &mut subscription,
+                CredentialKind::ApiKey => &mut api,
+            };
+            if !*confirmed && self.confirmed.contains(&candidate.upstream_id) && usable(candidate) {
+                *confirmed = true;
+            }
+        }
+        let demote = |candidate: &UpstreamCandidate| {
+            let has_peer = match candidate.kind.credential_kind() {
+                CredentialKind::Oauth => subscription,
+                CredentialKind::ApiKey => api,
+            };
+            has_peer && self.unknown.contains(&candidate.upstream_id)
+        };
+        if !candidates.iter().any(demote) {
+            return None;
+        }
+        let all = candidates.clone();
+        candidates.retain(|c| !demote(c));
+        Some(all)
     }
 }

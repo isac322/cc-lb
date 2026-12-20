@@ -105,7 +105,7 @@ Admin preflight is separate from client proxy routing: `GET /v1/models` and `POS
 
 #### Model and credential selection
 
-For public API requests, cc-lb excludes upstreams with explicit model, feature, or permission restrictions before applying the existing routing policy. It prefers confirmed support over an inconclusive catalog entry when the confirmed candidate is usable. Missing or expired catalogs preserve the usual routing order. A rejected state owner cannot be replaced by an unrelated account.
+For public API requests, cc-lb excludes upstreams with explicit model, feature, or permission restrictions before applying the existing routing policy. It compares catalog evidence within the subscription and API pools separately. Listing a model on the API does not displace a subscription whose catalog omits an alias. Missing or expired catalogs preserve the usual routing order. A rejected state owner cannot be replaced by an unrelated account.
 
 Model discovery runs alongside regular usage polling. It uses the configured upstream credentials to read provider model metadata and, for native xAI API keys, key access rules. Some providers expose only model names. A successful listing does not establish permission to run inference. A short-lived model rejection applies only to the credential, operation, and model that received it.
 
