@@ -680,11 +680,13 @@ impl UpstreamApiKeyStore for SqliteStorage {
                  FROM request_events_v1
                  WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL
                  ORDER BY list_ts_ms DESC, list_event_key DESC LIMIT 1",
-            UpstreamOutcomeOrder::Completion =>
+            UpstreamOutcomeOrder::UpgradeEvidence =>
                 "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code,
-                        list_ts_ms + COALESCE(list_duration_ms, 0) AS observed_ms, list_event_key
+                        CASE WHEN list_status >= 400 THEN list_ts_ms + COALESCE(list_duration_ms, 0)
+                             ELSE list_ts_ms END AS observed_ms, list_event_key
                  FROM request_events_v1
-                 WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL
+                 WHERE upstream_id = ? AND list_ts_ms >= ?
+                   AND (list_status >= 400 OR (list_status BETWEEN 200 AND 299 AND input_tokens > 0))
                  ORDER BY observed_ms DESC, (list_status >= 400) DESC, list_event_key DESC LIMIT 1",
         })
         .bind(upstream_id.to_string())

@@ -437,9 +437,9 @@ pub struct UpstreamCreditGrantWrite {
 pub enum UpstreamOutcomeOrder {
     /// Indexed request-list order for recurring admin reads.
     RequestStart,
-    /// One-time upgrade scan. IDs are allocated at request start, so an
-    /// overlapping success only proves recovery if it completed later.
-    Completion,
+    /// A metered success proves recovery only if it started strictly after
+    /// the refusal finished. A stream can continue after credit runs out.
+    UpgradeEvidence,
 }
 
 /// Latest finalized proxied-request outcome for an upstream.

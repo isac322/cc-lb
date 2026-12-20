@@ -431,7 +431,11 @@ where
             (create_wif_upstream(store, "backfill-earlier-tie").await?, 100, 200, "a", 200, true),
             (create_wif_upstream(store, "backfill-later-tie").await?, 100, 200, "z", 200, true),
             (create_wif_upstream(store, "backfill-fast-success").await?, 150, 50, "z", 200, true),
-            (create_wif_upstream(store, "backfill-slow-success").await?, 50, 350, "a", 200, false),
+            (create_wif_upstream(store, "backfill-slow-success").await?, 50, 350, "a", 200, true),
+            (create_wif_upstream(store, "backfill-stream").await?, 150, 2_000, "z", 200, true),
+            (create_wif_upstream(store, "backfill-boundary").await?, 300, 200, "z", 200, true),
+            (create_wif_upstream(store, "backfill-after").await?, 301, 10, "a", 200, false),
+            (create_wif_upstream(store, "backfill-unmetered").await?, 301, 10, "free", 200, true),
             (create_wif_upstream(store, "backfill-later-second").await?, 1_000, 10, "a", 429, false),
         ];
         ensure!(
@@ -540,6 +544,7 @@ where
                     request_id: request_id.clone(),
                     event_id: Some(request_id),
                     duration_ms,
+                    input_tokens: (status == 200 && key != "free").then_some(3),
                     upstream_id: Some(target.id),
                     upstream_name: Some(target.name.clone()),
                     model: Some("model-a".into()),
@@ -548,11 +553,11 @@ where
                 }
             };
             store.append_request_event(&event(100, 200, "m", 400)).await?;
-            let latest = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::Completion).await?.unwrap();
+            let latest = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::UpgradeEvidence).await?.unwrap();
             // A success with the same completion millisecond cannot prove
             // recovery, even when its request ID happens to sort later.
             store.append_request_event(&event(competing_offset_ms, duration, competing_key, status)).await?;
-            let winner = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::Completion).await?.unwrap();
+            let winner = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::UpgradeEvidence).await?.unwrap();
             ensure!((winner.status == 400) == should_stop);
             let historical = stop(&target, ApiKeyStopReason::Billing);
             let candidate = WifBillingBackfill {

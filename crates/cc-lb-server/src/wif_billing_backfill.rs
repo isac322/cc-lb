@@ -18,7 +18,7 @@ pub(crate) async fn restore(storage: &dyn Storage) -> StorageResult<()> {
             .latest_upstream_request_outcome(
                 id,
                 0,
-                cc_lb_storage_api::UpstreamOutcomeOrder::Completion,
+                cc_lb_storage_api::UpstreamOutcomeOrder::UpgradeEvidence,
             )
             .await?
             .and_then(|event| historical_stop(&record, event));
@@ -141,6 +141,7 @@ mod tests {
                         request_id: format!("success-{id}"),
                         event_id: Some(format!("success-{id}")),
                         upstream_id: Some(id),
+                        input_tokens: Some(7),
                         status: 200,
                         ..Default::default()
                     })
@@ -161,11 +162,13 @@ mod tests {
                     .unwrap();
                 }
                 "credit" => {
-                    // This success started later, but finished before the refusal.
+                    // A stream that was already running when credit ran out
+                    // can finish successfully long after the refusal.
                     db.append_request_event(&RequestEvent {
                         ts,
                         ts_ms: Some(ts * 1_000 + 100),
-                        duration_ms: 50,
+                        duration_ms: 2_000,
+                        input_tokens: Some(7),
                         request_id: format!("overlapping-success-{id}"),
                         event_id: Some(format!("overlapping-success-{id}")),
                         upstream_id: Some(id),
