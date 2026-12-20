@@ -97,6 +97,7 @@ pub struct GeminiFixture {
     pub _dir: tempfile::TempDir,
     pub app: axum::Router,
     pub storage: Arc<SqliteStorage>,
+    pub scheduler: cc_lb_scheduler::admin::SchedulerAdminHandle,
     pub upstream_id: Uuid,
     /// Newest first; every third attempt (index % 3 == 0) is third-party.
     pub attempts: Vec<WarmupAttemptRecord>,
@@ -191,8 +192,9 @@ pub async fn new_gemini_fixture(
             .await;
     GeminiFixture {
         _dir: dir,
-        app: router(test_state(storage.clone(), scheduler, clock)),
+        app: router(test_state(storage.clone(), scheduler.clone(), clock)),
         storage,
+        scheduler,
         upstream_id: upstream.id,
         attempts,
     }
@@ -427,6 +429,31 @@ const fn idle_secs_since_prev_window_for_outcome(outcome: WarmupAttemptOutcome) 
         | WarmupAttemptOutcome::TransientFailure(_)
         | WarmupAttemptOutcome::PermanentFailure(_) => None,
     }
+}
+
+pub async fn send_mutation(
+    app: axum::Router,
+    method: &str,
+    uri: &str,
+    if_match: &str,
+    body: Option<Value>,
+) -> StatusCode {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header(header::IF_MATCH, if_match);
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    app.oneshot(builder.body(body).expect("request builds"))
+        .await
+        .expect("request succeeds")
+        .status()
 }
 
 pub async fn get_json(app: axum::Router, uri: &str) -> (StatusCode, Value) {

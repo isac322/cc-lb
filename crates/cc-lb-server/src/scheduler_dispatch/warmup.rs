@@ -16,6 +16,7 @@ use cc_lb_storage_api::{
 };
 
 mod quota;
+mod reconcile;
 mod record;
 pub(super) mod request;
 mod scheduling;
@@ -448,10 +449,18 @@ impl SchedulerDispatch {
         }
 
         let task = next_warmup_task(upstream_id, next_evaluation_at_unix_secs, lane);
-        match self.backend.push_adaptive_task(task).await {
-            Ok(()) | Err(SchedulerError::Conflict(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        let prefix =
+            cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+        let now_u64 = unix_secs(self.clock.now());
+        self.backend
+            .reconcile_pending_adaptive_task_for_prefix(
+                &prefix,
+                task,
+                now_u64,
+                cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn write_next_warmup_after_quota_skip(
@@ -463,10 +472,18 @@ impl SchedulerDispatch {
         let resets_at_unix_secs = u64::try_from(resets_at_unix_secs)
             .map_err(|_| SchedulerError::Job("warmup reset time before unix epoch".to_owned()))?;
         let task = next_warmup_task(upstream_id, resets_at_unix_secs, lane);
-        match self.backend.push_adaptive_task(task).await {
-            Ok(()) | Err(SchedulerError::Conflict(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+        let prefix =
+            cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+        let now_u64 = unix_secs(self.clock.now());
+        self.backend
+            .reconcile_pending_adaptive_task_for_prefix(
+                &prefix,
+                task,
+                now_u64,
+                cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+            )
+            .await
+            .map(|_| ())
     }
 
     pub(super) async fn dispatch_manual_warmup(
@@ -703,6 +720,45 @@ impl SchedulerDispatch {
                 UpstreamStore::set_status(self.storage.as_ref(), upstream.id, status).await
             {
                 tracing::warn!(upstream_id = %upstream.id, %error, "manual warmup status writeback failed");
+            }
+            if let Ok(now_i64) = i64::try_from(result_now_unix_secs) {
+                let view = self.dynamic_view.load();
+                let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
+                drop(view);
+                let snapshots = self.subscription_quota_cache.snapshot_for_upstream(
+                    upstream.id,
+                    now_unix_millis(&*self.clock),
+                    max_staleness_secs,
+                );
+                let observations = match window_check.as_ref() {
+                    Some(cc_lb_control::WarmupWindowCheck::Started { observations }) => {
+                        observations.as_slice()
+                    }
+                    _ => match &final_attempt.result {
+                        WarmupDispatchResult::Response { observations, .. } => {
+                            observations.as_slice()
+                        }
+                        _ => &[],
+                    },
+                };
+                let next_evaluation = next_warmup_evaluation_after_success(
+                    upstream.kind,
+                    job.lane,
+                    &snapshots,
+                    observations,
+                    now_i64,
+                );
+                if let Err(error) = self
+                    .write_next_warmup_after_quota_skip(upstream.id, job.lane, next_evaluation)
+                    .await
+                {
+                    tracing::warn!(
+                        upstream_id = %upstream.id,
+                        lane = job.lane.as_str(),
+                        %error,
+                        "manual warmup schedule reconcile failed"
+                    );
+                }
             }
         }
         if !matches!(

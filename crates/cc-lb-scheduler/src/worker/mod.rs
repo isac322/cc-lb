@@ -29,8 +29,8 @@ pub use backend::{PostgresApalisStorage, PostgresSchedulerBackend};
 #[cfg(feature = "sqlite")]
 pub use backend::{SqliteApalisStorage, SqliteSchedulerBackend};
 pub use backend_api::{
-    AdaptiveTaskKeyState, Filter, SchedulerPushTask, SchedulerTaskRow, SchedulerTaskStatusRow,
-    TaskStatus,
+    ActiveAdaptiveTaskSummary, AdaptiveTaskKeyState, Filter, PendingReconcileMode,
+    ReconcileTaskOutcome, SchedulerPushTask, SchedulerTaskRow, SchedulerTaskStatusRow, TaskStatus,
 };
 pub use jobs::{AdaptiveJob, CronJob};
 pub use layers::{AdaptiveWorker, CronWorker, build_cron_worker};

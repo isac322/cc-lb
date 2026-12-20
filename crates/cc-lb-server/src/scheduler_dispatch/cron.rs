@@ -285,26 +285,31 @@ impl SchedulerDispatch {
         // Each lane is seeded independently: a failure listing or seeding one
         // lane must not starve the other.
         let mut first_error = None;
+        let mut reconcile_ids = Vec::new();
         for lane in WarmupLane::ALL {
             let result = async {
                 let upstream_ids = self.list_warmup_watchdog_upstream_ids(lane).await?;
-                run_entity_watchdog(
+                let stats = run_entity_watchdog(
                     &self.backend,
                     WatchdogEntityKind::for_warmup_lane(lane),
                     &upstream_ids,
                     job.tick_unix_secs,
                     unix_secs(self.clock.now()),
                 )
-                .await
+                .await?;
+                Ok::<_, cc_lb_scheduler::error::SchedulerError>((upstream_ids, stats))
             }
             .await;
             match result {
-                Ok(stats) => tracing::info!(
-                    tick_unix_secs = job.tick_unix_secs,
-                    lane = lane.as_str(),
-                    seeded = stats.seeded,
-                    "warmup watchdog completed"
-                ),
+                Ok((upstream_ids, stats)) => {
+                    tracing::info!(
+                        tick_unix_secs = job.tick_unix_secs,
+                        lane = lane.as_str(),
+                        seeded = stats.seeded,
+                        "warmup watchdog completed"
+                    );
+                    reconcile_ids.extend(upstream_ids);
+                }
                 Err(error) => {
                     tracing::warn!(
                         tick_unix_secs = job.tick_unix_secs,
@@ -315,6 +320,17 @@ impl SchedulerDispatch {
                     first_error.get_or_insert(error);
                 }
             }
+        }
+        if !reconcile_ids.is_empty()
+            && let Err(error) = self
+                .reconcile_warmup_schedules_batch(&reconcile_ids, true)
+                .await
+        {
+            tracing::warn!(
+                tick_unix_secs = job.tick_unix_secs,
+                %error,
+                "warmup watchdog schedule reconciliation failed"
+            );
         }
         match first_error {
             Some(error) => Err(error),
@@ -371,13 +387,21 @@ impl SchedulerDispatch {
 
         let traceparent = job.traceparent.as_deref();
         if let Some(upstream_id) = job.upstream_id {
-            self.poll_and_record_oauth_usage(
-                upstream_id,
-                traceparent,
-                0,
-                &OAuthUsagePollBatch::default(),
-            )
-            .await?;
+            let label = self
+                .poll_and_record_oauth_usage(
+                    upstream_id,
+                    traceparent,
+                    0,
+                    &OAuthUsagePollBatch::default(),
+                )
+                .await?;
+            if label == OAuthUsagePollOutcomeLabel::Success
+                && let Err(error) = self
+                    .reconcile_warmup_schedules_batch(&[upstream_id], false)
+                    .await
+            {
+                tracing::warn!(%upstream_id, %error, "warmup reconcile after single oauth usage poll failed");
+            }
             return Ok(JobOutcome::Done);
         }
         let mut upstream_ids = self.list_oauth_usage_poll_upstream_ids().await?;
@@ -417,14 +441,31 @@ impl SchedulerDispatch {
             .collect()
             .await;
         let mut stats = OAuthUsagePollTickStats::default();
+        let mut succeeded_ids = Vec::new();
         for (upstream_id, result) in results {
             match result {
-                Ok(label) => stats.record(label),
+                Ok(label) => {
+                    if label == OAuthUsagePollOutcomeLabel::Success {
+                        succeeded_ids.push(upstream_id);
+                    }
+                    stats.record(label);
+                }
                 Err(error) => {
                     stats.handler_err += 1;
                     tracing::warn!(%upstream_id, %error, "oauth usage poll failed; skipping until next tick");
                 }
             }
+        }
+        if !succeeded_ids.is_empty()
+            && let Err(error) = self
+                .reconcile_warmup_schedules_batch(&succeeded_ids, false)
+                .await
+        {
+            tracing::warn!(
+                tick_unix_secs = job.tick_unix_secs,
+                %error,
+                "warmup reconcile after oauth usage poll tick failed"
+            );
         }
         tracing::info!(
             tick_unix_secs = job.tick_unix_secs,

@@ -549,3 +549,54 @@ async fn upstream_list_and_detail_show_only_dialect_identity() {
         .unwrap();
     assert_eq!(row["warmup_dialect_plugin"], projected);
 }
+
+#[tokio::test]
+async fn disabling_warmup_cancels_pending_warmup_task() {
+    let fixture = support::new_fixture().await;
+    let patch_status = support::send_mutation(
+        fixture.app.clone(),
+        "PATCH",
+        &format!("/admin/v1/upstreams/{}", fixture.upstream_id),
+        "W/\"1\"",
+        Some(json!({ "warmup_enabled": false })),
+    )
+    .await;
+    assert_eq!(patch_status, StatusCode::OK);
+
+    let (status, body) = support::get_json(
+        fixture.app,
+        &format!("/admin/v1/upstreams/{}/warmup", fixture.upstream_id),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        lane(&body, "primary")["next_scheduled_at_unix_secs"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn deleting_upstream_cancels_pending_warmup_tasks_for_both_lanes() {
+    let fixture = support::new_gemini_fixture(GeminiOAuthProfile::Antigravity).await;
+    let delete_status = support::send_mutation(
+        fixture.app,
+        "DELETE",
+        &format!("/admin/v1/upstreams/{}", fixture.upstream_id),
+        "W/\"1\"",
+        None,
+    )
+    .await;
+    assert_eq!(delete_status, StatusCode::NO_CONTENT);
+
+    for lane in WarmupLane::ALL {
+        assert_eq!(
+            fixture
+                .scheduler
+                .next_run_for_upstream(fixture.upstream_id, lane.job_kind())
+                .await
+                .expect("next_run query succeeds"),
+            None,
+            "{lane:?} pending warmup job must be cancelled on soft delete"
+        );
+    }
+}
