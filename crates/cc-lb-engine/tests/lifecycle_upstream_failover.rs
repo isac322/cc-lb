@@ -5624,6 +5624,7 @@ async fn billing_400_stops_key_and_later_requests_skip_it() {
     assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
     let stop = api_key_stop(&fixture, 1).expect("billing stop recorded");
     assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+    assert_eq!(stop.billing_kind.as_deref(), Some("credits_exhausted"));
     assert_eq!(stop.revision, 1);
     assert_eq!(stop.model, "claude-test");
     assert!(api_key_stop(&fixture, 2).is_none());
@@ -5674,9 +5675,11 @@ async fn delayed_quota_without_a_peer_stops_the_upstream() {
             let (status, relayed) = fixture.send_request(openai_responses_request()).await;
             assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(relayed.as_ref(), body);
+            let stop = api_key_stop(&fixture, 1).unwrap();
+            assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
             assert_eq!(
-                api_key_stop(&fixture, 1).unwrap().reason,
-                cc_lb_storage_api::ApiKeyStopReason::Billing
+                stop.billing_kind.as_deref(),
+                Some("openai_credit_balance_exhausted")
             );
             assert_eq!(
                 fixture.send_request(openai_responses_request()).await.0,
@@ -5707,9 +5710,11 @@ async fn delayed_wif_billing_with_healthy_peer_records_stop_after_fallback() {
     tokio::time::timeout(Duration::from_secs(1), view.api_key_stops.changed())
         .await
         .expect("deferred provider billing rejection records a stop");
+    let stop = api_key_stop(&fixture, 1).unwrap();
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
     assert_eq!(
-        api_key_stop(&fixture, 1).unwrap().reason,
-        cc_lb_storage_api::ApiKeyStopReason::Billing
+        stop.billing_kind.as_deref(),
+        Some("openai_insufficient_quota")
     );
     assert_eq!(
         fixture.send_request(openai_responses_request()).await.0,
@@ -5824,8 +5829,10 @@ async fn billing_402_exhaustion_keeps_provider_status_and_stops_every_key() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(body, Bytes::from_static(ANTHROPIC_BILLING_402_BODY));
     assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
-    assert!(api_key_stop(&fixture, 1).is_some());
-    assert!(api_key_stop(&fixture, 2).is_some());
+    for id in [1, 2] {
+        let stop = api_key_stop(&fixture, id).expect("billing stop recorded");
+        assert_eq!(stop.billing_kind.as_deref(), Some("billing_error"));
+    }
 }
 
 #[tokio::test]
@@ -5842,6 +5849,7 @@ async fn openai_invalid_key_401_stops_key_and_later_requests_skip_it() {
     assert_eq!(status, StatusCode::OK);
     let stop = api_key_stop(&fixture, 1).expect("invalid stop recorded");
     assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Invalid);
+    assert_eq!(stop.billing_kind, None);
 
     let (status, _body) = fixture.send_request(openai_responses_request()).await;
     assert_eq!(status, StatusCode::OK);
@@ -6022,8 +6030,10 @@ async fn xai_spending_limit_403_stops_key_within_xai() {
         vec![host("xai-first"), host("xai-second"), host("xai-second")]
     );
     assert_eq!(
-        api_key_stop(&fixture, 2).map(|stop| stop.reason),
-        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+        api_key_stop(&fixture, 2)
+            .and_then(|stop| stop.billing_kind)
+            .as_deref(),
+        Some("xai_spending_limit")
     );
 }
 
@@ -6062,26 +6072,30 @@ fn wif_request(kind: UpstreamKind) -> Request<Bytes> {
 async fn wif_provider_billing_stops_upstream_and_repeated_requests_use_safe_peer() {
     const OPENAI_BILLING: &[u8] = br#"{"error":{"code":"insufficient_quota"}}"#;
     const GOOGLE_BILLING: &[u8] = br#"{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED","domain":"googleapis.com"}]}}"#;
-    for (kind, status, body) in [
+    for (kind, status, body, billing_kind) in [
         (
             UpstreamKind::AnthropicApiKey,
             StatusCode::BAD_REQUEST,
             CREDIT_BALANCE_BODY,
+            "credits_exhausted",
         ),
         (
             UpstreamKind::OpenaiApiKey,
             StatusCode::TOO_MANY_REQUESTS,
             OPENAI_BILLING,
+            "openai_insufficient_quota",
         ),
         (
             UpstreamKind::GeminiApiKey,
             StatusCode::FORBIDDEN,
             GOOGLE_BILLING,
+            "gemini_billing_disabled",
         ),
         (
             UpstreamKind::VertexCredential,
             StatusCode::FORBIDDEN,
             GOOGLE_BILLING,
+            "gemini_billing_disabled",
         ),
     ] {
         let fixture = Fixture::new(vec![
@@ -6096,6 +6110,7 @@ async fn wif_provider_billing_stops_upstream_and_repeated_requests_use_safe_peer
         );
         let stop = api_key_stop(&fixture, 1).expect("billing exclusion recorded");
         assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+        assert_eq!(stop.billing_kind.as_deref(), Some(billing_kind));
         assert_eq!(stop.revision, 1);
         assert!(!stop.model.is_empty());
         assert!(api_key_stop(&fixture, 2).is_none());

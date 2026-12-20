@@ -41,6 +41,8 @@ impl UpstreamStore for MemoryUpstreamStore {
             };
         let record = UpstreamRecord {
             owner_epoch: 0,
+            billing_identity_revision: 1,
+            wif_auth_revision: 0,
             vertex: create.vertex,
             vertex_credential_type: create.vertex_credential_type,
             vertex_quota_project_id: create.vertex_quota_project_id,

@@ -17,7 +17,7 @@ import {
 
 const mutateAsync = vi.fn();
 vi.mock('../../../lib/queries', () => ({
-  useRecheckApiKey: () => ({ mutateAsync, isPending: false }),
+  useWifRecheck: () => ({ mutateAsync, isPending: false }),
 }));
 
 const upstream: Upstream = {
@@ -86,7 +86,7 @@ let client: QueryClient;
 beforeEach(() => {
   vi.useFakeTimers();
   mutateAsync.mockReset();
-  mutateAsync.mockResolvedValue({ verdict: 'ok' });
+  mutateAsync.mockResolvedValue('ok');
   client = new QueryClient();
 });
 afterEach(() => {
@@ -176,11 +176,10 @@ test('setup progress counts only live facts', () => {
   ).toBeDefined();
 });
 
-test('opening the guide checks right away, then on a cadence', async () => {
+test('opening the guide gives setup instructions without checking the credential', async () => {
   render(guide({}));
   await settle();
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
-  expect(mutateAsync).toHaveBeenCalledWith('synthetic-wif');
+  expect(mutateAsync).not.toHaveBeenCalled();
   // The values to paste: the rule, and only the scope to add (the rule may
   // hold scopes the token lacks, so never a full replacement line).
   expect(
@@ -193,68 +192,59 @@ test('opening the guide checks right away, then on a cadence', async () => {
   expect(screen.queryByText(/an Admin\./)).toBeNull();
 
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(300_000);
   });
-  expect(mutateAsync).toHaveBeenCalledTimes(2);
+  expect(mutateAsync).not.toHaveBeenCalled();
 });
 
-test('Check now re-checks at once', async () => {
+test('Check now checks once and does not claim the scope was observed', async () => {
   render(guide({}));
+  fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
   await settle();
+  expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+    id: 'synthetic-wif',
+    signal: expect.any(AbortSignal),
+  });
+  expect(screen.getByTestId('usage-link-status').textContent).toContain(
+    'The org:admin scope has not been observed yet.',
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300_000);
+  });
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
+});
+
+test('closing the guide stops waiting for an explicitly requested check', async () => {
+  const result = Promise.withResolvers<string>();
+  mutateAsync.mockReturnValueOnce(result.promise);
+  const { rerender } = render(guide({}));
+  fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
+  await settle();
+  const [{ signal }] = mutateAsync.mock.calls[0]!;
+  rerender(guide({ open: false }));
+  expect(signal.aborted).toBe(true);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
+});
+
+test('a failed credential check waits for the operator to retry', async () => {
+  mutateAsync.mockResolvedValueOnce('rejected');
+  render(guide({}));
+  fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
+  await settle();
+  expect(screen.getByRole('alert').textContent).toContain(
+    'Review the identity and provider exchange configuration',
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(300_000);
+  });
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button', { name: 'Check now' }));
   await settle();
   expect(mutateAsync).toHaveBeenCalledTimes(2);
-});
-
-test('closing the guide stops checking', async () => {
-  const { rerender } = render(guide({}));
-  await settle();
-  rerender(guide({ open: false }));
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(60_000);
-  });
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
-});
-
-test('a hidden tab pauses checks until it is visible again', async () => {
-  render(guide({}));
-  await settle();
-  const visibility = vi
-    .spyOn(document, 'visibilityState', 'get')
-    .mockReturnValue('hidden');
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(60_000);
-  });
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
-  visibility.mockReturnValue('visible');
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(1_000);
-  });
-  expect(mutateAsync).toHaveBeenCalledTimes(2);
-  visibility.mockRestore();
-});
-
-test('a failed check is shown and retried', async () => {
-  mutateAsync.mockRejectedValueOnce(new Error('exchange refused'));
-  render(guide({}));
-  await settle();
-  expect(screen.getByRole('alert').textContent).toContain('exchange refused');
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(10_000);
-  });
-  expect(mutateAsync).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole('alert')).toBeNull();
-});
-
-test('a scope still missing after two minutes asks to check the save', async () => {
-  render(guide({}));
-  await settle();
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(120_000);
-  });
-  expect(screen.getByTestId('usage-link-status').textContent).toContain(
-    'make sure you saved',
-  );
 });
 
 test('without Re-check access the guide never calls it', async () => {
@@ -288,8 +278,8 @@ test('success waits for an observed report, however slow', async () => {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(90_000);
   });
-  // The scope is in: no more re-checks, and no premature success.
-  expect(mutateAsync).toHaveBeenCalledTimes(1);
+  // The scope is in: no implicit re-check and no premature success.
+  expect(mutateAsync).not.toHaveBeenCalled();
   expect(status()).toContain('Re-check in the Workload identity section');
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
 

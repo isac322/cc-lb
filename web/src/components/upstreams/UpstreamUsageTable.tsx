@@ -25,6 +25,7 @@ import type {
 import {
   isPermissionDenied,
   isXaiQuotaWindow,
+  WIF_RECONFIGURATION_REQUIRED,
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../../lib/api';
@@ -735,7 +736,11 @@ function NameCell({ row }: { row: UpstreamUsageRow }) {
                 : 'text-text-muted',
           )}
           data-testid="usage-row-status"
-          title={row.runtimeError ?? text}
+          title={
+            row.runtimeError === WIF_RECONFIGURATION_REQUIRED
+              ? text
+              : (row.runtimeError ?? text)
+          }
         >
           <span
             aria-hidden="true"

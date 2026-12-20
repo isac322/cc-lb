@@ -14,6 +14,7 @@
 
 use cc_lb_storage_api::{
     ApiKeyStopReason, CredentialKind, CredentialMode, UpstreamKind, UpstreamRecord,
+    UpstreamRequestOutcome,
 };
 use http::StatusCode;
 use serde_json::Value;
@@ -47,6 +48,22 @@ const OPENAI_RATE_CODES: [&str; 2] = ["rate_limit_exceeded", "slow_down"];
 
 const GOOGLE_ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 
+/// Provider evidence that passed the strict routing exclusion classifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiKeyStopEvidence {
+    Invalid,
+    Billing(BillingStopKind),
+}
+
+impl ApiKeyStopEvidence {
+    pub const fn reason(self) -> ApiKeyStopReason {
+        match self {
+            Self::Invalid => ApiKeyStopReason::Invalid,
+            Self::Billing(_) => ApiKeyStopReason::Billing,
+        }
+    }
+}
+
 /// Whether this credential mode can be stopped for the given provider evidence.
 pub fn stop_applies(upstream: &UpstreamRecord, reason: ApiKeyStopReason) -> bool {
     match upstream.credential_mode {
@@ -56,12 +73,26 @@ pub fn stop_applies(upstream: &UpstreamRecord, reason: ApiKeyStopReason) -> bool
     }
 }
 
+/// Whether evidence from a spec revision still applies to this upstream.
+/// Billing evidence survives non-identity changes; invalid-key evidence is
+/// tied to the exact revision.
+pub fn stop_matches_revision(
+    upstream: &UpstreamRecord,
+    reason: ApiKeyStopReason,
+    observed_revision: u64,
+) -> bool {
+    observed_revision == upstream.revision
+        || (reason == ApiKeyStopReason::Billing
+            && upstream.billing_identity_revision != 0
+            && (upstream.billing_identity_revision..upstream.revision).contains(&observed_revision))
+}
+
 /// Classifies a response and discards reasons that do not apply to the upstream.
 pub fn classify_for_upstream(
     upstream: &UpstreamRecord,
     status: u16,
     body: &[u8],
-) -> Option<ApiKeyStopReason> {
+) -> Option<ApiKeyStopEvidence> {
     let possible_reason = if status == 401 {
         ApiKeyStopReason::Invalid
     } else {
@@ -70,7 +101,7 @@ pub fn classify_for_upstream(
     if !stop_applies(upstream, possible_reason) {
         return None;
     }
-    classify(upstream.kind, status, body).filter(|reason| stop_applies(upstream, *reason))
+    classify(upstream.kind, status, body).filter(|stop| stop_applies(upstream, stop.reason()))
 }
 
 /// Classifies an already parsed response under the same credential-mode policy.
@@ -78,18 +109,17 @@ pub fn classify_value_for_upstream(
     upstream: &UpstreamRecord,
     status: u16,
     value: &Value,
-) -> Option<ApiKeyStopReason> {
-    classify_value(upstream.kind, status, value).filter(|reason| stop_applies(upstream, *reason))
+) -> Option<ApiKeyStopEvidence> {
+    classify_value(upstream.kind, status, value)
+        .filter(|stop| stop_applies(upstream, stop.reason()))
 }
 
 /// Classifies a terminal non-success response from an API-key upstream.
 ///
 /// Returns `None` for OAuth upstreams, non-4xx statuses, non-JSON bodies, and
 /// every response without explicit invalid-key or billing evidence.
-pub fn classify(kind: UpstreamKind, status: u16, body: &[u8]) -> Option<ApiKeyStopReason> {
-    if !matches!(kind.credential_kind(), cc_lb_domain::CredentialKind::ApiKey)
-        || !(400..500).contains(&status)
-    {
+pub fn classify(kind: UpstreamKind, status: u16, body: &[u8]) -> Option<ApiKeyStopEvidence> {
+    if kind.credential_kind() != CredentialKind::ApiKey || !(400..500).contains(&status) {
         return None;
     }
     let value: Value = sonic_rs::from_slice(body).ok()?;
@@ -97,8 +127,12 @@ pub fn classify(kind: UpstreamKind, status: u16, body: &[u8]) -> Option<ApiKeySt
 }
 
 /// Reuse an already parsed error, including Responses `response.failed` frames.
-pub fn classify_value(kind: UpstreamKind, status: u16, value: &Value) -> Option<ApiKeyStopReason> {
-    if kind.credential_kind() != cc_lb_domain::CredentialKind::ApiKey {
+pub fn classify_value(
+    kind: UpstreamKind,
+    status: u16,
+    value: &Value,
+) -> Option<ApiKeyStopEvidence> {
+    if kind.credential_kind() != CredentialKind::ApiKey || !(400..500).contains(&status) {
         return None;
     }
     let envelope = value
@@ -107,9 +141,31 @@ pub fn classify_value(kind: UpstreamKind, status: u16, value: &Value) -> Option<
         .unwrap_or(value);
     let fields = ErrorFields::from_value(envelope);
     if is_invalid_key(kind, status, &fields) {
-        return Some(ApiKeyStopReason::Invalid);
+        return Some(ApiKeyStopEvidence::Invalid);
     }
-    is_billing(kind, status, &fields).then_some(ApiKeyStopReason::Billing)
+    billing_kind(kind, status, &fields).map(ApiKeyStopEvidence::Billing)
+}
+
+/// Classifies a historical upstream outcome using only retained provider
+/// fields. ErrorInfo details are not retained, so a generic 403 cannot
+/// reconstruct a Gemini billing-disabled stop.
+pub fn classify_recorded_billing(
+    kind: UpstreamKind,
+    outcome: &UpstreamRequestOutcome,
+) -> Option<BillingStopKind> {
+    if kind.credential_kind() != CredentialKind::ApiKey {
+        return None;
+    }
+    let fields = ErrorFields {
+        // A retained native Anthropic type and an anchored billing message
+        // are the available legacy evidence; the outer envelope was dropped.
+        typed_envelope: true,
+        error_type: outcome.upstream_error_type.as_deref().map(str::trim),
+        code: outcome.upstream_error_code.as_deref().map(str::trim),
+        message: outcome.upstream_error_message.as_deref().map(str::trim),
+        details: &[],
+    };
+    billing_kind(kind, outcome.status, &fields)
 }
 
 /// Provider error fields borrowed from either the nested
@@ -228,41 +284,76 @@ fn is_invalid_key(kind: UpstreamKind, status: u16, fields: &ErrorFields<'_>) -> 
     }
 }
 
-fn is_billing(kind: UpstreamKind, status: u16, fields: &ErrorFields<'_>) -> bool {
+fn billing_kind(
+    kind: UpstreamKind,
+    status: u16,
+    fields: &ErrorFields<'_>,
+) -> Option<BillingStopKind> {
     match kind.provider() {
         cc_lb_storage_api::Provider::Anthropic => match status {
-            400 => {
-                fields.is_anthropic("invalid_request_error", ANTHROPIC_CREDIT_BALANCE_PREFIX)
-                    || fields.is_anthropic("invalid_request_error", ANTHROPIC_SPEND_LIMIT_PREFIX)
-                    || fields
-                        .is_anthropic("invalid_request_error", ANTHROPIC_WORKSPACE_LIMIT_PREFIX)
+            // The matching prefix is authoritative. Text that follows it
+            // cannot reinterpret a spend stop as a credit-balance stop.
+            400 if fields
+                .is_anthropic("invalid_request_error", ANTHROPIC_CREDIT_BALANCE_PREFIX) =>
+            {
+                Some(BillingStopKind::CreditsExhausted)
             }
-            402 => fields.typed_envelope && fields.error_type == Some("billing_error"),
-            429 => fields.is_anthropic("rate_limit_error", ANTHROPIC_TIER_CAP_PREFIX),
-            _ => false,
+            400 if fields.is_anthropic("invalid_request_error", ANTHROPIC_SPEND_LIMIT_PREFIX)
+                || fields
+                    .is_anthropic("invalid_request_error", ANTHROPIC_WORKSPACE_LIMIT_PREFIX) =>
+            {
+                Some(BillingStopKind::SpendLimit)
+            }
+            402 if fields.typed_envelope && fields.error_type == Some("billing_error") => {
+                Some(BillingStopKind::BillingError)
+            }
+            429 if fields.is_anthropic("rate_limit_error", ANTHROPIC_TIER_CAP_PREFIX) => {
+                Some(BillingStopKind::TierSpendCap)
+            }
+            _ => None,
         },
         cc_lb_storage_api::Provider::Openai => {
-            status == 429
-                && (fields
+            let explicit_code = fields
+                .code
+                .is_some_and(|code| OPENAI_BILLING_CODES.contains(&code));
+            let quota_type = fields.error_type == Some("insufficient_quota")
+                && !fields
                     .code
-                    .is_some_and(|code| OPENAI_BILLING_CODES.contains(&code))
-                    || (fields.error_type == Some("insufficient_quota")
-                        && !fields
-                            .code
-                            .is_some_and(|code| OPENAI_RATE_CODES.contains(&code))))
+                    .is_some_and(|code| OPENAI_RATE_CODES.contains(&code));
+            if status != 429 || !(explicit_code || quota_type) {
+                return None;
+            }
+            // An exact provider code remains sufficient without error.type.
+            Some(
+                classify_billing_stop(
+                    kind,
+                    status,
+                    Some("insufficient_quota"),
+                    fields.code,
+                    fields.message,
+                )
+                .unwrap_or(
+                    if fields.code == Some("api_key_spend_limit_exceeded") {
+                        BillingStopKind::OpenaiApiKeySpendLimitExceeded
+                    } else {
+                        BillingStopKind::OpenaiInsufficientQuota
+                    },
+                ),
+            )
         }
         // Gemini documents `FAILED_PRECONDITION` for many non-billing
         // prerequisites, so only payment-required and `BILLING_DISABLED` count.
         cc_lb_storage_api::Provider::Gemini => {
-            (status == 403 && fields.has_reason("BILLING_DISABLED"))
-                || shared_billing_kind(kind, status, fields)
-                    == Some(BillingStopKind::GeminiPaymentRequired)
+            if status == 403 && fields.has_reason("BILLING_DISABLED") {
+                return Some(BillingStopKind::GeminiBillingDisabled);
+            }
+            shared_billing_kind(kind, status, fields)
+                .filter(|kind| *kind == BillingStopKind::GeminiPaymentRequired)
         }
         // A zero-RPM 429 is not billing proof and may be model-scoped; it stays
         // a diagnostic-only signal instead of a whole-upstream stop.
-        cc_lb_storage_api::Provider::Xai => {
-            shared_billing_kind(kind, status, fields) == Some(BillingStopKind::XaiSpendingLimit)
-        }
+        cc_lb_storage_api::Provider::Xai => shared_billing_kind(kind, status, fields)
+            .filter(|kind| *kind == BillingStopKind::XaiSpendingLimit),
     }
 }
 
@@ -285,7 +376,7 @@ mod tests {
         expected: Option<ApiKeyStopReason>,
     ) {
         assert_eq!(
-            classify(kind, status, body.as_bytes()),
+            classify(kind, status, body.as_bytes()).map(ApiKeyStopEvidence::reason),
             expected,
             "{kind:?} {status} {body}"
         );
@@ -330,34 +421,37 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_billing_stops_classify_as_billing() {
-        for (status, body) in [
+    fn anthropic_billing_stops_keep_the_exact_reason() {
+        for (status, body, kind) in [
             (
                 400,
                 r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}"#,
+                BillingStopKind::CreditsExhausted,
             ),
             (
                 400,
                 r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified API usage limits. You will regain access on 2027-01-01 at 00:00 UTC."}}"#,
+                BillingStopKind::SpendLimit,
             ),
             (
                 400,
-                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits."}}"#,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your specified workspace API usage limits. Check your credit balance."}}"#,
+                BillingStopKind::SpendLimit,
             ),
             (
                 402,
                 r#"{"type":"error","error":{"type":"billing_error","message":"There is an issue with your billing information."}}"#,
+                BillingStopKind::BillingError,
             ),
             (
                 429,
                 r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits for this month."}}"#,
+                BillingStopKind::TierSpendCap,
             ),
         ] {
-            assert_classifies(
-                UpstreamKind::AnthropicApiKey,
-                status,
-                body,
-                Some(ApiKeyStopReason::Billing),
+            assert_eq!(
+                classify(UpstreamKind::AnthropicApiKey, status, body.as_bytes()),
+                Some(ApiKeyStopEvidence::Billing(kind)),
             );
         }
     }
@@ -519,24 +613,50 @@ mod tests {
     }
 
     #[test]
-    fn openai_documented_billing_codes_classify_as_billing() {
-        for code in OPENAI_BILLING_CODES {
-            let body = format!(
-                r#"{{"error":{{"message":"billing","type":"insufficient_quota","param":null,"code":"{code}"}}}}"#
-            );
-            assert_classifies(
-                UpstreamKind::OpenaiApiKey,
-                429,
-                &body,
-                Some(ApiKeyStopReason::Billing),
+    fn openai_documented_billing_codes_keep_the_exact_reason_even_without_type() {
+        for (code, kind) in [
+            (
+                "insufficient_quota",
+                BillingStopKind::OpenaiInsufficientQuota,
+            ),
+            (
+                "credit_balance_exhausted",
+                BillingStopKind::OpenaiCreditBalanceExhausted,
+            ),
+            (
+                "organization_spend_limit_exceeded",
+                BillingStopKind::OpenaiOrganizationSpendLimitExceeded,
+            ),
+            (
+                "project_spend_limit_exceeded",
+                BillingStopKind::OpenaiProjectSpendLimitExceeded,
+            ),
+            (
+                "organization_usage_limit_exceeded",
+                BillingStopKind::OpenaiOrganizationUsageLimitExceeded,
+            ),
+            (
+                "api_key_spend_limit_exceeded",
+                BillingStopKind::OpenaiApiKeySpendLimitExceeded,
+            ),
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+            assert_eq!(
+                classify(UpstreamKind::OpenaiApiKey, 429, body.as_bytes()),
+                Some(ApiKeyStopEvidence::Billing(kind)),
+                "{code}",
             );
             assert_classifies(UpstreamKind::OpenaiApiKey, 400, &body, None);
         }
-        assert_classifies(
-            UpstreamKind::OpenaiApiKey,
-            429,
-            r#"{"error":{"message":"quota","type":"insufficient_quota","code":null}}"#,
-            Some(ApiKeyStopReason::Billing),
+        assert_eq!(
+            classify(
+                UpstreamKind::OpenaiApiKey,
+                429,
+                br#"{"error":{"type":"insufficient_quota","code":null}}"#,
+            ),
+            Some(ApiKeyStopEvidence::Billing(
+                BillingStopKind::OpenaiInsufficientQuota
+            )),
         );
     }
 
@@ -577,7 +697,7 @@ mod tests {
                     format!("google.cloud.aiplatform.{version}.PredictionService.{method}").into();
                 assert_eq!(
                     classify_value(kind, 401, &error),
-                    Some(ApiKeyStopReason::Invalid)
+                    Some(ApiKeyStopEvidence::Invalid)
                 );
             }
         }
@@ -653,22 +773,22 @@ mod tests {
     }
 
     #[test]
-    fn gemini_payment_and_billing_disabled_classify_as_billing() {
-        for (status, body) in [
+    fn gemini_distinguishes_payment_required_from_billing_disabled() {
+        for (status, body, kind) in [
             (
                 402,
                 r#"{"error":{"code":"payment_required","message":"Your Prepay credit balance is depleted."}}"#,
+                BillingStopKind::GeminiPaymentRequired,
             ),
             (
                 403,
                 r#"{"error":{"code":403,"message":"This API method requires billing to be enabled.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED","domain":"googleapis.com"}]}}"#,
+                BillingStopKind::GeminiBillingDisabled,
             ),
         ] {
-            assert_classifies(
-                UpstreamKind::GeminiApiKey,
-                status,
-                body,
-                Some(ApiKeyStopReason::Billing),
+            assert_eq!(
+                classify(UpstreamKind::GeminiApiKey, status, body.as_bytes()),
+                Some(ApiKeyStopEvidence::Billing(kind)),
             );
         }
     }
@@ -687,11 +807,15 @@ mod tests {
             r#"{"code":"invalid-argument","error":"Model not found"}"#,
             None,
         );
-        assert_classifies(
-            UpstreamKind::XaiApiKey,
-            403,
-            r#"{"code":"personal-team-blocked:spending-limit"}"#,
-            Some(ApiKeyStopReason::Billing),
+        assert_eq!(
+            classify(
+                UpstreamKind::XaiApiKey,
+                403,
+                br#"{"code":"personal-team-blocked:spending-limit"}"#,
+            ),
+            Some(ApiKeyStopEvidence::Billing(
+                BillingStopKind::XaiSpendingLimit
+            )),
         );
         assert_classifies(
             UpstreamKind::XaiApiKey,
@@ -721,6 +845,82 @@ mod tests {
             r#"{"code":"spending-limit"}"#,
             None,
         );
+    }
+
+    #[test]
+    fn recorded_outcomes_require_native_billing_evidence() {
+        let outcome =
+            |status, error_type: &str, code: &str, message: &str| UpstreamRequestOutcome {
+                status,
+                model: None,
+                upstream_error_type: Some(error_type.to_owned()),
+                upstream_error_code: Some(code.to_owned()),
+                upstream_error_message: Some(message.to_owned()),
+                observed_at_unix_ms: 1,
+            };
+        for (kind, outcome, expected) in [
+            (
+                UpstreamKind::AnthropicApiKey,
+                outcome(
+                    400,
+                    "invalid_request_error",
+                    "",
+                    ANTHROPIC_CREDIT_BALANCE_PREFIX,
+                ),
+                Some(BillingStopKind::CreditsExhausted),
+            ),
+            (
+                UpstreamKind::AnthropicApiKey,
+                outcome(
+                    400,
+                    "invalid_request_error",
+                    "",
+                    "Validation failed: Your credit balance is too low to access the Anthropic API",
+                ),
+                None,
+            ),
+            (
+                UpstreamKind::AnthropicApiKey,
+                outcome(402, "api_error", "", ""),
+                None,
+            ),
+            (
+                UpstreamKind::OpenaiApiKey,
+                outcome(429, "", "project_spend_limit_exceeded", ""),
+                Some(BillingStopKind::OpenaiProjectSpendLimitExceeded),
+            ),
+            (
+                UpstreamKind::OpenaiApiKey,
+                outcome(429, "insufficient_quota", "rate_limit_exceeded", ""),
+                None,
+            ),
+            (
+                UpstreamKind::GeminiApiKey,
+                outcome(
+                    403,
+                    "PERMISSION_DENIED",
+                    "",
+                    "This method requires billing to be enabled",
+                ),
+                None,
+            ),
+            (
+                UpstreamKind::VertexCredential,
+                outcome(400, "FAILED_PRECONDITION", "", "Billing must be enabled"),
+                None,
+            ),
+            (
+                UpstreamKind::XaiApiKey,
+                outcome(403, "", "personal-team-blocked:spending-limit", ""),
+                Some(BillingStopKind::XaiSpendingLimit),
+            ),
+        ] {
+            assert_eq!(
+                classify_recorded_billing(kind, &outcome),
+                expected,
+                "{kind:?}"
+            );
+        }
     }
 
     #[test]

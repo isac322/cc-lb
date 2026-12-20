@@ -148,6 +148,7 @@ import {
 import {
   QuotaFreshnessCaption,
   upstreamHealth,
+  WIF_AUTH_BLOCKED_LABEL,
 } from '../components/upstreams/upstreamHealth';
 import { WifDetailSection } from '../components/upstreams/WifDetailSection';
 import { WarmupCardMinimal } from '../components/upstreams/warmup/WarmupCardMinimal';
@@ -159,6 +160,7 @@ import {
   keyUsageProvenance,
   type OrganizationMetadataInner,
   type UpstreamOAuthStatusResponse,
+  WIF_RECONFIGURATION_REQUIRED,
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
@@ -448,6 +450,8 @@ function rowProblem(
   if (row.nudge) return { tone: row.nudge.tone, label: row.nudge.label };
   if (isMissingCredentialError(row.upstream.status.last_apply_error))
     return { tone: 'warn', label: 'Needs credential' };
+  if (row.upstream.status.last_apply_error === WIF_RECONFIGURATION_REQUIRED)
+    return { tone: 'danger', label: WIF_AUTH_BLOCKED_LABEL };
   if (
     row.upstream.kind !== 'anthropic_oauth' &&
     row.upstream.kind.endsWith('_oauth') &&
@@ -1101,7 +1105,10 @@ function UpstreamsPage() {
               !upstream.enabled ? 'Disabled' : null,
               problem?.label,
               factsText ? `${factsText} used` : null,
-              oauth && provider !== 'anthropic' ? null : row.runtimeError,
+              (oauth && provider !== 'anthropic') ||
+              row.runtimeError === WIF_RECONFIGURATION_REQUIRED
+                ? null
+                : row.runtimeError,
             ]
               .filter(Boolean)
               .join('\n'),
@@ -1905,6 +1912,7 @@ export function DetailView({
     isApiKey || isWif || isVertexCredential ? upstream.id : null,
     range,
     range === '7d' || range === '24h' ? 'hour' : 'minute',
+    isWif ? upstream.spec_revision : undefined,
   );
   // One inline editor at a time in the pane, so one primary Save.
   const [activeEditor, setActiveEditor] = useState<
@@ -2868,9 +2876,11 @@ export function DetailView({
     isMissingCredentialError(upstream.status.last_apply_error) ||
     isMissingCredentialError(upstreamRuntimeStatus?.last_apply_error);
   const applyError =
-    isSubscription || credentialMissing
+    isSubscription || credentialMissing || isWif
       ? null
       : upstreamRuntimeStatus?.last_apply_error;
+  const wifAuthBlocked =
+    isWif && upstream.status.last_apply_error === WIF_RECONFIGURATION_REQUIRED;
   const refreshFailing =
     isSubscription &&
     upstream.kind !== 'anthropic_oauth' &&
@@ -2917,6 +2927,7 @@ export function DetailView({
             // notice below owns the diagnosis, the header stays quiet.
             status={
               headerHealth.tone === 'danger' &&
+              !wifAuthBlocked &&
               !reconnectNudge &&
               !keyNotice ? (
                 <StatusBadge tone="danger" label={headerHealth.label} />
@@ -3094,6 +3105,15 @@ export function DetailView({
                     : undefined
                 }
                 isVertexWif={isWif && upstream.kind === 'vertex_credential'}
+                wifBillingRecovery={
+                  !isWif
+                    ? undefined
+                    : !upstream.enabled
+                      ? 'disabled'
+                      : wifAuthBlocked
+                        ? 'auth_blocked'
+                        : 'eligible'
+                }
                 openaiOrgId={
                   upstream.openai_org_id ?? keyAccess?.openai_org_id ?? null
                 }
@@ -3534,8 +3554,10 @@ export function DetailView({
               canRecheck={canRecheck}
               canSwitchToStoredSecret={canReplace}
               applyErrorOverride={
-                upstream.status.last_apply_error ??
-                upstreamRuntimeStatus?.last_apply_error
+                upstreamRuntimeStatus?.last_apply_error ===
+                WIF_RECONFIGURATION_REQUIRED
+                  ? undefined
+                  : upstreamRuntimeStatus?.last_apply_error
               }
               endpointEditing={activeEditor === 'endpoint'}
               onEndpointEditingChange={editorToggle('endpoint')}

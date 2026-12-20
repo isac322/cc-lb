@@ -1361,6 +1361,9 @@ async fn read_only_keepalive_official_header_only_has_no_eligible_prefix()
 #[tokio::test]
 async fn stopped_openai_key_cannot_renew_an_existing_snapshot()
 -> Result<(), Box<dyn std::error::Error>> {
+    use cc_lb_control::anthropic_api_key::billing::BillingStopKind;
+    use cc_lb_control::api_key_stop::ApiKeyStopEvidence;
+
     let mut fixture = billing_keepalive_observation_fixture(
         UpstreamKind::OpenaiApiKey,
         Some("https://api.openai.com"),
@@ -1376,7 +1379,7 @@ async fn stopped_openai_key_cannot_renew_an_existing_snapshot()
         .unwrap();
     fixture.dispatcher.dynamic_view.load().api_key_stops.record(
         &upstream,
-        cc_lb_storage_api::ApiKeyStopReason::Billing,
+        ApiKeyStopEvidence::Billing(BillingStopKind::OpenaiInsufficientQuota),
         "gpt-4.1",
     );
     let outcome = fixture
@@ -1427,6 +1430,10 @@ async fn wif_renewal_billing_rejection_blocks_later_renewals()
     assert!(matches!(&outcome, DispatchOutcome::Error(reason) if reason.starts_with("status=429")));
     let view = fixture.dispatcher.dynamic_view.load();
     assert!(view.api_key_stops.is_blocked(&upstream));
+    assert_eq!(
+        view.api_key_stops.pending()[0].billing_kind.as_deref(),
+        Some("openai_insufficient_quota")
+    );
     let outcome = fixture
         .dispatcher
         .dispatch(&fixture.snapshot, context())

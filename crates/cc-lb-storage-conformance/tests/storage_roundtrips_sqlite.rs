@@ -788,6 +788,30 @@ fn price_catalog_corrupted_payload_hash_is_rejected_sqlite() {
     );
 }
 
+#[test]
+fn wif_billing_identity_fence_sqlite() {
+    run_sqlite_scenario(
+        "wif_billing_identity_fence",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::billing_fence,
+    );
+}
+
+#[test]
+fn wif_vertex_target_parity_sqlite() {
+    run_sqlite_scenario(
+        "wif_vertex_target_parity",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::vertex_target_parity,
+    );
+}
+
+#[test]
+fn wif_verified_recovery_sqlite() {
+    run_sqlite_scenario(
+        "wif_verified_recovery",
+        cc_lb_storage_conformance::scenarios::wif_identity_fences::verified_recovery,
+    );
+}
+
 macro_rules! upstream_api_key_stop_store_sqlite_test {
     ($test_name:ident, $scenario:ident) => {
         #[test]
@@ -835,6 +859,14 @@ upstream_api_key_stop_store_sqlite_test!(
 upstream_api_key_stop_store_sqlite_test!(
     wif_billing_stop_follows_identity_sqlite,
     wif_billing_stop_follows_identity
+);
+upstream_api_key_stop_store_sqlite_test!(
+    wif_backfill_is_one_shot_and_identity_fenced_sqlite,
+    wif_backfill_is_one_shot_and_identity_fenced
+);
+upstream_api_key_stop_store_sqlite_test!(
+    wif_delegated_exchange_restores_only_the_claimed_credential_sqlite,
+    wif_delegated_exchange_restores_only_the_claimed_credential
 );
 upstream_api_key_stop_store_sqlite_test!(
     wif_terminal_auth_suspends_automated_requests_sqlite,

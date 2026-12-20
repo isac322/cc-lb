@@ -1,8 +1,13 @@
-import type { QuotaSnapshot } from '../../lib/api';
+import {
+  type QuotaSnapshot,
+  WIF_RECONFIGURATION_REQUIRED,
+} from '../../lib/api';
 import type { OAuthReconnectNudge } from '../../lib/oauthReconnect';
 import { isMissingCredentialError } from '../../lib/providers';
 import { cx } from '../ui/primitives';
 import { QuotaObservedAt } from './QuotaObservedAt';
+
+export const WIF_AUTH_BLOCKED_LABEL = 'WIF needs reconfiguration';
 
 export interface UpstreamHealth {
   tone: 'ok' | 'danger' | 'warn' | 'neutral';
@@ -22,6 +27,8 @@ export function upstreamHealth(
 ): UpstreamHealth {
   if (nudge) return { tone: nudge.tone, label: nudge.label };
   if (!enabled) return { tone: 'neutral', label: 'Disabled' };
+  if (applyError === WIF_RECONFIGURATION_REQUIRED)
+    return { tone: 'danger', label: WIF_AUTH_BLOCKED_LABEL };
   if (isMissingCredentialError(applyError))
     return { tone: 'warn', label: 'No credential' };
   if (runtimeStatus === 'error') return { tone: 'danger', label: 'Error' };

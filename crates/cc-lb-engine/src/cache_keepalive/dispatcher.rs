@@ -314,7 +314,7 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
             Ok(Ok((status, headers, body, _))) => {
                 let decoded = decode_provider_error(&headers, &body);
                 let parsed = sonic_rs::from_slice::<Value>(&decoded).ok();
-                if let Some(reason) = parsed.as_ref().and_then(|error| {
+                if let Some(stop) = parsed.as_ref().and_then(|error| {
                     cc_lb_control::api_key_stop::classify_value_for_upstream(
                         &upstream,
                         status.as_u16(),
@@ -323,7 +323,7 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                 }) {
                     self.dynamic_view.load().api_key_stops.record(
                         &upstream,
-                        reason,
+                        stop,
                         snapshot.keepalive_model(),
                     );
                 }

@@ -682,7 +682,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
         since_unix_ms: u64,
     ) -> StorageResult<Option<UpstreamRequestOutcome>> {
         let row = sqlx::query(
-            "SELECT list_status, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms \
+            "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms \
              FROM request_events_v1 \
              WHERE upstream_id = $1 AND list_ts_ms >= $2 AND list_status IS NOT NULL \
              ORDER BY list_ts_ms DESC, list_event_key DESC \
@@ -700,6 +700,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
             .try_get::<i32, _>("list_status")
             .map_err(map_sqlx_error)?;
         Ok(Some(UpstreamRequestOutcome {
+            model: row.try_get("model").map_err(map_sqlx_error)?,
             status: u16::try_from(status).map_err(|_| StorageError::Corrupted {
                 message: format!("request event status {status} out of range"),
             })?,

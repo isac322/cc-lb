@@ -1424,7 +1424,9 @@ async fn startup_hydrates_rejections_and_verified_recheck_clears_invalid_only() 
         let stop = ApiKeyStop {
             upstream_id: upstream.id,
             revision: upstream.revision,
+            billing_identity_revision: upstream.billing_identity_revision,
             reason,
+            billing_kind: None,
             generation: Uuid::new_v4(),
             failures: 0,
             model: "claude-3-5-sonnet-20241022".to_owned(),

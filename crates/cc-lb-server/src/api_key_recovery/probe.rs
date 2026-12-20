@@ -560,7 +560,7 @@ fn verdict(record: &UpstreamRecord, status: StatusCode, body: &[u8]) -> ProbeRes
     let Ok(error) = sonic_rs::from_slice::<serde_json::Value>(body) else {
         return ProbeResult::Inconclusive;
     };
-    match classify_value_for_upstream(record, status.as_u16(), &error) {
+    match classify_value_for_upstream(record, status.as_u16(), &error).map(|stop| stop.reason()) {
         Some(ApiKeyStopReason::Billing) => {
             let reset = if record.kind == UpstreamKind::AnthropicApiKey {
                 error

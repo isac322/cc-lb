@@ -7664,7 +7664,8 @@ impl Lifecycle {
                     stop,
                     request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
                 );
-                let reason = match stop {
+                let stop_reason = stop.reason();
+                let reason = match stop_reason {
                     ApiKeyStopReason::Billing => FailoverReason::ApiKeyBilling,
                     ApiKeyStopReason::Invalid => FailoverReason::ApiKeyInvalid,
                 };
@@ -7683,7 +7684,8 @@ impl Lifecycle {
                 ) {
                     continue;
                 }
-                if stop == ApiKeyStopReason::Billing && collected.status == StatusCode::BAD_REQUEST
+                if stop_reason == ApiKeyStopReason::Billing
+                    && collected.status == StatusCode::BAD_REQUEST
                 {
                     // A 400 reads as a permanent client error; a billing stop
                     // is retryable once credit returns, so clients see the
@@ -14552,9 +14554,9 @@ fn record_api_key_stop(
     collected: &types::CollectedResponse,
     model: &str,
 ) -> Option<ApiKeyStopReason> {
-    let reason = streaming::classify_collected_api_key_stop(record, collected)?;
-    view.api_key_stops.record(record, reason, model);
-    Some(reason)
+    let stop = streaming::classify_collected_api_key_stop(record, collected)?;
+    view.api_key_stops.record(record, stop, model);
+    Some(stop.reason())
 }
 
 fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {

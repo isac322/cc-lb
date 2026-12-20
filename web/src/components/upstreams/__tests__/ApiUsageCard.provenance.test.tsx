@@ -124,6 +124,28 @@ function header(card: HTMLElement): HTMLElement {
   return headerEl;
 }
 
+test('legacy OpenAI WIF billing evidence is history, not a current stop', () => {
+  const card = renderCard(
+    { ...ESTIMATED, provider: 'openai' },
+    {
+      month: {
+        ...MONTH,
+        last_billing_rejection: {
+          kind: 'openai_project_spend_limit_exceeded',
+          observed_at_unix_secs: NOW - 3600,
+        },
+      },
+    },
+  );
+  expect(within(card).getByText('Last billing rejection')).toBeDefined();
+  expect(within(card).getByText('Project spend limit exceeded')).toBeDefined();
+  expect(
+    within(card).getByText('Current billing status unverified'),
+  ).toBeDefined();
+  expect(within(card).queryByText(/automatic billing check/)).toBeNull();
+  expect(within(card).queryByText(/resume requests/)).toBeNull();
+});
+
 describe('ApiUsageCard header (UI-U-01)', () => {
   test.each<[string, KeyUsageProvenance, string | null]>([
     ['reported', REPORTED, null],

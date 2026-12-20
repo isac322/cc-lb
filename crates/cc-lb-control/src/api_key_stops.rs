@@ -11,7 +11,20 @@ use parking_lot::Mutex;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::api_key_stop::stop_applies;
+use crate::api_key_stop::{ApiKeyStopEvidence, stop_applies};
+
+fn matches_upstream(upstream: &UpstreamRecord, stop: &ApiKeyStop) -> bool {
+    // A peer may reload the stop before or after the corresponding spec.
+    // Billing follows the credential and destination, not a cosmetic revision.
+    if stop.reason == ApiKeyStopReason::Billing
+        && stop.billing_identity_revision != 0
+        && upstream.billing_identity_revision != 0
+    {
+        stop.billing_identity_revision == upstream.billing_identity_revision
+    } else {
+        stop.revision == upstream.revision
+    }
+}
 
 #[derive(Default)]
 pub struct ApiKeyStops {
@@ -42,7 +55,7 @@ impl ApiKeyStops {
 
     pub fn is_blocked(&self, upstream: &UpstreamRecord) -> bool {
         self.blocked.load().get(&upstream.id).is_some_and(|stop| {
-            stop.revision == upstream.revision && stop_applies(upstream, stop.reason)
+            matches_upstream(upstream, stop) && stop_applies(upstream, stop.reason)
         })
     }
 
@@ -53,7 +66,8 @@ impl ApiKeyStops {
             .any(|stop| stop.reason == ApiKeyStopReason::Billing)
     }
 
-    pub fn record(&self, upstream: &UpstreamRecord, reason: ApiKeyStopReason, model: &str) {
+    pub fn record(&self, upstream: &UpstreamRecord, evidence: ApiKeyStopEvidence, model: &str) {
+        let reason = evidence.reason();
         if !stop_applies(upstream, reason) {
             return;
         }
@@ -61,7 +75,7 @@ impl ApiKeyStops {
         let current = self.blocked.load();
         if current.get(&upstream.id).is_some_and(|old| {
             old.revision > upstream.revision
-                || (old.revision == upstream.revision
+                || (matches_upstream(upstream, old)
                     && (old.reason == reason || old.reason == ApiKeyStopReason::Invalid))
         }) {
             return;
@@ -69,7 +83,12 @@ impl ApiKeyStops {
         let stop = ApiKeyStop {
             upstream_id: upstream.id,
             revision: upstream.revision,
+            billing_identity_revision: upstream.billing_identity_revision,
             reason,
+            billing_kind: match evidence {
+                ApiKeyStopEvidence::Invalid => None,
+                ApiKeyStopEvidence::Billing(kind) => Some(kind.as_str().to_owned()),
+            },
             model: if reason == ApiKeyStopReason::Billing && model.len() <= 256 {
                 model.to_owned()
             } else {
@@ -124,6 +143,10 @@ impl ApiKeyStops {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anthropic_api_key::billing::BillingStopKind;
+
+    const BILLING: ApiKeyStopEvidence =
+        ApiKeyStopEvidence::Billing(BillingStopKind::CreditsExhausted);
 
     #[test]
     fn wif_billing_blocks_but_invalid_key_does_not() {
@@ -133,15 +156,77 @@ mod tests {
             revision: 7,
             ..Default::default()
         };
-        stops.record(&wif, ApiKeyStopReason::Invalid, "model");
+        stops.record(&wif, ApiKeyStopEvidence::Invalid, "model");
         assert!(stops.pending().is_empty());
         assert!(!stops.is_blocked(&wif));
 
-        stops.record(&wif, ApiKeyStopReason::Billing, "model");
+        stops.record(&wif, BILLING, "model");
         let original = stops.pending().pop().unwrap();
-        stops.record(&wif, ApiKeyStopReason::Invalid, "model");
+        stops.record(&wif, ApiKeyStopEvidence::Invalid, "model");
         assert_eq!(stops.pending().as_slice(), std::slice::from_ref(&original));
         assert!(stops.is_blocked(&wif));
+    }
+
+    #[test]
+    fn pending_billing_stop_survives_cosmetic_revisions_but_not_identity_changes() {
+        use cc_lb_storage_api::CredentialMode;
+
+        for mode in [CredentialMode::Wif, CredentialMode::StoredSecret] {
+            let stops = ApiKeyStops::default();
+            let mut upstream = UpstreamRecord {
+                credential_mode: mode,
+                revision: 7,
+                billing_identity_revision: 7,
+                ..Default::default()
+            };
+            stops.record(&upstream, BILLING, "claude-haiku");
+            let original = stops.pending().pop().unwrap();
+
+            upstream.revision = 8;
+            assert!(stops.is_blocked(&upstream));
+            stops.record(
+                &upstream,
+                ApiKeyStopEvidence::Billing(BillingStopKind::SpendLimit),
+                "claude-sonnet",
+            );
+            assert_eq!(stops.pending().as_slice(), std::slice::from_ref(&original));
+            assert_eq!(original.billing_kind.as_deref(), Some("credits_exhausted"));
+
+            stops.acknowledge(&original);
+            let row = ApiKeyStop {
+                revision: upstream.revision,
+                ..original
+            };
+            let peer = ApiKeyStops::default();
+            peer.refresh(vec![row.clone()]);
+            stops.refresh(vec![row]);
+            let stale_view = UpstreamRecord {
+                revision: 7,
+                ..upstream.clone()
+            };
+            assert!(stops.is_blocked(&stale_view));
+            assert!(stops.is_blocked(&upstream));
+            assert!(peer.is_blocked(&stale_view));
+            assert!(peer.is_blocked(&upstream));
+            stops.record(&stale_view, ApiKeyStopEvidence::Invalid, "claude-haiku");
+            assert!(stops.pending().is_empty());
+            assert!(stops.is_blocked(&upstream));
+
+            upstream.revision = 9;
+            upstream.billing_identity_revision = 9;
+            assert!(!stops.is_blocked(&upstream));
+            assert!(!peer.is_blocked(&upstream));
+            stops.record(
+                &upstream,
+                ApiKeyStopEvidence::Billing(BillingStopKind::SpendLimit),
+                "claude-sonnet",
+            );
+            assert!(stops.is_blocked(&upstream));
+            assert_eq!(
+                stops.pending()[0].billing_kind.as_deref(),
+                Some("spend_limit")
+            );
+        }
     }
 
     #[test]
@@ -151,15 +236,17 @@ mod tests {
             revision: 7,
             ..Default::default()
         };
-        stops.record(&key, ApiKeyStopReason::Billing, "model");
+        stops.record(&key, BILLING, "model");
         let first = stops.pending().pop().unwrap();
-        stops.record(&key, ApiKeyStopReason::Billing, "another");
+        stops.record(&key, BILLING, "another");
         assert_eq!(stops.pending().as_slice(), std::slice::from_ref(&first));
         assert!(stops.has_billing_stops());
-        stops.record(&key, ApiKeyStopReason::Invalid, "model");
+        stops.record(&key, ApiKeyStopEvidence::Invalid, "model");
         stops.acknowledge(&first);
         stops.refresh(vec![first]);
-        assert_eq!(stops.pending()[0].reason, ApiKeyStopReason::Invalid);
+        let pending = stops.pending();
+        assert_eq!(pending[0].reason, ApiKeyStopReason::Invalid);
+        assert_eq!(pending[0].billing_kind, None);
         assert!(!stops.has_billing_stops());
         stops.refresh(vec![]);
         assert!(stops.is_blocked(&key));

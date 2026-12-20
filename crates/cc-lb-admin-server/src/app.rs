@@ -482,6 +482,7 @@ async fn build_admin_app_with_storage_inner(
         key_store: Some(key_store),
         aead,
         lifecycle: Some(AdminPorts {
+            local_wif_recheck: false,
             warmup: None,
             subscription_quota_ingestion: None,
             replica_identity,

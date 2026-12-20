@@ -81,6 +81,37 @@ describe('API-key pane queries report failures inline', () => {
     expect(toastError).not.toHaveBeenCalled();
   });
 
+  test('a WIF revision change does not retain the old revision’s billing stop', async () => {
+    const next = Promise.withResolvers<Response>();
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            month: { billing_stop: { kind: 'credits_exhausted' } },
+          }),
+        )
+        .mockReturnValue(next.promise),
+    );
+    const { result, rerender } = renderHook(
+      ({ revision }) => useUpstreamKeyUsage(ID, '24h', 'hour', revision),
+      { wrapper, initialProps: { revision: 1 } },
+    );
+    await waitFor(() =>
+      expect(result.current.data?.month.billing_stop?.kind).toBe(
+        'credits_exhausted',
+      ),
+    );
+
+    rerender({ revision: 2 });
+    expect(result.current.data).toBeUndefined();
+    next.resolve(Response.json({ month: { billing_stop: null } }));
+    await waitFor(() =>
+      expect(result.current.data?.month.billing_stop).toBeNull(),
+    );
+  });
+
   test.each([
     [502, { error: { code: 'probe_unreachable', message: 'unreachable' } }],
     [500, { error: 'api_key_credential_decrypt_failed' }],

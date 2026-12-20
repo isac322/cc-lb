@@ -569,6 +569,7 @@ pub trait Storage:
     + crate::federation::FederationStore
     + crate::rbac::RbacStore
     + crate::upstream::UpstreamStore
+    + crate::upstream::WifRecheckStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
     + UpstreamHealthStateStore
@@ -607,6 +608,7 @@ impl<T> Storage for T where
         + crate::federation::FederationStore
         + crate::rbac::RbacStore
         + crate::upstream::UpstreamStore
+        + crate::upstream::WifRecheckStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
         + UpstreamHealthStateStore

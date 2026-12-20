@@ -437,6 +437,7 @@ pub struct UpstreamCreditGrantWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRequestOutcome {
     pub status: u16,
+    pub model: Option<String>,
     pub upstream_error_type: Option<String>,
     pub upstream_error_message: Option<String>,
     pub upstream_error_code: Option<String>,

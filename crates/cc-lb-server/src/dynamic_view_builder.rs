@@ -27,10 +27,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use crate::vertex_status::{
-    ReportingCredentialSource, ReportingWifMinter, VertexStatusSink, wif_requires_reconfiguration,
+    ReportingCredentialSource, VertexStatusSink, wif_requires_reconfiguration,
 };
 use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 
@@ -50,7 +51,7 @@ use cc_lb_upstream::{
     SigningCapability, UpstreamError, scrub_secret,
 };
 use http::HeaderValue;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -112,6 +113,7 @@ impl SharedSignerState {
 #[derive(Clone)]
 pub struct CredentialRuntime {
     pub(crate) token_registry: Arc<CredentialRegistry>,
+    wif_sources: Arc<Mutex<HashMap<Uuid, WifSourceEntry>>>,
     pub(crate) token_transport: Arc<dyn TokenTransport>,
     pub(crate) wif_config: cc_lb_config::UpstreamWifConfig,
     pub(crate) wif_stage1_transport: Arc<cc_lb_wif_runtime::LocalPlatformTransport>,
@@ -133,6 +135,7 @@ impl CredentialRuntime {
     ) -> Self {
         Self {
             token_registry: Arc::new(CredentialRegistry::new()),
+            wif_sources: Arc::default(),
             token_transport: vertex_token_transport(),
             wif_config,
             wif_stage1_transport: wif_stage1_transport(),
@@ -1842,6 +1845,13 @@ async fn write_wif_apply_status(
     }
 }
 
+struct WifSourceEntry {
+    auth_revision: u64,
+    material_hash: String,
+    reporting_revision: Arc<AtomicU64>,
+    source: Arc<CachedCredentialSource>,
+}
+
 fn build_vertex_sources(
     upstreams: &[UpstreamRecord],
     aead: &AeadService,
@@ -1850,14 +1860,14 @@ fn build_vertex_sources(
 ) -> HashMap<Uuid, Arc<CachedCredentialSource>> {
     let registry = &runtime.token_registry;
     let transport = &runtime.token_transport;
-    upstreams
+    let mut wif_sources = runtime.wif_sources.lock();
+    let sources: HashMap<_, _> = upstreams
         .iter()
         .filter(|record| {
             record.credential_mode == cc_lb_domain::CredentialMode::Wif
                 || record.kind == UpstreamKind::VertexCredential
         })
         .filter_map(|record| {
-            let upstream_id = record.id.to_string();
             if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
                 if !record.enabled
                     || !record.kind.supports_wif()
@@ -1872,35 +1882,62 @@ fn build_vertex_sources(
                 )
                 .ok()?;
                 let wif_config = record.wif_config.as_ref()?;
+                let resolved = cc_lb_wif_runtime::resolve_wif_config(
+                    record.kind,
+                    wif_config,
+                    &runtime.wif_config,
+                )
+                .ok()?;
                 let material_hash =
-                    resolved_wif_material_hash(record, wif_config, &runtime.wif_config)?;
-                // A verified recheck advances the revision even with identical
-                // material. A live old view can still hold its terminal source.
-                let registry_key = format!("{material_hash}:{}", record.revision);
-                let source = registry
-                    .get_or_try_insert_with(
-                        upstream_id,
-                        registry_key.as_bytes(),
-                        clock.clone(),
-                        || -> Result<Arc<dyn CredentialMinter>, cc_lb_wif_runtime::WifRuntimeError> {
-                            let minter = cc_lb_wif_runtime::build_two_stage_minter(
-                                record.kind,
-                                wif_config,
-                                &runtime.wif_config,
-                                Arc::clone(&runtime.wif_stage1_transport),
-                                Arc::clone(&runtime.wif_stage2_transport),
-                            )?;
-                            Ok(Arc::new(ReportingWifMinter::new(
-                                minter,
-                                (*runtime.status_sink).clone(),
-                                record.id,
-                                record.revision,
-                            )))
-                        },
-                    )
-                    .ok()?;
+                    cc_lb_domain::canonical_wif_config_hash(&resolved.effective_config).ok()?;
+                // The durable epoch changes on recovery or credential replacement,
+                // even if a peer missed the terminal status altogether.
+                if let Some(entry) = wif_sources.get(&record.id)
+                    && entry.auth_revision == record.wif_auth_revision
+                    && entry.material_hash == material_hash
+                {
+                    let previous_revision = entry
+                        .reporting_revision
+                        .fetch_max(record.revision, Ordering::Relaxed);
+                    if previous_revision < record.revision
+                        && let Some(reason) = entry.source.terminal_reason()
+                    {
+                        // A terminal result may have been fenced by the rename
+                        // before this replica observed the new revision.
+                        runtime
+                            .status_sink
+                            .record_terminal(record.id, record.revision, reason);
+                    }
+                    return Some((record.id, entry.source.clone()));
+                }
+                let minter = cc_lb_wif_runtime::build_two_stage_minter(
+                    record.kind,
+                    wif_config,
+                    &runtime.wif_config,
+                    Arc::clone(&runtime.wif_stage1_transport),
+                    Arc::clone(&runtime.wif_stage2_transport),
+                )
+                .ok()?;
+                let reporting_revision = Arc::new(AtomicU64::new(record.revision));
+                let source = CachedCredentialSource::new_with_terminal_observer(
+                    Arc::new(minter),
+                    clock.clone(),
+                    runtime
+                        .status_sink
+                        .observe_wif_terminal(record.id, reporting_revision.clone()),
+                );
+                wif_sources.insert(
+                    record.id,
+                    WifSourceEntry {
+                        auth_revision: record.wif_auth_revision,
+                        material_hash,
+                        reporting_revision,
+                        source: source.clone(),
+                    },
+                );
                 return Some((record.id, source));
             }
+            let upstream_id = record.id.to_string();
             let ciphertext = record.api_key_ciphertext.as_deref()?;
             let source = registry.get(&upstream_id, ciphertext).or_else(|| {
                 let plaintext = aead
@@ -1916,7 +1953,13 @@ fn build_vertex_sources(
             })?;
             Some((record.id, source))
         })
-        .collect()
+        .collect();
+    wif_sources.retain(|id, entry| {
+        sources
+            .get(id)
+            .is_some_and(|source| Arc::ptr_eq(source, &entry.source))
+    });
+    sources
 }
 
 struct DbCompositeSignerFactoryInner {
@@ -2200,20 +2243,6 @@ impl cc_lb_engine::ApiKeyAwareSignerFactory for DbCompositeSignerFactory {
         // The downstream caller's key is deliberately not forwarded upstream.
         Arc::new(self.with_router_choice_state(router_chosen_upstream_name))
     }
-}
-
-fn resolved_wif_material_hash(
-    record: &UpstreamRecord,
-    wif_config: &cc_lb_domain::WifConfig,
-    runtime_cfg: &cc_lb_config::UpstreamWifConfig,
-) -> Option<String> {
-    if let Ok(resolved) =
-        cc_lb_wif_runtime::resolve_wif_config(record.kind, wif_config, runtime_cfg)
-        && let Ok(hash) = cc_lb_domain::canonical_wif_config_hash(&resolved.effective_config)
-    {
-        return Some(hash);
-    }
-    record.wif_config_hash.clone()
 }
 
 fn build_wif_signer_for_record(
@@ -4876,7 +4905,11 @@ mod tests {
     }
 
     #[derive(Debug, Default)]
-    struct RecheckWifExchange(AtomicUsize);
+    struct RecheckWifExchange {
+        calls: AtomicUsize,
+        old_mint_started: Notify,
+        reject_old_mint: Notify,
+    }
 
     #[async_trait]
     impl cc_lb_wif::Stage2Transport for RecheckWifExchange {
@@ -4884,7 +4917,18 @@ mod tests {
             &self,
             _request: cc_lb_wif::Stage2Request,
         ) -> Result<cc_lb_wif::Stage2Response, TransportError> {
-            let call = self.0.fetch_add(1, Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 1 {
+                self.old_mint_started.notify_one();
+                self.reject_old_mint.notified().await;
+            }
+            if matches!(call, 1 | 2) {
+                return Ok(cc_lb_wif::Stage2Response {
+                    status: 400,
+                    headers: vec![],
+                    body: br#"{"error":"unauthorized_client"}"#.to_vec(),
+                });
+            }
             Ok(cc_lb_wif::Stage2Response {
                 status: 200,
                 headers: vec![],
@@ -4953,23 +4997,64 @@ mod tests {
         };
         let original = build_sources(&upstream);
         let original_token = original[&upstream.id].bearer().await.unwrap();
-        let initial_hash = crate::reconcile::collect_revision_hash(&stores)
-            .await
-            .unwrap();
-
-        let marker = "wif_reconfiguration_required";
-        stores
+        let upstream = stores
             .upstreams
-            .set_status(
+            .update(
                 upstream.id,
-                UpstreamStatusUpdate {
-                    last_apply_error: Some(Some(marker.to_owned())),
-                    expected_spec_revision: Some(upstream.revision),
+                upstream.revision,
+                UpstreamUpdate {
+                    name: Some("wif-renamed".to_owned()),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
+        let renamed = build_sources(&upstream);
+        assert_eq!(
+            renamed[&upstream.id]
+                .bearer()
+                .await
+                .unwrap()
+                .expires_at_unix(),
+            original_token.expires_at_unix()
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&original[&upstream.id], &renamed[&upstream.id]));
+
+        // The peer observes the rename but then misses the durable stop. Its
+        // older exchange will reject only after a new credential cache is live.
+        let mut peer = CredentialRuntime::new_with_wif(
+            stores.upstreams.clone(),
+            stores.vertex_state.wif_config.clone(),
+        );
+        peer.wif_stage2_transport = transport.clone();
+        let build_peer_sources = |record: &UpstreamRecord| {
+            build_vertex_sources(std::slice::from_ref(record), &aead, &peer, &clock)
+        };
+        let held = build_peer_sources(&upstream)[&upstream.id].clone();
+        let pending_mint = tokio::spawn({
+            let held = held.clone();
+            async move { held.bearer().await }
+        });
+        let deadline = std::time::Duration::from_secs(2);
+        tokio::time::timeout(deadline, transport.old_mint_started.notified())
+            .await
+            .expect("old peer exchange started");
+
+        let initial_hash = crate::reconcile::collect_revision_hash(&stores)
+            .await
+            .unwrap();
+
+        let marker = "wif_reconfiguration_required";
+        assert!(renamed[&upstream.id].invalidate_if_current(original_token.id()));
+        let terminal = cc_lb_credential_runtime::MintError::UnauthorizedClient;
+        assert_eq!(renamed[&upstream.id].bearer().await.unwrap_err(), terminal);
+        tokio::time::timeout(
+            deadline,
+            stores.vertex_state.status_sink.wait_for_status_writes(),
+        )
+        .await
+        .expect("renamed source persisted its terminal result");
         let stopped = stores
             .upstreams
             .get_by_id(upstream.id)
@@ -5034,17 +5119,76 @@ mod tests {
             .unwrap();
         assert_ne!(recovered_hash, stopped_hash);
         assert_ne!(recovered_hash, initial_hash);
+        let restored_peer = build_peer_sources(&recovered);
+        assert!(!Arc::ptr_eq(&held, &restored_peer[&upstream.id]));
+        let peer_token = restored_peer[&upstream.id].bearer().await.unwrap();
+        transport.reject_old_mint.notify_one();
+        assert_eq!(
+            tokio::time::timeout(deadline, pending_mint)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err(),
+            terminal
+        );
+        tokio::time::timeout(deadline, peer.status_sink.wait_for_status_writes())
+            .await
+            .expect("old peer status write completed");
+        assert_eq!(
+            stores
+                .upstreams
+                .get_by_id(upstream.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_apply_error,
+            None
+        );
+        assert_eq!(
+            restored_peer[&upstream.id]
+                .bearer()
+                .await
+                .unwrap()
+                .expires_at_unix(),
+            peer_token.expires_at_unix()
+        );
         let restored = build_sources(&recovered);
         let new_token = restored[&upstream.id].bearer().await.unwrap();
         assert_ne!(
             new_token.expires_at_unix(),
             original_token.expires_at_unix()
         );
-        assert_eq!(
-            original[&upstream.id].bearer().await.unwrap().id(),
-            original_token.id()
+        assert_eq!(original[&upstream.id].bearer().await.unwrap_err(), terminal);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 5);
+
+        let mut replacement = recovered.wif_config.unwrap();
+        let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+            service_account_id, ..
+        } = &mut replacement.exchange
+        else {
+            unreachable!()
+        };
+        *service_account_id = "svac_Replacement".to_owned();
+        let updated = stores
+            .upstreams
+            .set_wif_credential(upstream.id, recovered.revision, replacement)
+            .await
+            .unwrap();
+        let replaced = build_peer_sources(&updated);
+        let replaced_token = replaced[&upstream.id].bearer().await.unwrap();
+        assert_ne!(
+            replaced_token.expires_at_unix(),
+            peer_token.expires_at_unix()
         );
-        assert_eq!(transport.0.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            restored_peer[&upstream.id]
+                .bearer()
+                .await
+                .unwrap()
+                .expires_at_unix(),
+            peer_token.expires_at_unix()
+        );
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 6);
     }
 
     #[tokio::test]

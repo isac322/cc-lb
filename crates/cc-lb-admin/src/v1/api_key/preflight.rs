@@ -329,9 +329,25 @@ pub(super) fn preflight_wire_response(
     )
 }
 
-pub(super) fn preflight_wire_response_with_detail(
+fn preflight_wire_response_with_detail(
     wire: PreflightWireResponse,
     detail: Option<&str>,
+) -> Response {
+    preflight_wire_body(wire, detail, None)
+}
+
+pub(super) fn stored_wif_wire_response(
+    wire: PreflightWireResponse,
+    detail: Option<&str>,
+    exchange_verified: bool,
+) -> Response {
+    preflight_wire_body(wire, detail, Some(exchange_verified))
+}
+
+fn preflight_wire_body(
+    wire: PreflightWireResponse,
+    detail: Option<&str>,
+    wif_exchange_verified: Option<bool>,
 ) -> Response {
     #[derive(Serialize)]
     struct WireWithDetail<'a> {
@@ -339,10 +355,13 @@ pub(super) fn preflight_wire_response_with_detail(
         result: PreflightWireResponse,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wif_exchange_verified: Option<bool>,
     }
     Json(WireWithDetail {
         result: wire,
         detail,
+        wif_exchange_verified,
     })
     .into_response()
 }
@@ -660,35 +679,26 @@ impl WifPreflight {
         store: &dyn cc_lb_storage_api::Storage,
         record: &UpstreamRecord,
     ) -> Result<u64, UpstreamError> {
-        let mut revision = record.revision;
-        // The exchange proves the grant works. Inference can still be
-        // unfunded, so only the leased worker may lift a billing stop.
-        if self.exchanged {
-            if cc_lb_storage_api::credential_failure_is_terminal_for_mode(
-                record.kind,
-                record.credential_mode,
-                record.last_apply_error.as_deref(),
-            ) && store
-                .clear_wif_credential_failure(record.id, revision)
+        // A valid exchange can resume billing recovery, but only metered
+        // inference in the leased worker may lift the billing stop.
+        if self.exchanged
+            && store
+                .clear_wif_credential_failure(record.id, record.revision)
                 .await?
-            {
-                revision += 1;
-            }
-            store.expedite_api_key_probe(record.id, revision).await?;
+        {
+            return Ok(record.revision + 1);
         }
-        Ok(revision)
+        Ok(record.revision)
     }
 }
 
-pub(super) async fn wif_provider_preflight(
+pub(super) fn validate_wif_provider_preflight<'a>(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
     base_url: Option<&Url>,
-    workspace_id: Option<&str>,
-    vertex: Option<&VertexUpstreamConfig>,
-    stored: Option<&UpstreamRecord>,
-) -> Result<WifPreflight, UpstreamError> {
+    workspace_id: Option<&'a str>,
+) -> Result<Option<&'a str>, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
             field: "kind".to_owned(),
@@ -712,7 +722,20 @@ pub(super) async fn wif_provider_preflight(
         };
     }
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
-    let workspace_id = validate_wif_workspace_id(kind, workspace_id)?;
+    validate_wif_workspace_id(kind, workspace_id)
+}
+
+pub(super) async fn wif_provider_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+    stored: Option<&UpstreamRecord>,
+) -> Result<WifPreflight, UpstreamError> {
+    let workspace_id =
+        validate_wif_provider_preflight(state, kind, wif_config, base_url, workspace_id)?;
     let now = now_unix_secs(state);
     let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config, stored).await
     {
@@ -2474,7 +2497,9 @@ mod tests {
                 db.record_api_key_stop(&ApiKeyStop {
                     upstream_id: id,
                     revision: record.revision,
+                    billing_identity_revision: record.billing_identity_revision,
                     reason: ApiKeyStopReason::Billing,
+                    billing_kind: None,
                     model: "claude-test".into(),
                     generation,
                     failures: 0,
@@ -2530,6 +2555,24 @@ mod tests {
                 .unwrap();
             assert_eq!(due.generation, generation);
             assert_eq!(due.revision, restored.revision);
+
+            let response = stored_wif_wire_response(
+                check.provider.wire,
+                check.provider.access.last_error.as_deref(),
+                check.exchanged,
+            );
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let wire: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(wire["wif_exchange_verified"], true);
+            let (verdict, inference) = if status == StatusCode::TOO_MANY_REQUESTS {
+                ("ok", "ok_limited")
+            } else {
+                ("rejected", "denied")
+            };
+            assert_eq!(wire["verdict"], verdict);
+            assert_eq!(wire["capabilities"]["inference"], inference);
         }
     }
 

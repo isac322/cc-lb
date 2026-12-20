@@ -181,16 +181,28 @@ impl ApiKeyStopReason {
 }
 
 /// Replicated stop for one stored API-key or WIF upstream. `revision` is the current spec
-/// revision when read and the expected one when written; `generation` identifies one stop
-/// occurrence so stale probe outcomes and duplicate reports are fenced.
+/// revision when read and the observed revision when written. `generation` identifies one
+/// stop occurrence so stale probe outcomes and duplicate reports are fenced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiKeyStop {
     pub upstream_id: Uuid,
     pub revision: u64,
+    pub billing_identity_revision: u64,
     pub reason: ApiKeyStopReason,
+    /// A stable provider billing classification, never raw provider error text.
+    pub billing_kind: Option<String>,
     pub model: String,
     pub generation: Uuid,
     pub failures: u32,
+}
+
+/// Operator-visible state for an active WIF billing stop, including disabled upstreams.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifBillingState {
+    pub kind: Option<String>,
+    pub observed_at_unix_secs: u64,
+    pub last_probe_at_unix_secs: Option<u64>,
+    pub next_probe_at_unix_secs: Option<u64>,
 }
 
 /// Result of one leased billing-recovery probe.
@@ -200,6 +212,11 @@ pub enum ApiKeyProbeOutcome {
     Recovered,
     /// The probe proved the credential invalid; the stop becomes a never-probed invalid stop.
     Invalid,
+    /// The WIF probe proved that reconfiguration is required; suspend automatic probes
+    /// until the credential is verified again, without discarding the billing stop.
+    WifTerminal,
+    /// The probe was abandoned; release its lease without changing stop state or schedule.
+    Superseded,
     /// The probe did not recover the key (billing still exhausted or the probe proved
     /// nothing); count a failure and probe again after this many seconds. Callers back off
     /// progressively from `failures`.
@@ -227,28 +244,49 @@ pub trait UpstreamHealthStateStore: Send + Sync {
     /// Active stops for enabled, non-deleted upstreams, each carrying the current spec revision.
     async fn list_api_key_stops(&self) -> StorageResult<Vec<ApiKeyStop>>;
 
-    /// Records a stop when `stop.revision` is the live, enabled upstream's spec revision and the
-    /// upstream holds an API-key secret or uses WIF. WIF accepts only billing stops.
+    /// Records billing stops for stored-secret or WIF upstreams at any revision of the current
+    /// billing identity, including while disabled. Invalid stops require a stored secret and
+    /// the current enabled spec revision.
     /// Inserts a new stop, or upgrades a stored API key's billing stop to invalid;
     /// any other existing stop is kept unchanged. A billing stop is first due for a
     /// probe [`API_KEY_STOP_FIRST_PROBE_DELAY_SECS`] after storage time; an invalid stop is
     /// never due. Returns whether the stop set changed.
     async fn record_api_key_stop(&self, stop: &ApiKeyStop) -> StorageResult<bool>;
 
-    /// Returns the first observation time in UNIX seconds for an active WIF billing
-    /// stop on the live, enabled upstream at `expected_revision`.
-    async fn wif_billing_stop_since(
+    /// Reads the active WIF billing stop at any revision of the current billing identity,
+    /// even when disabled.
+    async fn wif_billing_state(
         &self,
         id: Uuid,
         expected_revision: u64,
-    ) -> StorageResult<Option<u64>>;
+    ) -> StorageResult<Option<WifBillingState>>;
+
+    /// Legacy WIF upstreams captured by migration that still need their billing history checked.
+    async fn pending_wif_billing_backfills(&self) -> StorageResult<Vec<Uuid>>;
+
+    /// Consumes a pending backfill while the snapshotted billing identity is current. An optional
+    /// historical stop cannot replace an active stop or supersede a later request outcome;
+    /// `None` completes the backfill without creating a stop.
+    async fn finish_wif_billing_backfill(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        stop: Option<&ApiKeyStop>,
+        observed_at_unix_secs: u64,
+    ) -> StorageResult<()>;
+
+    /// History at or before this UNIX second predates recovery or the current billing identity.
+    /// Zero means that no cutoff has been set.
+    async fn wif_billing_history_since(&self, id: Uuid) -> StorageResult<u64>;
 
     /// Atomically leases one due billing stop of an enabled, live upstream to `token` for
     /// [`API_KEY_STOP_PROBE_LEASE_SECS`] of storage time. Skips terminal WIF credentials.
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>>;
 
     /// Applies a probe outcome when `token` still holds an unexpired lease on the same stop
-    /// generation and the upstream is enabled, live, and still at `stop.revision`.
+    /// generation and the upstream is enabled, live, and still at `stop.revision`. A stale
+    /// revision releases only the matching lease and returns false. `Superseded` releases the
+    /// matching lease regardless of spec revision and returns whether it did so.
     async fn finish_api_key_probe(
         &self,
         stop: &ApiKeyStop,

@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use cc_lb_clock::unix_millis;
 use cc_lb_storage_api::{
     ApiKeyProbeOutcome, ApiKeyStop, ProbeLeaseResult, StorageError, StorageResult,
-    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert,
+    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingState,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -301,12 +301,37 @@ impl UpstreamHealthStateStore for SqliteStorage {
         super::upstream_api_key_stop::record(self, stop).await
     }
 
-    async fn wif_billing_stop_since(
+    async fn wif_billing_state(
         &self,
         id: Uuid,
         expected_revision: u64,
-    ) -> StorageResult<Option<u64>> {
-        super::upstream_api_key_stop::wif_billing_stop_since(self, id, expected_revision).await
+    ) -> StorageResult<Option<WifBillingState>> {
+        super::upstream_api_key_stop::wif_billing_state(self, id, expected_revision).await
+    }
+
+    async fn pending_wif_billing_backfills(&self) -> StorageResult<Vec<Uuid>> {
+        super::upstream_api_key_stop::pending_wif_billing_backfills(self).await
+    }
+
+    async fn finish_wif_billing_backfill(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        stop: Option<&ApiKeyStop>,
+        observed_at_unix_secs: u64,
+    ) -> StorageResult<()> {
+        super::upstream_api_key_stop::finish_wif_billing_backfill(
+            self,
+            id,
+            expected_revision,
+            stop,
+            observed_at_unix_secs,
+        )
+        .await
+    }
+
+    async fn wif_billing_history_since(&self, id: Uuid) -> StorageResult<u64> {
+        super::upstream_api_key_stop::wif_billing_history_since(self, id).await
     }
 
     async fn claim_api_key_probe(&self, token: Uuid) -> StorageResult<Option<ApiKeyStop>> {
