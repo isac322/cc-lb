@@ -1423,3 +1423,206 @@ fn previous_resets_keep_running_windows_and_drop_absent_ones() {
     );
     assert_eq!(previous, vec![(GeminiFiveHour, reset)]);
 }
+
+#[test]
+fn reconcile_decision_ignores_positive_util_without_reset_and_allows_small_clock_skew() {
+    use super::quota::quota_reconcile_decision_from_snapshots;
+
+    let partial = quota_snapshot(
+        SubscriptionQuotaWindow::SevenDay,
+        SubscriptionQuotaDataState::Fresh,
+        Some(0.4),
+        None,
+    );
+    assert_eq!(
+        quota_reconcile_decision_from_snapshots(
+            UpstreamKind::AnthropicOauth,
+            WarmupLane::Primary,
+            &[partial],
+            NOW_UNIX_SECS,
+        ),
+        WarmupQuotaPreflightDecision::Unknown
+    );
+
+    let zero_no_reset = quota_snapshot(
+        SubscriptionQuotaWindow::ThirdPartySevenDay,
+        SubscriptionQuotaDataState::Fresh,
+        Some(0.0),
+        None,
+    );
+    assert_eq!(
+        quota_reconcile_decision_from_snapshots(
+            UpstreamKind::GeminiOauth,
+            WarmupLane::ThirdParty,
+            &[zero_no_reset],
+            NOW_UNIX_SECS,
+        ),
+        WarmupQuotaPreflightDecision::SendWarmup
+    );
+
+    // 3s future clock skew from another replica stays usable.
+    let mut skewed = active(SubscriptionQuotaWindow::SevenDay, NOW_UNIX_SECS + 1_000);
+    skewed.observed_at_unix_millis = Some(NOW_UNIX_MILLIS + 3_000);
+    assert_eq!(
+        quota_reconcile_decision_from_snapshots(
+            UpstreamKind::OpenaiOauth,
+            WarmupLane::Primary,
+            &[absent(SubscriptionQuotaWindow::FiveHour), skewed],
+            NOW_UNIX_SECS,
+        ),
+        WarmupQuotaPreflightDecision::ActiveWindow {
+            cycle_key: NOW_UNIX_SECS + 1_000,
+        }
+    );
+}
+
+#[test]
+fn reconcile_anti_loop_guards_cover_settle_not_started_permanent_and_consecutive_cap() {
+    use super::reconcile::should_suppress_send_warmup_reconcile;
+    use cc_lb_storage_api::{
+        WarmupAttemptOutcome, WarmupAttemptRecord, WarmupAttemptTrigger, WarmupDispatchKind,
+        WarmupPermanentFailureReason, WarmupSkipReason, WarmupSuccessReason,
+    };
+
+    let attempt = |attempted_at: i64,
+                   trigger: WarmupAttemptTrigger,
+                   outcome: WarmupAttemptOutcome,
+                   dispatch_kind: WarmupDispatchKind,
+                   spec_revision: i64| WarmupAttemptRecord {
+        id: uuid::Uuid::new_v4(),
+        upstream_id: uuid::Uuid::new_v4(),
+        lane: WarmupLane::Primary,
+        attempted_at_unix_secs: attempted_at,
+        completed_at_unix_secs: Some(attempted_at),
+        scheduled_for_unix_secs: attempted_at,
+        trigger,
+        outcome,
+        dispatch_kind: Some(dispatch_kind),
+        http_status: None,
+        cycle_key: None,
+        expected_cycle_key: None,
+        idle_secs_since_prev_window: None,
+        replica_id: None,
+        lease_holder: None,
+        upstream_spec_revision: spec_revision,
+        dialect_plugin_snapshot: None,
+        error_detail: None,
+    };
+
+    // 1. Post-warmup 120s settle guard prevents 0-60s rolling false positives.
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            &[attempt(
+                NOW_UNIX_SECS - 30,
+                WarmupAttemptTrigger::Scheduled,
+                WarmupAttemptOutcome::Success(WarmupSuccessReason::CycleAdvanced),
+                WarmupDispatchKind::Http,
+                1,
+            )],
+            1,
+            NOW_UNIX_SECS,
+            true,
+        ),
+        Some("post_warmup_settle")
+    );
+    // Past 120s with only 1 attempt allows reconcile.
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            &[attempt(
+                NOW_UNIX_SECS - 125,
+                WarmupAttemptTrigger::Scheduled,
+                WarmupAttemptOutcome::Success(WarmupSuccessReason::CycleAdvanced),
+                WarmupDispatchKind::Http,
+                1,
+            )],
+            1,
+            NOW_UNIX_SECS,
+            true,
+        ),
+        None
+    );
+
+    // 2. WindowNotStarted preserves parked job.
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            &[attempt(
+                NOW_UNIX_SECS - 600,
+                WarmupAttemptTrigger::Scheduled,
+                WarmupAttemptOutcome::PermanentFailure(
+                    WarmupPermanentFailureReason::WindowNotStarted,
+                ),
+                WarmupDispatchKind::Http,
+                1,
+            )],
+            1,
+            NOW_UNIX_SECS,
+            true,
+        ),
+        Some("window_not_started_parked")
+    );
+
+    // 3. Other PermanentFailure suppressed on same revision, cleared on revision bump.
+    let auth_failed = attempt(
+        NOW_UNIX_SECS - 600,
+        WarmupAttemptTrigger::Scheduled,
+        WarmupAttemptOutcome::PermanentFailure(WarmupPermanentFailureReason::AuthFailed),
+        WarmupDispatchKind::Http,
+        2,
+    );
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            std::slice::from_ref(&auth_failed),
+            2,
+            NOW_UNIX_SECS,
+            true
+        ),
+        Some("permanent_failure_same_revision")
+    );
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(&[auth_failed], 3, NOW_UNIX_SECS, true),
+        None
+    );
+
+    // 4. Two consecutive dispatched scheduled Success attempts within 5h stop expedite.
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            &[
+                attempt(
+                    NOW_UNIX_SECS - 600,
+                    WarmupAttemptTrigger::Scheduled,
+                    WarmupAttemptOutcome::Success(WarmupSuccessReason::CycleAdvanced),
+                    WarmupDispatchKind::Http,
+                    1,
+                ),
+                attempt(
+                    NOW_UNIX_SECS - 1_200,
+                    WarmupAttemptTrigger::Scheduled,
+                    WarmupAttemptOutcome::Success(WarmupSuccessReason::CycleAdvanced),
+                    WarmupDispatchKind::Http,
+                    1,
+                ),
+            ],
+            1,
+            NOW_UNIX_SECS,
+            true,
+        ),
+        Some("consecutive_unstarted_cap")
+    );
+
+    // 5. SevenDayQuotaExhausted skip right before an out-of-band reset does NOT suppress.
+    assert_eq!(
+        should_suppress_send_warmup_reconcile(
+            &[attempt(
+                NOW_UNIX_SECS - 10,
+                WarmupAttemptTrigger::Scheduled,
+                WarmupAttemptOutcome::Skipped(WarmupSkipReason::SevenDayQuotaExhausted),
+                WarmupDispatchKind::NotDispatched,
+                1,
+            )],
+            1,
+            NOW_UNIX_SECS,
+            true,
+        ),
+        None
+    );
+}

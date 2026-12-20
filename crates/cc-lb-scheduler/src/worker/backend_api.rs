@@ -56,6 +56,35 @@ pub struct SchedulerTaskStatusRow {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveAdaptiveTaskSummary {
+    pub idempotency_key: String,
+    pub status: TaskStatus,
+    pub run_at_unix_secs: u64,
+    pub attempts: i32,
+    pub max_attempts: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PendingReconcileMode {
+    /// Abort without changing any task when a `Queued`, `Running`, or retryable
+    /// `Failed` row already exists under the prefix.
+    OnlyIfIdle,
+    /// Ensure the replacement task is queued and cancel other unstarted
+    /// `Pending` rows even when a different attempt is currently running.
+    ReplacePending,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReconcileTaskOutcome {
+    Reconciled {
+        active_key: String,
+        cancelled_pending: u64,
+    },
+    SkippedBusy,
+    AlreadyScheduled,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SchedulerPushTask<Args> {
     pub args: Args,
     pub idempotency_key: Option<String>,
@@ -417,6 +446,188 @@ impl SchedulerBackend {
             }
         }
     }
+
+    /// Lists active adaptive task metadata matching `prefix` using the partial
+    /// `(job_type, idempotency_key)` index without decoding `job` payloads.
+    pub async fn list_active_adaptive_task_summaries_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<ActiveAdaptiveTaskSummary>, SchedulerError> {
+        let rows: Vec<(String, String, i64, i32, i32)> = match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(sqlite) => {
+                if let Some(upper) = prefix_upper_bound(prefix) {
+                    sqlx::query_as(
+                        "SELECT idempotency_key, status, run_at, attempts, max_attempts FROM Jobs \
+                         WHERE job_type = ?1 \
+                           AND status IN ('Pending', 'Queued', 'Running', 'Failed') \
+                           AND idempotency_key IS NOT NULL \
+                           AND idempotency_key >= ?2 \
+                           AND idempotency_key < ?3 \
+                           AND (status != 'Failed' OR attempts < max_attempts)",
+                    )
+                    .bind(ADAPTIVE_QUEUE)
+                    .bind(prefix)
+                    .bind(upper)
+                    .fetch_all(sqlite.pool())
+                    .await?
+                } else {
+                    sqlx::query_as(
+                        "SELECT idempotency_key, status, run_at, attempts, max_attempts FROM Jobs \
+                         WHERE job_type = ?1 \
+                           AND status IN ('Pending', 'Queued', 'Running', 'Failed') \
+                           AND idempotency_key IS NOT NULL \
+                           AND idempotency_key >= ?2 \
+                           AND (status != 'Failed' OR attempts < max_attempts)",
+                    )
+                    .bind(ADAPTIVE_QUEUE)
+                    .bind(prefix)
+                    .fetch_all(sqlite.pool())
+                    .await?
+                }
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(postgres) => {
+                let pattern = escape_like_prefix(prefix);
+                sqlx::query_as(
+                    "SELECT idempotency_key, status, EXTRACT(EPOCH FROM run_at)::BIGINT, attempts, max_attempts \
+                     FROM apalis.jobs \
+                     WHERE job_type = $1 \
+                       AND status IN ('Pending', 'Queued', 'Running', 'Failed') \
+                       AND idempotency_key IS NOT NULL \
+                       AND idempotency_key LIKE $2 ESCAPE '\\' \
+                       AND (status <> 'Failed' OR attempts < max_attempts)",
+                )
+                .bind(ADAPTIVE_QUEUE)
+                .bind(pattern)
+                .fetch_all(postgres.pool())
+                .await?
+            }
+        };
+        rows.into_iter()
+            .map(
+                |(idempotency_key, status, run_at, attempts, max_attempts)| {
+                    Ok(ActiveAdaptiveTaskSummary {
+                        idempotency_key,
+                        status: parse_task_status(&status)?,
+                        run_at_unix_secs: u64::try_from(run_at).unwrap_or(0),
+                        attempts,
+                        max_attempts,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// Atomically cancels all unstarted `Pending` adaptive jobs (`attempts == 0`)
+    /// matching `prefix` by transitioning them to terminal `Killed`.
+    pub async fn cancel_pending_adaptive_tasks_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<u64, SchedulerError> {
+        let rows_affected = match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(sqlite) => {
+                if let Some(upper) = prefix_upper_bound(prefix) {
+                    sqlx::query(
+                        "UPDATE Jobs \
+                         SET status = 'Killed', \
+                             done_at = CAST(strftime('%s', 'now') AS INTEGER), \
+                             last_result = '{\"Err\":\"cancelled_by_reconcile\"}' \
+                         WHERE job_type = ?1 \
+                           AND idempotency_key IS NOT NULL \
+                           AND idempotency_key >= ?2 \
+                           AND idempotency_key < ?3 \
+                           AND status = 'Pending' \
+                           AND attempts = 0",
+                    )
+                    .bind(ADAPTIVE_QUEUE)
+                    .bind(prefix)
+                    .bind(upper)
+                    .execute(sqlite.pool())
+                    .await?
+                    .rows_affected()
+                } else {
+                    sqlx::query(
+                        "UPDATE Jobs \
+                         SET status = 'Killed', \
+                             done_at = CAST(strftime('%s', 'now') AS INTEGER), \
+                             last_result = '{\"Err\":\"cancelled_by_reconcile\"}' \
+                         WHERE job_type = ?1 \
+                           AND idempotency_key IS NOT NULL \
+                           AND idempotency_key >= ?2 \
+                           AND status = 'Pending' \
+                           AND attempts = 0",
+                    )
+                    .bind(ADAPTIVE_QUEUE)
+                    .bind(prefix)
+                    .execute(sqlite.pool())
+                    .await?
+                    .rows_affected()
+                }
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(postgres) => {
+                let pattern = escape_like_prefix(prefix);
+                sqlx::query(
+                    "UPDATE apalis.jobs \
+                     SET status = 'Killed', \
+                         done_at = NOW(), \
+                         last_result = '{\"Err\":\"cancelled_by_reconcile\"}'::jsonb \
+                     WHERE job_type = $1 \
+                       AND idempotency_key IS NOT NULL \
+                       AND idempotency_key LIKE $2 ESCAPE '\\' \
+                       AND status = 'Pending' \
+                       AND attempts = 0",
+                )
+                .bind(ADAPTIVE_QUEUE)
+                .bind(pattern)
+                .execute(postgres.pool())
+                .await?
+                .rows_affected()
+            }
+        };
+        Ok(rows_affected)
+    }
+
+    /// Atomically inserts (or keeps) `task` and cancels any other unstarted
+    /// `Pending` adaptive rows (`attempts == 0`) under `prefix`.
+    ///
+    /// When the primary idempotency key already belongs to a terminal (`Done` or
+    /// `Killed`) row under the all-status unique index, a `:reconcile:{now}`
+    /// fallback key is used so the schedule can still recover.
+    pub async fn reconcile_pending_adaptive_task_for_prefix(
+        &self,
+        prefix: &str,
+        task: SchedulerPushTask<AdaptiveJob>,
+        now_unix_secs: u64,
+        mode: PendingReconcileMode,
+    ) -> Result<ReconcileTaskOutcome, SchedulerError> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(sqlite) => {
+                sqlite_reconcile_pending_adaptive_task_for_prefix(
+                    sqlite.pool(),
+                    prefix,
+                    task,
+                    now_unix_secs,
+                    mode,
+                )
+                .await
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(postgres) => {
+                postgres_reconcile_pending_adaptive_task_for_prefix(
+                    postgres.pool(),
+                    prefix,
+                    task,
+                    now_unix_secs,
+                    mode,
+                )
+                .await
+            }
+        }
+    }
 }
 
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -673,6 +884,276 @@ where
         .await
         .map_err(SchedulerError::from_task_push_sqlx_error)?;
     Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+async fn sqlite_reconcile_pending_adaptive_task_for_prefix(
+    pool: &sqlx::SqlitePool,
+    prefix: &str,
+    task: SchedulerPushTask<AdaptiveJob>,
+    now_unix_secs: u64,
+    mode: PendingReconcileMode,
+) -> Result<ReconcileTaskOutcome, SchedulerError> {
+    let primary_key = task.idempotency_key.clone().ok_or_else(|| {
+        SchedulerError::Job("reconcile task requires an idempotency key".to_owned())
+    })?;
+    let max_attempts = task.max_attempts;
+    let built = build_sqlite_task(task);
+    let payload = encode_task_args(&built.args)?;
+    let run_at = u64_to_i64(built.run_at().unwrap_or(now_unix_secs), "run_at_unix_secs")?;
+    let default_max_attempts = built
+        .max_attempts()
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    let max_attempts = max_attempts.unwrap_or(default_max_attempts);
+    let priority = built
+        .priority()
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let metadata = serde_json::to_string(built.metadata())
+        .map_err(|error| SchedulerError::Job(format!("encode task metadata: {error}")))?;
+    let upper = prefix_upper_bound(prefix);
+
+    let mut tx = pool.begin().await?;
+    if mode == PendingReconcileMode::OnlyIfIdle {
+        let busy: Option<i32> = if let Some(upper) = upper.as_deref() {
+            sqlx::query_scalar(
+                "SELECT 1 FROM Jobs \
+                 WHERE job_type = ?1 \
+                   AND idempotency_key IS NOT NULL \
+                   AND idempotency_key >= ?2 \
+                   AND idempotency_key < ?3 \
+                   AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
+                 LIMIT 1",
+            )
+            .bind(ADAPTIVE_QUEUE)
+            .bind(prefix)
+            .bind(upper)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            sqlx::query_scalar(
+                "SELECT 1 FROM Jobs \
+                 WHERE job_type = ?1 \
+                   AND idempotency_key IS NOT NULL \
+                   AND idempotency_key >= ?2 \
+                   AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
+                 LIMIT 1",
+            )
+            .bind(ADAPTIVE_QUEUE)
+            .bind(prefix)
+            .fetch_optional(&mut *tx)
+            .await?
+        };
+        if busy.is_some() {
+            tx.rollback().await?;
+            return Ok(ReconcileTaskOutcome::SkippedBusy);
+        }
+    }
+
+    let fallback_key = format!("{primary_key}:reconcile:{now_unix_secs}");
+    let mut active_key = None;
+    for candidate_key in [primary_key.as_str(), fallback_key.as_str()] {
+        let inserted = sqlx::query(
+            "INSERT OR IGNORE INTO Jobs (job, id, job_type, status, attempts, max_attempts, run_at, last_result, lock_at, lock_by, done_at, priority, metadata, idempotency_key) \
+             VALUES (?1, ?2, ?3, 'Pending', 0, ?4, ?5, NULL, NULL, NULL, NULL, ?6, ?7, ?8)",
+        )
+        .bind(&payload)
+        .bind(ulid::Ulid::generate().to_string())
+        .bind(ADAPTIVE_QUEUE)
+        .bind(max_attempts)
+        .bind(run_at)
+        .bind(priority)
+        .bind(&metadata)
+        .bind(candidate_key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            active_key = Some(candidate_key.to_owned());
+            break;
+        }
+        let existing: Option<(String, i32, i32)> = sqlx::query_as(
+            "SELECT status, attempts, max_attempts FROM Jobs \
+             WHERE job_type = ?1 AND idempotency_key = ?2 LIMIT 1",
+        )
+        .bind(ADAPTIVE_QUEUE)
+        .bind(candidate_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if classify_task_key_state(existing) == AdaptiveTaskKeyState::Active {
+            active_key = Some(candidate_key.to_owned());
+            break;
+        }
+    }
+
+    let Some(active_key) = active_key else {
+        tx.rollback().await?;
+        return Ok(ReconcileTaskOutcome::AlreadyScheduled);
+    };
+
+    let cancelled_pending = if let Some(upper) = upper.as_deref() {
+        sqlx::query(
+            "UPDATE Jobs \
+             SET status = 'Killed', \
+                 done_at = CAST(strftime('%s', 'now') AS INTEGER), \
+                 last_result = '{\"Err\":\"superseded_by_reconcile\"}' \
+             WHERE job_type = ?1 \
+               AND idempotency_key IS NOT NULL \
+               AND idempotency_key >= ?2 \
+               AND idempotency_key < ?3 \
+               AND idempotency_key != ?4 \
+               AND status = 'Pending' \
+               AND attempts = 0",
+        )
+        .bind(ADAPTIVE_QUEUE)
+        .bind(prefix)
+        .bind(upper)
+        .bind(&active_key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    } else {
+        sqlx::query(
+            "UPDATE Jobs \
+             SET status = 'Killed', \
+                 done_at = CAST(strftime('%s', 'now') AS INTEGER), \
+                 last_result = '{\"Err\":\"superseded_by_reconcile\"}' \
+             WHERE job_type = ?1 \
+               AND idempotency_key IS NOT NULL \
+               AND idempotency_key >= ?2 \
+               AND idempotency_key != ?3 \
+               AND status = 'Pending' \
+               AND attempts = 0",
+        )
+        .bind(ADAPTIVE_QUEUE)
+        .bind(prefix)
+        .bind(&active_key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+    };
+
+    tx.commit().await?;
+    Ok(ReconcileTaskOutcome::Reconciled {
+        active_key,
+        cancelled_pending,
+    })
+}
+
+#[cfg(feature = "postgres")]
+async fn postgres_reconcile_pending_adaptive_task_for_prefix(
+    pool: &sqlx::PgPool,
+    prefix: &str,
+    task: SchedulerPushTask<AdaptiveJob>,
+    now_unix_secs: u64,
+    mode: PendingReconcileMode,
+) -> Result<ReconcileTaskOutcome, SchedulerError> {
+    let primary_key = task.idempotency_key.clone().ok_or_else(|| {
+        SchedulerError::Job("reconcile task requires an idempotency key".to_owned())
+    })?;
+    let max_attempts = task.max_attempts;
+    let built = build_postgres_task(task);
+    let payload = encode_task_args(&built.args)?;
+    let run_at_secs = u64_to_i64(built.run_at().unwrap_or(now_unix_secs), "run_at_unix_secs")?;
+    let run_at = chrono::DateTime::<chrono::Utc>::from_timestamp(run_at_secs, 0)
+        .ok_or_else(|| SchedulerError::Job("run_at outside chrono timestamp range".to_owned()))?;
+    let default_max_attempts = built
+        .max_attempts()
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(DEFAULT_MAX_ATTEMPTS);
+    let max_attempts = max_attempts.unwrap_or(default_max_attempts);
+    let priority = built
+        .priority()
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(0);
+    let pattern = escape_like_prefix(prefix);
+
+    let mut tx = pool.begin().await?;
+    if mode == PendingReconcileMode::OnlyIfIdle {
+        let busy: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM apalis.jobs \
+             WHERE job_type = $1 \
+               AND idempotency_key IS NOT NULL \
+               AND idempotency_key LIKE $2 ESCAPE '\\' \
+               AND (status IN ('Queued', 'Running') OR (status = 'Failed' AND attempts < max_attempts)) \
+             LIMIT 1",
+        )
+        .bind(ADAPTIVE_QUEUE)
+        .bind(&pattern)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if busy.is_some() {
+            tx.rollback().await?;
+            return Ok(ReconcileTaskOutcome::SkippedBusy);
+        }
+    }
+
+    let fallback_key = format!("{primary_key}:reconcile:{now_unix_secs}");
+    let mut active_key = None;
+    for candidate_key in [primary_key.as_str(), fallback_key.as_str()] {
+        let inserted = sqlx::query(
+            "INSERT INTO apalis.jobs (id, job_type, job, status, attempts, max_attempts, run_at, priority, metadata, idempotency_key) \
+             VALUES ($1, $2, $3, 'Pending', 0, $4, $5, $6, ''::hstore, $7) \
+             ON CONFLICT (job_type, idempotency_key) DO NOTHING",
+        )
+        .bind(ulid::Ulid::generate().to_string())
+        .bind(ADAPTIVE_QUEUE)
+        .bind(&payload)
+        .bind(max_attempts)
+        .bind(run_at)
+        .bind(priority)
+        .bind(candidate_key)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted == 1 {
+            active_key = Some(candidate_key.to_owned());
+            break;
+        }
+        let existing: Option<(String, i32, i32)> = sqlx::query_as(
+            "SELECT status, attempts, max_attempts FROM apalis.jobs \
+             WHERE job_type = $1 AND idempotency_key = $2 LIMIT 1",
+        )
+        .bind(ADAPTIVE_QUEUE)
+        .bind(candidate_key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if classify_task_key_state(existing) == AdaptiveTaskKeyState::Active {
+            active_key = Some(candidate_key.to_owned());
+            break;
+        }
+    }
+
+    let Some(active_key) = active_key else {
+        tx.rollback().await?;
+        return Ok(ReconcileTaskOutcome::AlreadyScheduled);
+    };
+
+    let cancelled_pending = sqlx::query(
+        "UPDATE apalis.jobs \
+         SET status = 'Killed', \
+             done_at = NOW(), \
+             last_result = '{\"Err\":\"superseded_by_reconcile\"}'::jsonb \
+         WHERE job_type = $1 \
+           AND idempotency_key IS NOT NULL \
+           AND idempotency_key LIKE $2 ESCAPE '\\' \
+           AND idempotency_key <> $3 \
+           AND status = 'Pending' \
+           AND attempts = 0",
+    )
+    .bind(ADAPTIVE_QUEUE)
+    .bind(&pattern)
+    .bind(&active_key)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(ReconcileTaskOutcome::Reconciled {
+        active_key,
+        cancelled_pending,
+    })
 }
 
 #[cfg(feature = "postgres")]
@@ -1313,6 +1794,204 @@ mod tests {
         assert_eq!(
             super::prefix_upper_bound("adaptive:warmup:").as_deref(),
             Some("adaptive:warmup;")
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_pending_adaptive_task_replaces_stale_and_handles_modes_and_conflicts() {
+        use std::sync::Arc;
+
+        use cc_lb_clock::SystemClock;
+        use cc_lb_storage_api::WarmupLane;
+
+        use crate::jobs::warmup::UpstreamWarmupJob;
+        use crate::worker::{
+            PendingReconcileMode, ReconcileTaskOutcome, SchedulerBackend, SqliteSchedulerBackend,
+            TaskStatus,
+        };
+
+        let pool = SqlitePool::connect(":memory:").await.expect("sqlite pool");
+        apalis_sqlite::SqliteStorage::setup(&pool)
+            .await
+            .expect("apalis setup");
+        crate::migrations::apply_post_setup_migrations(&pool)
+            .await
+            .expect("post setup migrations");
+
+        let backend = SchedulerBackend::Sqlite(SqliteSchedulerBackend::new(
+            pool.clone(),
+            Arc::new(SystemClock),
+        ));
+        let upstream_id = Uuid::new_v4();
+        let primary_prefix = UpstreamWarmupJob::lane_key_prefix(upstream_id, WarmupLane::Primary);
+        let third_party_prefix =
+            UpstreamWarmupJob::lane_key_prefix(upstream_id, WarmupLane::ThirdParty);
+
+        let stale_job =
+            UpstreamWarmupJob::new_for_lane(upstream_id, 2_000_000_000, WarmupLane::Primary);
+        let stale_key = stale_job.idempotency_key(2_000_000_000);
+        let other_lane_job =
+            UpstreamWarmupJob::new_for_lane(upstream_id, 2_000_000_000, WarmupLane::ThirdParty);
+        let other_lane_key = other_lane_job.idempotency_key(2_000_000_000);
+        backend
+            .push_adaptive_task(SchedulerPushTask {
+                args: AdaptiveJob::Warmup(stale_job),
+                idempotency_key: Some(stale_key.clone()),
+                run_at_unix_secs: Some(2_000_000_030),
+                max_attempts: None,
+            })
+            .await
+            .expect("push stale primary");
+        backend
+            .push_adaptive_task(SchedulerPushTask {
+                args: AdaptiveJob::Warmup(other_lane_job),
+                idempotency_key: Some(other_lane_key.clone()),
+                run_at_unix_secs: Some(2_000_000_030),
+                max_attempts: None,
+            })
+            .await
+            .expect("push other lane");
+
+        // Replace stale primary Pending task while keeping third_party untouched.
+        let now = 1_800_000_000;
+        let new_job = UpstreamWarmupJob::new_for_lane(upstream_id, now, WarmupLane::Primary);
+        let new_key = new_job.reconcile_idempotency_key(now / 120);
+        let outcome = backend
+            .reconcile_pending_adaptive_task_for_prefix(
+                &primary_prefix,
+                SchedulerPushTask {
+                    args: AdaptiveJob::Warmup(new_job),
+                    idempotency_key: Some(new_key.clone()),
+                    run_at_unix_secs: Some(now),
+                    max_attempts: None,
+                },
+                now,
+                PendingReconcileMode::OnlyIfIdle,
+            )
+            .await
+            .expect("reconcile primary");
+        assert_eq!(
+            outcome,
+            ReconcileTaskOutcome::Reconciled {
+                active_key: new_key.clone(),
+                cancelled_pending: 1,
+            }
+        );
+        assert_eq!(
+            backend
+                .get_adaptive_task_statuses_by_key(&stale_key)
+                .await
+                .expect("stale status")[0]
+                .status,
+            TaskStatus::Killed
+        );
+        assert_eq!(
+            backend
+                .get_adaptive_task_statuses_by_key(&other_lane_key)
+                .await
+                .expect("other lane status")[0]
+                .status,
+            TaskStatus::Pending
+        );
+
+        // Collision with terminal (Killed) primary key falls back to `:reconcile:{now}`.
+        let revive_outcome = backend
+            .reconcile_pending_adaptive_task_for_prefix(
+                &primary_prefix,
+                SchedulerPushTask {
+                    args: AdaptiveJob::Warmup(stale_job),
+                    idempotency_key: Some(stale_key.clone()),
+                    run_at_unix_secs: Some(now + 500),
+                    max_attempts: None,
+                },
+                now + 10,
+                PendingReconcileMode::OnlyIfIdle,
+            )
+            .await
+            .expect("revive killed key");
+        let revived_key = format!("{stale_key}:reconcile:{}", now + 10);
+        assert_eq!(
+            revive_outcome,
+            ReconcileTaskOutcome::Reconciled {
+                active_key: revived_key.clone(),
+                cancelled_pending: 1,
+            }
+        );
+
+        // Running job blocks OnlyIfIdle, allows ReplacePending.
+        sqlx::query("UPDATE Jobs SET status = 'Running' WHERE idempotency_key = ?1")
+            .bind(&revived_key)
+            .execute(&pool)
+            .await
+            .expect("mark running");
+        let extra_job =
+            UpstreamWarmupJob::new_for_lane(upstream_id, now + 600, WarmupLane::Primary);
+        let extra_key = extra_job.idempotency_key(now + 600);
+        assert_eq!(
+            backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(extra_job),
+                        idempotency_key: Some(extra_key.clone()),
+                        run_at_unix_secs: Some(now + 630),
+                        max_attempts: None,
+                    },
+                    now + 20,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await
+                .expect("only_if_idle skips busy"),
+            ReconcileTaskOutcome::SkippedBusy
+        );
+        assert_eq!(
+            backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(extra_job),
+                        idempotency_key: Some(extra_key.clone()),
+                        run_at_unix_secs: Some(now + 630),
+                        max_attempts: None,
+                    },
+                    now + 20,
+                    PendingReconcileMode::ReplacePending,
+                )
+                .await
+                .expect("replace_pending inserts next task"),
+            ReconcileTaskOutcome::Reconciled {
+                active_key: extra_key.clone(),
+                cancelled_pending: 0,
+            }
+        );
+
+        let summaries = backend
+            .list_active_adaptive_task_summaries_by_prefix("adaptive:warmup")
+            .await
+            .expect("list summaries");
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(
+            backend
+                .cancel_pending_adaptive_tasks_by_prefix(&primary_prefix)
+                .await
+                .expect("cancel primary pending"),
+            1
+        );
+        assert_eq!(
+            backend
+                .cancel_pending_adaptive_tasks_by_prefix(&third_party_prefix)
+                .await
+                .expect("cancel third party pending"),
+            1
+        );
+        // Running job remains untouched.
+        assert_eq!(
+            backend
+                .get_adaptive_task_statuses_by_key(&revived_key)
+                .await
+                .expect("running untouched")[0]
+                .status,
+            TaskStatus::Running
         );
     }
 }

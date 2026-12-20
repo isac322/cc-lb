@@ -1881,6 +1881,7 @@ fn split_manual_warmup_settled_response(
 }
 
 struct FireNowAttempted {
+    warmup_enabled: bool,
     oauth_token_generation: Option<u64>,
     holder: String,
     candidate_cycle_key: i64,
@@ -2262,6 +2263,7 @@ async fn fire_now_upstream_warmup_inner(
     )
     .await?;
     Ok(FireNowStage::Attempted(FireNowAttempted {
+        warmup_enabled: upstream.warmup_enabled,
         oauth_token_generation: matches!(
             upstream.kind,
             UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
@@ -2282,6 +2284,7 @@ async fn finish_fire_now_attempt(
     upstream_id: Uuid,
     lane: WarmupLane,
     FireNowAttempted {
+        warmup_enabled,
         oauth_token_generation,
         holder,
         candidate_cycle_key,
@@ -2324,6 +2327,40 @@ async fn finish_fire_now_attempt(
             let response_cycle_key = record.cycle_key.unwrap_or(candidate_cycle_key);
             tracing::info!(target: "warmup", upstream_id = %upstream_id, holder = %holder, cycle_key = %candidate_cycle_key, response_cycle_key = %response_cycle_key, action = "dispatch_succeeded");
             write_warmup_status_after_success(storage, upstream_id, &*state.clock).await;
+            if warmup_enabled
+                && let Some(scheduler) = state.scheduler.as_ref()
+                && let Some(cycle_key) = record.cycle_key
+            {
+                let now_u64 = cc_lb_clock::unix_secs(state.clock.now());
+                if let (Ok(now_i64), Ok(cycle_key_u64)) =
+                    (i64::try_from(now_u64), u64::try_from(cycle_key))
+                    && cycle_key > now_i64
+                {
+                    let prefix = UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+                    let task = cc_lb_scheduler::jobs::warmup::next_warmup_task(
+                        upstream_id,
+                        cycle_key_u64,
+                        lane,
+                    );
+                    if let Err(error) = scheduler
+                        .reconcile_pending_adaptive_task_for_prefix(
+                            &prefix,
+                            task,
+                            now_u64,
+                            cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "warmup",
+                            upstream_id = %upstream_id,
+                            lane = lane.as_str(),
+                            %error,
+                            "fire-now warmup schedule reconcile failed"
+                        );
+                    }
+                }
+            }
             Ok(Json(FireNowFiredResponse {
                 fired: true,
                 lane,
@@ -3892,6 +3929,10 @@ async fn seed_warmup_if_toggled(
     before: &UpstreamRecord,
     after: &UpstreamRecord,
 ) -> Result<(), UpstreamError> {
+    if before.warmup_enabled && !after.warmup_enabled {
+        cancel_pending_warmup_tasks(state, after.kind, after.id).await;
+        return Ok(());
+    }
     let toggled_on = !before.warmup_enabled && after.warmup_enabled;
     if !toggled_on {
         return Ok(());
@@ -3905,8 +3946,29 @@ async fn seed_warmup_if_toggled(
         .map_err(Into::into)
 }
 
+async fn cancel_pending_warmup_tasks(state: &AdminState, kind: UpstreamKind, upstream_id: Uuid) {
+    let Some(scheduler) = state.scheduler.as_ref() else {
+        return;
+    };
+    for &lane in WarmupLane::lanes_for_kind(kind) {
+        let prefix = UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+        if let Err(error) = scheduler
+            .cancel_pending_adaptive_tasks_by_prefix(&prefix)
+            .await
+        {
+            tracing::warn!(
+                target: "warmup",
+                %upstream_id,
+                lane = lane.as_str(),
+                %error,
+                "failed to cancel pending warmup tasks"
+            );
+        }
+    }
+}
+
 /// Seeds one bootstrap warm-up task per lane the upstream's credential
-/// supports. Conflicts mean the task already exists and are not errors.
+/// supports, replacing any stale unstarted `Pending` tasks for that lane.
 pub(super) async fn push_warmup_bootstrap_tasks(
     state: &AdminState,
     upstream: &UpstreamRecord,
@@ -3922,10 +3984,18 @@ pub(super) async fn push_warmup_bootstrap_tasks(
         None
     };
     for task in warmup_bootstrap_tasks(upstream.kind, upstream.id, bundle.as_ref(), seed_secs) {
-        match scheduler.push_adaptive_task(task).await {
-            Ok(()) | Err(SchedulerError::Conflict(_)) => {}
-            Err(error) => return Err(error),
-        }
+        let AdaptiveJob::Warmup(job) = &task.args else {
+            continue;
+        };
+        let prefix = UpstreamWarmupJob::lane_key_prefix(job.upstream_id, job.lane);
+        scheduler
+            .reconcile_pending_adaptive_task_for_prefix(
+                &prefix,
+                task,
+                seed_secs,
+                cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+            )
+            .await?;
     }
     Ok(())
 }
@@ -3976,6 +4046,7 @@ async fn delete_upstream(
         Ok(()) => {
             let post_commit_tracker = state.post_commit_tracker.clone();
             complete_after_commit(&post_commit_tracker, async move {
+                cancel_pending_warmup_tasks(&state, current.kind, current.id).await;
                 let payload = AuditPayload::UpstreamDelete {
                     upstream_id: current.id.to_string(),
                 };

@@ -179,6 +179,136 @@ async fn postgres_oauth_refresh_watchdog_recovers_exhausted_failed_and_killed_sa
     .await
 }
 
+#[tokio::test]
+async fn postgres_reconcile_pending_adaptive_task_parity() -> TestResult<()> {
+    use cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob;
+    use cc_lb_scheduler::worker::{PendingReconcileMode, ReconcileTaskOutcome, TaskStatus};
+    use cc_lb_storage_api::WarmupLane;
+
+    with_isolated_postgres(|pool, backend| {
+        Box::pin(async move {
+            let upstream_id = Uuid::new_v4();
+            let primary_prefix =
+                UpstreamWarmupJob::lane_key_prefix(upstream_id, WarmupLane::Primary);
+            let third_party_prefix =
+                UpstreamWarmupJob::lane_key_prefix(upstream_id, WarmupLane::ThirdParty);
+            let now = 1_800_000_000;
+            let stale_job =
+                UpstreamWarmupJob::new_for_lane(upstream_id, now + 100_000, WarmupLane::Primary);
+            let stale_key = stale_job.idempotency_key(now + 100_000);
+            let other_job =
+                UpstreamWarmupJob::new_for_lane(upstream_id, now + 100_000, WarmupLane::ThirdParty);
+            let other_key = other_job.idempotency_key(now + 100_000);
+
+            backend
+                .push_adaptive_task(SchedulerPushTask {
+                    args: AdaptiveJob::Warmup(stale_job),
+                    idempotency_key: Some(stale_key.clone()),
+                    run_at_unix_secs: Some(now + 100_030),
+                    max_attempts: None,
+                })
+                .await?;
+            backend
+                .push_adaptive_task(SchedulerPushTask {
+                    args: AdaptiveJob::Warmup(other_job),
+                    idempotency_key: Some(other_key.clone()),
+                    run_at_unix_secs: Some(now + 100_030),
+                    max_attempts: None,
+                })
+                .await?;
+
+            let new_job = UpstreamWarmupJob::new_for_lane(upstream_id, now, WarmupLane::Primary);
+            let new_key = new_job.reconcile_idempotency_key(now / 120);
+            let reconciled = backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(new_job),
+                        idempotency_key: Some(new_key.clone()),
+                        run_at_unix_secs: Some(now),
+                        max_attempts: None,
+                    },
+                    now,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await?;
+            assert_eq!(
+                reconciled,
+                ReconcileTaskOutcome::Reconciled {
+                    active_key: new_key.clone(),
+                    cancelled_pending: 1,
+                }
+            );
+
+            // Killed primary key conflict uses `:reconcile:{now}` fallback without aborting the tx.
+            let revived = backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(stale_job),
+                        idempotency_key: Some(stale_key.clone()),
+                        run_at_unix_secs: Some(now + 500),
+                        max_attempts: None,
+                    },
+                    now + 10,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await?;
+            let revived_key = format!("{stale_key}:reconcile:{}", now + 10);
+            assert_eq!(
+                revived,
+                ReconcileTaskOutcome::Reconciled {
+                    active_key: revived_key.clone(),
+                    cancelled_pending: 1,
+                }
+            );
+
+            // Running task causes OnlyIfIdle to return SkippedBusy and preserves Pending rows.
+            sqlx::query(
+                "UPDATE apalis.jobs SET status = 'Running' WHERE job_type = $1 AND idempotency_key = $2",
+            )
+            .bind(ADAPTIVE_QUEUE)
+            .bind(&revived_key)
+            .execute(&pool)
+            .await?;
+            let skipped = backend
+                .reconcile_pending_adaptive_task_for_prefix(
+                    &primary_prefix,
+                    SchedulerPushTask {
+                        args: AdaptiveJob::Warmup(new_job),
+                        idempotency_key: Some(new_job.idempotency_key(now + 600)),
+                        run_at_unix_secs: Some(now + 630),
+                        max_attempts: None,
+                    },
+                    now + 20,
+                    PendingReconcileMode::OnlyIfIdle,
+                )
+                .await?;
+            assert_eq!(skipped, ReconcileTaskOutcome::SkippedBusy);
+
+            let summaries = backend
+                .list_active_adaptive_task_summaries_by_prefix("adaptive:warmup")
+                .await?;
+            assert_eq!(summaries.len(), 2);
+            assert_eq!(
+                backend
+                    .cancel_pending_adaptive_tasks_by_prefix(&third_party_prefix)
+                    .await?,
+                1
+            );
+            assert_eq!(
+                backend
+                    .get_adaptive_task_statuses_by_key(&other_key)
+                    .await?[0]
+                    .status,
+                TaskStatus::Killed
+            );
+            Ok(())
+        })
+    })
+    .await
+}
+
 async fn with_isolated_postgres<F>(test: F) -> TestResult<()>
 where
     F: FnOnce(
