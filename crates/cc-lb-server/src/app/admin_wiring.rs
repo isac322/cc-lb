@@ -263,6 +263,7 @@ async fn build_app_with_storage_inner(
         key_store: Some(core.key_store),
         aead: core.aead.clone(),
         lifecycle: Some(AdminPorts {
+            local_wif_recheck: true,
             warmup: Some(Arc::new(ServerWarmupPort)),
             subscription_quota_ingestion: Some(Arc::new(
                 ServerSubscriptionQuotaIngestionPort::new(core.shutdown.lifecycle.clone()),

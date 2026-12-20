@@ -53,7 +53,12 @@ import {
   SegmentedControl,
   Skeleton,
 } from '../ui/primitives';
-import { CreditStrip, formatCreditGrantSub } from './CreditStrip';
+import {
+  CreditStrip,
+  formatCreditGrantSub,
+  LastBillingRejection,
+  type WifBillingRecovery,
+} from './CreditStrip';
 import { QUIET_LINK_CLASS } from './connect/parts';
 
 // Model families reuse the quota series tokens so the same model reads in
@@ -128,6 +133,7 @@ type Props = {
    * the console link for the upstream's project.
    */
   vertexBillingHref?: string;
+  wifBillingRecovery?: WifBillingRecovery;
   /**
    * Anthropic WIF without `org:admin`: replaces the Estimated badge with the
    * setup progress (`UsageReportSetupProgress`).
@@ -553,6 +559,7 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
+  wifBillingRecovery,
   setupProgress,
   setupAction,
   creditGrant = null,
@@ -927,8 +934,13 @@ export function ApiUsageCard({
             creditGrant={creditGrant}
             isLoading={monthLoading}
             loadError={monthError}
+            wifRecovery={wifBillingRecovery}
+            vertexBillingHref={vertexBillingHref}
           />
         )}
+        {!month?.billing_stop && month?.last_billing_rejection ? (
+          <LastBillingRejection rejection={month.last_billing_rejection} />
+        ) : null}
         {creditGrant && !creditGrant.superseded_by_billing_stop ? (
           <CreditMeterBar grant={creditGrant} />
         ) : null}

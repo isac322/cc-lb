@@ -529,6 +529,8 @@ pub(super) struct UpstreamResponse {
     wif_config: Option<cc_lb_domain::WifConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wif_principal: Option<cc_lb_storage_api::WifPrincipal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_recheck: Option<cc_lb_storage_api::WifRecheckStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<UpstreamLinkView>,
 }
@@ -1475,10 +1477,16 @@ fn subscription_plan_projection(
     )
 }
 
+#[derive(Deserialize)]
+struct UpstreamDetailQuery {
+    recheck_id: Option<Uuid>,
+}
+
 async fn get_upstream(
     State(state): State<AdminState>,
     projection: Option<Extension<GrantedProjection>>,
     Path(id): Path<String>,
+    Query(query): Query<UpstreamDetailQuery>,
 ) -> Result<Response, UpstreamError> {
     let record = find_upstream(&state, &id)
         .await?
@@ -1496,6 +1504,9 @@ async fn get_upstream(
             });
         payload.wif_principal =
             wif_principal_projection(&record, details.as_ref(), can_read_account);
+    }
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        payload.wif_recheck = storage.get_wif_recheck(record.id, query.recheck_id).await?;
     }
     payload.links = load_links_for_single_upstream(storage, record.id).await?;
     let mut response = Json(payload).into_response();
@@ -4530,6 +4541,7 @@ pub(super) fn upstream_response(
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
         wif_principal: None,
+        wif_recheck: None,
         links: Vec::new(),
     }
 }
@@ -5534,6 +5546,7 @@ mod tests {
 
         // Ambiguous enqueue -> 504 warmup_outcome_unknown WITH attributed audit row.
         context.state.lifecycle = Some(crate::AdminPorts {
+            local_wif_recheck: false,
             warmup: None,
             subscription_quota_ingestion: None,
             replica_identity: None,
@@ -5569,6 +5582,7 @@ mod tests {
         // Confirmed non-acceptance -> 503 warmup_unavailable and no new audit row.
         let before_count = audits.len();
         context.state.lifecycle = Some(crate::AdminPorts {
+            local_wif_recheck: false,
             warmup: None,
             subscription_quota_ingestion: None,
             replica_identity: None,

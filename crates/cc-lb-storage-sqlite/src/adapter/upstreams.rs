@@ -24,7 +24,7 @@ use crate::{SqliteStorage, map_sqlx_error};
 
 macro_rules! split_upstream_columns {
     () => {
-        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
+        "spec.id, spec.name, spec.kind, spec.credential_mode, spec.base_url, spec.enabled, token.oauth_credentials_ciphertext AS oauth_credentials, secret.api_key_ciphertext, status.last_apply_error, status.last_apply_at, spec.deleted_at, spec.spec_revision AS revision, spec.billing_identity_revision, spec.wif_auth_revision, spec.owner_epoch, COALESCE(token.oauth_token_generation, 0) AS oauth_token_generation, COALESCE(token.never_refresh, 0) AS oauth_never_refresh, spec.created_at, spec.updated_at, spec.warmup_enabled, status.last_warmup_at, spec.warmup_dialect_plugin, spec.workspace_id, spec.vertex_project_id, spec.vertex_location, spec.vertex_api_version, spec.vertex_express, spec.vertex_credential_type, spec.vertex_quota_project_id, wif.config_json AS wif_config_json, wif.config_hash AS wif_config_hash"
     };
 }
 
@@ -119,25 +119,8 @@ impl UpstreamStore for SqliteStorage {
         expected_revision: u64,
     ) -> StorageResult<bool> {
         let mut tx = self.begin_immediate().await?;
-        let changed = sqlx::query(
-            "UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, updated_at = unixepoch()
-              WHERE id = ? AND spec_revision = ? AND enabled = 1 AND deleted_at IS NULL
-                AND credential_mode = 'wif' AND EXISTS (
-                    SELECT 1 FROM upstream_status_v1 status
-                     WHERE status.upstream_id = upstream_spec_v1.id AND status.last_apply_error = ?
-                )",
-        )
-        .bind(id.to_string())
-        .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
-        .bind(WIF_RECONFIGURATION_REQUIRED)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?
-        .rows_affected()
-            != 0;
-        if changed {
-            clear_split_apply_error_in_tx(&mut tx, id).await?;
-        }
+        let changed =
+            clear_wif_credential_failure_in_tx(self, &mut tx, id, expected_revision).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         if changed {
             publish_change(ChangeChannel::Upstream, &id.to_string());
@@ -203,7 +186,7 @@ impl UpstreamStore for SqliteStorage {
     async fn soft_delete(&self, id: Uuid, expected_revision: u64) -> StorageResult<()> {
         let mut tx = self.begin_immediate().await?;
         let row = sqlx::query(
-            "UPDATE upstream_spec_v1 SET deleted_at = unixepoch(), spec_revision = spec_revision + 1, updated_at = unixepoch() WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL RETURNING id",
+            "UPDATE upstream_spec_v1 SET deleted_at = unixepoch(), billing_identity_revision = spec_revision + 1, spec_revision = spec_revision + 1, updated_at = unixepoch() WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL RETURNING id",
         )
         .bind(id.to_string())
         .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
@@ -644,14 +627,14 @@ async fn update_split(
     // Spec, api-key, OAuth credentials, generation, and details updates share
     // one transaction so a partial update can never commit independently.
     let mut tx = storage.begin_immediate().await?;
-    let (spec_owner_changed, wif_stop_cleared) = if has_spec_update {
+    let (spec_owner_changed, mut stop_set_changed) = if has_spec_update {
         update_split_spec_in_tx(&mut tx, id, expected_revision, update, api_key_changed).await?
     } else {
         ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
         (false, false)
     };
     if let Some(ciphertext) = api_key_ciphertext {
-        update_split_api_key_secret_in_tx(&mut tx, id, Some(ciphertext)).await?;
+        stop_set_changed |= update_split_api_key_secret_in_tx(&mut tx, id, ciphertext).await?;
     }
     if let Some(oauth_tokens) = oauth_tokens {
         upsert_split_oauth_token_in_tx(&mut tx, id, &oauth_tokens).await?;
@@ -740,7 +723,7 @@ async fn update_split(
     }
     let record = require_split_in_tx(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
-    super::upstream_api_key_stop::announce(wif_stop_cleared);
+    super::upstream_api_key_stop::announce(stop_set_changed);
     Ok(record)
 }
 
@@ -806,7 +789,7 @@ async fn set_split_wif_credential(
 ) -> StorageResult<UpstreamRecord> {
     let mut tx = storage.begin_immediate().await?;
     let previous = sqlx::query(
-        "SELECT spec.kind, spec.base_url, wif.config_hash, spec.vertex_project_id
+        "SELECT spec.kind, spec.base_url, wif.config_hash, wif.config_json, spec.vertex_project_id, spec.vertex_quota_project_id
            FROM upstream_spec_v1 spec
            LEFT JOIN upstream_wif_config_v1 wif ON wif.upstream_id = spec.id AND spec.credential_mode = 'wif'
           WHERE spec.id = ? AND spec.spec_revision = ? AND spec.deleted_at IS NULL",
@@ -853,9 +836,24 @@ async fn set_split_wif_credential(
     } else {
         (false, None)
     };
-    let identity_changed = previous_hash.as_deref() != Some(config_hash.as_str())
-        || (update_base_url && next_base_url != previous_url)
-        || (update_vertex_project && next_vertex_project != previous_project);
+    let (auth_changed, billing_account_changed) =
+        if previous_hash.as_deref() == Some(config_hash.as_str()) {
+            (false, false)
+        } else {
+            let previous_config = previous
+                .try_get::<Option<String>, _>("config_json")
+                .map_err(map_sqlx_error)?
+                .map(|json| serde_json::from_str::<WifConfig>(&json))
+                .transpose()?;
+            (
+                !previous_config
+                    .as_ref()
+                    .is_some_and(|old| old.same_exchange_auth(&wif_config)),
+                !previous_config
+                    .as_ref()
+                    .is_some_and(|old| old.same_billing_account(&wif_config)),
+            )
+        };
     let next_quota_project = if kind == UpstreamKind::VertexCredential {
         match &wif_config.exchange {
             cc_lb_domain::WifExchangeConfig::GoogleSts {
@@ -870,6 +868,12 @@ async fn set_split_wif_credential(
         (false, None)
     };
 
+    let previous_quota_project: Option<String> = previous
+        .try_get("vertex_quota_project_id")
+        .map_err(map_sqlx_error)?;
+    let billing_target_changed = (update_base_url && next_base_url != previous_url)
+        || (update_vertex_project && next_vertex_project != previous_project)
+        || (next_quota_project.0 && next_quota_project.1 != previous_quota_project);
     let updated = sqlx::query(
         "UPDATE upstream_spec_v1
             SET credential_mode = 'wif',
@@ -879,6 +883,7 @@ async fn set_split_wif_credential(
                 vertex_location = CASE WHEN ? THEN ? ELSE vertex_location END,
                 base_url = CASE WHEN ? THEN ? ELSE base_url END,
                 spec_revision = spec_revision + 1,
+                wif_auth_revision = CASE WHEN ? THEN spec_revision + 1 ELSE wif_auth_revision END,
                 owner_epoch = owner_epoch + 1,
                 updated_at = unixepoch()
           WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL
@@ -892,6 +897,7 @@ async fn set_split_wif_credential(
     .bind(next_vertex_location)
     .bind(update_base_url)
     .bind(next_base_url)
+    .bind(auth_changed || options.verified_exchange)
     .bind(id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
     .fetch_optional(&mut *tx)
@@ -901,15 +907,19 @@ async fn set_split_wif_credential(
         return Err(conflict("stale upstream revision"));
     }
 
-    sqlx::query("DELETE FROM upstream_api_key_secret_v1 WHERE upstream_id = ?")
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-    // Preserve explicit OpenAI reporting scope (openai_org_id / project_id)
-    // across static-key -> WIF switch and WIF edits while dropping static key
-    // metadata and poll state.
-    sqlx::query(
+    let stored_secret_removed =
+        sqlx::query("DELETE FROM upstream_api_key_secret_v1 WHERE upstream_id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .rows_affected()
+            != 0;
+    if auth_changed || billing_target_changed {
+        // Preserve explicit OpenAI reporting scope (openai_org_id / project_id)
+        // across static-key -> WIF switch and WIF edits while dropping static key
+        // metadata and poll state.
+        sqlx::query(
         "DELETE FROM upstream_api_key_details_v1
           WHERE upstream_id = ?
             AND NOT (openai_org_id IS NOT NULL OR (provider = 'openai' AND project_id IS NOT NULL))",
@@ -918,8 +928,8 @@ async fn set_split_wif_credential(
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
-    sqlx::query(
-        "UPDATE upstream_api_key_details_v1
+        sqlx::query(
+            "UPDATE upstream_api_key_details_v1
             SET key_hint = '',
                 verified = 0,
                 key_class = 'unknown',
@@ -934,16 +944,17 @@ async fn set_split_wif_credential(
                 usage_poll_claim_lease_until_unix_secs = NULL,
                 updated_at_unix_secs = CAST(strftime('%s', 'now') AS INTEGER)
           WHERE upstream_id = ?",
-    )
-    .bind(id.to_string())
-    .execute(&mut *tx)
-    .await
-    .map_err(map_sqlx_error)?;
-    sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
+        )
         .bind(id.to_string())
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        sqlx::query("DELETE FROM upstream_oauth_token_v1 WHERE upstream_id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+    }
     sqlx::query(
         "INSERT INTO upstream_wif_config_v1 (upstream_id, config_json, config_hash, created_at, updated_at)
          VALUES (?, ?, ?, unixepoch(), unixepoch())
@@ -969,16 +980,20 @@ async fn set_split_wif_credential(
         )
         .await?;
     }
-    let stop_cleared = if identity_changed {
-        clear_split_apply_error_in_tx(&mut tx, id).await?;
-        clear_split_wif_billing_stop_in_tx(&mut tx, id).await?
-    } else {
-        false
-    };
+    let stop_cleared = apply_split_identity_changes_in_tx(
+        &mut tx,
+        id,
+        auth_changed,
+        billing_account_changed || billing_target_changed,
+    )
+    .await?;
+    if options.verified_exchange {
+        restore_verified_wif_in_tx(storage, &mut tx, id).await?;
+    }
 
     let record = require_split_in_tx(&mut tx, id).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
-    super::upstream_api_key_stop::announce(stop_cleared);
+    super::upstream_api_key_stop::announce(stop_cleared || stored_secret_removed);
     Ok(record)
 }
 
@@ -1020,19 +1035,6 @@ async fn update_split_spec_in_tx(
         .as_ref()
         .and_then(Option::as_ref)
         .map(url::Url::as_str);
-    let base_url_changed = if base_url_present {
-        let current: Option<String> = sqlx::query_scalar(
-            "SELECT base_url FROM upstream_spec_v1 WHERE id = ? AND deleted_at IS NULL",
-        )
-        .bind(id.to_string())
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(map_sqlite_error)?
-        .flatten();
-        current != base_url.map(str::to_owned)
-    } else {
-        false
-    };
     let workspace_id_present = update.workspace_id.is_some();
     let workspace_id = update.workspace_id.as_ref().and_then(Option::as_deref);
     let vertex_present = update.vertex.is_some();
@@ -1066,7 +1068,7 @@ async fn update_split_spec_in_tx(
         .as_ref()
         .and_then(Option::as_deref);
     let current = sqlx::query(
-        "SELECT credential_mode, workspace_id, vertex_project_id, vertex_location, vertex_express,
+        "SELECT credential_mode, base_url, workspace_id, vertex_project_id, vertex_location, vertex_express,
                 vertex_api_version, vertex_quota_project_id
            FROM upstream_spec_v1 WHERE id = ? AND deleted_at IS NULL",
     )
@@ -1091,10 +1093,12 @@ async fn update_split_spec_in_tx(
     let current_quota_project: Option<String> = current
         .try_get("vertex_quota_project_id")
         .map_err(map_sqlx_error)?;
-    let vertex_identity_changed = vertex_present
-        && (current_project != vertex_project_id
-            || current_location != vertex_location
-            || current_express != vertex_express);
+    let current_url: Option<String> = current.try_get("base_url").map_err(map_sqlite_error)?;
+    let base_url_changed = base_url_present && current_url.as_deref() != base_url;
+    let vertex_billing_target_changed = vertex_present
+        && (current_project != vertex_project_id || current_express != vertex_express);
+    let vertex_identity_changed =
+        vertex_billing_target_changed || (vertex_present && current_location != vertex_location);
     let row = sqlx::query(
         "UPDATE upstream_spec_v1
            SET name = COALESCE(?, name),
@@ -1110,7 +1114,6 @@ async fn update_split_spec_in_tx(
                vertex_credential_type = CASE WHEN ? THEN ? ELSE vertex_credential_type END,
                vertex_quota_project_id = CASE WHEN ? THEN ? ELSE vertex_quota_project_id END,
                credential_mode = CASE WHEN ? AND credential_mode = 'wif' THEN 'stored_secret' ELSE credential_mode END,
-               owner_epoch = owner_epoch,
                spec_revision = spec_revision + 1,
                updated_at = unixepoch()
          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL
@@ -1164,49 +1167,51 @@ async fn update_split_spec_in_tx(
             .await
             .map_err(map_sqlite_error)?;
     }
-    let wif_stop_cleared = if current_mode == "wif" {
-        if api_key_changed || base_url_changed {
-            clear_split_apply_error_in_tx(tx, id).await?;
-        }
-        if api_key_changed
-            || base_url_changed
-            || vertex_identity_changed
-            || version_changed
-            || (workspace_id_present && current_workspace.as_deref() != workspace_id)
-            || (vertex_quota_project_id_present
-                && current_quota_project.as_deref() != vertex_quota_project_id)
-        {
-            clear_split_wif_billing_stop_in_tx(tx, id).await?
-        } else {
-            false
-        }
+    let billing_target_changed = base_url_changed
+        || vertex_billing_target_changed
+        || (workspace_id_present && current_workspace.as_deref() != workspace_id)
+        || (vertex_quota_project_id_present
+            && current_quota_project.as_deref() != vertex_quota_project_id);
+    let stop_cleared = if current_mode == "wif" {
+        apply_split_identity_changes_in_tx(
+            tx,
+            id,
+            api_key_changed,
+            billing_target_changed || api_key_changed,
+        )
+        .await?
     } else {
+        if current_mode == "stored_secret" && billing_target_changed {
+            // Keep the persisted key hold, but reject reports from the old target.
+            advance_split_billing_identity_in_tx(tx, id).await?;
+        }
         false
     };
-    Ok((
-        base_url_changed || vertex_identity_changed,
-        wif_stop_cleared,
-    ))
+    Ok((base_url_changed || vertex_identity_changed, stop_cleared))
 }
 
 async fn update_split_api_key_secret_in_tx(
     tx: &mut Transaction<'static, Sqlite>,
     id: Uuid,
-    api_key_ciphertext: Option<Vec<u8>>,
-) -> StorageResult<()> {
-    ensure_split_spec_active_in_tx(tx, id).await?;
-    sqlx::query(
+    api_key_ciphertext: Vec<u8>,
+) -> StorageResult<bool> {
+    let secret_changed = sqlx::query(
         "INSERT INTO upstream_api_key_secret_v1 (upstream_id, api_key_ciphertext, created_at, updated_at)
          VALUES (?, ?, unixepoch(), unixepoch())
          ON CONFLICT (upstream_id) DO UPDATE
          SET api_key_ciphertext = excluded.api_key_ciphertext,
-             updated_at = unixepoch()",
+             updated_at = unixepoch()
+         WHERE upstream_api_key_secret_v1.api_key_ciphertext IS NOT excluded.api_key_ciphertext",
     )
     .bind(id.to_string())
     .bind(api_key_ciphertext)
     .execute(&mut **tx)
     .await
-    .map_err(map_sqlx_error)?;
+    .map_err(map_sqlx_error)?
+    .rows_affected() != 0;
+    if !secret_changed {
+        return Ok(false);
+    }
     sqlx::query("DELETE FROM upstream_api_key_details_v1 WHERE upstream_id = ? AND upstream_id IN (SELECT upstream_id FROM upstream_wif_config_v1)")
         .bind(id.to_string())
         .execute(&mut **tx)
@@ -1218,7 +1223,7 @@ async fn update_split_api_key_secret_in_tx(
         .await
         .map_err(map_sqlx_error)?;
     clear_split_apply_error_in_tx(tx, id).await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn update_split_oauth_token(
@@ -1395,10 +1400,33 @@ async fn read_split_oauth_token_generation(
         .transpose()
 }
 
-async fn clear_split_wif_billing_stop_in_tx(
+async fn advance_split_billing_identity_in_tx(
     tx: &mut Transaction<'static, Sqlite>,
     id: Uuid,
+) -> StorageResult<()> {
+    sqlx::query(
+        "UPDATE upstream_spec_v1 SET billing_identity_revision = spec_revision WHERE id = ?",
+    )
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn apply_split_identity_changes_in_tx(
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+    auth_changed: bool,
+    billing_changed: bool,
 ) -> StorageResult<bool> {
+    if auth_changed {
+        clear_split_apply_error_in_tx(tx, id).await?;
+    }
+    if !billing_changed {
+        return Ok(false);
+    }
+    advance_split_billing_identity_in_tx(tx, id).await?;
     let deleted = sqlx::query(
         "DELETE FROM upstream_api_key_stop_v1 WHERE upstream_id = ? AND reason = 'billing'",
     )
@@ -1408,6 +1436,62 @@ async fn clear_split_wif_billing_stop_in_tx(
     .map_err(map_sqlx_error)?
     .rows_affected();
     Ok(deleted != 0)
+}
+
+pub(super) async fn clear_wif_credential_failure_in_tx(
+    storage: &SqliteStorage,
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+    expected_revision: u64,
+) -> StorageResult<bool> {
+    // Fence terminal evidence already in flight, even if no failure has been saved yet.
+    let applied = sqlx::query(
+        "UPDATE upstream_spec_v1
+            SET spec_revision = spec_revision + 1, wif_auth_revision = spec_revision + 1,
+                updated_at = unixepoch()
+          WHERE id = ? AND spec_revision = ?
+            AND deleted_at IS NULL AND credential_mode = 'wif'",
+    )
+    .bind(id.to_string())
+    .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?
+    .rows_affected()
+        != 0;
+    if applied {
+        restore_verified_wif_in_tx(storage, tx, id).await?;
+    }
+    Ok(applied)
+}
+
+async fn restore_verified_wif_in_tx(
+    storage: &SqliteStorage,
+    tx: &mut Transaction<'static, Sqlite>,
+    id: Uuid,
+) -> StorageResult<()> {
+    sqlx::query(
+        "UPDATE upstream_status_v1 SET last_apply_error = NULL, updated_at = unixepoch()
+          WHERE upstream_id = ? AND last_apply_error = ?",
+    )
+    .bind(id.to_string())
+    .bind(WIF_RECONFIGURATION_REQUIRED)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    let now = i64::try_from(cc_lb_clock::unix_millis(storage.clock().now())).unwrap_or(i64::MAX);
+    sqlx::query(
+        "UPDATE upstream_api_key_stop_v1
+            SET next_probe_at_ms = MIN(next_probe_at_ms, ?1), updated_at_ms = ?1,
+                probe_token = NULL, probe_lease_until_ms = NULL
+          WHERE upstream_id = ?2 AND reason = 'billing'",
+    )
+    .bind(now)
+    .bind(id.to_string())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
 }
 
 async fn clear_split_apply_error_in_tx(
@@ -1486,12 +1570,11 @@ async fn ensure_split_spec_active_in_tx(
     Ok(())
 }
 
-async fn set_split_status_in_tx(
+pub(super) async fn set_split_status_in_tx(
     tx: &mut Transaction<'static, Sqlite>,
-    patch: Uuid,
+    id: Uuid,
     status: UpstreamStatusUpdate,
 ) -> StorageResult<bool> {
-    let id = patch;
     if let Some(expected_generation) = status.expected_oauth_token_generation {
         let generation: Option<i64> = sqlx::query_scalar(
             "SELECT oauth_token_generation FROM upstream_oauth_token_v1 WHERE upstream_id = ?",
@@ -1591,7 +1674,12 @@ async fn set_split_status_in_tx(
     .await
     .map_err(map_sqlx_error)?;
     if wif_terminal_entered {
-        sqlx::query("UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, updated_at = unixepoch() WHERE id = ?")
+        sqlx::query("UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, wif_auth_revision = spec_revision + 1, updated_at = unixepoch() WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        sqlx::query("UPDATE upstream_api_key_stop_v1 SET probe_token = NULL, probe_lease_until_ms = NULL WHERE upstream_id = ? AND probe_token IS NOT NULL")
             .bind(id.to_string())
             .execute(&mut **tx)
             .await
@@ -1669,6 +1757,23 @@ pub(crate) fn split_row_to_record(row: SqliteRow) -> StorageResult<UpstreamRecor
             row.try_get("revision").map_err(map_sqlx_error)?,
             "upstream spec revision",
         )?,
+        billing_identity_revision: if has_wif_columns {
+            i64_to_u64(
+                row.try_get("billing_identity_revision")
+                    .map_err(map_sqlx_error)?,
+                "billing identity revision",
+            )?
+        } else {
+            0
+        },
+        wif_auth_revision: if has_wif_columns {
+            i64_to_u64(
+                row.try_get("wif_auth_revision").map_err(map_sqlx_error)?,
+                "WIF auth revision",
+            )?
+        } else {
+            0
+        },
         owner_epoch: i64_to_u64(
             row.try_get("owner_epoch").map_err(map_sqlx_error)?,
             "upstream owner epoch",

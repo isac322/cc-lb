@@ -72,6 +72,7 @@ import {
   type RecentEventsPayload,
   type RequestEvent,
   recheckApiKey,
+  recheckWif,
   retireFederationSigningKey,
   rotateFederationSigningKey,
   type SeriesResponse,
@@ -395,8 +396,12 @@ export const qk = {
   upstreams: ['upstreams'] as const,
   upstreamCatalog: ['upstream-catalog'] as const,
   upstreamWorkspaces: (id: string) => ['upstream-workspaces', id] as const,
-  upstreamKeyUsage: (id: string, range: string, step: string) =>
-    ['upstream-key-usage', id, range, step] as const,
+  upstreamKeyUsage: (
+    id: string,
+    range: string,
+    step: string,
+    revision?: number,
+  ) => ['upstream-key-usage', id, range, step, revision] as const,
   principals: ['principals'] as const,
   principal: (id: string) => ['principal', id] as const,
   routerTerminal: (id: string) => ['router-terminal', id] as const,
@@ -1671,6 +1676,24 @@ export function useRecheckApiKey() {
   });
 }
 
+/** Verify a saved WIF exchange; in split mode wait for the proxy worker. */
+export function useWifRecheck() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationKey: ['upstreams', 'recheck-wif'],
+    mutationFn: ({ id, signal }: { id: string; signal: AbortSignal }) =>
+      recheckWif(id, signal),
+    meta: { inlineError: true },
+    onSettled: async (_result, _error, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
 export type UpstreamWorkspacesResult =
   | { status: 'ok'; workspaces: AnthropicWorkspace[] }
   | { status: 'denied' | 'not_applicable' };
@@ -1738,13 +1761,19 @@ export function useUpstreamKeyUsage(
   upstreamId: string | null,
   range: string,
   step: string,
+  /** A WIF stop and its schedule apply only to the revision that observed it. */
+  revision?: number,
 ) {
-  return usePermittedPolledData(
+  return usePermittedPolledData<UpstreamKeyUsageResponse>(
     'usage:read',
     {
-      queryKey: qk.upstreamKeyUsage(upstreamId ?? '', range, step),
+      queryKey: qk.upstreamKeyUsage(upstreamId ?? '', range, step, revision),
       enabled: upstreamId !== null,
       meta: { inlineError: true },
+      placeholderData: (previous, query) =>
+        query?.queryKey[1] === upstreamId && query.queryKey[4] === revision
+          ? previous
+          : undefined,
       queryFn: ({ signal }) =>
         getJson<UpstreamKeyUsageResponse>(
           `/admin/v1/upstreams/${upstreamId}/usage?${new URLSearchParams({ range, step })}`,

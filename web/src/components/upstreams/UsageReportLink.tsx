@@ -9,8 +9,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import type { KeyUsageProvenance, Upstream } from '../../lib/api';
-import { useRecheckApiKey } from '../../lib/queries';
+import {
+  type KeyUsageProvenance,
+  type Upstream,
+  wifRecheckFailureMessage,
+} from '../../lib/api';
+import { useWifRecheck } from '../../lib/queries';
 import { Button, buttonClassName, cx, Drawer, Hint } from '../ui/primitives';
 import { copyText } from './connect/parts';
 
@@ -30,12 +34,6 @@ export const USAGE_REPORT_SCOPE = 'org:admin';
 const CONSOLE_WORKLOAD_IDENTITY_URL =
   'https://platform.claude.com/keys/workload-identity';
 const GUIDE_TITLE = 'Get Anthropic’s usage';
-/** Re-check cadence while the guide is open: brisk at first, then gentler. */
-const RECHECK_FAST_MS = 10_000;
-const RECHECK_SLOW_MS = 30_000;
-const RECHECK_FAST_FOR_MS = 5 * 60_000;
-/** Past this, a missing scope gets a "did you save?" hint. */
-const STILL_WAITING_MS = 2 * 60_000;
 /** Brisk usage refreshes after the scope lands, then the card's own cadence. */
 const REPORT_WAIT_MS = 90_000;
 const REPORT_REFRESH_MS = 4_000;
@@ -235,15 +233,12 @@ interface LinkCheck {
   /** The first report is taking longer than ~90 s. */
   reportSlow: boolean;
   canRecheck: boolean;
-  /** Re-check right away (restarts the cadence). */
   checkNow: () => void;
 }
 
 /**
- * While `active`, re-check the upstream (the WIF section's Re-check) every
- * 10 s for the first 5 min, then every 30 s, until the token carries
- * `org:admin`; then refresh usage until Anthropic's first report is
- * observed. Inactive means nothing runs; a hidden tab pauses both loops.
+ * Only an explicit check may exchange the saved credential. Once the scope
+ * is observed, refresh usage until Anthropic sends its first report.
  */
 function useUsageReportLinkCheck({
   active,
@@ -256,7 +251,7 @@ function useUsageReportLinkCheck({
   provenance: KeyUsageProvenance | undefined;
   canRecheck: boolean;
 }): LinkCheck {
-  const recheck = useRecheckApiKey();
+  const recheck = useWifRecheck();
   const qc = useQueryClient();
   const principal = upstream.wif_principal;
   const scopes = principal?.scopes ?? [];
@@ -267,56 +262,45 @@ function useUsageReportLinkCheck({
   const [checkError, setCheckError] = useState<string | null>(null);
   const [scopeSeenAt, setScopeSeenAt] = useState<number | null>(null);
   const [reportSlow, setReportSlow] = useState(false);
-  const [nonce, setNonce] = useState(0);
-  const openedAt = useRef(Date.now());
+  const inFlight = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!active) return;
-    openedAt.current = Date.now();
     setLastCheckAt(null);
     setCheckError(null);
     setReportSlow(false);
+    return () => {
+      inFlight.current?.abort();
+      inFlight.current = null;
+    };
   }, [active]);
   useEffect(() => {
-    if (active && hasScope && scopeSeenAt === null) setScopeSeenAt(Date.now());
-  }, [active, hasScope, scopeSeenAt]);
+    if (active && hasScope) {
+      setScopeSeenAt(Date.now());
+    } else {
+      setScopeSeenAt(null);
+      setReportSlow(false);
+    }
+  }, [active, hasScope]);
 
-  // Re-check while open, permitted, and the scope is still missing.
-  // `nonce` restarts the loop at once for Check now.
-  const mutate = recheck.mutateAsync;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: nonce restarts the loop
-  useEffect(() => {
-    if (!active || !canRecheck || hasScope) return;
-    let cancelled = false;
-    let timer: number | undefined;
-    const run = async () => {
-      if (cancelled) return;
-      if (document.visibilityState === 'hidden') {
-        timer = window.setTimeout(run, 1000);
-        return;
-      }
-      try {
-        const res = await mutate(upstream.id);
-        if (cancelled) return;
-        setCheckError(
-          res.verdict === 'ok'
-            ? null
-            : (res.detail ?? `Re-check reported ${res.verdict}`),
-        );
-      } catch (err) {
-        if (cancelled) return;
-        setCheckError(err instanceof Error ? err.message : 'Re-check failed');
-      }
-      setLastCheckAt(Date.now());
-      const fast = Date.now() - openedAt.current < RECHECK_FAST_FOR_MS;
-      timer = window.setTimeout(run, fast ? RECHECK_FAST_MS : RECHECK_SLOW_MS);
-    };
-    void run();
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [active, canRecheck, hasScope, mutate, upstream.id, nonce]);
+  const checkNow = async () => {
+    if (!active || !canRecheck || hasScope || inFlight.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    inFlight.current = controller;
+    setCheckError(null);
+    try {
+      const result = await recheck.mutateAsync({ id: upstream.id, signal });
+      if (signal.aborted) return;
+      setCheckError(result === 'ok' ? null : wifRecheckFailureMessage(result));
+    } catch (err) {
+      if (signal.aborted) return;
+      setCheckError(err instanceof Error ? err.message : 'Re-check failed');
+    } finally {
+      if (inFlight.current === controller) inFlight.current = null;
+      if (!signal.aborted) setLastCheckAt(Date.now());
+    }
+  };
 
   // After the scope lands: refresh usage until a report is observed.
   useEffect(() => {
@@ -357,7 +341,7 @@ function useUsageReportLinkCheck({
     checkError,
     reportSlow,
     canRecheck,
-    checkNow: () => setNonce((n) => n + 1),
+    checkNow,
   };
 }
 
@@ -368,8 +352,8 @@ function Instructions({ check }: { check: LinkCheck }) {
   return (
     <div className="space-y-6 p-4 sm:p-6">
       <p className="text-body-sm text-text-muted">
-        Requests already work; grant <code>{USAGE_REPORT_SCOPE}</code> to get
-        Anthropic’s usage and cost reports.
+        Grant <code>{USAGE_REPORT_SCOPE}</code> to get Anthropic’s usage and
+        cost reports. This scope does not change routing eligibility.
       </p>
 
       <section className="space-y-2">
@@ -475,9 +459,7 @@ function ListeningFooter({
   check: LinkCheck;
   onClose: () => void;
 }) {
-  const [openedAt] = useState(Date.now);
   const waitingForScope = check.canRecheck && !check.hasScope;
-  const sinceOpen = useElapsedSeconds(waitingForScope ? openedAt : null);
   const sinceCheck = useElapsedSeconds(
     waitingForScope ? check.lastCheckAt : null,
   );
@@ -492,11 +474,13 @@ function ListeningFooter({
             ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
             : 'org:admin found · no report yet. It can take a few minutes; if it stays missing, ask someone with Re-check access to look.'
           : 'org:admin found · waiting for Anthropic’s first report'
-        : failed
-          ? 'Could not verify the latest token. Retrying.'
-          : sinceOpen !== null && sinceOpen * 1000 >= STILL_WAITING_MS
-            ? 'Still waiting — make sure you saved the rule’s OAuth scope.'
-            : 'Waiting for org:admin on a new token';
+        : check.checking
+          ? 'Checking the saved workload identity…'
+          : failed
+            ? 'Could not verify the latest token.'
+            : check.lastCheckAt !== null
+              ? 'Exchange verified. The org:admin scope has not been observed yet.'
+              : 'After saving the scope in Claude Console, select Check now.';
 
   return (
     <footer className="shrink-0 space-y-2 border-t border-subtle bg-panel px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">

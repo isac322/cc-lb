@@ -589,6 +589,91 @@ mod sqlite_tests {
     }
 
     #[tokio::test]
+    async fn split_admin_delegates_saved_wif_checks_even_with_lifecycle_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split.sqlite");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let db = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite(
+                &format!("sqlite://{}", path.display()),
+                clock.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        db.initialize().await.unwrap();
+        let mut config = Config {
+            storage: StorageConfig::Sqlite { path },
+            ..Default::default()
+        };
+        config.runtime.data_dir = Some(dir.path().to_owned());
+        config.upstream_wif.enabled = true;
+        config.upstream_wif.allowed_file_roots = vec![dir.path().to_owned()];
+        // This subject is available only on the worker. A local exchange cannot succeed.
+        let subject = dir.path().join("worker-only.jwt");
+        let id = Uuid::new_v4();
+        db.create_wif(cc_lb_storage_api::UpstreamWifCreate {
+            id,
+            name: "delegated".into(),
+            kind: UpstreamKind::AnthropicApiKey,
+            base_url: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: serde_json::from_value(json!({
+                "version": 1,
+                "subject_source": {"kind": "file", "path": subject},
+                "exchange": {"kind":"anthropic_rfc7523","federation_rule_id":"fdrl_test",
+                    "organization_id":"org_test","service_account_id":"svac_test",
+                    "expected_audience":"https://api.anthropic.com"}
+            }))
+            .unwrap(),
+        })
+        .await
+        .unwrap();
+        // SAFETY: dedicated test-only variable, shared fixtures set the same constant.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::env::set_var(TEST_TOKEN_ENV, TEST_TOKEN);
+        }
+        config.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
+            id: "split-test-token".into(),
+            token_env: TEST_TOKEN_ENV.into(),
+        }];
+        let app = build_admin_app_with_storage(
+            config,
+            None,
+            db.clone(),
+            db.clone(),
+            Arc::new(AeadService::from_master_key([0; 32])),
+            clock,
+        )
+        .await
+        .unwrap();
+        let response = app
+            .admin_router
+            .oneshot(
+                Request::post(format!("/admin/v1/upstreams/{id}/preflight"))
+                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let payload: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        use cc_lb_storage_api::WifRecheckStore;
+        let lease = db.claim_wif_recheck(Uuid::new_v4()).await.unwrap().unwrap();
+        assert_eq!(lease.upstream_id, id);
+        assert_eq!(payload["recheck_id"], lease.recheck_id.to_string());
+        assert_eq!(payload["status"], "pending");
+    }
+
+    #[tokio::test]
     async fn split_admin_wires_configured_wasmtime_runtime() {
         // SAFETY/isolation note: dedicated test-only env var name not shared with other crates.
         #[allow(unsafe_code)]
@@ -1743,6 +1828,7 @@ mod sqlite_tests {
             ))),
             aead,
             lifecycle: Some(cc_lb_admin::AdminPorts {
+                local_wif_recheck: false,
                 warmup: None,
                 subscription_quota_ingestion: None,
                 replica_identity: None,

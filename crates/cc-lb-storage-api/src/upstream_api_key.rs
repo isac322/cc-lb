@@ -433,14 +433,26 @@ pub struct UpstreamCreditGrantWrite {
     pub updated_at_unix_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamOutcomeOrder {
+    /// Indexed request-list order for recurring admin reads.
+    RequestStart,
+    /// A metered success proves recovery only if it started strictly after
+    /// the refusal finished. A stream can continue after credit runs out.
+    UpgradeEvidence,
+}
+
 /// Latest finalized proxied-request outcome for an upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRequestOutcome {
     pub status: u16,
+    pub model: Option<String>,
     pub upstream_error_type: Option<String>,
     pub upstream_error_message: Option<String>,
     pub upstream_error_code: Option<String>,
     pub observed_at_unix_ms: u64,
+    /// Storage ordering key that breaks ties between outcomes in the same millisecond.
+    pub list_event_key: String,
 }
 
 /// Internal storage seam for the deployment-scoped OpenAI organization
@@ -687,6 +699,7 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         &self,
         upstream_id: Uuid,
         since_unix_ms: u64,
+        order: UpstreamOutcomeOrder,
     ) -> StorageResult<Option<UpstreamRequestOutcome>>;
 
     async fn get_upstream_credit_grant(

@@ -5,10 +5,10 @@
 //! upstream from its path id and decrypting its key.
 
 use axum::{
-    Extension,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use cc_lb_control::AuditPayload;
 use cc_lb_control::anthropic_api_key::{
@@ -18,6 +18,7 @@ use cc_lb_control::anthropic_api_key::{
     resolve_stored_api_key,
     wire::PreflightVerdict,
 };
+use cc_lb_storage_api::upstream::{WifRecheckState, WifRecheckStatus};
 use cc_lb_storage_api::{
     ApiKeyClass, ApiKeyOrgCapability, Provider, RemediationCode, Storage, StorageError,
     UpstreamKind, UpstreamRecord, UpstreamStore,
@@ -28,8 +29,9 @@ use uuid::Uuid;
 use super::poll_enqueue::enqueue_usage_poll;
 use super::preflight::{
     PreflightRequest, is_provider_native_kind, no_store, operator_message_for_kind,
-    preflight_wire_response, preflight_wire_response_with_detail, preserve_provider_metadata,
-    provider_native_preflight, verdict_label, vertex_preflight, wif_provider_preflight,
+    preflight_wire_response, preserve_provider_metadata, provider_native_preflight,
+    stored_wif_wire_response, validate_wif_provider_preflight, verdict_label, vertex_preflight,
+    wif_provider_preflight,
 };
 use crate::v1::post_commit::complete_after_commit;
 use crate::v1::upstreams::{UpstreamError, audit_upstream_action, storage, upstream_base_url};
@@ -122,6 +124,65 @@ pub(crate) async fn recheck_upstream_api_key(
             .ok_or_else(|| UpstreamError::Internal {
                 detail: "WIF upstream missing wif_config".to_owned(),
             })?;
+        if !state
+            .lifecycle
+            .as_ref()
+            .is_some_and(|ports| ports.local_wif_recheck)
+        {
+            validate_wif_provider_preflight(
+                &state,
+                record.kind,
+                wif_config,
+                record.base_url.as_ref(),
+                record.workspace_id.as_deref(),
+            )?;
+            let recheck_id = match storage
+                .enqueue_wif_recheck(record.id, record.revision, &identity.display_actor())
+                .await
+            {
+                Ok(id) => id,
+                Err(StorageError::Conflict { message }) => {
+                    return crate::v1::upstreams::stale_or_conflict(
+                        &state,
+                        &id,
+                        record.revision,
+                        message,
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let tracker = state.post_commit_tracker.clone();
+            return complete_after_commit(&tracker, async move {
+                let payload = AuditPayload::UpstreamRecheck {
+                    upstream_id: record.id.to_string(),
+                    key_hint: None,
+                    verdict: "pending".to_owned(),
+                    remediation: Vec::new(),
+                };
+                let route = format!("/admin/v1/upstreams/{}/preflight", record.id);
+                audit_upstream_action(
+                    &state,
+                    &identity,
+                    &payload,
+                    &route,
+                    Some(&record.name),
+                    StatusCode::ACCEPTED,
+                )
+                .await?;
+                Ok(no_store(
+                    (
+                        StatusCode::ACCEPTED,
+                        Json(WifRecheckStatus {
+                            recheck_id,
+                            status: WifRecheckState::Pending,
+                        }),
+                    )
+                        .into_response(),
+                ))
+            })
+            .await?;
+        }
         let check = wif_provider_preflight(
             &state,
             record.kind,
@@ -148,6 +209,15 @@ pub(crate) async fn recheck_upstream_api_key(
         return complete_after_commit(&post_commit_tracker, async move {
             let store = crate::v1::upstreams::storage(&state)?;
             let revision = check.resume_after_recheck(store, &record).await?;
+            if check.exchanged && revision == record.revision {
+                return crate::v1::upstreams::stale_or_conflict(
+                    &state,
+                    &record.id.to_string(),
+                    record.revision,
+                    "stored WIF credential changed during recheck".to_owned(),
+                )
+                .await;
+            }
             let outcome = check.provider;
             if check.exchanged
                 && persisted
@@ -182,9 +252,10 @@ pub(crate) async fn recheck_upstream_api_key(
                 StatusCode::OK,
             )
             .await;
-            let mut response = preflight_wire_response_with_detail(
+            let mut response = stored_wif_wire_response(
                 outcome.wire,
                 outcome.access.last_error.as_deref(),
+                check.exchanged,
             );
             if revision != record.revision {
                 crate::v1::add_dynamic_rebind_headers(&mut response, &state).await;

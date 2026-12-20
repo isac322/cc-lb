@@ -30,10 +30,13 @@ struct State {
     next_id: u64,
 }
 
+type TerminalObserver = Box<dyn Fn(&'static str) + Send + Sync>;
+
 struct Inner {
     minter: Arc<dyn CredentialMinter>,
     clock: ClockHandle,
     state: Mutex<State>,
+    on_terminal: Option<TerminalObserver>,
 }
 
 pub struct CachedCredentialSource {
@@ -52,10 +55,29 @@ impl fmt::Debug for CachedCredentialSource {
 
 impl CachedCredentialSource {
     pub fn new(minter: Arc<dyn CredentialMinter>, clock: ClockHandle) -> Arc<Self> {
+        Self::with_observer(minter, clock, None)
+    }
+
+    /// Invokes `on_terminal` after a failed mint latches the cache, without
+    /// holding the cache lock. The observer must not block.
+    pub fn new_with_terminal_observer(
+        minter: Arc<dyn CredentialMinter>,
+        clock: ClockHandle,
+        on_terminal: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Self::with_observer(minter, clock, Some(Box::new(on_terminal)))
+    }
+
+    fn with_observer(
+        minter: Arc<dyn CredentialMinter>,
+        clock: ClockHandle,
+        on_terminal: Option<TerminalObserver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(Inner {
                 minter,
                 clock,
+                on_terminal,
                 state: Mutex::new(State {
                     cached: None,
                     prev_secret: None,
@@ -165,6 +187,14 @@ impl CachedCredentialSource {
         }
         state.minting = false;
         state.notify.notify_waiters();
+        if let Some(on_terminal) = &inner.on_terminal
+            && let Some(reason) = state
+                .terminal
+                .and_then(|error| error.terminal_reason_with(policy))
+        {
+            drop(state);
+            on_terminal(reason);
+        }
     }
 
     fn record_failure_into_state(

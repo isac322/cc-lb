@@ -987,7 +987,7 @@ pub(super) async fn collect_api_key_stop(
     response: &mut Response<Body>,
     record: &cc_lb_storage_api::UpstreamRecord,
     nonblocking: bool,
-) -> ErrorInspection<cc_lb_storage_api::ApiKeyStopReason> {
+) -> ErrorInspection<cc_lb_control::api_key_stop::ApiKeyStopEvidence> {
     let status = response.status();
     collect_error_classified(response, nonblocking, |body| {
         cc_lb_control::api_key_stop::classify_for_upstream(record, status.as_u16(), body)
@@ -1000,7 +1000,7 @@ pub(super) async fn collect_api_key_stop(
 pub(super) fn classify_collected_api_key_stop(
     record: &cc_lb_storage_api::UpstreamRecord,
     collected: &CollectedResponse,
-) -> Option<cc_lb_storage_api::ApiKeyStopReason> {
+) -> Option<cc_lb_control::api_key_stop::ApiKeyStopEvidence> {
     use cc_lb_control::api_key_stop::{classify_for_upstream, stop_applies};
     use cc_lb_storage_api::ApiKeyStopReason;
 
@@ -1360,7 +1360,9 @@ mod xai_bad_request_tests {
 
     #[tokio::test(start_paused = true)]
     async fn event_stream_label_requires_complete_json_and_never_waits_for_eof() {
-        use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind, UpstreamRecord};
+        use cc_lb_control::anthropic_api_key::billing::BillingStopKind;
+        use cc_lb_control::api_key_stop::ApiKeyStopEvidence;
+        use cc_lb_storage_api::{UpstreamKind, UpstreamRecord};
 
         let record = UpstreamRecord {
             kind: UpstreamKind::OpenaiApiKey,
@@ -1406,7 +1408,10 @@ mod xai_bad_request_tests {
             } else {
                 assert!(matches!(
                     result,
-                    ErrorInspection::Matched(ApiKeyStopReason::Billing, _)
+                    ErrorInspection::Matched(
+                        ApiKeyStopEvidence::Billing(BillingStopKind::OpenaiCreditBalanceExhausted),
+                        _
+                    )
                 ));
             }
         }
@@ -1436,6 +1441,8 @@ mod xai_bad_request_tests {
 
     #[tokio::test]
     async fn compressed_billing_error_classifies_across_packets_and_preserves_wire_bytes() {
+        use cc_lb_control::anthropic_api_key::billing::BillingStopKind;
+        use cc_lb_control::api_key_stop::ApiKeyStopEvidence;
         use std::io::Write;
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder
@@ -1454,8 +1461,10 @@ mod xai_bad_request_tests {
             .header(http::header::CONTENT_ENCODING, "gzip")
             .body(Body::from_stream(stream))
             .unwrap();
-        let ErrorInspection::Matched(cc_lb_storage_api::ApiKeyStopReason::Billing, result) =
-            collect_api_key_stop(&mut response, &Default::default(), false).await
+        let ErrorInspection::Matched(
+            ApiKeyStopEvidence::Billing(BillingStopKind::BillingError),
+            result,
+        ) = collect_api_key_stop(&mut response, &Default::default(), false).await
         else {
             panic!("compressed billing rejection not recognized")
         };

@@ -5,7 +5,7 @@ import type {
   KeyUsageMonth,
   KeyUsageProvenance,
 } from '../../lib/api';
-import { CreditStrip } from './CreditStrip';
+import { CreditStrip, type WifBillingRecovery } from './CreditStrip';
 
 afterEach(cleanup);
 
@@ -40,7 +40,12 @@ const ESTIMATED: KeyUsageProvenance = {
 function renderStrip(
   month: KeyUsageMonth | undefined,
   provenance: KeyUsageProvenance | undefined = REPORTED,
-  opts: { isLoading?: boolean; loadError?: string | null } = {},
+  opts: {
+    isLoading?: boolean;
+    loadError?: string | null;
+    wifRecovery?: WifBillingRecovery;
+    vertexBillingHref?: string;
+  } = {},
 ) {
   render(
     <CreditStrip
@@ -49,6 +54,8 @@ function renderStrip(
       provenance={provenance}
       isLoading={opts.isLoading ?? false}
       loadError={opts.loadError ?? null}
+      wifRecovery={opts.wifRecovery}
+      vertexBillingHref={opts.vertexBillingHref}
     />,
   );
   return screen.getByTestId('api-key-credits');
@@ -243,6 +250,130 @@ describe('CreditStrip', () => {
       }
     },
   );
+
+  const stoppedWif = {
+    ...MONTH,
+    billing_stop: {
+      kind: 'credits_exhausted',
+      observed_at_unix_secs: 1_790_900_000,
+      last_probe_at_unix_secs: 1_790_900_060,
+      next_probe_at_unix_secs: 1_790_900_120,
+    },
+  } satisfies KeyUsageMonth;
+
+  test('active Anthropic WIF stop shows observation, remedy and the probe schedule', () => {
+    const strip = renderStrip(stoppedWif, REPORTED, {
+      wifRecovery: 'eligible',
+    });
+    expect(cell(strip, 'Balance').textContent).toMatch(/Out of credits.*Seen/);
+    expect(strip.textContent).toContain('Buy credits or turn on auto-reload.');
+    expect(strip.textContent).toContain('Last billing probe:');
+    expect(strip.textContent).toContain('Next automatic billing check due');
+    expect(strip.textContent).not.toContain('Not recorded');
+    expect(within(strip).getByRole('link', { name: 'Billing' })).toBeDefined();
+  });
+
+  test.each([
+    ['disabled', 'upstream disabled'],
+    ['auth_blocked', 'WIF needs reconfiguration'],
+  ] as const)(
+    'does not display a stale next probe when %s',
+    (wifRecovery, reason) => {
+      const strip = renderStrip(stoppedWif, REPORTED, { wifRecovery });
+      expect(strip.textContent).toContain(
+        `Automatic billing checks suspended: ${reason}`,
+      );
+      expect(strip.textContent).not.toContain(
+        'Next automatic billing check due',
+      );
+      expect(cell(strip, 'Balance').textContent).toContain('Out of credits');
+    },
+  );
+
+  test('a legacy stop with no specific cause does not assume a payment failure', () => {
+    const strip = renderStrip(
+      {
+        ...MONTH,
+        billing_stop: {
+          kind: 'billing_error',
+          observed_at_unix_secs: 1_790_900_000,
+        },
+      },
+      REPORTED,
+      { wifRecovery: 'auth_blocked' },
+    );
+    expect(strip.textContent).toContain(
+      'Check your credit balance, spend limits and payment settings.',
+    );
+    expect(strip.textContent).not.toContain('outstanding charges');
+  });
+
+  test('usage refresh failure labels the stop last known and hides the next-check timestamp', () => {
+    const strip = renderStrip(stoppedWif, REPORTED, {
+      wifRecovery: 'eligible',
+      loadError: 'Service unavailable',
+    });
+    expect(cell(strip, 'Balance').textContent).toContain(
+      'Last known: Out of credits',
+    );
+    expect(strip.textContent).toContain(
+      'Next automatic billing check unavailable',
+    );
+    expect(strip.textContent).not.toContain('Next automatic billing check due');
+    expect(within(strip).getByRole('alert').textContent).toContain(
+      'Service unavailable',
+    );
+  });
+
+  test.each([
+    [
+      'openai',
+      'openai_insufficient_quota',
+      'Insufficient quota',
+      'OpenAI billing',
+    ],
+    ['gemini', 'gemini_billing_disabled', 'Billing disabled', 'Gemini billing'],
+  ] as const)(
+    'shows the %s WIF billing remedy',
+    (provider, kind, label, link) => {
+      const strip = renderStrip(
+        {
+          ...MONTH,
+          billing_stop: { kind, observed_at_unix_secs: 1_790_900_000 },
+        },
+        { ...REPORTED, provider },
+        { wifRecovery: 'eligible' },
+      );
+      expect(cell(strip, 'Balance').textContent).toContain(label);
+      expect(within(strip).getByRole('link', { name: link })).toBeDefined();
+    },
+  );
+
+  test('Vertex billing follows the Cloud project rather than AI Studio', () => {
+    const vertexBillingHref =
+      'https://console.cloud.google.com/billing?project=example';
+    const strip = renderStrip(
+      {
+        ...MONTH,
+        billing_stop: {
+          kind: 'gemini_billing_disabled',
+          observed_at_unix_secs: 1_790_900_000,
+        },
+      },
+      { ...REPORTED, provider: 'gemini' },
+      { wifRecovery: 'eligible', vertexBillingHref },
+    );
+    expect(strip.textContent).toContain('Billing disabled');
+    expect(strip.textContent).toContain('No automatic billing check scheduled');
+    expect(
+      within(strip)
+        .getByRole('link', { name: 'Google Cloud billing' })
+        .getAttribute('href'),
+    ).toBe(vertexBillingHref);
+    expect(
+      within(strip).queryByRole('link', { name: 'Gemini billing' }),
+    ).toBeNull();
+  });
 
   test('a failed usage request shows no reading and the error, never zero', () => {
     const strip = renderStrip(undefined, undefined, {

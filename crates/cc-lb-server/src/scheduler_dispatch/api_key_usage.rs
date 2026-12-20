@@ -83,7 +83,7 @@ pub(super) struct WifUsageTokens {
 }
 
 struct WifUsageToken {
-    spec_revision: u64,
+    auth_revision: u64,
     access_revision: u64,
     credential: Arc<MintedCredential>,
 }
@@ -534,7 +534,7 @@ impl SchedulerDispatch {
             .lock()
             .get(&upstream.id)
             .filter(|token| {
-                token.spec_revision == upstream.revision
+                token.auth_revision == upstream.wif_auth_revision
                     && token.access_revision == outcome.access_revision_seen
                     && token.credential.expires_at_unix
                         > unix_secs(self.clock.now()).saturating_add(CLAIM_EXCHANGE_BUDGET_SECS)
@@ -569,7 +569,7 @@ impl SchedulerDispatch {
             self.wif_usage_tokens.entries.lock().insert(
                 upstream.id,
                 WifUsageToken {
-                    spec_revision: upstream.revision,
+                    auth_revision: upstream.wif_auth_revision,
                     access_revision: outcome.access_revision_seen,
                     credential: minted.clone(),
                 },

@@ -1013,6 +1013,8 @@ async fn enqueue_metadata_refresh_for_long_lived_rekeys_each_bucket() {
 fn registered_oauth_upstream() -> UpstreamRecord {
     UpstreamRecord {
         owner_epoch: 0,
+        billing_identity_revision: 0,
+        wif_auth_revision: 0,
         vertex: None,
         vertex_credential_type: None,
         vertex_quota_project_id: None,

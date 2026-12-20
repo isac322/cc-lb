@@ -46,6 +46,90 @@ impl WifConfig {
         }
     }
 
+    /// Whether both configs attempt the same provider authentication.
+    pub fn same_exchange_auth(&self, other: &Self) -> bool {
+        if self.version != other.version
+            || self.identity_id != other.identity_id
+            || self.audience_override != other.audience_override
+            || self.subject_source != other.subject_source
+        {
+            return false;
+        }
+        match (&self.exchange, &other.exchange) {
+            // Without impersonation, the quota project is only applied to inference.
+            (
+                WifExchangeConfig::GoogleSts {
+                    workload_identity_provider: left_provider,
+                    expected_audience: left_audience,
+                    service_account_email: None,
+                    scopes: left_scopes,
+                    ..
+                },
+                WifExchangeConfig::GoogleSts {
+                    workload_identity_provider: right_provider,
+                    expected_audience: right_audience,
+                    service_account_email: None,
+                    scopes: right_scopes,
+                    ..
+                },
+            ) => {
+                left_provider == right_provider
+                    && left_audience == right_audience
+                    && left_scopes == right_scopes
+            }
+            (
+                WifExchangeConfig::GoogleDirectMetadata {
+                    service_account: left_account,
+                    scopes: left_scopes,
+                    ..
+                },
+                WifExchangeConfig::GoogleDirectMetadata {
+                    service_account: right_account,
+                    scopes: right_scopes,
+                    ..
+                },
+            ) => left_account == right_account && left_scopes == right_scopes,
+            (left, right) => left == right,
+        }
+    }
+
+    /// Whether a replacement is known to bill the same provider account.
+    /// An explicit account can remain unchanged even when its assertion source rotates.
+    pub fn same_billing_account(&self, other: &Self) -> bool {
+        match (&self.exchange, &other.exchange) {
+            (
+                WifExchangeConfig::AnthropicRfc7523 {
+                    organization_id: left_org,
+                    service_account_id: left_account,
+                    workspace_id: left_workspace,
+                    ..
+                },
+                WifExchangeConfig::AnthropicRfc7523 {
+                    organization_id: right_org,
+                    service_account_id: right_account,
+                    workspace_id: right_workspace,
+                    ..
+                },
+            ) => {
+                left_org == right_org
+                    && left_account == right_account
+                    && left_workspace == right_workspace
+            }
+            (
+                WifExchangeConfig::OpenaiRfc8693 {
+                    service_account_id: left,
+                    ..
+                },
+                WifExchangeConfig::OpenaiRfc8693 {
+                    service_account_id: right,
+                    ..
+                },
+            ) => left == right,
+            // The effective Google account can depend on the incoming assertion.
+            _ => self == other,
+        }
+    }
+
     /// Constructs a two-stage `WifConfig` bound to a deployment-configured `identity_id`.
     pub fn for_identity(identity_id: impl Into<String>, exchange: WifExchangeConfig) -> Self {
         Self {

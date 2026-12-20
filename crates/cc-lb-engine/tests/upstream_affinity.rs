@@ -511,6 +511,8 @@ fn upstream_record(id: Uuid, name: &str, enabled: bool) -> cc_lb_storage_api::Up
         credential_mode: Default::default(),
         wif_config: None,
         wif_config_hash: None,
+        billing_identity_revision: 0,
+        wif_auth_revision: 0,
     }
 }
 fn openai_upstream_record(
@@ -1553,13 +1555,16 @@ async fn wif_event_stream_labeled_quota_json_never_strips_owner_reasoning() {
 /// through the generic unavailable-owner strip-and-failover path either.
 #[tokio::test]
 async fn api_key_stopped_reasoning_owner_is_not_stripped_on_later_requests() {
+    use cc_lb_control::anthropic_api_key::billing::BillingStopKind;
+    use cc_lb_control::api_key_stop::ApiKeyStopEvidence;
+
     let origin = Uuid::from_u128(0xa);
     let fallback = Uuid::from_u128(0xb);
     let store = Arc::new(MemoryAffinityStore::default());
     let replay = learn_openai_reasoning_owner(&store, origin).await;
     for reason in [
-        cc_lb_storage_api::ApiKeyStopReason::Billing,
-        cc_lb_storage_api::ApiKeyStopReason::Invalid,
+        ApiKeyStopEvidence::Billing(BillingStopKind::OpenaiCreditBalanceExhausted),
+        ApiKeyStopEvidence::Invalid,
     ] {
         let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(
             json!({"id": "resp-fallback", "object": "response", "output": []}),

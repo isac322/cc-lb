@@ -1167,9 +1167,9 @@ impl Lifecycle {
 
     /// Records an API-key stop when a WebSocket handshake returns explicit
     /// billing evidence, or rejects a stored key as invalid.
-    /// `revision` is the credential revision the connection was
-    /// signed with; a rotated credential is never blocked by an older
-    /// rejection. Returns whether the upstream is now blocked.
+    /// `revision` is the upstream spec revision the connection was signed
+    /// with; a replaced credential is never blocked by an older rejection.
+    /// Returns whether the upstream is now blocked.
     pub fn record_websocket_api_key_stop(
         &self,
         upstream_id: Uuid,
@@ -1207,8 +1207,11 @@ impl Lifecycle {
         model: &str,
         classify: impl FnOnce(
             &cc_lb_storage_api::UpstreamRecord,
-        ) -> Option<cc_lb_storage_api::ApiKeyStopReason>,
+        ) -> Option<cc_lb_control::api_key_stop::ApiKeyStopEvidence>,
     ) -> bool {
+        use cc_lb_control::api_key_stop::stop_matches_revision;
+        use cc_lb_storage_api::ApiKeyStopReason;
+
         let view = self.dynamic_view().load();
         let Some(record) = view
             .upstreams_snapshot()
@@ -1217,13 +1220,16 @@ impl Lifecycle {
         else {
             return false;
         };
-        if record.revision != revision {
+        if !stop_matches_revision(record, ApiKeyStopReason::Billing, revision) {
             return false;
         }
-        let Some(reason) = classify(record) else {
+        let Some(stop) = classify(record) else {
             return false;
         };
-        view.api_key_stops.record(record, reason, model);
+        if revision != record.revision && stop.reason() == ApiKeyStopReason::Invalid {
+            return false;
+        }
+        view.api_key_stops.record(record, stop, model);
         true
     }
 }
@@ -7990,11 +7996,13 @@ pub(crate) mod tests {
             br#"{"error":{"message":"Unauthorized","type":"invalid_request_error"}}"#;
         let rate_body: &[u8] =
             br#"{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}"#;
-        // (case, kind, record revision, credential mode, signed revision, status, body, expected)
+        // (case, kind, record revision, billing identity, credential mode,
+        //  signed revision, status, body, expected)
         let cases = [
             (
                 "invalid key",
                 UpstreamKind::OpenaiApiKey,
+                3,
                 3,
                 CredentialMode::StoredSecret,
                 3,
@@ -8006,6 +8014,7 @@ pub(crate) mod tests {
                 "billing stop",
                 UpstreamKind::OpenaiApiKey,
                 3,
+                3,
                 CredentialMode::StoredSecret,
                 3,
                 429,
@@ -8016,6 +8025,18 @@ pub(crate) mod tests {
                 "rotated credential",
                 UpstreamKind::OpenaiApiKey,
                 4,
+                4,
+                CredentialMode::StoredSecret,
+                3,
+                401,
+                invalid_body,
+                None,
+            ),
+            (
+                "stale invalid-key evidence after a cosmetic edit",
+                UpstreamKind::OpenaiApiKey,
+                4,
+                3,
                 CredentialMode::StoredSecret,
                 3,
                 401,
@@ -8025,6 +8046,7 @@ pub(crate) mod tests {
             (
                 "malformed request",
                 UpstreamKind::OpenaiApiKey,
+                3,
                 3,
                 CredentialMode::StoredSecret,
                 3,
@@ -8036,6 +8058,7 @@ pub(crate) mod tests {
                 "generic unauthorized",
                 UpstreamKind::OpenaiApiKey,
                 3,
+                3,
                 CredentialMode::StoredSecret,
                 3,
                 401,
@@ -8045,6 +8068,7 @@ pub(crate) mod tests {
             (
                 "ordinary rate limit",
                 UpstreamKind::OpenaiApiKey,
+                3,
                 3,
                 CredentialMode::StoredSecret,
                 3,
@@ -8056,6 +8080,7 @@ pub(crate) mod tests {
                 "server error",
                 UpstreamKind::OpenaiApiKey,
                 3,
+                3,
                 CredentialMode::StoredSecret,
                 3,
                 503,
@@ -8065,6 +8090,7 @@ pub(crate) mod tests {
             (
                 "oauth upstream",
                 UpstreamKind::OpenaiOauth,
+                3,
                 3,
                 CredentialMode::Oauth,
                 3,
@@ -8076,6 +8102,7 @@ pub(crate) mod tests {
                 "workload identity invalid key",
                 UpstreamKind::OpenaiApiKey,
                 3,
+                3,
                 CredentialMode::Wif,
                 3,
                 401,
@@ -8085,6 +8112,7 @@ pub(crate) mod tests {
             (
                 "workload identity billing stop",
                 UpstreamKind::OpenaiApiKey,
+                3,
                 3,
                 CredentialMode::Wif,
                 3,
@@ -8096,12 +8124,17 @@ pub(crate) mod tests {
         let records: Vec<_> = cases
             .iter()
             .enumerate()
-            .map(|(index, (_, kind, revision, mode, ..))| {
-                api_key_stop_upstream(index as u128 + 1, *kind, *revision, *mode)
-            })
+            .map(
+                |(index, (_, kind, revision, identity_revision, mode, ..))| {
+                    let mut record =
+                        api_key_stop_upstream(index as u128 + 1, *kind, *revision, *mode);
+                    record.billing_identity_revision = *identity_revision;
+                    record
+                },
+            )
             .collect();
         install_api_key_stop_upstreams(&fixture.lifecycle, records.clone());
-        for ((case, _, _, _, signed_revision, status, body, expected), record) in
+        for ((case, _, _, _, _, signed_revision, status, body, expected), record) in
             cases.iter().zip(&records)
         {
             let recorded = fixture.lifecycle.record_websocket_api_key_stop(
@@ -8122,7 +8155,14 @@ pub(crate) mod tests {
             assert_eq!(recorded, expected.is_some(), "{case}");
             assert_eq!(stop.as_ref().map(|stop| stop.reason), *expected, "{case}");
             if *expected == Some(ApiKeyStopReason::Billing) {
-                assert_eq!(stop.map(|stop| stop.model).as_deref(), Some("gpt-test"));
+                let stop = stop.unwrap();
+                assert_eq!(stop.model, "gpt-test");
+                assert_eq!(
+                    stop.billing_kind.as_deref(),
+                    Some("openai_insufficient_quota")
+                );
+            } else if let Some(stop) = stop {
+                assert_eq!(stop.billing_kind, None);
             }
         }
     }
@@ -8133,50 +8173,53 @@ pub(crate) mod tests {
         use cc_lb_storage_api::{ApiKeyStopReason, UpstreamKind};
 
         let billing_frame = Bytes::from_static(
-            br#"{"type":"error","status":429,"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+            br#"{"type":"error","status":429,"error":{"type":"insufficient_quota","code":"credit_balance_exhausted","message":"You exceeded your current quota"}}"#,
         );
         let failed_frame = Bytes::from_static(
-            br#"{"type":"response.failed","response":{"id":"resp_fixture","status":"failed","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota"}}}"#,
+            br#"{"type":"response.failed","response":{"id":"resp_fixture","status":"failed","error":{"type":"insufficient_quota","code":"organization_usage_limit_exceeded","message":"You exceeded your current quota"}}}"#,
         );
         let rate_frame = Bytes::from_static(
             br#"{"type":"error","status":429,"error":{"type":"requests","code":"rate_limit_exceeded","message":"Rate limit reached"}}"#,
         );
-        // (case, frame, connection revision, expected stop, expect rate-limit cooldown)
+        // The record is at revision 7; its billing identity was set at revision 6.
         let cases = [
             (
                 "billing error frame",
                 &billing_frame,
                 Some(7),
-                Some(ApiKeyStopReason::Billing),
-                false,
+                Some("openai_credit_balance_exhausted"),
             ),
             (
                 "billing response.failed",
                 &failed_frame,
                 Some(7),
-                Some(ApiKeyStopReason::Billing),
-                false,
+                Some("openai_organization_usage_limit_exceeded"),
+            ),
+            (
+                "connection signed before cosmetic edit",
+                &billing_frame,
+                Some(6),
+                Some("openai_credit_balance_exhausted"),
             ),
             (
                 "connection signed before rotation",
                 &billing_frame,
-                Some(6),
+                Some(5),
                 None,
-                true,
             ),
             (
                 "connection without captured revision",
                 &billing_frame,
                 None,
                 None,
-                true,
             ),
-            ("ordinary rate limit", &rate_frame, Some(7), None, true),
+            ("ordinary rate limit", &rate_frame, Some(7), None),
         ];
-        for (case, frame, connection_revision, expected, expect_cooldown) in cases {
+        for (case, frame, connection_revision, billing_kind) in cases {
             let fixture = DirectAccountingFixture::new().await;
-            let record =
+            let mut record =
                 api_key_stop_upstream(0, UpstreamKind::OpenaiApiKey, 7, CredentialMode::Wif);
+            record.billing_identity_revision = 6;
             install_api_key_stop_upstreams(&fixture.lifecycle, vec![record.clone()]);
             let mut gateway = terminal_fixture_gateway(&fixture, None);
             gateway.connection_lanes.insert(1, None);
@@ -8216,10 +8259,19 @@ pub(crate) mod tests {
                 .pending()
                 .into_iter()
                 .find(|row| row.upstream_id == record.id);
-            assert_eq!(stop.map(|stop| stop.reason), expected, "{case}");
+            assert_eq!(
+                stop.as_ref().map(|stop| stop.reason),
+                billing_kind.map(|_| ApiKeyStopReason::Billing),
+                "{case}"
+            );
+            assert_eq!(
+                stop.and_then(|stop| stop.billing_kind).as_deref(),
+                billing_kind,
+                "{case}"
+            );
             assert_eq!(
                 gateway.session_rate_limited_upstreams.contains(&record.id),
-                expect_cooldown,
+                billing_kind.is_none(),
                 "{case}: an API-key stop is not a rate-limit cooldown"
             );
         }

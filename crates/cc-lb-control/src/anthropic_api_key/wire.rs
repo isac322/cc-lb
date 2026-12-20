@@ -141,6 +141,10 @@ pub struct KeyUsageTotals {
 pub struct KeyBillingStop {
     pub kind: BillingStopKind,
     pub observed_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_at_unix_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_probe_at_unix_secs: Option<u64>,
 }
 
 /// Calendar month (UTC) strip of `GET /usage`, independent of `range`.
@@ -151,6 +155,9 @@ pub struct KeyUsageMonth {
     pub tokens: u64,
     pub cost_usd_micros: u64,
     pub billing_stop: Option<KeyBillingStop>,
+    /// A past rejection without proof of a current routing exclusion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_billing_rejection: Option<KeyBillingStop>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_completeness: Option<PricingCompleteness>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +392,9 @@ mod tests {
             BillingStopKind::OpenaiOrganizationSpendLimitExceeded,
             BillingStopKind::OpenaiProjectSpendLimitExceeded,
             BillingStopKind::OpenaiOrganizationUsageLimitExceeded,
+            BillingStopKind::OpenaiApiKeySpendLimitExceeded,
+            BillingStopKind::OpenaiInsufficientQuota,
+            BillingStopKind::GeminiBillingDisabled,
             BillingStopKind::GeminiPaymentRequired,
             BillingStopKind::GeminiFailedPrecondition,
             BillingStopKind::XaiSpendingLimit,
@@ -402,6 +412,9 @@ mod tests {
                 "openai_organization_spend_limit_exceeded",
                 "openai_project_spend_limit_exceeded",
                 "openai_organization_usage_limit_exceeded",
+                "openai_api_key_spend_limit_exceeded",
+                "openai_insufficient_quota",
+                "gemini_billing_disabled",
                 "gemini_payment_required",
                 "gemini_failed_precondition",
                 "xai_spending_limit",
