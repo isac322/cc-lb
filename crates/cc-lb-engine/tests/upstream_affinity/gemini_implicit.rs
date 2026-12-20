@@ -54,6 +54,213 @@ async fn generate(proxy: &Lifecycle, body: &Value) {
     );
 }
 
+fn gemini_replica(
+    clock: Arc<TestClock>,
+    sink: Arc<GeminiSink>,
+    dispatch: Arc<RecordingDispatch>,
+    terminal: cc_lb_domain::TerminalStrategy,
+) -> Lifecycle {
+    let principal = sub_pref_view_with_terminal(terminal);
+    let authn = TestAuthn::with_principal_view(TestState::default(), principal.clone());
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(principal)
+        .upstream_records(vec![
+            gemini_upstream_record(Uuid::from_u128(1), "a", true),
+            gemini_upstream_record(Uuid::from_u128(2), "c", true),
+            gemini_upstream_record(Uuid::from_u128(3), "b", true),
+        ])
+        .prompt_cache_observation_sink(sink)
+        .build();
+    Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        Arc::new(DynamicViewHolder::new(view)),
+        dispatch,
+        LifecycleConfig::default(),
+        clock,
+    )
+}
+
+async fn generate_at(proxy: &Lifecycle, path: &str, body: &Value) {
+    let request = provider_request(cc_lb_domain::Provider::Gemini, path, body.clone());
+    let (status, _, bytes) =
+        collect_body(handle_authenticated(proxy, request).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["candidates"][0]["finishReason"], "STOP");
+}
+
+#[tokio::test]
+async fn first_pick_retries_on_warm_peer_and_stays_there_for_48_turns() {
+    for model in [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-4-argon",
+    ] {
+        let path = format!("/v1beta/models/{model}:generateContent");
+        let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+        let sinks = [
+            Arc::new(GeminiSink::default()),
+            Arc::new(GeminiSink::default()),
+        ];
+        let answer = json!({"role":"model","parts":[{"text":"Ready"}]});
+        let hit = |turn: usize| {
+            ResponseSpec::Json(json!({
+                "candidates":[{"content":answer,"finishReason":"STOP"}],
+                "usageMetadata":{"promptTokenCount":10_000 + turn * 100,
+                                 "cachedContentTokenCount":7_500 + turn * 100}
+            }))
+        };
+        let mut replies = vec![
+            hit(1),
+            hit(1),
+            ResponseSpec::StatusWithHeaders(
+                StatusCode::TOO_MANY_REQUESTS,
+                vec![("retry-after", "2")],
+                json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}),
+            ),
+        ];
+        replies.extend((2..=48).map(hit));
+        let dispatch = RecordingDispatch::with_responses(replies);
+        let replicas = sinks.each_ref().map(|sink| {
+            gemini_replica(
+                clock.clone(),
+                sink.clone(),
+                dispatch.clone(),
+                cc_lb_domain::TerminalStrategy::FirstPick,
+            )
+        });
+        let mut body = json!({"contents":[{"role":"user","parts":[{"text":"Review this module.\n".repeat(2000)}]}]});
+        // Independent successful requests establish the same prefix on A and B.
+        for id in [1, 2] {
+            replicas[1]
+                .upstream_availability()
+                .record_rate_limit(Uuid::from_u128(id), Duration::from_secs(1));
+        }
+        let a = format!("http://a.local{path}");
+        let b = format!("http://b.local{path}");
+        for (replica, url) in replicas.iter().zip([&a, &b]) {
+            generate_at(replica, &path, &body).await;
+            assert_eq!(dispatch.urls.lock().unwrap().last(), Some(url));
+        }
+        let peer_hit = sinks[1].hints.lock().unwrap()[0].clone();
+        sinks[0].index.insert(peer_hit, TEST_NOW_UNIX_SECS * 1000);
+
+        for turn in 2..=48 {
+            clock.advance_secs(1);
+            body["contents"].as_array_mut().unwrap().extend([
+                answer.clone(),
+                json!({"role":"user","parts":[{"text":format!("Review section {turn}")}]}),
+            ]);
+            let current = turn % 2;
+            generate_at(&replicas[current], &path, &body).await;
+            if turn == 2 {
+                assert_eq!(dispatch.urls.lock().unwrap()[2..], [a.clone(), b.clone()]);
+                assert_eq!(dispatch.captured_body(2), dispatch.captured_body(3));
+            }
+            assert_eq!(
+                dispatch.urls.lock().unwrap().last(),
+                Some(&b),
+                "{model} turn {turn}"
+            );
+            // Deliver only the final upstream's new observation to the other replica.
+            let hint = sinks[current].hints.lock().unwrap().last().unwrap().clone();
+            assert_eq!(hint.upstream_id, Uuid::from_u128(3));
+            let now = hint.observed_at_ms;
+            sinks[1 - current].index.insert(hint, now);
+        }
+        assert_eq!(dispatch.call_count(), 50);
+    }
+}
+
+#[tokio::test]
+async fn first_pick_prefers_a_recent_complete_input_after_recovery_but_not_a_template() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({
+            "candidates":[{"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":10_000}
+        }));
+        3
+    ]);
+    let proxy = gemini_replica(
+        clock.clone(),
+        Arc::default(),
+        dispatch.clone(),
+        cc_lb_domain::TerminalStrategy::FirstPick,
+    );
+    for id in [1, 2] {
+        proxy
+            .upstream_availability()
+            .record_rate_limit(Uuid::from_u128(id), Duration::from_secs(1));
+    }
+    let path = "/v1beta/models/gemini-3.8-flash:generateContent";
+    let mut body = json!({
+        "systemInstruction":{"parts":[{"text":"Follow these rules.\n".repeat(2000)}]},
+        "contents":[{"role":"user","parts":[{"text":"Inspect this file"}]}]
+    });
+    generate_at(&proxy, path, &body).await;
+    clock.advance_secs(2);
+    body["contents"].as_array_mut().unwrap().extend([
+        json!({"role":"model","parts":[{"text":"Ready"}]}),
+        json!({"role":"user","parts":[{"text":"Review it"}]}),
+    ]);
+    generate_at(&proxy, path, &body).await;
+    body["contents"][0]["parts"][0]["text"] = json!("Unrelated request");
+    generate_at(&proxy, path, &body).await;
+    let b = format!("http://b.local{path}");
+    assert_eq!(
+        *dispatch.urls.lock().unwrap(),
+        [b.clone(), b, format!("http://a.local{path}")]
+    );
+}
+
+#[tokio::test]
+async fn random_breaks_equal_positive_ties_only_among_warm_finalists() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({
+            "candidates":[{"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":10_000,"cachedContentTokenCount":7_500}
+        }));
+        4
+    ]);
+    let mut proxy = gemini_replica(
+        clock.clone(),
+        Arc::default(),
+        dispatch.clone(),
+        cc_lb_domain::TerminalStrategy::Random,
+    );
+    let path = "/v1beta/models/gemini-3.8-flash:generateContent";
+    let body =
+        json!({"contents":[{"role":"user","parts":[{"text":"Inspect this.\n".repeat(3000)}]}]});
+    // Warm A and B independently, then restore the cold middle candidate C.
+    let availability = proxy.upstream_availability();
+    availability.record_rate_limit(Uuid::from_u128(2), Duration::from_secs(4));
+    availability.record_rate_limit(Uuid::from_u128(3), Duration::from_secs(1));
+    generate_at(&proxy, path, &body).await;
+    clock.advance_secs(2);
+    availability.record_rate_limit(Uuid::from_u128(1), Duration::from_secs(1));
+    generate_at(&proxy, path, &body).await;
+    clock.advance_secs(3);
+
+    // The same index would pick cold C from the unrestricted three-way pool.
+    let pick_second = (0..=u8::MAX)
+        .map(|byte| [byte; 32])
+        .find(|seed| {
+            StdRng::from_seed(*seed).random_range(0..2usize) == 1
+                && StdRng::from_seed(*seed).random_range(0..3usize) == 1
+        })
+        .unwrap();
+    for seed in [seed_for_index(0), pick_second] {
+        proxy = proxy.with_terminal_rng_seed(seed);
+        generate_at(&proxy, path, &body).await;
+    }
+    let a = format!("http://a.local{path}");
+    let b = format!("http://b.local{path}");
+    assert_eq!(*dispatch.urls.lock().unwrap(), [a.clone(), b.clone(), a, b]);
+}
+
 #[tokio::test]
 async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuations() {
     let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));

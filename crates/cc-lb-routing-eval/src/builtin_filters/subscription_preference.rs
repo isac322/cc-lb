@@ -1334,7 +1334,10 @@ fn estimate_candidate_input_cost_micros(
 }
 
 fn is_native_observation(score: &cc_lb_domain::CacheScore) -> bool {
-    score.ambiguity_reason.as_deref() == Some("provider_native_observation")
+    matches!(
+        score.ambiguity_reason.as_deref(),
+        Some("provider_native_observation" | "gemini_implicit_prefix_estimate")
+    )
 }
 
 fn native_observation_rates(pricing: &CachePricingSummary) -> Option<(u64, u64)> {

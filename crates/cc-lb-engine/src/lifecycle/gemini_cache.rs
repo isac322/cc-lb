@@ -111,14 +111,16 @@ pub(super) struct Matches {
     pub(super) placements: HashMap<Uuid, (usize, u64)>,
 }
 
-// Google documents a 2,050-token uncached suffix for Gemini 4. The size of
-// the added turn is estimated, never used for billing or quota accounting.
+// Google documents the suffix for Gemini 4. Vertex 3.8 Flash also showed
+// this window in repeat and append probes. Do not generalize to Flash Lite.
 fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 {
     let Some(read) = hint.read_tokens.filter(|&t| t > 0) else {
         return 0;
     };
     let family = model.rsplit('/').next().unwrap_or(model);
-    if family == "gemini-helium" || family == "gemini-4" || family.starts_with("gemini-4-") {
+    if matches!(family, "gemini-helium" | "gemini-4" | "gemini-3.8-flash")
+        || family.starts_with("gemini-4-")
+    {
         const WINDOW: u64 = 2050;
         if added_bytes / 4 >= WINDOW {
             hint.prompt_tokens
@@ -178,10 +180,10 @@ pub(super) fn lookup(
                 break;
             }
             if hint.upstream_id == u.id {
-                result
-                    .placements
-                    .entry(u.id)
-                    .or_insert((depth, hint.observed_at_ms));
+                result.placements.entry(u.id).or_insert((
+                    if key.template { 0 } else { depth + 1 },
+                    hint.observed_at_ms,
+                ));
             }
         }
     }
@@ -247,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_four_window_changes_estimate_only_for_reported_hits() {
+    fn gemini_window_changes_estimate_only_for_supported_models_with_reported_hits() {
         let mut h = GeminiCacheHint {
             upstream_id: Uuid::from_u128(1),
             scope: String::new(),
@@ -256,11 +258,18 @@ mod tests {
             read_tokens: Some(8100),
             observed_at_ms: 10,
         };
-        for model in ["gemini-helium", "gemini-4-hydrogen"] {
+        for model in [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "models/gemini-3.8-flash",
+        ] {
             assert_eq!(predicted_read(model, &h, 8199), 7950);
             assert_eq!(predicted_read(model, &h, 8200), 10000);
         }
         assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 8100);
+        assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 8100);
+        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 8100);
         h.read_tokens = None;
         assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
         h.read_tokens = Some(0);

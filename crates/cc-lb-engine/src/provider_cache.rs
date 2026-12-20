@@ -288,21 +288,38 @@ pub(crate) struct GeminiPrefix {
     pub template: bool,
 }
 
-// Lengths and type tags keep distinct JSON trees disjoint without escaping,
-// allocating or copying long strings (including tool results) a second time.
-#[derive(Clone)]
-struct GeminiDigest {
-    state: Sha256,
-    text_bytes: u64,
+// Only interpret Part fields in the provider's own containers. Tool arguments,
+// response JSON and schemas can use the same names for ordinary text.
+#[derive(Clone, Copy)]
+enum GeminiPosition {
+    Json,
+    Content,
+    Parts,
+    Part,
+    Opaque,
 }
 
-impl GeminiDigest {
+// Lengths and type tags keep distinct JSON trees disjoint without escaping,
+// allocating or copying long strings (including tool results) a second time.
+struct GeminiDigest<'a> {
+    state: Sha256,
+    text_bytes: u64,
+    pending_resolution: Option<&'a Value>,
+}
+
+impl GeminiDigest<'_> {
     fn bytes(&mut self, bytes: &[u8]) {
         self.state.update((bytes.len() as u64).to_le_bytes());
         self.state.update(bytes);
     }
 
     fn value(&mut self, value: &Value) {
+        self.visit(value, GeminiPosition::Json);
+    }
+
+    fn visit(&mut self, value: &Value, position: GeminiPosition) {
+        use GeminiPosition::*;
+
         match value {
             Value::Null => self.state.update([0]),
             Value::Bool(b) => self.state.update([1, u8::from(*b)]),
@@ -313,13 +330,20 @@ impl GeminiDigest {
             Value::String(s) => {
                 self.state.update([3]);
                 self.bytes(s.as_bytes());
-                self.text_bytes += s.len() as u64;
+                if !matches!(position, Opaque) {
+                    self.text_bytes += s.len() as u64;
+                }
             }
             Value::Array(items) => {
                 self.state.update([4]);
                 self.state.update((items.len() as u64).to_le_bytes());
+                let child = match position {
+                    Parts => Part,
+                    Opaque => Opaque,
+                    _ => Json,
+                };
                 for item in items {
-                    self.value(item);
+                    self.visit(item, child);
                 }
             }
             Value::Object(fields) => {
@@ -327,7 +351,28 @@ impl GeminiDigest {
                 self.state.update((fields.len() as u64).to_le_bytes());
                 for (key, field) in fields {
                     self.bytes(key.as_bytes());
-                    self.value(field);
+                    let child = match (position, key.as_str()) {
+                        (Content, "parts") => Parts,
+                        (Part, "functionResponse" | "function_response") => Content,
+                        (Part, "inlineData" | "inline_data" | "fileData" | "file_data") => {
+                            // Once the first inheriting part enters the rolling hash,
+                            // every later prefix already includes the request default.
+                            if field.is_object()
+                                && fields
+                                    .get("mediaResolution")
+                                    .or_else(|| fields.get("media_resolution"))
+                                    .is_none_or(Value::is_null)
+                                && let Some(resolution) = self.pending_resolution.take()
+                            {
+                                self.state.update([7]);
+                                self.visit(resolution, Opaque);
+                            }
+                            Opaque
+                        }
+                        (Part, "thoughtSignature" | "thought_signature") | (Opaque, _) => Opaque,
+                        _ => Json,
+                    };
+                    self.visit(field, child);
                 }
             }
         }
@@ -362,6 +407,7 @@ fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<GeminiPrefix>) {
     let mut digest = GeminiDigest {
         state: Sha256::new(),
         text_bytes: 0,
+        pending_resolution: Some(setting("mediaResolution", "media_resolution")),
     };
     digest.state.update(b"cc-lb-gemini-input-v3\0");
     // https://ai.google.dev/gemini-api/docs/generate-content/caching#prompt-prefix-ordering
@@ -385,11 +431,12 @@ fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<GeminiPrefix>) {
             .or_else(|| request.get("tool_config"))
             .unwrap_or(&Value::Null),
     );
-    digest.value(
+    digest.visit(
         request
             .get("systemInstruction")
             .or_else(|| request.get("system_instruction"))
             .unwrap_or(&Value::Null),
+        GeminiPosition::Content,
     );
     // A stateless common template is only a weak tie-breaker, never a hit.
     if digest.text_bytes >= 4096 * 4 {
@@ -415,7 +462,7 @@ fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<GeminiPrefix>) {
                 digest.value(schema);
             }
         }
-        digest.value(content);
+        digest.visit(content, GeminiPosition::Content);
         if contents.len() - index <= 16 || (index + 2).is_power_of_two() {
             prefixes.push(digest.checkpoint(false));
         }
@@ -437,7 +484,6 @@ pub(crate) fn gemini_minimum_tokens(model: &str) -> u64 {
         "gemini-3.0-flash-preview",
         "gemini-3.1-pro-preview",
         "gemini-3.7-flash",
-        "gemini-3.8-flash",
     ]
     .iter()
     .any(|prefix| {
@@ -816,6 +862,9 @@ mod tests {
             assert!(keys.iter().any(|p| p.hash == id));
         }
         assert_eq!(gemini_minimum_tokens("gemini-3.1-pro-preview"), 6144);
+        assert_eq!(gemini_minimum_tokens("models/gemini-3.8-flash"), 4096);
+        assert_eq!(gemini_minimum_tokens("gemini-3.5-flash-lite"), 4096);
+        assert_eq!(gemini_minimum_tokens("gemini-4-argon"), 4096);
         assert_eq!(gemini_minimum_tokens("gemini-helium"), 4096);
     }
 
@@ -864,6 +913,128 @@ mod tests {
         let before = keys(&changed);
         changed["generationConfig"]["responseSchema"]["enum"] = json!(["yes", "no"]);
         assert_ne!(before[0], keys(&changed)[0]);
+    }
+
+    fn media_prefixes(part: &Value, resolution: &str) -> Vec<GeminiPrefix> {
+        let mut keys = Vec::new();
+        gemini_input_prefixes(
+            &json!({
+                "generationConfig":{"mediaResolution":resolution},
+                "contents":[
+                    {"parts":[{"text":"first"}]},
+                    {"parts":[part]},
+                    {"parts":[{"text":"last"}]}
+                ]
+            }),
+            &mut keys,
+        );
+        keys
+    }
+
+    #[test]
+    fn gemini_media_resolution_applies_from_first_inheriting_part() {
+        let low = "MEDIA_RESOLUTION_LOW";
+        let high = "MEDIA_RESOLUTION_HIGH";
+        for mut part in [
+            json!({"inlineData":{"mimeType":"image/png","data":"AA=="}}),
+            json!({"file_data":{"mime_type":"image/png","file_uri":"gs://bucket/a.png"}}),
+            json!({"functionResponse":{"name":"read","response":{},"parts":[
+                {"inlineData":{"mimeType":"image/png","data":"AA=="}}
+            ]}}),
+        ] {
+            let a = media_prefixes(&part, low);
+            let b = media_prefixes(&part, high);
+            assert_eq!(a[0], b[0]);
+            assert_ne!(a[1].hash, b[1].hash);
+            assert_ne!(a[2].hash, b[2].hash);
+            let media = if part.get("functionResponse").is_some() {
+                &mut part["functionResponse"]["parts"][0]
+            } else {
+                &mut part
+            };
+            media["mediaResolution"] = json!({"level":low});
+            assert_eq!(media_prefixes(&part, low), media_prefixes(&part, high));
+        }
+        let text = json!({"text":"only text"});
+        assert_eq!(media_prefixes(&text, low), media_prefixes(&text, high));
+    }
+
+    #[test]
+    fn gemini_media_override_does_not_hide_a_later_default() {
+        let keys = |resolution: &str| {
+            let mut keys = Vec::new();
+            gemini_input_prefixes(
+                &json!({
+                    "generation_config":{"media_resolution":resolution},
+                    "contents":[
+                        {"parts":[{"inline_data":{"data":"AA=="},
+                                   "media_resolution":{"level":"MEDIA_RESOLUTION_LOW"}}]},
+                        {"parts":[{"fileData":{"fileUri":"gs://bucket/a.png"}}]}
+                    ]
+                }),
+                &mut keys,
+            );
+            keys
+        };
+        let low = keys("MEDIA_RESOLUTION_LOW");
+        let high = keys("MEDIA_RESOLUTION_HIGH");
+        assert_eq!(low[0], high[0]);
+        assert_ne!(low[1].hash, high[1].hash);
+    }
+
+    #[test]
+    fn gemini_media_opaque_payloads_change_identity_without_growing_text() {
+        for (mut part, path) in [
+            (json!({"inline_data":{"data":"AA=="}}), "/inline_data/data"),
+            (
+                json!({"fileData":{"fileUri":"gs://a"}}),
+                "/fileData/fileUri",
+            ),
+            (
+                json!({"text":"ok","thoughtSignature":"AA=="}),
+                "/thoughtSignature",
+            ),
+            (json!({"thought_signature":"AA=="}), "/thought_signature"),
+            (
+                json!({"function_response":{"name":"read","response":{},"parts":[
+                    {"inlineData":{"data":"AA=="}}
+                ]}}),
+                "/function_response/parts/0/inlineData/data",
+            ),
+        ] {
+            let before = media_prefixes(&part, "MEDIA_RESOLUTION_LOW");
+            *part.pointer_mut(path).unwrap() = json!("A".repeat(20_000));
+            let after = media_prefixes(&part, "MEDIA_RESOLUTION_LOW");
+            assert_ne!(before[1].hash, after[1].hash, "{path}");
+            assert_eq!(before[1].text_bytes, after[1].text_bytes, "{path}");
+        }
+    }
+
+    #[test]
+    fn gemini_media_does_not_reinterpret_tool_json() {
+        let data =
+            json!({"parts":[{"inlineData":{"data":"A".repeat(9000)},"thoughtSignature":"x"}]});
+        for part in [
+            json!({"functionCall":{"name":"write","args":data}}),
+            json!({"functionResponse":{"name":"read","response":data}}),
+        ] {
+            let low = media_prefixes(&part, "MEDIA_RESOLUTION_LOW");
+            assert_eq!(low, media_prefixes(&part, "MEDIA_RESOLUTION_HIGH"));
+            assert!(low[1].text_bytes - low[0].text_bytes >= 9000);
+        }
+    }
+
+    #[test]
+    fn gemini_media_does_not_create_a_template_from_binary_data() {
+        let mut keys = Vec::new();
+        gemini_input_prefixes(
+            &json!({
+                "system_instruction":{"parts":[{"inlineData":{"data":"A".repeat(20_000)}}]},
+                "contents":[{"parts":[{"text":"question"}]}]
+            }),
+            &mut keys,
+        );
+        assert!(!keys[0].template);
     }
 
     #[test]

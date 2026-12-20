@@ -828,6 +828,8 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) principal: &'a Principal,
     pub(super) warm_entries: &'a HashMap<Uuid, Vec<WarmCacheEntry>>,
     pub(super) cache_bundles: &'a PromptCacheBundles,
+    pub(super) gemini_prefixes: &'a [provider_cache::GeminiPrefix],
+    pub(super) has_session_key: bool,
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
     pub(super) xai_require_api_host: bool,
@@ -867,14 +869,24 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             self.excluded.push(failed_id);
         }
         let route_start = Instant::now();
+        // A slow failed attempt can outlive a placement or receive a peer miss.
+        // Refresh the bounded local index before rebuilding the filter inputs.
+        let gemini_matches = gemini_cache::lookup(
+            self.view,
+            &self.principal.id,
+            &ctx.canonical_model_id,
+            self.gemini_prefixes,
+            unix_now_ms(&*lifecycle.clock),
+        );
         let (mut candidates, mut selected_cache_matches) =
-            build_candidates_with_matches_for_bundles(
+            build_candidates_with_native_cache_for_bundles(
                 self.view,
                 &self.principal.id,
                 self.request_kind,
                 &ctx.cache_breakpoints,
                 self.warm_entries,
                 Some(self.cache_bundles),
+                &gemini_matches.scores,
                 &*lifecycle.clock,
             );
         candidates.retain(|candidate| {
@@ -1019,9 +1031,12 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 o.record_internal_error(error);
             }
         }
-        let terminal_decision = lifecycle.select_terminal_upstream(
+        let terminal_decision = lifecycle.select_http_terminal(
             self.router_pipeline.terminal.clone(),
-            &pipeline_result.candidates,
+            &mut pipeline_result.candidates,
+            &gemini_matches,
+            self.has_session_key,
+            now_ms,
         );
         let selected = terminal_decision.upstream_id.and_then(|upstream_id| {
             pipeline_result
