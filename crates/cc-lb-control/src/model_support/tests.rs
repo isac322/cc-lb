@@ -16,6 +16,8 @@ fn scope_rotation_expiry_and_delayed_clear_are_fenced() {
     assert!(!support.scope_denies(&key, path, 20));
     let old = key.clone();
     key.revision += 1;
+    assert!(support.scope_denies(&key, path, 19));
+    key.wif_auth_revision += 1;
     assert!(!support.scope_denies(&key, path, 19));
     support.observe_scopes(&key, &["api.model.read".into()], 30);
     support.observe_scopes(&old, &[], 0);

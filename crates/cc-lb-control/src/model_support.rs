@@ -35,8 +35,6 @@ struct Snapshot {
     catalog: Option<(u64, Catalog)>,
     acl: Option<(u64, KeyAccess)>,
     #[serde(skip)]
-    scope: Option<(u64, cc_lb_domain::InferenceScope)>,
-    #[serde(skip)]
     rejected: HashMap<(String, String), u64>,
 }
 
@@ -68,8 +66,17 @@ fn binding(record: &UpstreamRecord) -> (u64, u64, u64) {
 }
 
 #[derive(Default)]
+struct Grant {
+    auth_revision: u64,
+    expires: u64,
+    scope: Option<cc_lb_domain::InferenceScope>,
+}
+
+#[derive(Default)]
 pub struct ModelSupport {
     entries: DashMap<Uuid, Snapshot>,
+    // The bearer cache survives a rename but is replaced on reauthorization.
+    grants: DashMap<Uuid, Grant>,
 }
 
 impl ModelSupport {
@@ -102,11 +109,10 @@ impl ModelSupport {
     /// Signing can mint a new WIF token after routing has already completed.
     pub fn scope_denies(&self, record: &UpstreamRecord, path: &str, now: u64) -> bool {
         record.credential_mode == CredentialMode::Wif
-            && self.entries.get(&record.id).is_some_and(|slot| {
-                slot.binding() == binding(record)
-                    && slot
-                        .scope
-                        .is_some_and(|(expiry, scope)| expiry > now && scope.denies(path))
+            && self.grants.get(&record.id).is_some_and(|grant| {
+                grant.auth_revision == record.wif_auth_revision
+                    && grant.expires > now
+                    && grant.scope.is_some_and(|scope| scope.denies(path))
             })
     }
 
@@ -115,9 +121,14 @@ impl ModelSupport {
             return;
         }
         let scope = cc_lb_domain::InferenceScope::from_grant(record.kind, scopes);
-        self.update(record, |slot| {
-            slot.scope = scope.map(|scope| (expires, scope))
-        });
+        let mut current = self.grants.entry(record.id).or_default();
+        if current.auth_revision <= record.wif_auth_revision {
+            *current = Grant {
+                auth_revision: record.wif_auth_revision,
+                expires,
+                scope,
+            };
+        }
     }
 
     pub fn observe_xai_acl(&self, record: &UpstreamRecord, body: &Value, now: u64) {
@@ -203,17 +214,17 @@ impl ModelSupport {
         body: Option<&Value>,
         now: u64,
     ) -> Option<Support> {
+        if self.scope_denies(record, path, now) {
+            return Some(Support::Unsupported);
+        }
         let slot = self.entries.get(&record.id)?;
         if slot.binding() != binding(record) {
             return None;
         }
         if slot
-            .scope
-            .is_some_and(|(expiry, scope)| expiry > now && scope.denies(path))
-            || slot
-                .rejected
-                .iter()
-                .any(|((m, p), expiry)| *expiry > now && m == model && p == path)
+            .rejected
+            .iter()
+            .any(|((m, p), expiry)| *expiry > now && m == model && p == path)
         {
             return Some(Support::Unsupported);
         }
@@ -286,6 +297,7 @@ pub async fn restore(store: &dyn MetaStore, records: &[UpstreamRecord], support:
         .map(|r| (r.id, r))
         .collect();
     support.entries.retain(|id, _| live.contains_key(id));
+    support.grants.retain(|id, _| live.contains_key(id));
     if live.is_empty() {
         return;
     }

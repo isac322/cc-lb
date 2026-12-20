@@ -5010,7 +5010,8 @@ mod tests {
         let original = build_sources(&upstream);
         let original_token = original[&upstream.id].bearer().await.unwrap();
         let support = &stores.vertex_state.model_support;
-        let assess = |record, now| support.assess(record, "", "/v1/messages", None, now);
+        let assess =
+            |record: &UpstreamRecord, now| support.assess(record, "", "/v1/messages", None, now);
         assert_eq!(
             assess(&upstream, 1_700_000_000),
             Some(model_support::Support::Unsupported)
@@ -5187,6 +5188,10 @@ mod tests {
         assert_eq!(original[&upstream.id].bearer().await.unwrap_err(), terminal);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 5);
 
+        assert_eq!(
+            assess(&recovered, 1_700_000_000),
+            Some(model_support::Support::Unsupported)
+        );
         let mut replacement = recovered.wif_config.unwrap();
         let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             service_account_id, ..
@@ -5215,8 +5220,8 @@ mod tests {
             peer_token.expires_at_unix()
         );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 6);
-        assert_eq!(
-            assess(&recovered, 1_700_000_000),
+        assert_ne!(
+            assess(&updated, 1_700_000_000),
             Some(model_support::Support::Unsupported)
         );
     }
