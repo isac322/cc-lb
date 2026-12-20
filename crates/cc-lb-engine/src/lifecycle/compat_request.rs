@@ -166,9 +166,11 @@ pub(crate) async fn prepare_request(
                     openai_compat::request::degrade_without_api_key(value, &features, policy)?;
                 &degraded
             };
-            body = serde_json::to_vec(&openai_compat::compact::compact_request_to_responses(sent)?)
-                .map(Bytes::from)
-                .map_err(|_| CompatReject::unsupported_parameter("body"))?;
+            body = serde_json::to_vec(&openai_compat::compact::compact_request_to_responses(
+                sent, policy,
+            )?)
+            .map(Bytes::from)
+            .map_err(|_| CompatReject::unsupported_parameter("body"))?;
             path = "/v1/responses".to_owned();
             plan = Some(CompatResponsePlan {
                 kind: CompatResponseKind::Compact,

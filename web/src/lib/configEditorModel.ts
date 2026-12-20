@@ -2016,6 +2016,36 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     },
   },
   {
+    pattern: 'openai_oauth_compat.prompt_cache_breakpoint',
+    guidance: {
+      description:
+        'Handling for plain prompt-cache breakpoint markers on default prompt-cache requests.',
+      recommendation:
+        'Dropping removes markers the subscription upstream rejects and keeps automatic caching; passthrough forwards them unchanged. Requests with explicit, TTL, or unknown cache options always keep their markers.',
+      impactDimensions: ['availability', 'cost'],
+    },
+  },
+  {
+    pattern: 'openai_oauth_compat.prompt_cache_options',
+    guidance: {
+      description:
+        'Handling for prompt-cache options that are empty or only set the implicit mode.',
+      recommendation:
+        'Dropping keeps automatic caching without sending options the subscription upstream rejects; passthrough forwards them unchanged. Explicit, TTL, or unknown options are always kept.',
+      impactDimensions: ['availability', 'cost'],
+    },
+  },
+  {
+    pattern: 'openai_oauth_compat.system_message_type',
+    guidance: {
+      description:
+        'Handling for the optional message type on system-role input items.',
+      recommendation:
+        'Dropping removes only the type field and keeps role, content, and order; passthrough forwards it unchanged.',
+      impactDimensions: ['availability'],
+    },
+  },
+  {
     pattern: 'openai_oauth_compat.service_tier',
     guidance: {
       description: 'Handling for auto and flex service-tier requests.',

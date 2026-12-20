@@ -64,11 +64,13 @@ async fn openai_oauth_compat_roundtrip_set_get_invalid_and_clear() {
     let state = test_state(Config::default(), Some(storage));
     let (created, etag) = create_principal(state.clone()).await;
     let id = created["id"].as_str().unwrap();
+    let overrides = json!({"store_true":"reject","prompt_cache_options":"passthrough",
+        "prompt_cache_breakpoint":"reject","system_message_type":"drop"});
     let (status, body, etag2) = authed_patch_json(
         app(state.clone()),
         &format!("/admin/v1/principals/{id}"),
         &etag,
-        json!({"openai_oauth_compat":{"store_true":"reject"}}),
+        json!({"openai_oauth_compat":overrides}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "patch failed: {body:?}");
@@ -81,7 +83,21 @@ async fn openai_oauth_compat_roundtrip_set_get_invalid_and_clear() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["openai_oauth_compat"]["store_true"], "reject");
+    assert_eq!(body["openai_oauth_compat"], overrides);
+    for field in [
+        "prompt_cache_breakpoint",
+        "prompt_cache_options",
+        "system_message_type",
+    ] {
+        let (status, _, _) = authed_patch_json(
+            app(state.clone()),
+            &format!("/admin/v1/principals/{id}"),
+            &etag,
+            json!({"openai_oauth_compat":{(field):"invalid"}}),
+        )
+        .await;
+        assert!(status.is_client_error());
+    }
     let (status, _, _) = authed_patch_json(
         app(state.clone()),
         &format!("/admin/v1/principals/{id}"),

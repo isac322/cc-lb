@@ -31,6 +31,9 @@ const SERVER_DEFAULTS: OpenaiOauthCompatPolicy = {
   logprobs: 'drop',
   truncation_auto: 'emulate',
   prompt_cache_in_memory: 'drop',
+  prompt_cache_breakpoint: 'drop',
+  prompt_cache_options: 'drop',
+  system_message_type: 'drop',
   service_tier: 'coerce',
   web_search_preview: 'coerce',
   metadata: 'drop_echo',
@@ -84,6 +87,27 @@ const FIELDS: readonly CompatField[] = [
     label: 'In-memory prompt cache retention',
     description: 'Handles requests that ask for in-memory prompt caching.',
     values: ['drop', 'reject'],
+  },
+  {
+    key: 'prompt_cache_breakpoint',
+    label: 'Prompt cache breakpoints',
+    description:
+      'Handles plain prompt-cache breakpoint markers on default prompt-cache requests. Markers in requests with explicit, TTL, or unknown cache options are always kept.',
+    values: ['drop', 'reject', 'passthrough'],
+  },
+  {
+    key: 'prompt_cache_options',
+    label: 'Implicit prompt cache options',
+    description:
+      'Handles prompt_cache_options that are empty or only set mode: implicit. Explicit, TTL, or unknown options are always kept.',
+    values: ['drop', 'reject', 'passthrough'],
+  },
+  {
+    key: 'system_message_type',
+    label: 'System message type',
+    description:
+      'Handles type: message on role: system input items. Role, content, and order are always kept.',
+    values: ['drop', 'reject', 'passthrough'],
   },
   {
     key: 'service_tier',
@@ -161,6 +185,7 @@ const VALUE_LABELS: Record<string, string> = {
   emulate: 'Emulate support',
   drop_echo: 'Remove upstream, echo in response',
   drop_tool: 'Remove the hosted tool',
+  passthrough: 'Forward unchanged',
   disabled: 'Disabled',
   enabled: 'Enabled',
 };
@@ -503,7 +528,7 @@ export function OpenaiOauthCompatDrawer({
         description={
           form.hasOverrides
             ? `${form.overrideCount} override${form.overrideCount === 1 ? '' : 's'} active`
-            : 'Inheriting server defaults across 16 fields'
+            : `Inheriting server defaults across ${FIELDS.length} fields`
         }
         footer={
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -542,7 +567,7 @@ export function OpenaiOauthCompatDrawer({
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search 16 compatibility fields"
+                placeholder={`Search ${FIELDS.length} compatibility fields`}
                 className={cx(INPUT_SM_CLASS, 'w-full pl-8')}
                 data-testid="openai-oauth-compat-search"
               />

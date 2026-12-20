@@ -1188,12 +1188,19 @@ OpenAI OAuth Responses traffic uses
 base retains its path prefix before `/responses`. The downstream query is
 preserved on the signed request. Other provider URL construction is unchanged.
 
-For public `/v1/responses` requests on OpenAI OAuth upstreams, cc-lb omits
+For public `/v1/responses` requests on OpenAI OAuth upstreams, cc-lb defaults to omitting
 `type: "message"` on `system` inputs. This also applies to WebSocket turns,
 compaction and input-token counting. Each instruction keeps its role, content
 and position, including after tool results.
 
-Codex rejects `prompt_cache_breakpoint` and `prompt_cache_options`. When you
+Under **Settings → OpenAI API compatibility**, configure `system_message_type`,
+`prompt_cache_options` and `prompt_cache_breakpoint` separately. Each defaults
+to `drop`. Use `reject` to return a local 400 identifying the field, or
+`passthrough` to let Codex validate it. A principal can override each server
+default. Clearing the override restores inheritance. These policies leave
+native Codex routes and API-key requests unchanged.
+
+Codex rejects `prompt_cache_breakpoint` and `prompt_cache_options`. By default, when you
 omit the options, send `{}`, or specify only `{"mode":"implicit"}`, cc-lb
 omits the default options and block breakpoints without a custom policy.
 It preserves breakpoints with a TTL or unknown fields for provider validation.

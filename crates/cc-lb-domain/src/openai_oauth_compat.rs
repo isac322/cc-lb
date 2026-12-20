@@ -21,6 +21,19 @@ pub enum DropOrReject {
     Reject,
 }
 
+/// Handling of an optional field that can be omitted without changing the requested mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalFieldHandling {
+    /// Omit the field when sending the request to Codex.
+    #[default]
+    Drop,
+    /// Return an invalid request error identifying the field.
+    Reject,
+    /// Leave the field for Codex to validate.
+    Passthrough,
+}
+
 /// A value the backend does not accept: send the nearest supported value, or
 /// reject the request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -109,6 +122,12 @@ pub struct OpenaiOauthCompatPolicy {
     pub truncation_auto: EmulateDropOrReject,
     /// `prompt_cache_retention: "in_memory"` (the backend retains up to 24h).
     pub prompt_cache_in_memory: DropOrReject,
+    /// Plain `prompt_cache_breakpoint` markers under automatic caching.
+    pub prompt_cache_breakpoint: OptionalFieldHandling,
+    /// Empty `prompt_cache_options` or an explicit selection of the default implicit mode.
+    pub prompt_cache_options: OptionalFieldHandling,
+    /// Optional `type: "message"` on system messages in Responses input.
+    pub system_message_type: OptionalFieldHandling,
     /// `service_tier` `auto` or `flex`: coerce to `default`, or reject.
     pub service_tier: CoerceOrReject,
     /// `web_search_preview` tool: coerce to `web_search`, or reject.
@@ -153,6 +172,15 @@ pub struct OpenaiOauthCompatOverride {
     /// See [`OpenaiOauthCompatPolicy::prompt_cache_in_memory`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt_cache_in_memory: Option<DropOrReject>,
+    /// See [`OpenaiOauthCompatPolicy::prompt_cache_breakpoint`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_breakpoint: Option<OptionalFieldHandling>,
+    /// See [`OpenaiOauthCompatPolicy::prompt_cache_options`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<OptionalFieldHandling>,
+    /// See [`OpenaiOauthCompatPolicy::system_message_type`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_message_type: Option<OptionalFieldHandling>,
     /// See [`OpenaiOauthCompatPolicy::service_tier`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<CoerceOrReject>,
@@ -199,6 +227,15 @@ impl OpenaiOauthCompatOverride {
             prompt_cache_in_memory: self
                 .prompt_cache_in_memory
                 .unwrap_or(server.prompt_cache_in_memory),
+            prompt_cache_breakpoint: self
+                .prompt_cache_breakpoint
+                .unwrap_or(server.prompt_cache_breakpoint),
+            prompt_cache_options: self
+                .prompt_cache_options
+                .unwrap_or(server.prompt_cache_options),
+            system_message_type: self
+                .system_message_type
+                .unwrap_or(server.system_message_type),
             service_tier: self.service_tier.unwrap_or(server.service_tier),
             web_search_preview: self.web_search_preview.unwrap_or(server.web_search_preview),
             metadata: self.metadata.unwrap_or(server.metadata),
@@ -237,6 +274,31 @@ mod tests {
         assert_eq!(policy.chat_n, EmulateOrReject::Emulate);
         assert_eq!(policy.chat_stop, EmulateDropOrReject::Emulate);
         assert_eq!(policy.transcription, EnabledOrDisabled::Disabled);
+    }
+
+    #[test]
+    fn responses_field_overrides_inherit_independently() {
+        use OptionalFieldHandling::{Drop, Passthrough, Reject};
+        let server: OpenaiOauthCompatPolicy = serde_json::from_str(
+            r#"{"prompt_cache_breakpoint":"reject","prompt_cache_options":"passthrough"}"#,
+        )
+        .unwrap();
+        let overrides: OpenaiOauthCompatOverride = serde_json::from_str(
+            r#"{"prompt_cache_options":"drop","system_message_type":"reject"}"#,
+        )
+        .unwrap();
+        let policy = overrides.resolve(&server);
+        assert_eq!(policy.prompt_cache_breakpoint, Reject);
+        assert_eq!(policy.prompt_cache_options, Drop);
+        assert_eq!(policy.system_message_type, Reject);
+        assert_eq!(server.prompt_cache_options, Passthrough);
+        assert_eq!(server.system_message_type, Drop);
+        assert_eq!(
+            serde_json::to_value(overrides).unwrap(),
+            serde_json::json!({
+                "prompt_cache_options":"drop","system_message_type":"reject"
+            })
+        );
     }
 
     #[test]

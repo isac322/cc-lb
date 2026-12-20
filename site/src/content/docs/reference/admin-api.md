@@ -121,7 +121,9 @@ Creating an upstream from a completed draft stores the provider-specific credent
 
 ## OpenAI OAuth compatibility override
 
-Principal create and update requests accept an optional `openai_oauth_compat` object. Its fields match the server `[openai_oauth_compat]` policy (`store_true`, `sampling`, `logprobs`, `truncation_auto`, `prompt_cache_in_memory`, `service_tier`, `web_search_preview`, `metadata`, `max_tool_calls`, `background`, `hosted_tools`, `compact`, `chat_n`, `chat_stop`, `chat_seed_penalties`, and `transcription`). Set only the fields that should differ; unset fields inherit the server default. Send `null` to clear the complete override. The effective policy is resolved for each request (and each Responses WebSocket frame). This field is returned by principal reads but is omitted from exports.
+Principal create and update requests accept an optional `openai_oauth_compat` object. Its fields match the server `[openai_oauth_compat]` policy (`store_true`, `sampling`, `logprobs`, `truncation_auto`, `prompt_cache_in_memory`, `prompt_cache_breakpoint`, `prompt_cache_options`, `system_message_type`, `service_tier`, `web_search_preview`, `metadata`, `max_tool_calls`, `background`, `hosted_tools`, `compact`, `chat_n`, `chat_stop`, `chat_seed_penalties`, and `transcription`). Set only the fields that should differ; unset fields inherit the server default. Send `null` to clear the complete override. The effective policy is resolved for each request (and each Responses WebSocket frame). This field is returned by principal reads but is omitted from exports.
+
+The three Responses input controls accept `drop`, `reject`, or `passthrough`. The cache controls apply only to automatic caching without a custom lifetime. See [configuration](/docs/reference/configuration/) for defaults.
 
 ## Warm-up
 

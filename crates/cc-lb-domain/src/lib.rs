@@ -35,6 +35,7 @@ pub use identity::{
 pub use openai_oauth_compat::{
     CoerceOrReject, DropOrReject, EmulateDropOrReject, EmulateOrReject, EnabledOrDisabled,
     HostedToolHandling, MetadataHandling, OpenaiOauthCompatOverride, OpenaiOauthCompatPolicy,
+    OptionalFieldHandling,
 };
 pub use plan::PlanInfo;
 pub use quota::{
