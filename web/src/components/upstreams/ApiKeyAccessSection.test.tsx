@@ -280,13 +280,19 @@ describe('ApiKeyAccessSection rows', () => {
     expect(onReplace).toHaveBeenCalledTimes(1);
   });
 
-  test('a low org role gets the plain Console fix', () => {
+  test('a low org role links Console Members with Admin guidance and Re-check', () => {
     const section = renderAccess({ ...FULL, usage_report: 'denied' });
     const usage = within(section).getByTestId('api-key-usage-mode');
     expect(usage.textContent).toContain(
-      "Raise the linked account's org role → get reported usage.",
+      'Set the linked account’s org role to Admin in Console',
     );
-    expect(within(usage).queryByRole('button')).toBeNull();
+    expect(
+      within(usage)
+        .getByRole('link', {
+          name: /Set the linked account’s org role to Admin in Console/,
+        })
+        .getAttribute('href'),
+    ).toBe('https://platform.claude.com/settings/members');
   });
 
   test("a custom endpoint's fix opens the Endpoint editor", () => {
@@ -1230,8 +1236,12 @@ describe('ApiUsageCard provider reporting states', () => {
     expect(screen.getByText(/provider reporting unavailable/i)).toBeDefined();
     expect(screen.getByText(/not organization totals/)).toBeDefined();
     expect(
-      within(unavailable).queryByRole('link', { name: 'Billing' }),
-    ).toBeNull();
+      within(unavailable)
+        .getByRole('link', { name: 'Billing' })
+        .getAttribute('href'),
+    ).toBe(
+      'https://platform.openai.com/settings/organization/billing/overview',
+    );
   });
 
   test.each([
@@ -1247,6 +1257,12 @@ describe('ApiUsageCard provider reporting states', () => {
       expect(within(card).queryByText('Estimated')).toBeNull();
     } else {
       expect(within(card).getByText('Estimated')).toBeDefined();
+    }
+    if (state === 'denied') {
+      expect(within(card).getByText('Reporting denied')).toBeDefined();
+    }
+    if (state === 'failed') {
+      expect(within(card).getByText('Reporting failed')).toBeDefined();
     }
     fireEvent.click(
       within(card).getByRole('button', { name: 'API usage provenance' }),

@@ -155,20 +155,17 @@ export function FinishUsageReportSetup({
   open: boolean;
   onOpen: () => void;
 }) {
+  const known = upstream.wif_principal != null;
   const { left } = usageReportSetup(upstream);
   return (
     <Button
       size="sm"
       data-testid="usage-report-finish-setup"
-      className="border-accent-text text-accent-text"
       aria-haspopup="dialog"
       aria-expanded={open}
       onClick={onOpen}
     >
-      Finish setup
-      <span className="rounded-full bg-accent-dim px-1.5 text-caption tabular-nums">
-        {left} left
-      </span>
+      {known ? `Get reported usage · ${left} left` : 'Get reported usage'}
     </Button>
   );
 }
@@ -260,12 +257,15 @@ function useUsageReportLinkCheck({
   const qc = useQueryClient();
   const principal = upstream.wif_principal;
   const scopes = principal?.scopes ?? [];
+  const role = principal?.service_account?.organization_role ?? null;
   const hasScope = scopes.includes(USAGE_REPORT_SCOPE);
+  const roleReady = role === 'admin' || role === null;
+  const readyForReport = hasScope && roleReady;
   const reported = provenance?.source === 'reported';
 
   const [lastCheckAt, setLastCheckAt] = useState<number | null>(null);
   const [checkError, setCheckError] = useState<string | null>(null);
-  const [scopeSeenAt, setScopeSeenAt] = useState<number | null>(null);
+  const [readySeenAt, setReadySeenAt] = useState<number | null>(null);
   const [reportSlow, setReportSlow] = useState(false);
   const [nonce, setNonce] = useState(0);
   const openedAt = useRef(Date.now());
@@ -278,15 +278,17 @@ function useUsageReportLinkCheck({
     setReportSlow(false);
   }, [active]);
   useEffect(() => {
-    if (active && hasScope && scopeSeenAt === null) setScopeSeenAt(Date.now());
-  }, [active, hasScope, scopeSeenAt]);
+    if (active && readyForReport && readySeenAt === null)
+      setReadySeenAt(Date.now());
+    if (!readyForReport && readySeenAt !== null) setReadySeenAt(null);
+  }, [active, readyForReport, readySeenAt]);
 
-  // Re-check while open, permitted, and the scope is still missing.
+  // Re-check while open, permitted, and either scope or Admin role is still missing.
   // `nonce` restarts the loop at once for Check now.
   const mutate = recheck.mutateAsync;
   // biome-ignore lint/correctness/useExhaustiveDependencies: nonce restarts the loop
   useEffect(() => {
-    if (!active || !canRecheck || hasScope) return;
+    if (!active || !canRecheck || readyForReport) return;
     let cancelled = false;
     let timer: number | undefined;
     const run = async () => {
@@ -316,11 +318,11 @@ function useUsageReportLinkCheck({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [active, canRecheck, hasScope, mutate, upstream.id, nonce]);
+  }, [active, canRecheck, readyForReport, mutate, upstream.id, nonce]);
 
-  // After the scope lands: refresh usage until a report is observed.
+  // After both scope and Admin role land: refresh usage until a report is observed.
   useEffect(() => {
-    if (!active || scopeSeenAt === null || reported) return;
+    if (!active || readySeenAt === null || reported) return;
     const refresh = window.setInterval(
       () => {
         if (document.visibilityState === 'hidden') return;
@@ -334,13 +336,13 @@ function useUsageReportLinkCheck({
       ? undefined
       : window.setTimeout(
           () => setReportSlow(true),
-          Math.max(0, scopeSeenAt + REPORT_WAIT_MS - Date.now()),
+          Math.max(0, readySeenAt + REPORT_WAIT_MS - Date.now()),
         );
     return () => {
       window.clearInterval(refresh);
       window.clearTimeout(slowDown);
     };
-  }, [active, scopeSeenAt, reported, reportSlow, qc, upstream.id]);
+  }, [active, readySeenAt, reported, reportSlow, qc, upstream.id]);
 
   return {
     exchange:
@@ -348,10 +350,10 @@ function useUsageReportLinkCheck({
         ? upstream.wif_config.exchange
         : null,
     serviceAccountName: principal?.service_account?.name ?? null,
-    role: principal?.service_account?.organization_role ?? null,
+    role,
     scopes,
     hasScope,
-    linked: hasScope && reported,
+    linked: readyForReport && reported,
     lastCheckAt,
     checking: recheck.isPending,
     checkError,
@@ -365,11 +367,14 @@ function useUsageReportLinkCheck({
 
 function Instructions({ check }: { check: LinkCheck }) {
   const current = [...new Set(check.scopes)].join(' ');
+  const codeCls =
+    'rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data text-text';
   return (
     <div className="space-y-6 p-4 sm:p-6">
       <p className="text-body-sm text-text-muted">
-        Requests already work; grant <code>{USAGE_REPORT_SCOPE}</code> to get
-        Anthropic’s usage and cost reports.
+        Requests already work; grant{' '}
+        <code className={codeCls}>{USAGE_REPORT_SCOPE}</code> to get Anthropic’s
+        usage and cost reports.
       </p>
 
       <section className="space-y-2">
@@ -392,15 +397,39 @@ function Instructions({ check }: { check: LinkCheck }) {
       </section>
 
       <section className="space-y-3 border-t border-subtle pt-4">
-        <h3 className="text-label font-medium text-text">In Claude Console</h3>
-        <ul className="space-y-4 text-body-sm text-text">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-label font-medium text-text">
+            In Anthropic Console
+          </h3>
+          <a
+            href={CONSOLE_WORKLOAD_IDENTITY_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className={buttonClassName('primary', 'sm')}
+          >
+            Open Workload identity
+            <ArrowUpRight
+              aria-hidden="true"
+              className="size-3.5"
+              strokeWidth={1.75}
+            />
+            <span className="sr-only"> (opens in a new tab)</span>
+          </a>
+        </div>
+        <ol className="list-decimal space-y-4 pl-5 text-body-sm text-text marker:text-text-faint">
           <li className="space-y-2">
-            <p>In Workload identity, open the federation rule’s detail page.</p>
+            <p>
+              In Anthropic Console → Workload identity, open this federation
+              rule’s detail page.
+            </p>
             {check.exchange ? (
-              <CopyValue
-                value={check.exchange.federation_rule_id}
-                label="federation rule ID"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-caption text-text-faint">Rule ID</span>
+                <CopyValue
+                  value={check.exchange.federation_rule_id}
+                  label="federation rule ID"
+                />
+              </div>
             ) : null}
           </li>
           {check.role !== 'admin' ? (
@@ -410,17 +439,23 @@ function Instructions({ check }: { check: LinkCheck }) {
                 an Admin.
               </p>
               {check.exchange ? (
-                <CopyValue
-                  value={check.exchange.service_account_id}
-                  label="service account ID"
-                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-caption text-text-faint">
+                    Service account ID
+                  </span>
+                  <CopyValue
+                    value={check.exchange.service_account_id}
+                    label="service account ID"
+                  />
+                </div>
               ) : null}
             </li>
           ) : null}
           <li className="space-y-2">
             <p>
-              Edit the rule’s OAuth scope: add <code>{USAGE_REPORT_SCOPE}</code>{' '}
-              to the scopes it already has, then save.
+              Edit the rule’s OAuth scope: add{' '}
+              <code className={codeCls}>{USAGE_REPORT_SCOPE}</code> to the
+              scopes it already has, then save.
             </p>
             <dl className="space-y-2 rounded-sm bg-overlay-3 p-3">
               <div className="space-y-1">
@@ -448,21 +483,7 @@ function Instructions({ check }: { check: LinkCheck }) {
               </div>
             </dl>
           </li>
-        </ul>
-        <a
-          href={CONSOLE_WORKLOAD_IDENTITY_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={buttonClassName('primary')}
-        >
-          Open Workload identity
-          <ArrowUpRight
-            aria-hidden="true"
-            className="size-4"
-            strokeWidth={1.75}
-          />
-          <span className="sr-only"> (opens in a new tab)</span>
-        </a>
+        </ol>
       </section>
     </div>
   );
@@ -476,27 +497,29 @@ function ListeningFooter({
   onClose: () => void;
 }) {
   const [openedAt] = useState(Date.now);
-  const waitingForScope = check.canRecheck && !check.hasScope;
-  const sinceOpen = useElapsedSeconds(waitingForScope ? openedAt : null);
-  const sinceCheck = useElapsedSeconds(
-    waitingForScope ? check.lastCheckAt : null,
-  );
-  const failed = waitingForScope && check.checkError !== null;
+  const roleReady = check.role === 'admin' || check.role === null;
+  const readyForReport = check.hasScope && roleReady;
+  const waiting = check.canRecheck && !readyForReport;
+  const sinceOpen = useElapsedSeconds(waiting ? openedAt : null);
+  const sinceCheck = useElapsedSeconds(waiting ? check.lastCheckAt : null);
+  const failed = waiting && check.checkError !== null;
   const status = check.linked
     ? 'Reported — the usage card now shows Anthropic’s figures.'
-    : !check.canRecheck && !check.hasScope
+    : !check.canRecheck && !readyForReport
       ? 'Ask someone with Re-check access to verify the change.'
-      : check.hasScope
+      : readyForReport
         ? check.reportSlow
           ? check.canRecheck
             ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
             : 'org:admin found · no report yet. It can take a few minutes; if it stays missing, ask someone with Re-check access to look.'
           : 'org:admin found · waiting for Anthropic’s first report'
-        : failed
-          ? 'Could not verify the latest token. Retrying.'
-          : sinceOpen !== null && sinceOpen * 1000 >= STILL_WAITING_MS
-            ? 'Still waiting — make sure you saved the rule’s OAuth scope.'
-            : 'Waiting for org:admin on a new token';
+        : check.hasScope && !roleReady
+          ? 'org:admin found · waiting for Admin role on service account'
+          : failed
+            ? 'Could not verify the latest token. Retrying.'
+            : sinceOpen !== null && sinceOpen * 1000 >= STILL_WAITING_MS
+              ? 'Still waiting — make sure you saved the rule’s OAuth scope and service account role.'
+              : 'Waiting for org:admin on a new token';
 
   return (
     <footer className="shrink-0 space-y-2 border-t border-subtle bg-panel px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
@@ -509,7 +532,7 @@ function ListeningFooter({
           <span className="usage-link-confirm inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-traffic-success/15 text-traffic-success-text">
             <Check aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
           </span>
-        ) : check.canRecheck || check.hasScope ? (
+        ) : check.canRecheck || readyForReport ? (
           <span
             aria-hidden="true"
             className="usage-link-listen mt-1.5 size-2 shrink-0 rounded-full bg-accent"
@@ -523,12 +546,15 @@ function ListeningFooter({
         </p>
       ) : null}
       <div className="flex flex-wrap items-center justify-end gap-x-2 gap-y-1">
-        {waitingForScope && sinceCheck !== null ? (
+        {waiting ? (
           <span className="mr-auto text-caption text-text-muted tabular-nums">
-            Last checked {sinceCheck === 0 ? 'just now' : `${sinceCheck}s ago`}
+            Auto-checking every 10s
+            {sinceCheck !== null
+              ? ` · Last checked ${sinceCheck === 0 ? 'just now' : `${sinceCheck}s ago`}`
+              : ''}
           </span>
         ) : null}
-        {waitingForScope ? (
+        {waiting ? (
           <Button size="sm" loading={check.checking} onClick={check.checkNow}>
             Check now
           </Button>
@@ -562,9 +588,39 @@ function GuideBody({
     <div className="flex h-full min-h-0 flex-col">
       <div className="min-h-0 flex-1 overflow-y-auto">
         {check.linked ? (
-          <p className="p-4 text-body-sm text-text-muted sm:p-6">
-            The federation token now includes <code>{USAGE_REPORT_SCOPE}</code>.
-          </p>
+          <div className="space-y-4 p-4 sm:p-6">
+            <div className="rounded-sm bg-overlay-3 p-4 space-y-2">
+              <div className="flex items-center gap-2 text-body-sm font-medium text-text">
+                <Check
+                  aria-hidden="true"
+                  className="size-4 shrink-0 text-traffic-success-text"
+                  strokeWidth={1.75}
+                />
+                Reported usage is enabled
+              </div>
+              <p className="text-body-sm text-text-muted">
+                The Anthropic Console federation token now includes{' '}
+                <code className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data text-text">
+                  {USAGE_REPORT_SCOPE}
+                </code>{' '}
+                and the usage card displays Anthropic’s reported figures.
+              </p>
+              <dl className="grid grid-cols-1 gap-2 border-t border-subtle pt-3 text-caption">
+                {check.serviceAccountName ? (
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-text-faint">Service account</dt>
+                    <dd className="text-text">{check.serviceAccountName}</dd>
+                  </div>
+                ) : null}
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-text-faint">Scopes</dt>
+                  <dd className="font-mono text-data text-text">
+                    {[...new Set(check.scopes)].join(' ')}
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </div>
         ) : (
           <Instructions check={check} />
         )}

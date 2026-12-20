@@ -17,6 +17,10 @@ export const CONSOLE_KEYS_URL = 'https://platform.claude.com/settings/keys';
 export const CONSOLE_WORKSPACES_URL =
   'https://platform.claude.com/settings/workspaces';
 
+/** Console's Members page: where org roles (Admin) are changed. */
+export const CONSOLE_MEMBERS_URL =
+  'https://platform.claude.com/settings/members';
+
 /** Console's Billing page: the only place the credit balance is shown. */
 export const CONSOLE_BILLING_URL =
   'https://platform.claude.com/settings/billing';
@@ -66,6 +70,7 @@ export function usageFix(keyClass: ApiKeyClass): {
   action: string;
   result: string;
   inApp: boolean;
+  href?: string;
 } {
   return keyClass === 'workspace_bound'
     ? {
@@ -74,9 +79,10 @@ export function usageFix(keyClass: ApiKeyClass): {
         inApp: true,
       }
     : {
-        action: "Raise the linked account's org role",
+        action: 'Set the linked account’s org role to Admin in Console',
         result: 'get reported usage.',
         inApp: false,
+        href: CONSOLE_MEMBERS_URL,
       };
 }
 

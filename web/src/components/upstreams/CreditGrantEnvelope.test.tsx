@@ -138,7 +138,9 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   expect(
     screen.getByTestId('credit-grant-remaining').textContent,
   ).not.toContain('%');
-  expect(screen.getByText('Google Cloud credits and billing')).toBeTruthy();
+  expect(
+    screen.getByRole('link', { name: 'Billing' }).getAttribute('href'),
+  ).toBe('https://console.cloud.google.com/billing');
 
   fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
   fireEvent.change(screen.getByLabelText('Grant total (USD)'), {
@@ -183,12 +185,13 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   });
 
   await screen.findByTestId('edit-credit-budget-btn');
-  await agent.act([{ ref: 'Edit budget', action: 'press' }]);
+  await agent.act([{ ref: 'Edit', action: 'press' }]);
   fireEvent.change(screen.getByLabelText('Expires (UTC)'), {
     target: { value: '' },
   });
-  // With no expiry, Clear can only remove the grant.
-  await agent.act([{ ref: 'Clear', action: 'press' }]);
+  // Explicit Remove budget + confirm replaces ambiguous Clear.
+  await agent.act([{ ref: 'Remove budget', action: 'press' }]);
+  await agent.act([{ ref: 'Confirm remove', action: 'press' }]);
   await screen.findByTestId('edit-credit-budget-btn');
   expect(screen.queryByTestId('credit-budget-editor')).toBeNull();
   expect(calls.filter((c) => c.method === 'DELETE')).toEqual([

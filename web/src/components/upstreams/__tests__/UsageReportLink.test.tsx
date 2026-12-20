@@ -120,6 +120,31 @@ async function settle() {
   });
 }
 
+test('keeps polling and Check now when org:admin is present but SA role is not admin (RPT-2)', async () => {
+  const scopeOnlyMember: Upstream = {
+    ...granted,
+    wif_principal: {
+      ...(granted.wif_principal as NonNullable<Upstream['wif_principal']>),
+      service_account: {
+        id: 'svac_TestAccount',
+        name: 'cc-lb',
+        organization_role: 'developer',
+      },
+    },
+  };
+  render(guide({ upstream: scopeOnlyMember }));
+  await settle();
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId('usage-link-status').textContent).toContain(
+    'waiting for Admin role on service account',
+  );
+  expect(screen.getByRole('button', { name: 'Check now' })).toBeDefined();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+  expect(mutateAsync).toHaveBeenCalledTimes(2);
+});
+
 test('nudges only Anthropic WIF upstreams whose estimate lacks the scope', () => {
   expect(needsUsageReportScope(upstream, estimated)).toBe(true);
   expect(needsUsageReportScope(upstream, reported)).toBe(false);
@@ -149,7 +174,7 @@ test('setup progress counts only live facts', () => {
   // Requests and the Admin role are a real head start; the scope is left.
   expect(screen.getByText('Setup 2 of 3')).toBeDefined();
   expect(
-    screen.getByRole('button', { name: /Finish setup\s*1 left/ }),
+    screen.getByRole('button', { name: 'Get reported usage · 1 left' }),
   ).toBeDefined();
   unmount();
 
@@ -172,7 +197,7 @@ test('setup progress counts only live facts', () => {
   );
   expect(screen.getByText('Setup 1 of 3')).toBeDefined();
   expect(
-    screen.getByRole('button', { name: /Finish setup\s*2 left/ }),
+    screen.getByRole('button', { name: 'Get reported usage · 2 left' }),
   ).toBeDefined();
 });
 
