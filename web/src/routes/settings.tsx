@@ -590,6 +590,7 @@ function WorkloadIdentitiesSection() {
 
   const exampleSnippet = `[upstream_wif]
 enabled = true
+allow_k8s_token_request = true
 
 [[upstream_wif.identities]]
 id = "k8s-prod"

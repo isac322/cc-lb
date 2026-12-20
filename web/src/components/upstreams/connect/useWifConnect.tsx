@@ -1715,8 +1715,14 @@ export function useWifConnect({
 
   const inspectBlockingPrompt =
     !splitMode && (Boolean(inspectError) || inspectLoading);
+  const hasPendingHandoffEdit = Boolean(
+    editingPaste &&
+      lastValidHandoff &&
+      (handoffRaw !== lastValidHandoffRaw || handoffError),
+  );
   const aiSubmitBlocked =
-    setupMode === 'ai' && (!parsedHandoff || !stage1Compatible);
+    setupMode === 'ai' &&
+    (!parsedHandoff || !stage1Compatible || hasPendingHandoffEdit);
   const manualSubmitBlocked = setupMode === 'manual' && !stage1Compatible;
   const mismatchSwitch = handoffError
     ? detectHandoffMismatchSwitch(
