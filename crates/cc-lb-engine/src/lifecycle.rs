@@ -1842,11 +1842,12 @@ impl Lifecycle {
                 &[],
                 &HashSet::new(),
                 None,
-                provider_cache::analyze(
+                cache::websocket_cache_observation(
                     capability,
                     effective_body.as_ref(),
-                    &ctx.canonical_model_id,
+                    &ctx,
                     ingress.headers,
+                    record.kind,
                 ),
             );
             span.record("gen_ai.request.model", model.as_str());
@@ -2823,11 +2824,12 @@ impl Lifecycle {
             &[],
             &HashSet::new(),
             None,
-            provider_cache::analyze(
+            cache::websocket_cache_observation(
                 capability,
                 effective_body.as_ref(),
-                &deferred.ctx.canonical_model_id,
+                &deferred.ctx,
                 headers,
+                record.kind,
             ),
         );
         let (Some(limit_engine), Some(subject_provider), Some(reservation_id)) = (
@@ -8612,6 +8614,17 @@ impl Lifecycle {
 
         let proxy_setup_ms = duration_to_ms(dispatch_started.saturating_duration_since(started));
         let resolved_upstream_id = routed.route.upstream_id;
+        if routed.record.kind == StorageUpstreamKind::OpenaiOauth
+            && request_capability == ProviderCapability::OpenaiResponses
+            && !ctx.codex_backend
+            && let Some(value) = body_view.value()
+        {
+            cache_metadata.apply_codex_cache_policy(
+                value,
+                &ctx.downstream_headers,
+                &ctx.canonical_model_id,
+            );
+        }
         let prompt_cache_observation_context = prompt_cache_observation_context(
             &view,
             resolved_upstream_id,

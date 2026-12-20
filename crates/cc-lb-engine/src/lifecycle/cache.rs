@@ -1685,7 +1685,70 @@ pub(crate) struct RequestCacheMetadata {
     pub(super) canonical_model_id: String,
 }
 
+// Parse events describe the client's request. Only observations and
+// renewals for the selected OAuth upstream use the effective boundary.
+fn apply_codex_boundary(
+    native: &mut Option<cc_lb_request_log::RequestNativeCacheObservation>,
+    value: &Value,
+    headers: &HeaderMap,
+    model: &str,
+) -> Option<crate::cache_keepalive::openai::Interpretation> {
+    use crate::cache_keepalive::openai::{Lifetime, implicit_policy};
+    let observation = native.as_ref()?;
+    if !matches!(observation.mode.as_str(), "explicit" | "unknown")
+        || !crate::openai_compat::request::uses_automatic_boundaries(value)
+    {
+        return None;
+    }
+    if !provider_cache::supports_modern_openai_cache(model) {
+        *native = provider_cache::legacy_implicit_cache(value, observation.scope.clone());
+        return None;
+    }
+    let effective = implicit_policy(&value["input"], Lifetime::ThirtyMinutes);
+    *native = provider_cache::analyze_with_openai_interpretation(
+        ProviderCapability::OpenaiResponses,
+        value,
+        model,
+        headers,
+        Some(effective.as_ref()),
+        &mut Vec::new(),
+    );
+    effective
+}
+
+pub(super) fn websocket_cache_observation(
+    capability: ProviderCapability,
+    body: &Value,
+    ctx: &RequestContext,
+    headers: &HeaderMap,
+    kind: StorageUpstreamKind,
+) -> Option<cc_lb_request_log::RequestNativeCacheObservation> {
+    let mut native = provider_cache::analyze(capability, body, &ctx.canonical_model_id, headers);
+    if kind == StorageUpstreamKind::OpenaiOauth && !ctx.codex_backend {
+        apply_codex_boundary(&mut native, body, headers, &ctx.canonical_model_id);
+    }
+    native
+}
+
 impl RequestCacheMetadata {
+    pub(super) fn apply_codex_cache_policy(
+        &mut self,
+        value: &Value,
+        headers: &HeaderMap,
+        model: &str,
+    ) {
+        let effective = apply_codex_boundary(&mut self.native_cache, value, headers, model);
+        if self.cache_keepalive_surface.is_some()
+            && (effective.is_some() || self.native_cache.is_none())
+        {
+            self.openai_selected_boundary = effective.and_then(|policy| policy.selected_boundary);
+            if self.openai_selected_boundary.is_none() {
+                self.cache_keepalive_surface = None;
+                self.cache_keepalive_ttl = None;
+            }
+        }
+    }
+
     pub(super) fn plugin_cache_breakpoints(&self) -> Vec<CacheBreakpoint> {
         self.cache_breakpoints
             .iter()
@@ -3914,6 +3977,56 @@ mod provider_native_cache_tests {
             provider_native_lookup_params(Some(&request), "gpt-5.6", RequestKind::OpenaiResponses,)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn oauth_dispatch_uses_the_automatic_cache_boundary() {
+        let headers = super::HeaderMap::new();
+        let body = json!({"model":"gpt-6.3-astra","prompt_cache_key":"session","input":[
+            {"role":"user","content":[{"type":"input_text","text":"long input ".repeat(3000),"prompt_cache_breakpoint":{"mode":"explicit"}}]},
+            {"role":"user","content":"latest"}
+        ]});
+        let mut metadata = super::request_cache_metadata_from_value_with_analysis_for_capability(
+            &headers,
+            Some(&body),
+            None,
+            Some(super::ProviderCapability::OpenaiResponses),
+            None,
+        );
+        assert_eq!(metadata.native_cache.as_ref().unwrap().mode, "explicit");
+        metadata.apply_codex_cache_policy(&body, &headers, "gpt-6.3-astra");
+        let sent = metadata.native_cache.unwrap();
+        assert_eq!(sent.mode, "implicit");
+        assert_eq!(
+            sent.evidence_source.as_deref(),
+            Some("provider_managed_implicit_boundary")
+        );
+        assert_eq!(
+            metadata.openai_selected_boundary.as_deref(),
+            Some("input[1]")
+        );
+    }
+
+    #[test]
+    fn repaired_oauth_requests_recover_cache_evidence_for_unrecognized_boundaries() {
+        let headers = super::HeaderMap::new();
+        for (model, count) in [("gpt-5", 1), ("gpt-6.3-astra", 5)] {
+            let block = json!({"type":"input_text","text":"hello","prompt_cache_breakpoint":{}});
+            let body = json!({"model":model,"prompt_cache_key":"session",
+                "input":[{"role":"user","content":vec![block;count]}]});
+            let mut native = crate::provider_cache::analyze(
+                super::ProviderCapability::OpenaiResponses,
+                &body,
+                model,
+                &headers,
+            );
+            assert_eq!(native.as_ref().unwrap().mode, "unknown");
+            super::apply_codex_boundary(&mut native, &body, &headers, model);
+            let sent = native.unwrap();
+            assert_eq!(sent.mode, "implicit");
+            assert!(sent.identity_hash.is_some());
+            assert_eq!(sent.retention_secs, (count == 5).then_some(1800));
+        }
     }
 
     #[test]
