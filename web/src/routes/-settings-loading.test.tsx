@@ -3817,7 +3817,7 @@ test('WorkloadIdentitiesSection displays deployment identities, counts, and navi
 
   expect(screen.getByText('Workload identities')).toBeDefined();
   expect(screen.getByText('k8s-prod')).toBeDefined();
-  expect(screen.getByText('gemini, vertex only')).toBeDefined();
+  expect(screen.getByText('gemini, vertex')).toBeDefined();
 
   fireEvent.click(screen.getByTestId('wif-add-upstream-aws-ec2'));
   expect(routerMocks.navigate).toHaveBeenCalledWith({

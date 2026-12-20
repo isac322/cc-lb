@@ -1,5 +1,11 @@
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { ChevronDown, Download, Plus, Trash2 } from 'lucide-react';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Plus,
+  Trash2,
+} from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
@@ -547,6 +553,7 @@ function WorkloadIdentitiesSection() {
   const canCreate = can('upstreams:create');
   const catalogQ = useUpstreamCatalog(true);
   const upstreamsQ = useUpstreams();
+  const [exampleOpen, setExampleOpen] = useState(false);
   const runtime = catalogQ?.data?.wif_runtime;
   const identities = runtime?.identities ?? [];
   const boundCounts = useMemo(() => {
@@ -581,123 +588,176 @@ function WorkloadIdentitiesSection() {
     });
   };
 
-  return (
-    <Section
-      title="Workload identities"
-      titleAddon={
-        <HelpIcon
-          label="Deployment workload identities"
-          text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
-        />
-      }
-    >
-      {isPermissionDenied(catalogQ?.error) ? (
-        <PermissionState headingLevel={3} />
-      ) : catalogQ?.isLoading ? (
-        <Skeleton className="h-24 w-full max-w-3xl" />
-      ) : !runtime?.enabled ? (
-        <p className="text-body text-text-muted">
-          Upstream WIF is disabled in this deployment (
-          <span className="font-mono">[upstream_wif].enabled = false</span>).
-        </p>
-      ) : identities.length === 0 ? (
-        <p className="text-body text-text-muted">
-          No workload identities declared in{' '}
-          <span className="font-mono">[[upstream_wif.identities]]</span>.
-        </p>
-      ) : (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHead sticky={false}>
-                <tr>
-                  <TableHeadCell>ID</TableHeadCell>
-                  <TableHeadCell>Source</TableHeadCell>
-                  <TableHeadCell>Target</TableHeadCell>
-                  <TableHeadCell>Restrictions</TableHeadCell>
-                  <TableHeadCell className="text-right">
-                    Upstreams
-                  </TableHeadCell>
-                  <TableHeadCell className="text-right">
-                    <span className="sr-only">Action</span>
-                  </TableHeadCell>
-                </tr>
-              </TableHead>
-              <tbody>
-                {identities.map((item) => {
-                  const restrictedProviders =
-                    item.allowed_providers && item.allowed_providers.length > 0
-                      ? item.allowed_providers
-                      : item.compatible_providers.length > 0 &&
-                          item.compatible_providers.length < 4
-                        ? item.compatible_providers
-                        : [];
-                  const targetPool =
-                    item.compatible_providers.length > 0
-                      ? item.compatible_providers
-                      : restrictedProviders;
-                  const hasRestriction =
-                    restrictedProviders.length > 0 ||
-                    Boolean(item.restriction_reason);
+  const exampleSnippet = `[upstream_wif]
+enabled = true
 
-                  return (
-                    <TableRow key={item.id} dense>
-                      <TableCell className="font-mono text-data font-medium whitespace-nowrap">
-                        {item.id}
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap">
-                        {item.label}
-                      </TableCell>
-                      <TableCell className="font-mono text-data text-text-muted">
-                        {item.target_summary}
-                      </TableCell>
-                      <TableCell>
-                        {hasRestriction ? (
+[[upstream_wif.identities]]
+id = "k8s-prod"
+kind = "k8s_token_request"
+namespace = "llm-proxy"
+service_account = "cc-lb"`;
+
+  return (
+    <div id="workload-identities" className="scroll-mt-6">
+      <Section
+        title="Workload identities"
+        titleAddon={
+          <HelpIcon
+            label="Deployment workload identities"
+            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values and applied on restart. Leave allowed_providers empty to reuse one identity across all compatible providers."
+          />
+        }
+      >
+        {isPermissionDenied(catalogQ?.error) ? (
+          <PermissionState headingLevel={3} />
+        ) : catalogQ?.isError ? (
+          <Notice
+            tone="danger"
+            role="alert"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void catalogQ.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            Could not load deployment workload identities.
+          </Notice>
+        ) : catalogQ?.isLoading ? (
+          <Skeleton className="h-24 w-full" />
+        ) : !runtime?.enabled || identities.length === 0 ? (
+          <div className="flex flex-col gap-2">
+            <p className="text-body text-text-muted">
+              {!runtime?.enabled
+                ? 'Upstream WIF is disabled in this deployment. Enable [upstream_wif] in cc-lb.toml or Helm and restart.'
+                : 'No workload identities configured. Declare [[upstream_wif.identities]] in cc-lb.toml or Helm and restart.'}
+            </p>
+            <div>
+              <button
+                type="button"
+                aria-expanded={exampleOpen}
+                className="inline-flex max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                onClick={() => setExampleOpen((prev) => !prev)}
+              >
+                {exampleOpen ? (
+                  <ChevronDown className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
+                )}
+                <span>Example configuration</span>
+              </button>
+              {exampleOpen ? (
+                <pre className="well mt-1.5 overflow-x-auto p-3 font-mono text-caption text-text">
+                  {exampleSnippet}
+                </pre>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHead sticky={false}>
+                  <tr>
+                    <TableHeadCell>Identity</TableHeadCell>
+                    <TableHeadCell>Source</TableHeadCell>
+                    <TableHeadCell>Providers</TableHeadCell>
+                    <TableHeadCell className="text-right">
+                      Upstreams
+                    </TableHeadCell>
+                    <TableHeadCell className="text-right">
+                      <span className="sr-only">Action</span>
+                    </TableHeadCell>
+                  </tr>
+                </TableHead>
+                <tbody>
+                  {identities.map((item) => {
+                    const targetPool =
+                      item.compatible_providers.length > 0
+                        ? item.compatible_providers
+                        : item.allowed_providers &&
+                            item.allowed_providers.length > 0
+                          ? item.allowed_providers
+                          : [];
+                    const providerSummary =
+                      targetPool.length > 0
+                        ? targetPool.join(', ')
+                        : 'All compatible';
+                    const count =
+                      boundCounts.get(item.id) ?? item.upstream_count ?? 0;
+
+                    return (
+                      <TableRow key={item.id} dense>
+                        <TableCell className="font-mono text-data font-medium whitespace-nowrap">
+                          {item.id}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-body-sm text-text whitespace-nowrap">
+                              {item.label}
+                            </span>
+                            <span className="break-all font-mono text-caption text-text-muted">
+                              {item.target_summary}
+                            </span>
+                          </div>
+                        </TableCell>
+                        <TableCell>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {item.restriction_reason ? (
-                              <Badge>{item.restriction_reason}</Badge>
+                            <span className="text-caption text-text-muted">
+                              {providerSummary}
+                            </span>
+                            {!item.available ? (
+                              <Badge tone="warn">Unavailable</Badge>
                             ) : null}
-                            {restrictedProviders.length > 0 ? (
-                              <span className="font-mono text-caption text-text-muted">
-                                {restrictedProviders.join(', ')} only
-                              </span>
+                            {item.restriction_reason ? (
+                              <HelpIcon
+                                tone="warn"
+                                label={`${item.id} restriction`}
+                                text={item.restriction_reason}
+                              />
                             ) : null}
                           </div>
-                        ) : (
-                          <span className="text-text-faint">—</span>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {boundCounts.get(item.id) ?? item.upstream_count ?? 0}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          size="sm"
-                          iconLeft={<Plus className="size-3.5" />}
-                          disabled={!canCreate || !item.available}
-                          title={
-                            !item.available
-                              ? (item.restriction_reason ??
-                                'Unavailable in this deployment')
-                              : undefined
-                          }
-                          data-testid={`wif-add-upstream-${item.id}`}
-                          onClick={() =>
-                            openAddUpstreamForIdentity(item.id, targetPool)
-                          }
-                        >
-                          Add upstream
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </tbody>
-            </Table>
-          </div>
-        </Card>
-      )}
-    </Section>
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {count > 0 ? (
+                            <Link
+                              to="/upstreams"
+                              search={{ auth: 'wif', q: item.id }}
+                              className="text-accent-text underline underline-offset-2 hover:text-text"
+                            >
+                              {count}
+                            </Link>
+                          ) : (
+                            <span className="text-text-faint">0</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            size="sm"
+                            className="max-md:min-h-10"
+                            iconLeft={<Plus className="size-3.5" />}
+                            disabled={!canCreate || !item.available}
+                            data-testid={`wif-add-upstream-${item.id}`}
+                            onClick={() =>
+                              openAddUpstreamForIdentity(item.id, targetPool)
+                            }
+                          >
+                            Add upstream
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </tbody>
+              </Table>
+            </div>
+          </Card>
+        )}
+      </Section>
+    </div>
   );
 }
 

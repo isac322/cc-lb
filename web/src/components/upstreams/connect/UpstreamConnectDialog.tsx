@@ -645,7 +645,9 @@ function ConnectDialogBody({
   };
 
   const title = isCreate
-    ? 'New upstream'
+    ? initialWifIdentityId || initialCredentialMode === 'wif'
+      ? 'New WIF upstream'
+      : 'New upstream'
     : `${firstConnect ? 'Connect' : 'Reconnect'} ${upstream.name}`;
   const description = isCreate
     ? undefined
@@ -773,6 +775,7 @@ function ConnectDialogBody({
             <ProviderStep
               provider={provider}
               wifIdentityId={initialWifIdentityId}
+              loading={Boolean(initialWifIdentityId) && catalogQ.isLoading}
               allowedProviders={(() => {
                 if (!initialWifIdentityId) return undefined;
                 const entry = catalogQ?.data?.wif_runtime?.identities.find(
@@ -1097,11 +1100,13 @@ function stepMeta(
 function ProviderStep({
   provider,
   wifIdentityId,
+  loading = false,
   allowedProviders,
   onSelectProvider,
 }: {
   provider: ProviderFamily;
   wifIdentityId?: string;
+  loading?: boolean;
   allowedProviders?: readonly ProviderFamily[];
   onSelectProvider: (provider: ProviderFamily) => void;
 }) {
@@ -1118,26 +1123,39 @@ function ProviderStep({
             : 'Add an upstream from any supported provider.'
         }
       />
-      <fieldset className="flex flex-col gap-2">
-        <legend className="sr-only">Provider</legend>
-        {options.map((option) => (
-          <ChoiceCard
-            key={option}
-            selected={provider === option}
-            icon={
-              <ProviderLogo
-                provider={option}
-                size={20}
-                className="shrink-0 text-text-muted"
-              />
-            }
-            title={
-              option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
-            }
-            onClick={() => onSelectProvider(option)}
-          />
-        ))}
-      </fieldset>
+      {wifIdentityId ? (
+        <div className="well px-3 py-2 text-caption text-text-muted">
+          Bound identity:{' '}
+          <span className="font-mono text-data text-text">{wifIdentityId}</span>
+        </div>
+      ) : null}
+      {loading ? (
+        <div className="flex flex-col gap-2">
+          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
+          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
+        </div>
+      ) : (
+        <fieldset className="flex flex-col gap-2">
+          <legend className="sr-only">Provider</legend>
+          {options.map((option) => (
+            <ChoiceCard
+              key={option}
+              selected={provider === option}
+              icon={
+                <ProviderLogo
+                  provider={option}
+                  size={20}
+                  className="shrink-0 text-text-muted"
+                />
+              }
+              title={
+                option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
+              }
+              onClick={() => onSelectProvider(option)}
+            />
+          ))}
+        </fieldset>
+      )}
     </div>
   );
 }

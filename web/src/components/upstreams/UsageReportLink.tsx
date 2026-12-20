@@ -407,7 +407,7 @@ function Instructions({ check }: { check: LinkCheck }) {
             rel="noopener noreferrer"
             className={buttonClassName('primary', 'sm')}
           >
-            Open Workload identity
+            Open Anthropic Console → Workload identity
             <ArrowUpRight
               aria-hidden="true"
               className="size-3.5"
@@ -510,7 +510,7 @@ function ListeningFooter({
       : readyForReport
         ? check.reportSlow
           ? check.canRecheck
-            ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Workload identity section shows why.'
+            ? 'org:admin found · no report yet. It can take a few minutes; if it stays missing, Re-check in the Upstream workload identity section shows why.'
             : 'org:admin found · no report yet. It can take a few minutes; if it stays missing, ask someone with Re-check access to look.'
           : 'org:admin found · waiting for Anthropic’s first report'
         : check.hasScope && !roleReady

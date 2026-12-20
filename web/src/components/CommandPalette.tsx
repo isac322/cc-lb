@@ -126,7 +126,13 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
         path: '/settings',
         search: { category: 'network', field: 'listener.public_proxy_url' },
       },
-      ...(can('upstreams:create') || can('upstream_credentials:update')
+      {
+        value: 'action:workload-identities',
+        label: 'Workload identities (WIF)',
+        Icon: Settings,
+        path: '/settings#workload-identities',
+      },
+      ...(can('upstreams:create')
         ? [
             {
               value: 'action:create-upstream',
@@ -169,7 +175,14 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
           ]
         : (upstreams.data?.upstreams ?? []).map((upstream) => ({
             value: `upstream:${upstream.id}`,
-            label: `upstream-${upstream.name}`.trim(),
+            label: [
+              `upstream-${upstream.name}`,
+              upstream.credential_mode === 'wif' ? 'wif' : null,
+              upstream.wif_config?.identity_id,
+              upstream.vertex?.project_id,
+            ]
+              .filter(Boolean)
+              .join(' '),
             Icon: Server,
             path: `/upstreams?selectedId=${upstream.id}`,
             content: (

@@ -292,7 +292,7 @@ const UPSTREAM_FILTER_OPTIONS: readonly {
   { value: 'disabled', label: 'Disabled' },
   { value: 'oauth', label: 'Subscription' },
   { value: 'api_key', label: 'API key' },
-  { value: 'credential', label: 'Credential' },
+  { value: 'credential', label: 'Vertex credential' },
   { value: 'wif', label: 'Workload identity (WIF)' },
 ];
 const UPSTREAM_SORT_OPTIONS: readonly {
@@ -524,6 +524,8 @@ function UpstreamSidebarToolbar({
   sort,
   attentionCount,
   disabledCount,
+  authCounts,
+  providerCounts,
   onChange,
   onClearFacets,
 }: {
@@ -535,6 +537,8 @@ function UpstreamSidebarToolbar({
   sort: UpstreamSort;
   attentionCount: number;
   disabledCount: number;
+  authCounts: Record<Exclude<UpstreamAuthFilter, 'all'>, number>;
+  providerCounts: Partial<Record<ProviderFamily, number>>;
   onChange: (patch: {
     q?: string;
     filter?: UpstreamFilter;
@@ -556,9 +560,9 @@ function UpstreamSidebarToolbar({
       : auth === 'api_key'
         ? 'API key'
         : auth === 'credential'
-          ? 'Credential'
+          ? 'Vertex credential'
           : auth === 'wif'
-            ? 'Workload identity (WIF)'
+            ? 'WIF'
             : null,
     provider !== 'all' ? PROVIDER_LABELS[provider] : null,
   ].filter((x): x is string => x !== null);
@@ -612,10 +616,31 @@ function UpstreamSidebarToolbar({
         onChange={(auth) => onChange({ filter: 'all', auth })}
         options={[
           { id: 'all', label: 'Any auth' },
-          { id: 'oauth', label: 'Subscription' },
-          { id: 'api_key', label: 'API key' },
-          { id: 'credential', label: 'Credential' },
-          { id: 'wif', label: 'Workload identity (WIF)' },
+          {
+            id: 'oauth',
+            label:
+              authCounts.oauth > 0
+                ? `Subscription (${authCounts.oauth})`
+                : 'Subscription',
+          },
+          {
+            id: 'api_key',
+            label:
+              authCounts.api_key > 0
+                ? `API key (${authCounts.api_key})`
+                : 'API key',
+          },
+          {
+            id: 'credential',
+            label:
+              authCounts.credential > 0
+                ? `Vertex credential (${authCounts.credential})`
+                : 'Vertex credential',
+          },
+          {
+            id: 'wif',
+            label: authCounts.wif > 0 ? `WIF (${authCounts.wif})` : 'WIF',
+          },
         ]}
       />
       {availableProviders.length > 1 ? (
@@ -629,7 +654,10 @@ function UpstreamSidebarToolbar({
             { id: 'all', label: 'Any provider' },
             ...availableProviders.map((id) => ({
               id,
-              label: PROVIDER_LABELS[id],
+              label:
+                (providerCounts[id] ?? 0) > 0
+                  ? `${PROVIDER_LABELS[id]} (${providerCounts[id]})`
+                  : PROVIDER_LABELS[id],
             })),
           ]}
         />
@@ -641,8 +669,7 @@ function UpstreamSidebarToolbar({
 function UpstreamsPage() {
   const can = useOrdinaryPermission();
   const mayReadAccount = can('upstreams:read') && can('upstreams:read_account');
-  const mayCreate =
-    can('upstreams:create') || can('upstream_credentials:update');
+  const mayCreate = can('upstreams:create');
   const mayReconnect = can('upstream_credentials:update');
   const createUpstreamLink = useCreateUpstreamLink();
   const search = Route.useSearch();
@@ -743,6 +770,11 @@ function UpstreamsPage() {
           upstream.name,
           upstream.id,
           upstreamKindLabel(upstream.kind, upstream.credential_mode),
+          upstream.wif_config?.identity_id,
+          upstream.vertex?.project_id,
+          upstream.openai_org_id,
+          upstream.wif_principal?.organization?.name,
+          upstream.wif_principal?.service_account?.name,
           plan,
           ...(upstream.links ?? []).map((link) => link.peer_name),
         ];
@@ -802,6 +834,33 @@ function UpstreamsPage() {
     () => scopedRows.filter((row) => !row.upstream.enabled).length,
     [scopedRows],
   );
+  const authCounts = useMemo(() => {
+    const counts: Record<Exclude<UpstreamAuthFilter, 'all'>, number> = {
+      oauth: 0,
+      api_key: 0,
+      credential: 0,
+      wif: 0,
+    };
+    for (const row of scopedRows) {
+      if (row.upstream.credential_mode === 'wif') {
+        counts.wif += 1;
+      } else {
+        const mode = upstreamAuthMode(row.upstream.kind);
+        if (mode === 'subscription') counts.oauth += 1;
+        else if (mode === 'google_credential') counts.credential += 1;
+        else counts.api_key += 1;
+      }
+    }
+    return counts;
+  }, [scopedRows]);
+  const providerCounts = useMemo(() => {
+    const counts: Partial<Record<ProviderFamily, number>> = {};
+    for (const row of scopedRows) {
+      const p = providerOf(row.upstream.kind);
+      counts[p] = (counts[p] ?? 0) + 1;
+    }
+    return counts;
+  }, [scopedRows]);
   const availableProviders = useMemo(() => {
     const present = new Set(
       scopedRows.map((row) => providerOf(row.upstream.kind)),
@@ -850,7 +909,7 @@ function UpstreamsPage() {
     narrowed: flatListViewRaw.narrowed || hasActiveFacets,
   };
   const providerCount = new Set(
-    scopedRows.map((row) => providerOf(row.upstream.kind)),
+    flatListView.visible.map((row) => providerOf(row.upstream.kind)),
   ).size;
   const groupByProvider = providerCount > 1;
   const listView = groupByProvider
@@ -859,9 +918,7 @@ function UpstreamsPage() {
         visible: [...flatListView.visible].sort(
           (a, b) =>
             PROVIDER_FAMILIES.indexOf(providerOf(a.upstream.kind)) -
-              PROVIDER_FAMILIES.indexOf(providerOf(b.upstream.kind)) ||
-            Number(upstreamAuthMode(b.upstream.kind) === 'subscription') -
-              Number(upstreamAuthMode(a.upstream.kind) === 'subscription'),
+            PROVIDER_FAMILIES.indexOf(providerOf(b.upstream.kind)),
         ),
       }
     : flatListView;
@@ -990,6 +1047,8 @@ function UpstreamsPage() {
             sort={view.sort}
             attentionCount={attentionCount}
             disabledCount={disabledCount}
+            authCounts={authCounts}
+            providerCounts={providerCounts}
             onChange={changeView}
             onClearFacets={() =>
               changeView({
@@ -1120,6 +1179,8 @@ function UpstreamsPage() {
                 </span>
                 <span className="sr-only"> used</span>
               </>
+            ) : upstream.credential_mode === 'wif' ? (
+              <Badge tone="neutral">WIF</Badge>
             ) : null,
             caption: (
               <>
