@@ -139,11 +139,11 @@ export function Button({
   // disabled secondary so a grey slab never reads as the primary.
   const look =
     variant === 'primary' && disabled && !loading ? 'secondary' : variant;
-  // `disabled` and `aria-busy` are applied after the prop spread so a loading
-  // Button can never be re-enabled or stripped of its busy state by callers.
+  // cc-lb owns the loading state. Keep caller click handlers out of the SDK's
+  // async action wrapper.
   return (
     <SdkButton
-      type={type ?? 'button'}
+      type={type}
       className={cx(
         buttonClassName(look, size),
         fullWidth ? 'w-full' : '',
@@ -151,9 +151,8 @@ export function Button({
       )}
       {...rest}
       disabled={loading || disabled}
-      render={
-        <button onClick={onClick} aria-busy={loading ? true : ariaBusy} />
-      }
+      aria-busy={loading ? true : ariaBusy}
+      render={onClick ? <button onClick={onClick} /> : undefined}
     >
       {loading ? <Spinner className="w-3 h-3" /> : iconLeft}
       {children}
@@ -177,7 +176,7 @@ export function IconButton({
 }: Omit<ButtonProps, 'loading'> & { label: string }) {
   return (
     <SdkButton
-      type={type ?? 'button'}
+      type={type}
       aria-label={label}
       className={cx(
         'inline-flex shrink-0 items-center justify-center rounded-sm text-text-muted transition-colors [&_svg]:size-4 [&_svg]:shrink-0',
@@ -187,7 +186,7 @@ export function IconButton({
         className,
       )}
       {...rest}
-      render={<button onClick={onClick} />}
+      render={onClick ? <button onClick={onClick} /> : undefined}
     >
       {children}
     </SdkButton>
@@ -381,23 +380,16 @@ type DialogFinalFocusOption =
     ) => boolean | HTMLElement | null | undefined)
   | ((interaction: DialogInteraction) => void);
 
-function useDialogFinalFocus(target: DialogFinalFocusOption | undefined) {
+function useDialogBindings(
+  target: DialogFinalFocusOption | undefined,
+  onOpenChange: (open: boolean, details: DialogOpenChangeDetails) => void,
+  preventDismiss = false,
+) {
   const latestTarget = useRef(target);
   const interaction = useRef<DialogInteraction>('');
   useLayoutEffect(() => {
     latestTarget.current = target;
   }, [target]);
-
-  const captureInteraction = (details: DialogOpenChangeDetails) => {
-    const { source } = details;
-    interaction.current =
-      source === 'mouse' ||
-      source === 'touch' ||
-      source === 'pen' ||
-      source === 'keyboard'
-        ? source
-        : '';
-  };
 
   // An SDK focus function can pick an element but cannot dynamically opt out
   // of restoration. Window swaps use that opt-out so the next dialog can take
@@ -435,11 +427,37 @@ function useDialogFinalFocus(target: DialogFinalFocusOption | undefined) {
         ? () => target.current
         : undefined;
   return {
-    finalFocus,
-    ref: typeof target === 'function' ? ref : undefined,
-    captureInteraction,
+    root: {
+      container: typeof document === 'undefined' ? undefined : document.body,
+      dismissible: !preventDismiss,
+      onOpenChange(nextOpen: boolean, details: DialogOpenChangeDetails) {
+        if (!nextOpen && preventDismiss) {
+          details.cancel();
+          return;
+        }
+        const { source } = details;
+        interaction.current =
+          source === 'mouse' ||
+          source === 'touch' ||
+          source === 'pen' ||
+          source === 'keyboard'
+            ? source
+            : '';
+        onOpenChange(nextOpen, details);
+      },
+    },
+    content: {
+      finalFocus,
+      ref: typeof target === 'function' ? ref : undefined,
+    },
   };
 }
+
+const MODAL_BACKDROP_CLASS =
+  'fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0';
+const MODAL_FOOTER_CLASS =
+  'px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]';
+
 const MODAL_AUTO_SIZE_CLASS = {
   sm: 'max-w-[25rem]',
   md: 'max-w-[32rem]',
@@ -484,7 +502,7 @@ export function Modal({
   finalFocus?: DialogFinalFocusOption;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
-  const focus = useDialogFinalFocus(finalFocus);
+  const dialog = useDialogBindings(finalFocus, onOpenChange, preventDismiss);
   useEffect(() => {
     if (!open || scrollResetKey === undefined) return;
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -503,20 +521,8 @@ export function Modal({
         );
 
   return (
-    <Dialog
-      open={open}
-      container={typeof document === 'undefined' ? undefined : document.body}
-      dismissible={!preventDismiss}
-      onOpenChange={(nextOpen, details) => {
-        if (!nextOpen && preventDismiss) {
-          details.cancel();
-          return;
-        }
-        focus.captureInteraction(details);
-        onOpenChange(nextOpen, details);
-      }}
-    >
-      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+    <Dialog open={open} {...dialog.root}>
+      <DialogBackdrop className={MODAL_BACKDROP_CLASS} />
       <DialogViewport
         data-slot="dialog-viewport"
         className={cx(
@@ -525,8 +531,7 @@ export function Modal({
         )}
       >
         <DialogContent
-          ref={focus.ref}
-          finalFocus={focus.finalFocus}
+          {...dialog.content}
           data-dialog-layout={layout}
           data-dialog-size={size}
           className={cx(
@@ -578,10 +583,7 @@ export function Modal({
             {children}
           </div>
           {footer ? (
-            <div
-              data-slot="dialog-footer"
-              className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
-            >
+            <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
               {footer}
             </div>
           ) : null}
@@ -624,25 +626,16 @@ export function ConfirmDialog({
   finalFocus?: DialogFinalFocusOption;
 }) {
   const actionFocusRef = useRef<HTMLButtonElement>(null);
-  const focus = useDialogFinalFocus(finalFocus);
+  const dialog = useDialogBindings(
+    finalFocus,
+    (nextOpen) => onOpenChange(nextOpen),
+    pending,
+  );
   // The SDK only provides a viewport for Dialog, so use its modal behavior
   // with the alertdialog role and no outside dismissal.
   return (
-    <Dialog
-      open={open}
-      container={typeof document === 'undefined' ? undefined : document.body}
-      closeOnOutsidePress={false}
-      dismissible={!pending}
-      onOpenChange={(nextOpen, details) => {
-        if (!nextOpen && pending) {
-          details.cancel();
-          return;
-        }
-        focus.captureInteraction(details);
-        onOpenChange(nextOpen);
-      }}
-    >
-      <DialogBackdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out motion-reduce:transition-none data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
+    <Dialog open={open} closeOnOutsidePress={false} {...dialog.root}>
+      <DialogBackdrop className={MODAL_BACKDROP_CLASS} />
       <DialogViewport
         data-slot="dialog-viewport"
         className="fixed inset-0 z-50 flex items-center justify-center p-4 md:p-6"
@@ -650,8 +643,7 @@ export function ConfirmDialog({
         <DialogContent
           render={<div role="alertdialog" />}
           initialFocus={() => actionFocusRef.current}
-          ref={focus.ref}
-          finalFocus={focus.finalFocus}
+          {...dialog.content}
           data-dialog-size={size}
           className={cx(
             'relative w-full max-h-[calc(100dvh-2rem)] md:max-h-[min(76dvh,38rem)] outline-none',
@@ -678,16 +670,13 @@ export function ConfirmDialog({
             ) : null}
             {children ? <div className="mt-3">{children}</div> : null}
           </div>
-          <div
-            data-slot="dialog-footer"
-            className="px-4 py-3 border-t border-subtle flex flex-wrap md:flex-nowrap items-center justify-end gap-2 min-h-[3.5rem]"
-          >
+          <div data-slot="dialog-footer" className={MODAL_FOOTER_CLASS}>
             {/* A destructive confirm must not be one stray Enter away: focus
               lands on Cancel, and on the confirm button otherwise. */}
             <DialogClose
               className={buttonClassName()}
               disabled={pending}
-              render={<button ref={destructive ? actionFocusRef : undefined} />}
+              ref={destructive ? actionFocusRef : undefined}
             >
               {cancelLabel}
             </DialogClose>
@@ -1187,14 +1176,13 @@ export function ToggleSwitch({
   }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const autoId = useId();
-  const inputId = id ?? autoId;
-  const controlId = labelHelp ? inputId : id;
+  const inputId = id ?? (labelHelp ? autoId : undefined);
   const compact = variant === 'compact';
   const small = size === 'sm';
   const hasText = label != null || description != null;
   const control = usePrimitive(switchPrimitive, {
     checked,
-    defaultChecked,
+    defaultChecked: defaultChecked ?? false,
     disabled: rest.disabled,
     onCheckedChange: (next, details) => {
       if (details.reason !== 'imperative') return;
@@ -1232,19 +1220,18 @@ export function ToggleSwitch({
     return () => document.removeEventListener('reset', onReset, true);
   }, [checked, reset]);
 
-  // Bind the SDK root to the native checkbox without the button behavior
-  // or the separate form input that the SDK's React Switch supplies.
+  // The SDK's React Switch renders a button and a hidden input. Only bind
+  // its controller here: the native checkbox owns focus and form events.
   const checkbox = usePart(
     control,
     'root',
     {},
     {
-      id: controlId,
       ref: inputRef,
       render: ({ ref }, state) => (
         <input
           {...rest}
-          id={controlId}
+          id={inputId}
           ref={ref}
           data-slot="switch"
           type="checkbox"
@@ -1262,20 +1249,19 @@ export function ToggleSwitch({
     },
     'input',
   );
-  const thumb = usePart(
-    control,
-    'thumb',
-    {},
-    {
-      className: cx(
-        'pointer-events-none absolute left-0.5 top-0.5 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled',
-        small
-          ? 'h-3 w-3 peer-checked:translate-x-3'
-          : 'h-4 w-4 peer-checked:translate-x-4',
-      ),
-    },
-    'span',
+  const labelClassName = cx(
+    small ? 'text-caption' : 'text-body-sm',
+    rest.disabled
+      ? 'text-text-disabled'
+      : small
+        ? 'text-text-muted'
+        : 'text-text',
   );
+  const descriptionContent = description ? (
+    <span className="mt-0.5 block text-caption text-text-faint">
+      {description}
+    </span>
+  ) : null;
   const rowClassName = cx(
     compact
       ? cx(
@@ -1299,7 +1285,14 @@ export function ToggleSwitch({
     >
       {checkbox}
       <span className="absolute inset-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2" />
-      {thumb}
+      <span
+        className={cx(
+          'pointer-events-none absolute left-0.5 top-0.5 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled',
+          small
+            ? 'h-3 w-3 peer-checked:translate-x-3'
+            : 'h-4 w-4 peer-checked:translate-x-4',
+        )}
+      />
     </span>
   );
   if (labelHelp) {
@@ -1308,17 +1301,7 @@ export function ToggleSwitch({
         {hasText ? (
           <div className="min-w-0">
             {label != null ? (
-              <div
-                className={cx(
-                  'flex items-center gap-1.5',
-                  small ? 'text-caption' : 'text-body-sm',
-                  rest.disabled
-                    ? 'text-text-disabled'
-                    : small
-                      ? 'text-text-muted'
-                      : 'text-text',
-                )}
-              >
+              <div className={cx('flex items-center gap-1.5', labelClassName)}>
                 <label
                   htmlFor={inputId}
                   className={cx(
@@ -1331,11 +1314,7 @@ export function ToggleSwitch({
                 {labelHelp}
               </div>
             ) : null}
-            {description ? (
-              <span className="mt-0.5 block text-caption text-text-faint">
-                {description}
-              </span>
-            ) : null}
+            {descriptionContent}
           </div>
         ) : null}
         <label
@@ -1355,25 +1334,9 @@ export function ToggleSwitch({
       {hasText ? (
         <span className="min-w-0">
           {label != null ? (
-            <span
-              className={cx(
-                'block',
-                small ? 'text-caption' : 'text-body-sm',
-                rest.disabled
-                  ? 'text-text-disabled'
-                  : small
-                    ? 'text-text-muted'
-                    : 'text-text',
-              )}
-            >
-              {label}
-            </span>
+            <span className={cx('block', labelClassName)}>{label}</span>
           ) : null}
-          {description ? (
-            <span className="mt-0.5 block text-caption text-text-faint">
-              {description}
-            </span>
-          ) : null}
+          {descriptionContent}
         </span>
       ) : null}
       {track}
@@ -1501,20 +1464,12 @@ export function Drawer({
   /** Optional focus owner for workflows opened without a Dialog.Trigger. */
   finalFocus?: DialogFinalFocusOption;
 }) {
-  const focus = useDialogFinalFocus(finalFocus);
+  const dialog = useDialogBindings(finalFocus, onOpenChange);
   return (
-    <Dialog
-      open={open}
-      container={typeof document === 'undefined' ? undefined : document.body}
-      onOpenChange={(nextOpen, details) => {
-        focus.captureInteraction(details);
-        onOpenChange(nextOpen, details);
-      }}
-    >
+    <Dialog open={open} {...dialog.root}>
       <DialogBackdrop className="fixed inset-0 z-40 bg-drawer-backdrop transition-opacity duration-200 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
       <DialogContent
-        ref={focus.ref}
-        finalFocus={focus.finalFocus}
+        {...dialog.content}
         className={cx(
           'fixed inset-y-0 right-0 z-50 flex w-full flex-col overflow-x-hidden bg-bg-sub border-l border-subtle-strong shadow-overlay outline-none',
           'duration-200 ease-out',

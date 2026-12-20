@@ -1,4 +1,5 @@
 import { createListbox, definePrimitive } from '@ui-sdk/core';
+import { Input } from '@ui-sdk/react/input';
 import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { Radio, RadioGroup } from '@ui-sdk/react/radio';
 import {
@@ -2203,7 +2204,7 @@ function ConfigSearch({
         aria-hidden="true"
         className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-faint"
       />
-      <input
+      <Input
         ref={inputRef}
         type="search"
         role="combobox"

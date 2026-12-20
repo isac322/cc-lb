@@ -4,11 +4,8 @@ import {
   stripSearchParams,
   useNavigate,
 } from '@tanstack/react-router';
-import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import {
-  ArrowUpDown,
   ArrowUpRight,
-  Check,
   Coins,
   ExternalLink,
   KeyRound,
@@ -16,9 +13,6 @@ import {
   Plus,
   PowerOff,
   RefreshCw,
-  Search,
-  SlidersHorizontal,
-  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -56,9 +50,11 @@ import {
   DetailSectionGrid,
 } from '../components/ui/DetailPane';
 import {
+  EntityFilter,
   EntityList,
   type EntityListView,
   type EntityListViewConfig,
+  EntityToolbar,
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
@@ -73,7 +69,6 @@ import {
   cx,
   EmptyState,
   IconButton,
-  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
@@ -550,9 +545,6 @@ function UpstreamSidebarToolbar({
   }) => void;
   onClearFacets: () => void;
 }) {
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [sortOpen, setSortOpen] = useState(false);
-
   const activeLabels = [
     status === 'attention'
       ? 'Needs attention'
@@ -571,253 +563,78 @@ function UpstreamSidebarToolbar({
     provider !== 'all' ? PROVIDER_LABELS[provider] : null,
   ].filter((x): x is string => x !== null);
 
-  const sortLabel =
-    sort === 'attention'
-      ? 'Attention'
-      : sort === 'usage'
-        ? 'Highest usage'
-        : 'Name';
-
   return (
-    <div className="flex flex-col gap-2" data-testid="upstream-sidebar-toolbar">
-      <label className="relative block">
-        <span className="sr-only">Search upstreams</span>
-        <Search
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+    <EntityToolbar<UpstreamSort>
+      entity="upstream"
+      query={q}
+      onSearch={(q) => onChange({ q })}
+      activeLabels={activeLabels}
+      onClear={onClearFacets}
+      sort={{
+        value: sort,
+        label:
+          sort === 'attention'
+            ? 'Attention'
+            : sort === 'usage'
+              ? 'Highest usage'
+              : 'Name',
+        options: [
+          { id: 'attention', label: 'Needs attention first' },
+          { id: 'usage', label: 'Highest usage' },
+          { id: 'name', label: 'Name (A–Z)' },
+        ],
+        onChange: (sort) => onChange({ sort }),
+      }}
+    >
+      <EntityFilter<UpstreamStatusFilter>
+        title="Status"
+        value={status}
+        onChange={(status) => onChange({ filter: 'all', status })}
+        options={[
+          { id: 'all', label: 'All statuses' },
+          {
+            id: 'attention',
+            label:
+              attentionCount > 0
+                ? `Needs attention (${attentionCount})`
+                : 'Needs attention',
+          },
+          {
+            id: 'disabled',
+            label:
+              disabledCount > 0 ? `Disabled (${disabledCount})` : 'Disabled',
+          },
+        ]}
+      />
+      <EntityFilter<UpstreamAuthFilter>
+        title="Auth"
+        value={auth}
+        onChange={(auth) => onChange({ filter: 'all', auth })}
+        options={[
+          { id: 'all', label: 'Any auth' },
+          { id: 'oauth', label: 'Subscription' },
+          { id: 'api_key', label: 'API key' },
+          { id: 'credential', label: 'Credential' },
+          { id: 'wif', label: 'Workload identity (WIF)' },
+        ]}
+      />
+      {availableProviders.length > 1 ? (
+        <EntityFilter<UpstreamProviderFilter>
+          title="Provider"
+          value={provider}
+          onChange={(providerFilter) =>
+            onChange({ filter: 'all', providerFilter })
+          }
+          options={[
+            { id: 'all', label: 'Any provider' },
+            ...availableProviders.map((id) => ({
+              id,
+              label: PROVIDER_LABELS[id],
+            })),
+          ]}
         />
-        <input
-          type="search"
-          value={q}
-          placeholder="Search upstreams"
-          onChange={(e) => onChange({ q: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && q !== '') {
-              e.preventDefault();
-              onChange({ q: '' });
-            }
-          }}
-          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
-          data-testid="entity-list-search"
-        />
-      </label>
-
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-            <PopoverTrigger
-              type="button"
-              data-testid="upstream-filter-trigger"
-              className={cx(
-                buttonClassName(
-                  activeLabels.length > 0 ? 'secondary' : 'ghost',
-                  'sm',
-                ),
-                'h-7 px-2 max-md:h-10',
-              )}
-            >
-              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-              <span>Filter</span>
-            </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              sideOffset={6}
-              data-testid="upstream-filter-popover"
-              className="glass-strong z-50 w-64 rounded-md p-2.5 shadow-overlay outline-none"
-            >
-              <div className="space-y-2.5">
-                <div>
-                  <div className="px-2 pb-1 text-overline text-text-faint">
-                    Status
-                  </div>
-                  {(
-                    [
-                      { id: 'all', label: 'All statuses' },
-                      {
-                        id: 'attention',
-                        label:
-                          attentionCount > 0
-                            ? `Needs attention (${attentionCount})`
-                            : 'Needs attention',
-                      },
-                      {
-                        id: 'disabled',
-                        label:
-                          disabledCount > 0
-                            ? `Disabled (${disabledCount})`
-                            : 'Disabled',
-                      },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() =>
-                        onChange({ filter: 'all', status: opt.id })
-                      }
-                      className={cx(
-                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                        status === opt.id
-                          ? 'bg-selected font-medium text-text'
-                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      {status === opt.id ? (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="border-t border-row pt-2">
-                  <div className="px-2 pb-1 text-overline text-text-faint">
-                    Auth
-                  </div>
-                  {(
-                    [
-                      { id: 'all', label: 'Any auth' },
-                      { id: 'oauth', label: 'Subscription' },
-                      { id: 'api_key', label: 'API key' },
-                      { id: 'credential', label: 'Credential' },
-                      { id: 'wif', label: 'Workload identity (WIF)' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onChange({ filter: 'all', auth: opt.id })}
-                      className={cx(
-                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                        auth === opt.id
-                          ? 'bg-selected font-medium text-text'
-                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      {auth === opt.id ? (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-
-                {availableProviders.length > 1 ? (
-                  <div className="border-t border-row pt-2">
-                    <div className="px-2 pb-1 text-overline text-text-faint">
-                      Provider
-                    </div>
-                    {(
-                      [
-                        { id: 'all', label: 'Any provider' },
-                        ...availableProviders.map((p) => ({
-                          id: p,
-                          label: PROVIDER_LABELS[p],
-                        })),
-                      ] as readonly {
-                        id: UpstreamProviderFilter;
-                        label: string;
-                      }[]
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() =>
-                          onChange({
-                            filter: 'all',
-                            providerFilter: opt.id,
-                          })
-                        }
-                        className={cx(
-                          'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                          provider === opt.id
-                            ? 'bg-selected font-medium text-text'
-                            : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                        )}
-                      >
-                        <span>{opt.label}</span>
-                        {provider === opt.id ? (
-                          <Check className="size-3.5" aria-hidden="true" />
-                        ) : null}
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            </PopoverContent>
-          </Popover>
-
-          {activeLabels.length > 0 ? (
-            <span
-              data-testid="upstream-active-filter-pill"
-              className="inline-flex h-6 max-w-[11rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
-              title={activeLabels.join(' · ')}
-            >
-              <span className="truncate">{activeLabels.join(' · ')}</span>
-              <button
-                type="button"
-                aria-label="Clear active filters"
-                onClick={onClearFacets}
-                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
-              >
-                <X className="size-3" aria-hidden="true" />
-              </button>
-            </span>
-          ) : null}
-        </div>
-
-        <Popover open={sortOpen} onOpenChange={setSortOpen}>
-          <PopoverTrigger
-            type="button"
-            data-testid="upstream-sort-trigger"
-            className={cx(
-              buttonClassName('ghost', 'sm'),
-              'h-7 shrink-0 px-2 max-md:h-10',
-            )}
-          >
-            <ArrowUpDown className="size-3.5" aria-hidden="true" />
-            <span className="text-text-muted">
-              Sort: <span className="font-medium text-text">{sortLabel}</span>
-            </span>
-          </PopoverTrigger>
-          <PopoverContent
-            align="end"
-            sideOffset={6}
-            data-testid="upstream-sort-popover"
-            className="glass-strong z-50 w-48 rounded-md p-1.5 shadow-overlay outline-none"
-          >
-            {(
-              [
-                { id: 'attention', label: 'Needs attention first' },
-                { id: 'usage', label: 'Highest usage' },
-                { id: 'name', label: 'Name (A–Z)' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => {
-                  onChange({ sort: opt.id });
-                  setSortOpen(false);
-                }}
-                className={cx(
-                  'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                  sort === opt.id
-                    ? 'bg-selected font-medium text-text'
-                    : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                )}
-              >
-                <span>{opt.label}</span>
-                {sort === opt.id ? (
-                  <Check className="size-3.5" aria-hidden="true" />
-                ) : null}
-              </button>
-            ))}
-          </PopoverContent>
-        </Popover>
-      </div>
-    </div>
+      ) : null}
+    </EntityToolbar>
   );
 }
 

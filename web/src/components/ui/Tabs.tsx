@@ -34,7 +34,7 @@ export interface TabItem<T extends string> {
 }
 
 type TabActivation = 'automatic' | 'manual';
-type TabChangeReason = 'item-press' | 'list-navigation';
+type TabChangeReason = 'imperative' | 'item-press' | 'list-navigation';
 
 interface TabListOptions {
   value: string;
@@ -49,11 +49,10 @@ interface TabListOptions {
 interface TabPartProps {
   value: string;
   disabled?: boolean;
-  idPrefix?: string;
 }
 
-// Panels live in their routes, and native disabled tabs must stay out of the
-// arrow path. Compose SDK focus and press behavior without owning the panels.
+// SDK Tabs roves through aria-disabled tabs and links only registered panels.
+// Here disabled buttons are skipped and routes own their panel IDs.
 const tabList = definePrimitive({
   name: 'document-tabs',
   options: {
@@ -86,11 +85,19 @@ const tabList = definePrimitive({
       claims: (state, tab) => tab.key === state.initialStop,
     });
 
+    function select(value: string, reason: TabChangeReason, event?: Event) {
+      const tab = context.props<TabPartProps>('tab', value);
+      return (
+        tab != null &&
+        !tab.disabled &&
+        change('value', value, { reason, event })
+      );
+    }
+
     return {
       roving,
-      select(value: string, event?: Event) {
-        change('value', value, { reason: 'item-press', event });
-      },
+      select,
+      setValue: (value: string) => select(value, 'imperative'),
       keydown(event: KeyboardEvent) {
         if (!(event.target instanceof HTMLElement)) return;
         const moved = roving.keydown(event, event.target);
@@ -99,7 +106,7 @@ const tabList = definePrimitive({
           moved.key !== moved.from &&
           context.options().activation === 'automatic'
         ) {
-          change('value', moved.key, { reason: 'list-navigation', event });
+          select(moved.key, 'list-navigation', event);
         }
       },
     };
@@ -114,25 +121,20 @@ const tabList = definePrimitive({
     tab: slot<TabPartProps>({
       role: 'tab',
       focus: 'roving',
-      props: { value: 'string', disabled: 'boolean', idPrefix: 'string' },
+      props: { value: 'string', disabled: 'boolean' },
       attrs: (state, part) => ({
-        id: part.props.idPrefix
-          ? `${part.props.idPrefix}-tab-${part.key}`
-          : undefined,
         type: 'button',
         disabled: part.props.disabled ? '' : undefined,
         tabindex: part.api.roving.tabIndex(state, part),
         'aria-selected': String(state.value === part.key),
-        'aria-controls': part.props.idPrefix
-          ? `${part.props.idPrefix}-panel-${part.key}`
-          : undefined,
       }),
-      press({ api, key, props }, event) {
-        if (!props.disabled) api.select(key, event);
+      press({ api, key }, event) {
+        api.select(key, 'item-press', event);
       },
       bind: (el, part) => part.api.roving.bind(el, part),
     }),
   }),
+  agent: { actions: ['setValue'] },
 });
 
 const {
@@ -280,7 +282,8 @@ export function Tabs<T extends string>({
         key={item.value}
         {...buttonProps}
         value={item.value}
-        idPrefix={idPrefix}
+        id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
+        aria-controls={idPrefix ? `${idPrefix}-panel-${item.value}` : undefined}
         onFocus={
           activation === 'manual'
             ? (event) => reveal(event.currentTarget)
@@ -321,38 +324,30 @@ export function Tabs<T extends string>({
     <div {...listProps}>{buttons}</div>
   );
 
-  if (trailing != null) {
-    return (
-      <div
-        className={cx(
-          'flex flex-nowrap items-center justify-between gap-x-4 border-b border-subtle',
-          className,
-        )}
-        data-testid={testId}
-      >
-        <div className="min-w-0 flex-1">
-          {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
-        </div>
-        <div className="shrink-0">{trailing}</div>
-      </div>
-    );
-  }
+  const hasTrailing = trailing != null;
+  const Bar = !isTabs && !hasTrailing ? 'nav' : 'div';
 
-  return isTabs ? (
-    <div
-      className={cx('border-b border-subtle', className)}
+  return (
+    <Bar
+      aria-label={Bar === 'nav' ? ariaLabel : undefined}
+      className={cx(
+        hasTrailing && 'flex flex-nowrap items-center justify-between gap-x-4',
+        'border-b border-subtle',
+        className,
+      )}
       data-testid={testId}
     >
-      {list}
-    </div>
-  ) : (
-    <nav
-      aria-label={ariaLabel}
-      className={cx('border-b border-subtle', className)}
-      data-testid={testId}
-    >
-      {list}
-    </nav>
+      {hasTrailing ? (
+        <>
+          <div className="min-w-0 flex-1">
+            {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
+          </div>
+          <div className="shrink-0">{trailing}</div>
+        </>
+      ) : (
+        list
+      )}
+    </Bar>
   );
 }
 
