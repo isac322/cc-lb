@@ -1,4 +1,6 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { Toggle } from '@ui-sdk/react/toggle';
 import {
   AlertTriangle,
@@ -756,7 +758,7 @@ function LogsPage() {
             />
           </Field>
           <Field label="Model">
-            <input
+            <Input
               className={cx(
                 INPUT_SM_CLASS,
                 FILTER_CONTROL_WIDTH,
@@ -891,14 +893,14 @@ function FilterChip({
     <span className="inline-flex h-7 max-md:h-8 max-w-full items-center gap-1.5 rounded-sm bg-overlay-3 pl-2 pr-0.5 text-caption">
       <span className="text-text-muted">{label}</span>
       <span className="min-w-0 truncate text-text">{value}</span>
-      <button
+      <SdkButton
         type="button"
         aria-label={`Remove ${label.toLowerCase()} filter`}
         onClick={onRemove}
         className="relative inline-flex size-6 max-md:size-7 shrink-0 items-center justify-center rounded-sm text-text-faint after:absolute after:-inset-1 after:content-[''] hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
       >
         <X aria-hidden className="size-3.5" />
-      </button>
+      </SdkButton>
     </span>
   );
 }

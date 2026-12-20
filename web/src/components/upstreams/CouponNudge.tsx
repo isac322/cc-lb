@@ -5,6 +5,7 @@
 // stays the single source of truth for usage numbers.
 
 import { useIsMutating } from '@tanstack/react-query';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Ticket } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import {
@@ -210,7 +211,7 @@ export function CouponActionButton({
   }, [btnNode, dividerNode]);
 
   const button = (
-    <button
+    <SdkButton
       type="button"
       ref={setBtnNode}
       disabled={isDisabled}
@@ -270,7 +271,7 @@ export function CouponActionButton({
           {count}
         </span>
       ) : null}
-    </button>
+    </SdkButton>
   );
 
   if (!expiryLabel) return button;

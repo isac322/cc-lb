@@ -724,8 +724,11 @@ describe('CacheKeepaliveSettingsDrawer', () => {
       />,
     );
 
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '-5' } });
+    const input = screen.getByRole('spinbutton', {
+      name: 'Renewal lead time · 5m / 30m',
+    }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '-5' } });
+    expect(input.validity.rangeUnderflow).toBe(true);
 
     const saveButtons = screen.getAllByText('Save changes');
     fireEvent.click(saveButtons[saveButtons.length - 1]);

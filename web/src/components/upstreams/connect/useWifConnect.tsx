@@ -1,3 +1,6 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import {
   Check,
   ChevronDown,
@@ -1024,7 +1027,7 @@ export function useWifConnect({
       {effectiveKind === 'vertex_credential' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Project ID">
-            <input
+            <Input
               aria-label="Project ID"
               className={INPUT_CLASS}
               value={projectId}
@@ -1035,7 +1038,7 @@ export function useWifConnect({
             />
           </Field>
           <Field label="Location">
-            <input
+            <Input
               aria-label="Location"
               className={INPUT_CLASS}
               value={location}
@@ -1119,7 +1122,7 @@ export function useWifConnect({
         {effectiveKind === 'vertex_credential' ? (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Project ID">
-              <input
+              <Input
                 aria-label="Project ID"
                 className={INPUT_CLASS}
                 value={projectId}
@@ -1130,7 +1133,7 @@ export function useWifConnect({
               />
             </Field>
             <Field label="Location">
-              <input
+              <Input
                 aria-label="Location"
                 className={INPUT_CLASS}
                 value={location}
@@ -1194,7 +1197,7 @@ export function useWifConnect({
         />
         {selectedIdentity ? (
           <div className="rounded-sm border border-subtle bg-bg-sub">
-            <button
+            <SdkButton
               type="button"
               className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-body-sm font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
               aria-expanded={editStage1Open}
@@ -1211,7 +1214,7 @@ export function useWifConnect({
               <span className="font-mono text-caption text-text-faint">
                 {selectedIdentity.id}
               </span>
-            </button>
+            </SdkButton>
             {editStage1Open ? (
               <div className="border-t border-subtle p-3">
                 <WifSetupGuide
@@ -1280,7 +1283,7 @@ export function useWifConnect({
 
   const nameField = isSwitchToWif ? null : (
     <Field label="Name">
-      <input
+      <Input
         ref={nameInputRef}
         aria-label="Upstream name"
         aria-invalid={nameConflict ? true : undefined}
@@ -1491,7 +1494,7 @@ export function useWifConnect({
               label="Expected audience"
               hint="Set the Entra Application ID URI before copying the prompt so the agent uses the matching audience."
             >
-              <input
+              <Input
                 aria-label="Expected audience"
                 className={INPUT_CLASS}
                 value={draft.audienceOverride}
@@ -1632,8 +1635,9 @@ export function useWifConnect({
               </div>
             ) : (
               <div className="flex flex-col gap-1.5">
-                <textarea
+                <Textarea
                   aria-label="Agent handoff JSON"
+                  data-agent-secret
                   data-testid="wif-handoff-input"
                   rows={4}
                   className={cx(
@@ -1666,7 +1670,11 @@ export function useWifConnect({
               </div>
             )}
             {handoffError ? (
-              <div className="text-caption text-danger-text" role="alert">
+              <div
+                className="text-caption text-danger-text"
+                role="alert"
+                data-agent-secret
+              >
                 {handoffError}
               </div>
             ) : null}
@@ -1677,7 +1685,7 @@ export function useWifConnect({
               {effectiveKind === 'vertex_credential' ? (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <Field label="Project ID">
-                    <input
+                    <Input
                       aria-label="Project ID"
                       className={INPUT_CLASS}
                       value={projectId}
@@ -1688,7 +1696,7 @@ export function useWifConnect({
                     />
                   </Field>
                   <Field label="Location">
-                    <input
+                    <Input
                       aria-label="Location"
                       className={INPUT_CLASS}
                       value={location}

@@ -6,9 +6,12 @@ import {
   useLocation,
   useNavigate,
 } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
+import { Textarea } from '@ui-sdk/react/textarea';
 import {
   ArrowDown,
   ArrowUp,
@@ -58,6 +61,7 @@ import {
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { CheckboxInput } from '../components/ui/NativeControls';
 import { SplitFrame } from '../components/ui/PageFrame';
 import { PermissionState } from '../components/ui/PermissionState';
 import {
@@ -1261,8 +1265,7 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
                   key={u.id}
                   className="inline-flex min-h-8 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm border border-subtle px-2.5 py-1.5 text-body-sm hover:bg-overlay-2"
                 >
-                  <input
-                    type="checkbox"
+                  <CheckboxInput
                     checked={checked}
                     disabled={save.isPending}
                     onChange={() => {
@@ -1556,7 +1559,7 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
       }
     >
       {editing ? (
-        <textarea
+        <Textarea
           className={cx(
             INPUT_CLASS,
             PENDING_INPUT_CLASS,
@@ -2516,13 +2519,13 @@ export function RouterSlotEditor({
                         </div>
                         <div className="flex-1 min-w-0 @max-md:col-start-1 @max-md:row-start-2">
                           <div className="flex items-center gap-2">
-                            <button
+                            <SdkButton
                               type="button"
                               className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:-my-2.5 max-md:py-2.5"
                               onClick={() => setDetailPlugin(reg ?? null)}
                             >
                               {reg?.name ?? e.wasm_registry_id}
-                            </button>
+                            </SdkButton>
                           </div>
                           <div className="text-body text-text-muted truncate mt-0.5 @max-md:line-clamp-2 @max-md:whitespace-normal">
                             {reg?.metadata?.purpose ??
@@ -2645,8 +2648,9 @@ export function RouterSlotEditor({
                       const disabled = inChain || routerWriteBlocked;
 
                       return (
-                        <button
+                        <SdkButton
                           key={p.id}
+                          type="button"
                           className={cx(
                             'w-full text-left px-2 py-1.5 rounded-sm text-body flex flex-col gap-0.5',
                             'hover:bg-overlay-2 disabled:control-disabled',
@@ -2675,7 +2679,7 @@ export function RouterSlotEditor({
                           <span className="text-caption text-text-faint truncate">
                             {p.metadata?.purpose ?? 'Custom filter'}
                           </span>
-                        </button>
+                        </SdkButton>
                       );
                     })}
                 </PopoverContent>
@@ -3165,14 +3169,11 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               <tr className="@max-2xl:flex">
                 <TableHeadCell className="w-10 @max-2xl:flex @max-2xl:h-10 @max-2xl:w-full @max-2xl:items-center @max-2xl:gap-3 @max-2xl:after:content-['Select_all']">
                   <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                    <input
-                      type="checkbox"
+                    <CheckboxInput
                       aria-label="Select all active keys"
                       className={API_KEY_CHECKBOX_CLASS}
                       checked={allActiveSelected}
-                      ref={(el) => {
-                        if (el) el.indeterminate = someActiveSelected;
-                      }}
+                      indeterminate={someActiveSelected}
                       disabled={
                         !canRevoke || activeKeys.length === 0 || revokePending
                       }
@@ -3268,8 +3269,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                           // Phone cards: the label pads the 16px box out to a
                           // 40px target without moving it.
                           <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                            <input
-                              type="checkbox"
+                            <CheckboxInput
                               aria-label={`Select key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
                               className={API_KEY_CHECKBOX_CLASS}
                               checked={selectedKeyIds.has(k.key_id)}
@@ -3511,7 +3511,10 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               open until you choose Done.
             </p>
             <div className="flex items-center gap-2">
-              <code className="well flex-1 p-2 font-mono text-data text-text break-all">
+              <code
+                className="well flex-1 p-2 font-mono text-data text-text break-all"
+                data-agent-secret
+              >
                 {issued.plaintext_key}
               </code>
               <Button
@@ -3540,7 +3543,10 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                   Copy save cmd
                 </Button>
               </div>
-              <pre className="overflow-x-auto rounded-sm border border-subtle bg-input-bg px-2.5 py-2 font-mono text-data text-text-muted">
+              <pre
+                className="overflow-x-auto rounded-sm border border-subtle bg-input-bg px-2.5 py-2 font-mono text-data text-text-muted"
+                data-agent-secret
+              >
                 <code>
                   {`umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf '%s' '${issued.plaintext_key}' > "$HOME/.config/cc-lb/proxy-key"`}
                 </code>
@@ -3567,7 +3573,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
           </div>
         ) : (
           <Field label="Label">
-            <input
+            <Input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
               value={label}
               onChange={(e) => setLabel(e.target.value)}
@@ -3710,7 +3716,7 @@ function CreatePrincipalModal({
     >
       <div className="space-y-5">
         <Field label="Name" required>
-          <input
+          <Input
             className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -3720,6 +3726,7 @@ function CreatePrincipalModal({
         </Field>
         <Field label="Kind" required>
           <Select
+            required
             className="w-full"
             disabled={creating}
             value={kind}
@@ -3732,7 +3739,7 @@ function CreatePrincipalModal({
           />
         </Field>
         <div className="flex flex-col gap-2">
-          <button
+          <SdkButton
             type="button"
             aria-expanded={showLimits}
             onClick={() => setShowLimits((v) => !v)}
@@ -3750,7 +3757,7 @@ function CreatePrincipalModal({
                 showLimits && 'rotate-90',
               )}
             />
-          </button>
+          </SdkButton>
           {showLimits ? (
             <LimitsEditor
               value={defaultLimits}

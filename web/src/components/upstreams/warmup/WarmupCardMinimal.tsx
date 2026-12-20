@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { History, Zap } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -228,7 +229,7 @@ function LastRunValue({
         {pending ? (
           <Skeleton className="h-4 w-28" />
         ) : attempt ? (
-          <button
+          <SdkButton
             type="button"
             onClick={onOpen}
             className="-mx-1 rounded-sm px-1 text-left transition-colors hover:bg-overlay-2 max-md:min-h-10 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
@@ -244,7 +245,7 @@ function LastRunValue({
                 ts={attempt.attempted_at_unix_secs * 1000}
               />
             </span>
-          </button>
+          </SdkButton>
         ) : fallbackAt ? (
           <RelativeTime compact ts={fallbackAt * 1000} />
         ) : (

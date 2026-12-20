@@ -9,6 +9,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ApiKeyProvider, RequestEvent } from '../../../lib/api';
 import type { RequestEventWithPhase } from '../../../lib/RequestEventTypes';
+import { createSdkUser } from '../../../lib/test-utils/ui-sdk';
 import {
   buildSseMarkers,
   buildStageDetails,
@@ -459,6 +460,31 @@ describe('LatencyTimeline', () => {
     ping_count: 2,
     inter_token_avg_ms: 20,
   });
+
+  it.each(['{Enter}', ' '])(
+    'requires activation with %j and returns focus after Escape',
+    async (key) => {
+      const user = createSdkUser();
+      render(<LatencyTimeline event={providerCopyEvent} />);
+      const [trigger] = within(
+        screen.getByRole('region', { name: 'Latency by responsibility' }),
+      ).getAllByRole('button');
+
+      await user.tab();
+      expect(document.activeElement).toBe(trigger);
+      expect(screen.queryByRole('dialog')).toBeNull();
+
+      await user.keyboard(key);
+      const popup = await screen.findByRole('dialog');
+      await waitFor(() => expect(document.activeElement).toBe(popup));
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).toBeNull();
+        expect(document.activeElement).toBe(trigger);
+      });
+    },
+  );
 
   async function expectPopoverCopy(
     buttonName: RegExp,

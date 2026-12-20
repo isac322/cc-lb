@@ -1,9 +1,10 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ArrowLeft } from 'lucide-react';
 
 /** A quiet 12px "Plugins" link that sits above the plugin name h1. */
 export function BackToCatalogLink({ onBack }: { onBack: () => void }) {
   return (
-    <button
+    <SdkButton
       type="button"
       onClick={onBack}
       aria-label="Back to plugins"
@@ -11,6 +12,6 @@ export function BackToCatalogLink({ onBack }: { onBack: () => void }) {
     >
       <ArrowLeft className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
       Plugins
-    </button>
+    </SdkButton>
   );
 }

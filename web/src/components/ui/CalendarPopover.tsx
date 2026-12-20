@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   Calendar,
   CalendarDay,
@@ -178,14 +179,14 @@ export function CalendarPopover({
   if (!isDesktop) {
     return (
       <>
-        <button
+        <SdkButton
           type="button"
           aria-label={triggerLabel}
           className={TRIGGER_CLASS}
           onClick={() => setOpen(true)}
         >
           <CalendarIcon className="w-4 h-4" />
-        </button>
+        </SdkButton>
         <Modal
           open={open}
           onOpenChange={(nextOpen, eventDetails) => {

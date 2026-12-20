@@ -1,4 +1,5 @@
 import { Link, useRouter } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Copy } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { eventTime } from '../../lib/api';
@@ -177,14 +178,14 @@ export function RequestEventIdentity({
       value={
         <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
           <SessionChip sessionId={id} colorKey={colorKey} />
-          <button
+          <SdkButton
             type="button"
             aria-label={`Copy ${label.toLowerCase()} id`}
             className={COPY_BUTTON_CLASS}
-            onClick={() => copy(id, `${label} ID`)}
+            onClick={() => void copy(id, `${label} ID`)}
           >
             <Copy className="w-3 h-3" />
-          </button>
+          </SdkButton>
         </span>
       }
     />
@@ -235,14 +236,14 @@ export function RequestEventIdentity({
                     {truncateMid(event.key_id, 16)}
                   </span>
                 </Hint>
-                <button
+                <SdkButton
                   type="button"
                   aria-label="Copy key id"
                   className={COPY_BUTTON_CLASS}
-                  onClick={() => copy(event.key_id ?? '', 'Key ID')}
+                  onClick={() => void copy(event.key_id ?? '', 'Key ID')}
                 >
                   <Copy className="w-3 h-3" />
-                </button>
+                </SdkButton>
               </span>
             ) : isDetailPending ? (
               <Skeleton className="ml-auto h-3 w-24" />
@@ -339,16 +340,19 @@ export function RequestEventIdentity({
             value={
               <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
                 <SessionChip sessionId={event.parent_session_id} />
-                <button
+                <SdkButton
                   type="button"
                   aria-label="Copy parent session id"
                   className={COPY_BUTTON_CLASS}
-                  onClick={() =>
-                    copy(event.parent_session_id ?? '', 'Parent session ID')
-                  }
+                  onClick={() => {
+                    void copy(
+                      event.parent_session_id ?? '',
+                      'Parent session ID',
+                    );
+                  }}
                 >
                   <Copy className="w-3 h-3" />
-                </button>
+                </SdkButton>
               </span>
             }
           />
@@ -361,14 +365,16 @@ export function RequestEventIdentity({
                 <span className="font-mono text-data break-all min-w-0">
                   {event.claude_agent_id}
                 </span>
-                <button
+                <SdkButton
                   type="button"
                   aria-label="Copy agent id"
                   className={COPY_BUTTON_CLASS}
-                  onClick={() => copy(event.claude_agent_id ?? '', 'Agent ID')}
+                  onClick={() => {
+                    void copy(event.claude_agent_id ?? '', 'Agent ID');
+                  }}
                 >
                   <Copy className="w-3 h-3" />
-                </button>
+                </SdkButton>
               </span>
             }
           />
@@ -381,16 +387,19 @@ export function RequestEventIdentity({
                 <span className="font-mono text-data break-all min-w-0">
                   {event.claude_parent_agent_id}
                 </span>
-                <button
+                <SdkButton
                   type="button"
                   aria-label="Copy parent agent id"
                   className={COPY_BUTTON_CLASS}
-                  onClick={() =>
-                    copy(event.claude_parent_agent_id ?? '', 'Parent agent ID')
-                  }
+                  onClick={() => {
+                    void copy(
+                      event.claude_parent_agent_id ?? '',
+                      'Parent agent ID',
+                    );
+                  }}
                 >
                   <Copy className="w-3 h-3" />
-                </button>
+                </SdkButton>
               </span>
             }
           />

@@ -1,4 +1,6 @@
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import {
   ArrowUpRight,
   Check,
@@ -500,7 +502,7 @@ function ConnectPage() {
             </span>
             {editingOrigin ? (
               <>
-                <input
+                <Input
                   ref={originInputRef}
                   type="url"
                   aria-label="Proxy origin URL"
@@ -680,7 +682,7 @@ function ConnectPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <button
+              <SdkButton
                 type="button"
                 aria-expanded={showAdvanced}
                 onClick={() => setShowAdvanced((v) => !v)}
@@ -694,7 +696,7 @@ function ConnectPage() {
                   )}
                 />
                 <span>Advanced options</span>
-              </button>
+              </SdkButton>
               <Link to="/federation" className={SECTION_LINK_CLASS}>
                 <ShieldCheck className="size-3.5" aria-hidden="true" />
                 <span>Manage issuers in Federation</span>
@@ -706,7 +708,7 @@ function ConnectPage() {
               <div className="grid grid-cols-1 gap-3 pt-2 border-t border-subtle md:grid-cols-2">
                 {effectiveAuthMode === 'proxy_header' ? (
                   <Field label="Proxy header">
-                    <input
+                    <Input
                       type="text"
                       readOnly
                       value={selectedIssuer?.proxy_header?.trim() ?? ''}
@@ -735,7 +737,7 @@ function ConnectPage() {
                 'proxy_header' ? null : effectiveAuthMode ===
                   'cloudflare_access' ? (
                   <Field label="Access application URL">
-                    <input
+                    <Input
                       type="url"
                       value={cfAppUrl}
                       onChange={(e) => {
@@ -747,7 +749,7 @@ function ConnectPage() {
                   </Field>
                 ) : effectiveAuthMode === 'oidc' ? (
                   <Field label="OIDC client ID (optional)">
-                    <input
+                    <Input
                       type="text"
                       value={oidcClientId}
                       onChange={(e) => setOidcClientId(e.target.value)}
@@ -759,7 +761,7 @@ function ConnectPage() {
                   </Field>
                 ) : (
                   <Field label="Assertion token file path">
-                    <input
+                    <Input
                       type="text"
                       value={assertionFilePath}
                       onChange={(e) => setAssertionFilePath(e.target.value)}
@@ -771,7 +773,7 @@ function ConnectPage() {
                 {effectiveAuthMode !== 'proxy_header' ? (
                   <>
                     <Field label="Profile name">
-                      <input
+                      <Input
                         type="text"
                         value={profileName}
                         onChange={(e) => setProfileName(e.target.value)}
@@ -780,7 +782,7 @@ function ConnectPage() {
                     </Field>
 
                     <Field label="Config path (Unix)">
-                      <input
+                      <Input
                         type="text"
                         value={configPath}
                         onChange={(e) => setConfigPath(e.target.value)}

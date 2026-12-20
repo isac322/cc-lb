@@ -4,6 +4,7 @@ import {
   stripSearchParams,
   useNavigate,
 } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   ArrowUpRight,
   Coins,
@@ -2172,7 +2173,7 @@ export function DetailView({
   const headerMeta: React.ReactNode[] = !isSubscription
     ? incomingSubLink
       ? [
-          <button
+          <SdkButton
             key="from-sub"
             type="button"
             className="inline-flex items-center gap-1 text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
@@ -2189,7 +2190,7 @@ export function DetailView({
             }
           >
             Credits from {incomingSubLink.peer_name}
-          </button>,
+          </SdkButton>,
           ...(creditGrantMeta && !creditGrantMeta.superseded_by_billing_stop
             ? [
                 <span
@@ -2470,7 +2471,7 @@ export function DetailView({
                     ? snapshotQuotaSeverity(currentSnap, nowUnixSecs)
                     : 'none';
                   return (
-                    <button
+                    <SdkButton
                       key={windowName}
                       type="button"
                       onClick={() =>
@@ -2511,7 +2512,7 @@ export function DetailView({
                           {formatQuotaPercent(current * 100)} used
                         </span>
                       ) : null}
-                    </button>
+                    </SdkButton>
                   );
                 })
               ) : null}

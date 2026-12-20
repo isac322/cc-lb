@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   Dialog,
   DialogBackdrop,
@@ -297,7 +298,7 @@ function Topbar({
         </span>
       </div>
       <div className="flex items-center gap-1 md:gap-3 min-w-0">
-        <button
+        <SdkButton
           type="button"
           onClick={onCommandPalette}
           className="hidden md:flex items-center gap-2 h-8 pl-2.5 pr-1.5 text-body-sm text-text-muted border border-subtle rounded-sm transition-colors hover:text-text hover:border-subtle-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
@@ -306,15 +307,15 @@ function Topbar({
           <kbd className="font-sans text-caption text-text-faint px-1 border border-subtle rounded-sm">
             ⌘K
           </kbd>
-        </button>
-        <button
+        </SdkButton>
+        <SdkButton
           type="button"
           onClick={onCommandPalette}
           aria-label="Open command palette"
           className={cx(TOPBAR_ICON_BUTTON, 'inline-flex md:hidden h-11 w-11')}
         >
           <Search className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-        </button>
+        </SdkButton>
         <div
           className="hidden min-w-0 max-w-56 flex-col items-end xl:flex"
           data-testid="admin-identity"

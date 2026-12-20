@@ -1,4 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -181,7 +182,7 @@ function CopyValue({ value, label }: { value: string; label: string }) {
     return () => window.clearTimeout(id);
   }, [copied]);
   return (
-    <button
+    <SdkButton
       type="button"
       aria-label={copied ? `${label} copied` : `Copy ${label}`}
       onClick={() => {
@@ -204,7 +205,7 @@ function CopyValue({ value, label }: { value: string; label: string }) {
           className="size-3.5 shrink-0 text-text-faint"
         />
       )}
-    </button>
+    </SdkButton>
   );
 }
 

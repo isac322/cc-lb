@@ -1,4 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   ArrowLeft,
   ChevronDown,
@@ -208,7 +209,7 @@ function SessionMasterRow({
   const badgeTone = tone === 'live' ? 'accent' : tone;
 
   return (
-    <button
+    <SdkButton
       type="button"
       data-session-id={row.id}
       title={row.id}
@@ -247,7 +248,7 @@ function SessionMasterRow({
         scope="item"
         className="font-medium"
       />
-    </button>
+    </SdkButton>
   );
 }
 function DeletedSessionsRow({
@@ -648,7 +649,7 @@ export function CacheKeepaliveSessionsDrawer({
                       data-trigger-group={group.key}
                       className="py-1.5 first:pt-0 last:pb-0"
                     >
-                      <button
+                      <SdkButton
                         type="button"
                         aria-expanded={!isCollapsed}
                         onClick={() =>
@@ -715,7 +716,7 @@ export function CacheKeepaliveSessionsDrawer({
                           maxFracDigits={maxGroupFracDigits}
                           scope="group"
                         />
-                      </button>
+                      </SdkButton>
 
                       {!isCollapsed ? (
                         <div className="mt-0.5 space-y-0.5">

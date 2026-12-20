@@ -685,6 +685,12 @@ for (const vp of VIEWPORTS) {
         timeout: 15_000,
       });
 
+      // The fallback Overview also renders the top cluster while the provider
+      // inventory loads. Measure the provider frame only after it takes over.
+      if (scenario.routeKey === '/providers/$provider') {
+        await expect(page.locator('#main-content h1')).toHaveText('Anthropic');
+      }
+
       const expectedFrame = declared[scenario.routeKey];
       const metrics = await page.evaluate(() => {
         const main = document.querySelector('#main-content');

@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Copy, Trash2, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -221,7 +222,7 @@ export function PluginCatalog({
                     .join(' · ');
                   return (
                     <li key={p.id}>
-                      <button
+                      <SdkButton
                         type="button"
                         className="flex w-full flex-col gap-1 px-4 py-3 text-left hover:bg-overlay-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
                         onClick={() => onSelectPlugin(p.id)}
@@ -251,7 +252,7 @@ export function PluginCatalog({
                         <span className="line-clamp-2 text-caption text-text-faint">
                           {caption}
                         </span>
-                      </button>
+                      </SdkButton>
                     </li>
                   );
                 })

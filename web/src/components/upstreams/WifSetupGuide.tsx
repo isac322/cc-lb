@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   Check,
   ChevronDown,
@@ -78,7 +79,7 @@ function StepCliBlock({
 
   return (
     <div className="pt-1">
-      <button
+      <SdkButton
         type="button"
         className="inline-flex items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
         aria-expanded={open}
@@ -90,7 +91,7 @@ function StepCliBlock({
           <ChevronRight className="size-3.5" aria-hidden="true" />
         )}
         {label}
-      </button>
+      </SdkButton>
       {open ? (
         <div className="mt-1.5 overflow-hidden rounded-sm border border-subtle bg-bg">
           <div className="flex items-center justify-between border-b border-subtle px-2.5 py-1 text-caption text-text-muted">

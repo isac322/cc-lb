@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Radio, RadioGroup, RadioIndicator } from '@ui-sdk/react/radio';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
@@ -282,7 +283,7 @@ function DefaultRouterChainEditor({
               const isInserting = insertingPluginId === plugin.id;
               const disabled = inChain || isBusy;
               return (
-                <button
+                <SdkButton
                   key={plugin.id}
                   type="button"
                   disabled={disabled}
@@ -316,7 +317,7 @@ function DefaultRouterChainEditor({
                         plugin.label ||
                         'Custom router filter')}
                   </span>
-                </button>
+                </SdkButton>
               );
             })
           )}
@@ -400,13 +401,13 @@ function DefaultRouterChainEditor({
                     <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
                       <div className="flex items-center gap-2">
                         {onNavigateToPlugin && reg ? (
-                          <button
+                          <SdkButton
                             type="button"
                             className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
                             onClick={() => onNavigateToPlugin(reg.id)}
                           >
                             {pluginName}
-                          </button>
+                          </SdkButton>
                         ) : reg ? (
                           <a
                             href={`/plugins?plugin=${reg.id}`}

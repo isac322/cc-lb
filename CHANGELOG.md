@@ -102,6 +102,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Admin forms now associate field labels, hints and validation errors with their controls for screen readers. UI SDK agents can also operate the remaining form fields and buttons in QA builds. ([#1579](https://github.com/isac322/cc-lb/pull/1579))
 - OpenAI subscription cost estimates now use Codex's included-use speed multipliers and the API catalog rates for credit-funded overage. ChatGPT-subscription requests are exempt from API long-context surcharges, including the 272K input threshold, and separate cache-write surcharges. ([#1435](https://github.com/isac322/cc-lb/pull/1435))
 - Gemini OAuth operations, including `loadCodeAssist`, now honor an explicit upstream base URL and preserve custom prefixes while normalizing root, version, and known-action paths. Operation-specific defaults and profile-configured userinfo endpoints remain unchanged. ([#1306](https://github.com/isac322/cc-lb/issues/1306))
 - OpenAI Responses WebSocket `response.create` frames now pass through the selected shape plugin before upstream dispatch. The plugin's shaped body is honored, while its URL and method remain host-owned; shaped headers are applied at provider connection open when possible. Upstream WebSocket event frames use the OpenAI SSE-event transform hook with unchanged, replacement, and drop semantics. Buffered response transforms do not apply to WebSocket frames.
