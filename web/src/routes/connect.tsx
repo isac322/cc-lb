@@ -102,7 +102,7 @@ const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
     { value: 'proxy_header', label: 'Proxy header (Zero-CLI)' },
     { value: 'cloudflare_access', label: 'Cloudflare Access (cloudflared)' },
     { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
-    { value: 'workload_file', label: 'Workload token file (WIF)' },
+    { value: 'workload_file', label: 'Workload token file (OIDC)' },
   ];
 
 function selectPreferredIssuerId(

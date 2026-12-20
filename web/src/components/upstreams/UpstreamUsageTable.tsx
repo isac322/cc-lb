@@ -41,7 +41,7 @@ import {
 } from '../../lib/couponNudge';
 import { couponInventory } from '../../lib/couponPresentation';
 import { type CreditMiniData, creditMiniData } from '../../lib/creditHistory';
-import { sumTokens } from '../../lib/format';
+import { fmtUsd, sumTokens } from '../../lib/format';
 import {
   LIMIT_RESET_CLAIM_MUTATION_KEY,
   loadPendingLimitResetOp,
@@ -74,6 +74,7 @@ import {
   quotaSeverity,
 } from '../../lib/quotaSeverity';
 import { TIME_PRESET_SECONDS, useSharedTimeRange } from '../../lib/timePresets';
+import { CredentialIcon } from '../ui/ProviderLogo';
 import { cx, Skeleton } from '../ui/primitives';
 import { PaceLegend, UsageMeter } from '../ui/UsageMeter';
 import {
@@ -93,6 +94,7 @@ import {
   UpstreamCouponAction,
   UpstreamCouponTrigger,
 } from './UpstreamCouponAction';
+import { shortUpstreamAuthLabel } from './UpstreamPlanCaption';
 import { type UpstreamHealth, upstreamHealth } from './upstreamHealth';
 
 /** The windows shown in each provider's subscription row, in column order. */
@@ -710,11 +712,17 @@ const CAPTION_CELL_CLASS = 'truncate text-left @xl:order-last';
 const METER_CELL_CLASS = 'col-span-full';
 
 function NameCell({ row }: { row: UpstreamUsageRow }) {
-  const { health, nudge, upstream } = row;
+  const { health, nudge, upstream, usage7d } = row;
   // Healthy by omission: only a problem (or Disabled) earns a status line.
   const tone = nudge?.tone ?? health.tone;
   const text = nudge?.label ?? health.label;
   const showStatus = tone !== 'ok';
+  const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
+  const credential = isSubscription
+    ? 'subscription'
+    : upstream.credential_mode === 'wif'
+      ? 'wif'
+      : 'api_key';
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span
@@ -726,6 +734,17 @@ function NameCell({ row }: { row: UpstreamUsageRow }) {
       >
         {upstream.name}
       </span>
+      {!isSubscription ? (
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-text-faint">
+          <CredentialIcon credential={credential} className="shrink-0" />
+          <span>{shortUpstreamAuthLabel(upstream)}</span>
+          {usage7d && usage7d.tokens > 0 ? (
+            <span className="tabular-nums">
+              · {fmtUsd(usage7d.cost_usd)} / 7d
+            </span>
+          ) : null}
+        </span>
+      ) : null}
       {showStatus ? (
         <span
           className={cx(

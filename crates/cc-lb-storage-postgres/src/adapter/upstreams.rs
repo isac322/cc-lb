@@ -1500,7 +1500,12 @@ async fn set_split_status(
     patch: UpstreamStatusUpdate,
 ) -> StorageResult<()> {
     let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-    set_split_status_in_tx(&mut tx, id, patch).await?;
+    // Roll back explicitly before returning so row locks acquired in this
+    // transaction are released before the caller observes the failure.
+    if let Err(err) = set_split_status_in_tx(&mut tx, id, patch).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(())
 }

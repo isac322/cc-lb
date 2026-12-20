@@ -958,6 +958,7 @@ export function ChoiceCard({
   icon,
   title,
   badge,
+  badgeTone = 'accent',
   description,
   onClick,
 }: {
@@ -965,6 +966,7 @@ export function ChoiceCard({
   icon: ReactNode;
   title: string;
   badge?: string;
+  badgeTone?: 'accent' | 'neutral' | 'warn';
   description?: string;
   onClick: () => void;
 }) {
@@ -992,7 +994,7 @@ export function ChoiceCard({
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span className="text-body font-medium text-text">{title}</span>
-          {badge ? <Badge tone="accent">{badge}</Badge> : null}
+          {badge ? <Badge tone={badgeTone}>{badge}</Badge> : null}
         </span>
         {description ? (
           <span className="mt-0.5 block text-body-sm text-text-muted">
@@ -1185,7 +1187,7 @@ export function WizardBody({
         {statusSlot ? (
           <div
             data-slot="wizard-status-slot"
-            className="shrink-0 max-h-64 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
+            className="shrink-0 max-h-36 md:max-h-64 overflow-y-auto border-t border-subtle bg-bg-sub px-4 py-2.5"
           >
             {statusSlot}
           </div>

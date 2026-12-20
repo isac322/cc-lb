@@ -120,6 +120,34 @@ async function settle() {
   });
 }
 
+test('keeps Check now without implicit polling when org:admin is present but SA role is not admin (RPT-2)', async () => {
+  const scopeOnlyMember: Upstream = {
+    ...granted,
+    wif_principal: {
+      ...(granted.wif_principal as NonNullable<Upstream['wif_principal']>),
+      service_account: {
+        id: 'svac_TestAccount',
+        name: 'cc-lb',
+        organization_role: 'developer',
+      },
+    },
+  };
+  render(guide({ upstream: scopeOnlyMember }));
+  await settle();
+  expect(mutateAsync).not.toHaveBeenCalled();
+  expect(screen.getByTestId('usage-link-status').textContent).toContain(
+    'waiting for Admin role on service account',
+  );
+  const checkNow = screen.getByRole('button', { name: 'Check now' });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(mutateAsync).not.toHaveBeenCalled();
+  fireEvent.click(checkNow);
+  await settle();
+  expect(mutateAsync).toHaveBeenCalledTimes(1);
+});
+
 test('nudges only Anthropic WIF upstreams whose estimate lacks the scope', () => {
   expect(needsUsageReportScope(upstream, estimated)).toBe(true);
   expect(needsUsageReportScope(upstream, reported)).toBe(false);
@@ -149,7 +177,7 @@ test('setup progress counts only live facts', () => {
   // Requests and the Admin role are a real head start; the scope is left.
   expect(screen.getByText('Setup 2 of 3')).toBeDefined();
   expect(
-    screen.getByRole('button', { name: /Finish setup\s*1 left/ }),
+    screen.getByRole('button', { name: 'Get reported usage · 1 left' }),
   ).toBeDefined();
   unmount();
 
@@ -172,7 +200,7 @@ test('setup progress counts only live facts', () => {
   );
   expect(screen.getByText('Setup 1 of 3')).toBeDefined();
   expect(
-    screen.getByRole('button', { name: /Finish setup\s*2 left/ }),
+    screen.getByRole('button', { name: 'Get reported usage · 2 left' }),
   ).toBeDefined();
 });
 
@@ -280,7 +308,9 @@ test('success waits for an observed report, however slow', async () => {
   });
   // The scope is in: no implicit re-check and no premature success.
   expect(mutateAsync).not.toHaveBeenCalled();
-  expect(status()).toContain('Re-check in the Workload identity section');
+  expect(status()).toContain(
+    'Re-check in the Upstream workload identity section',
+  );
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
 
   rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));

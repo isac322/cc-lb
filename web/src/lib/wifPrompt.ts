@@ -1,5 +1,8 @@
 import type { WifExchangeConfig, WifTargetProvider } from './api';
 
+const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
+const DEFAULT_ANTHROPIC_AUDIENCE = 'https://api.anthropic.com';
+
 export type WifPromptExchangeKind = WifExchangeConfig['kind'];
 
 export interface WifPromptIdentityFacts {
@@ -294,19 +297,18 @@ export function buildWifAgentPrompt(opts: WifPromptOptions): string {
       openai_org_id: 'org-... or null',
       project_id: 'proj_... or null',
     };
-    if (audienceOverride || identity.kind === 'azure_imds') {
+    if (
+      audienceOverride ||
+      (identity.fixedAudience &&
+        identity.fixedAudience !== DEFAULT_OPENAI_AUDIENCE) ||
+      identity.kind === 'azure_imds'
+    ) {
       contract.audience_override = audience;
     }
     if (wantCredits) {
       contract.subscription_credits_status =
         'already_linked | linked | skipped_by_user';
-      contract.credit_grant = {
-        total_amount_usd: 200,
-        baseline_spent_usd: 0,
-        tracking_start: 'YYYY-MM-DD',
-        expires_at: 'YYYY-MM-DD or null',
-        label: 'ChatGPT Pro credit',
-      };
+      contract.credit_grant = null;
     }
 
     return `${compatGuard}Onboard **OpenAI Workload Identity Federation (RFC 8693)** for my cc-lb deployment via browser automation.
@@ -391,19 +393,18 @@ ${JSON.stringify(contract, null, 2)}
       service_account_id: 'svac_...',
       workspace_id: 'wrkspc_... or null',
     };
-    if (audienceOverride || identity.kind === 'azure_imds') {
+    if (
+      audienceOverride ||
+      (identity.fixedAudience &&
+        identity.fixedAudience !== DEFAULT_ANTHROPIC_AUDIENCE) ||
+      identity.kind === 'azure_imds'
+    ) {
       contract.audience_override = audience;
     }
     if (wantCredits) {
       contract.subscription_credits_status =
         'already_linked | linked | skipped_by_user';
-      contract.credit_grant = {
-        total_amount_usd: 1000,
-        baseline_spent_usd: 0,
-        tracking_start: 'YYYY-MM-DD',
-        expires_at: 'YYYY-MM-DD or null',
-        label: 'Claude Max credit',
-      };
+      contract.credit_grant = null;
     }
 
     return `${compatGuard}Onboard **Anthropic Workload Identity Federation (RFC 7523)** for my cc-lb deployment via Claude Console browser automation. *(Static \`sk-ant-admin...\` keys are rejected by Anthropic WIF APIs; \`org:admin\` federation rules must be created in Console UI.)*
@@ -630,13 +631,7 @@ echo "//iam.googleapis.com/projects/\${PROJECT_NUMBER}/locations/global/workload
   if (wantCredits) {
     contract.subscription_credits_status =
       'already_linked | linked | skipped_by_user';
-    contract.credit_grant = {
-      total_amount_usd: 300,
-      baseline_spent_usd: 0,
-      tracking_start: 'YYYY-MM-DD',
-      expires_at: 'YYYY-MM-DD or null',
-      label: 'GCP credit',
-    };
+    contract.credit_grant = null;
   }
 
   return `${directGuard}Onboard **Google ${isGemini ? 'Gemini API (WIF)' : 'Cloud Vertex AI'} (${isDirect ? 'Direct Metadata IAM' : 'Federated STS'})** for my cc-lb deployment using \`gcloud\` CLI.
@@ -830,6 +825,28 @@ function validateCreditGrant(grant: unknown): string | null {
   return null;
 }
 
+const EXCHANGE_DISPLAY_LABEL: Record<string, string> = {
+  anthropic_rfc7523: 'Anthropic JWT-bearer',
+  openai_rfc8693: 'OpenAI token exchange',
+  google_sts: 'Google Cloud STS (federated)',
+  google_direct_metadata: 'GCP metadata access token',
+};
+
+const PROVIDER_DISPLAY_LABEL: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  vertex: 'Vertex AI (Cloud)',
+  gemini: 'Gemini Direct API',
+};
+
+function friendlyExchange(kind: unknown): string {
+  return EXCHANGE_DISPLAY_LABEL[String(kind)] ?? String(kind);
+}
+
+function friendlyProvider(kind: unknown): string {
+  return PROVIDER_DISPLAY_LABEL[String(kind)] ?? String(kind);
+}
+
 export function validateWifHandoffPaste(
   rawText: string,
   expectedExchangeKind: WifPromptExchangeKind,
@@ -892,7 +909,7 @@ export function validateWifHandoffPaste(
   if (parsed.exchange_kind !== expectedExchangeKind) {
     return {
       ok: false,
-      reason: `Exchange mismatch: expected ${expectedExchangeKind}, got ${String(parsed.exchange_kind)}.`,
+      reason: `This payload uses ${friendlyExchange(parsed.exchange_kind)}, but ${friendlyExchange(expectedExchangeKind)} is selected.`,
     };
   }
   if (parsed.identity_id !== expectedIdentityId) {
@@ -945,7 +962,7 @@ export function validateWifHandoffPaste(
     if (parsed.provider !== 'openai') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected openai, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but OpenAI is selected.`,
       };
     }
     if (
@@ -1002,7 +1019,7 @@ export function validateWifHandoffPaste(
     if (parsed.provider !== 'anthropic') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected anthropic, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but Anthropic is selected.`,
       };
     }
     if (
@@ -1048,13 +1065,14 @@ export function validateWifHandoffPaste(
     if (expectedTarget === 'vertex_credential' && isGemini) {
       return {
         ok: false,
-        reason: 'Cannot paste a gemini_api_key payload into Vertex target.',
+        reason:
+          'This payload is for Gemini Direct API, but Vertex AI (Cloud) is selected.',
       };
     }
     if (parsed.provider !== 'vertex' && parsed.provider !== 'gemini') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected vertex or gemini, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but Vertex AI / Gemini is selected.`,
       };
     }
     if (isGemini) {

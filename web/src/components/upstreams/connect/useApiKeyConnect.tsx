@@ -707,7 +707,9 @@ export function useApiKeyConnect({
           {isReplace
             ? saving
               ? 'Saving…'
-              : 'Save key'
+              : opened?.credential_mode === 'wif'
+                ? 'Switch to API key'
+                : 'Save key'
             : saving
               ? 'Adding…'
               : 'Add upstream'}
@@ -1261,7 +1263,7 @@ function FinishStep({
             {final.detail}
           </Notice>
         ) : null}
-        <div className="@container rounded-sm border border-subtle p-3">
+        <div className="well @container p-3">
           <DetailFacts>
             <DetailFact label="Provider">{label}</DetailFact>
             <DetailFact label="Inference">
@@ -1349,7 +1351,7 @@ function FinishStep({
           }
         />
       )}
-      <div className="@container rounded-sm border border-subtle p-3">
+      <div className="well @container p-3">
         <DetailFacts>
           <DetailFact label="Inference">
             {final?.inference === 'ok' ? (

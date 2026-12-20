@@ -227,7 +227,7 @@ describe('ApiUsageCard month strip and toolbar', () => {
     );
   });
 
-  test('uses provider prop for Gemini WIF / Vertex when provenance is omitted (nativeProvider, no CreditStrip)', () => {
+  test('uses unified CreditStrip with compact tokens and Billing link for Gemini WIF / Vertex when provenance is omitted', () => {
     render(
       <ApiUsageCard
         data={data}
@@ -239,10 +239,10 @@ describe('ApiUsageCard month strip and toolbar', () => {
         vertexBillingHref="https://console.cloud.google.com/billing?project=proj-1"
       />,
     );
-    expect(screen.queryByTestId('api-key-credits')).toBeNull();
-    expect(screen.getByText('48,200,000')).toBeDefined();
+    const strip = screen.getByTestId('api-key-credits');
+    expect(strip.textContent).toContain('48.2M');
     expect(
-      screen.getByRole('link', { name: 'Google Cloud credits and billing' }),
-    ).toBeDefined();
+      within(strip).getByRole('link', { name: 'Billing' }).getAttribute('href'),
+    ).toBe('https://console.cloud.google.com/billing?project=proj-1');
   });
 });

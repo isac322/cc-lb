@@ -78,9 +78,9 @@ test('renders the granted scope and named Anthropic principal beside the target'
   expect(screen.getByText('Usage tests · admin')).toBeDefined();
   expect(screen.getByText('Example Org')).toBeDefined();
   expect(screen.getByText('Default')).toBeDefined();
-  expect(screen.getByText('wrkspc_TestUsage')).toBeDefined();
+  expect(screen.getByTitle('wrkspc_TestUsage')).toBeDefined();
   expect(
-    screen.queryByRole('button', { name: 'Add org:admin for usage reports' }),
+    screen.queryByRole('button', { name: 'Finish report setup' }),
   ).toBeNull();
 });
 
@@ -90,9 +90,7 @@ test('offers the report-link guide when the granted scope lacks org:admin', () =
     detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }, open),
   );
   expect(screen.getByText('workspace:developer')).toBeDefined();
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Add org:admin for usage reports' }),
-  );
+  fireEvent.click(screen.getByRole('button', { name: 'Finish report setup' }));
   expect(open).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Organization')).toBeNull();
 });

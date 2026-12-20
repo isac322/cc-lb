@@ -8,7 +8,7 @@ import {
   screen,
   within,
 } from '@testing-library/react';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import type {
   DashboardUsageResponse,
   KeyUsageMonth,
@@ -99,6 +99,8 @@ function renderCard(
     usageModeShown?: boolean;
     month?: KeyUsageMonth;
     vertexBillingHref?: string;
+    onReplaceKey?: () => void;
+    onSwitchToWif?: () => void;
   } = {},
 ) {
   render(
@@ -112,6 +114,8 @@ function renderCard(
       month={opts.month ?? MONTH}
       usageModeShown={opts.usageModeShown ?? true}
       vertexBillingHref={opts.vertexBillingHref}
+      onReplaceKey={opts.onReplaceKey}
+      onSwitchToWif={opts.onSwitchToWif}
     />,
   );
   return screen.getByTestId('api-usage-card');
@@ -349,7 +353,7 @@ describe('ApiUsageCard real zero and models (UI-U-07)', () => {
     const gemini = renderCard({ ...REPORTED, provider: 'gemini' });
     expect(
       within(gemini)
-        .getByRole('link', { name: 'Gemini usage and billing in AI Studio' })
+        .getByRole('link', { name: 'Billing' })
         .getAttribute('href'),
     ).toBe('https://aistudio.google.com/docs/billing#monitor-usage');
     cleanup();
@@ -362,10 +366,36 @@ describe('ApiUsageCard real zero and models (UI-U-07)', () => {
     );
     expect(
       within(vertex)
-        .getByRole('link', { name: 'Google Cloud credits and billing' })
+        .getByRole('link', { name: 'Billing' })
         .getAttribute('href'),
     ).toBe(href);
-    expect(within(vertex).queryByText(/AI Studio/)).toBeNull();
+  });
+
+  test('workspace_bound Anthropic Get reported usage opens inline Replace key / Switch to WIF panel (RPT-1)', () => {
+    const onReplaceKey = vi.fn();
+    const onSwitchToWif = vi.fn();
+    const card = renderCard(
+      {
+        ...ESTIMATED,
+        key_class: 'workspace_bound',
+        fix: 'key_workspace_scoped_usage_unavailable',
+      },
+      { usageModeShown: true, onReplaceKey, onSwitchToWif },
+    );
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Get reported usage' }),
+    );
+    const panel = within(card).getByTestId('anthropic-reported-usage-panel');
+    expect(panel.textContent).toContain('Workspace-bound keys cannot read');
+    fireEvent.click(within(panel).getByRole('button', { name: 'Replace key' }));
+    expect(onReplaceKey).toHaveBeenCalledTimes(1);
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Get reported usage' }),
+    );
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'Switch to WIF' }),
+    );
+    expect(onSwitchToWif).toHaveBeenCalledTimes(1);
   });
 
   test('verified xai_api_key omits "Get reported usage", renders CreditStrip without billing stop, and surfaces xai_spending_limit stop', () => {

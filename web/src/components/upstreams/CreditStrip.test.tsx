@@ -75,7 +75,7 @@ describe('CreditStrip', () => {
     const tokens = cell(strip, 'Tokens used');
     expect(tokens.textContent).toContain('48.2');
     expect(tokens.textContent).toContain('M');
-    expect(tokens.textContent).toContain('Reported');
+    expect(tokens.textContent).not.toContain('Reported');
     const credits = cell(strip, 'Credits used');
     expect(credits.textContent).toContain('$412.30');
     expect(credits.textContent).toContain('At list price');
@@ -129,7 +129,7 @@ describe('CreditStrip', () => {
       'credits_exhausted',
       'Out of credits',
       'Seen',
-      'Buy credits or turn on auto-reload in Console → Billing → requests resume.',
+      'Buy credits or turn on auto-reload in Console Billing to resume requests.',
       null,
       undefined,
     ],
@@ -137,7 +137,7 @@ describe('CreditStrip', () => {
       'tier_spend_cap',
       'Spend limit reached',
       'Resumes Nov 1',
-      'Request a tier increase in Console → resume before Nov 1.',
+      'Request a tier increase in Console to resume before Nov 1.',
       null,
       undefined,
     ],
@@ -145,7 +145,7 @@ describe('CreditStrip', () => {
       'spend_limit',
       'Spend limit reached',
       'Seen',
-      'Raise the limit in Console → Billing → requests resume.',
+      'Raise the limit in Console Billing to resume requests.',
       null,
       undefined,
     ],
@@ -153,7 +153,7 @@ describe('CreditStrip', () => {
       'billing_error',
       'Billing issue',
       'Seen',
-      'Fix the payment method in Console → Billing → requests resume.',
+      'Fix the payment method in Console Billing to resume requests.',
       null,
       undefined,
     ],

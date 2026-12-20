@@ -1,17 +1,24 @@
 // One dialog for every way an operator attaches an account to cc-lb.
 
+import { useQueryClient } from '@tanstack/react-query';
 import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
 import {
+  Cloud,
   CornerUpLeft,
   ExternalLink,
+  Fingerprint,
   KeyRound,
-  ShieldCheck,
   UserRound,
 } from 'lucide-react';
 import { type ReactNode, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import type { CredentialMode, Upstream, UpstreamKind } from '../../../lib/api';
+import type {
+  CredentialMode,
+  Upstream,
+  UpstreamCatalog,
+  UpstreamKind,
+} from '../../../lib/api';
 import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
   isDefaultProviderEndpoint,
@@ -22,6 +29,7 @@ import {
   upstreamAuthMode,
 } from '../../../lib/providers';
 import {
+  qk,
   useCreateFromOauthDraft,
   useUpstreamCatalog,
   useUpstreamOAuthStatus,
@@ -85,7 +93,7 @@ export type UpstreamConnectTarget =
       mode: 'create';
       initialWifIdentityId?: string;
       initialProvider?: ProviderFamily;
-      initialCredentialMode?: 'wif';
+      initialCredentialMode?: 'wif' | 'api_key';
       linkFromUpstream?: { id: string; name: string };
     }
   | { mode: 'reconnect'; upstream: Upstream }
@@ -161,6 +169,7 @@ function WifReplaceDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
+  const isEditWif = upstream.credential_mode === 'wif';
   const wif = useWifConnect({
     replace: upstream,
     provider: providerOf(upstream.kind),
@@ -174,29 +183,43 @@ function WifReplaceDialogBody({
         if (!next && !wif.busy) onClose();
       }}
       title={
-        upstream.credential_mode === 'wif'
+        isEditWif
           ? `Edit WIF for ${upstream.name}`
           : `Switch ${upstream.name} to WIF`
       }
       description={
-        upstream.credential_mode === 'wif'
-          ? 'The current WIF configuration remains active until you save.'
-          : 'Switching deletes the stored secret once WIF is saved.'
+        isEditWif
+          ? 'The current WIF configuration stays active until you save.'
+          : 'Saving deletes the stored secret once verified.'
       }
       size="lg"
-      layout="wizard"
+      layout={isEditWif ? 'auto' : 'wizard'}
       preventDismiss={wif.busy}
       footer={wif.footer}
     >
-      <WizardBody
-        steps={wif.rail}
-        activeIndex={wif.activeIndex}
-        stepKey={wif.activeIndex}
-        statusSlot={wif.statusSlot}
-        hideRail={wif.rail.length <= 1}
-      >
-        {wif.body}
-      </WizardBody>
+      {isEditWif ? (
+        <div className="flex flex-col gap-3">
+          {wif.body}
+          {wif.statusSlot ? (
+            <div
+              data-slot="wizard-status-slot"
+              className="max-h-36 md:max-h-64 overflow-y-auto pt-2 border-t border-subtle"
+            >
+              {wif.statusSlot}
+            </div>
+          ) : null}
+        </div>
+      ) : (
+        <WizardBody
+          steps={wif.rail}
+          activeIndex={wif.activeIndex}
+          stepKey={wif.stepKey}
+          statusSlot={wif.statusSlot}
+          hideRail={wif.hideRail}
+        >
+          {wif.body}
+        </WizardBody>
+      )}
     </Modal>
   );
 }
@@ -242,12 +265,6 @@ function LegacyReplaceKeyDialogBody({
         activeIndex={apiKey.activeIndex}
         stepKey={apiKey.rail[apiKey.activeIndex]?.title ?? apiKey.activeIndex}
       >
-        {fromWif ? (
-          <Notice tone="warning" className="mb-4" role="status">
-            Switching to a stored API key removes this upstream&apos;s workload
-            identity (WIF) configuration once saved.
-          </Notice>
-        ) : null}
         {apiKey.body}
       </WizardBody>
     </Modal>
@@ -287,7 +304,7 @@ function VertexReplaceDialogBody({
       }
       description={
         fromWif
-          ? 'Upload a Google credential JSON file. Saving removes the WIF configuration.'
+          ? 'Saving removes the WIF configuration and stores the Google credential.'
           : canEditTarget
             ? undefined
             : upstream.kind === 'vertex_credential' && !upstream.api_key_access
@@ -303,13 +320,8 @@ function VertexReplaceDialogBody({
         steps={vertex.rail}
         activeIndex={vertex.activeIndex}
         stepKey={vertex.activeIndex}
+        hideRail={fromWif}
       >
-        {fromWif ? (
-          <Notice tone="warning" className="mb-4" role="status">
-            Switching to a stored Google credential removes this upstream&apos;s
-            workload identity (WIF) configuration once saved.
-          </Notice>
-        ) : null}
         {vertex.body}
       </WizardBody>
     </Modal>
@@ -342,9 +354,28 @@ function ConnectDialogBody({
     initialProvider &&
       (initialWifIdentityId || initialCredentialMode === 'wif'),
   );
+  const directApiKeyStart = Boolean(
+    initialProvider && initialCredentialMode === 'api_key',
+  );
+  const lockKindForLink = Boolean(linkFromUpstream);
+  const queryClient = useQueryClient();
+  const [step, setStep] = useState<StepId>(
+    directWifStart
+      ? 'wif'
+      : directApiKeyStart
+        ? 'apikey'
+        : lockKindForLink && initialProvider
+          ? 'kind'
+          : isCreate
+            ? 'provider'
+            : 'signin',
+  );
   const catalogQ = useUpstreamCatalog(
     isCreate && Boolean(initialWifIdentityId),
   );
+  const cachedCatalog =
+    catalogQ?.data ??
+    queryClient.getQueryData<UpstreamCatalog>(qk.upstreamCatalog);
 
   // Reconnect's #1 risk is signing in with the wrong Claude account because
   // the browser is logged into another one, so the previous account is shown
@@ -365,7 +396,9 @@ function ConnectDialogBody({
       ? upstream.kind
       : (directWifStart || initialWifIdentityId) && initialProvider
         ? (wifUpstreamKindForProvider(initialProvider) ?? 'anthropic_api_key')
-        : 'anthropic_oauth',
+        : directApiKeyStart && initialProvider
+          ? (`${initialProvider}_api_key` as UpstreamKind)
+          : 'anthropic_oauth',
   );
   const [credentialMode, setCredentialMode] = useState<CredentialMode>(() =>
     upstream
@@ -375,10 +408,9 @@ function ConnectDialogBody({
           : 'stored_secret'))
       : directWifStart || initialWifIdentityId
         ? 'wif'
-        : 'oauth',
-  );
-  const [step, setStep] = useState<StepId>(
-    directWifStart ? 'wif' : isCreate ? 'provider' : 'signin',
+        : directApiKeyStart
+          ? 'stored_secret'
+          : 'oauth',
   );
   const [sessionWanted, setSessionWanted] = useState(!isCreate);
 
@@ -404,13 +436,15 @@ function ConnectDialogBody({
     replace: null,
     provider,
     onCancel: () => requestClose(),
-    onBackToKind: () => setStep('kind'),
-    onSignInInstead: () => {
-      setProvider('anthropic');
-      setKind('anthropic_oauth');
-      setSessionWanted(true);
-      setStep('signin');
-    },
+    onBackToKind: directApiKeyStart ? undefined : () => setStep('kind'),
+    onSignInInstead: lockKindForLink
+      ? undefined
+      : () => {
+          setProvider('anthropic');
+          setKind('anthropic_oauth');
+          setSessionWanted(true);
+          setStep('signin');
+        },
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -419,7 +453,7 @@ function ConnectDialogBody({
   const vertex = useVertexConnect({
     replace: null,
     onCancel: () => requestClose(),
-    onBackToKind: () => setStep('kind'),
+    onBackToKind: lockKindForLink ? undefined : () => setStep('kind'),
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -431,10 +465,9 @@ function ConnectDialogBody({
     initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
     onCancel: () => requestClose(),
-    onBackToKind:
-      directWifStart && !linkFromUpstream
-        ? undefined
-        : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
+    onBackToKind: directWifStart
+      ? undefined
+      : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -476,56 +509,64 @@ function ConnectDialogBody({
     ...(usesPaste ? (['paste'] as const) : []),
     'finish',
   ];
-  const rail = inWifFlow
-    ? directWifStart
-      ? [...wif.rail]
-      : initialWifIdentityId
-        ? [stepMeta('provider', true, provider), ...wif.rail]
-        : [
-            stepMeta('provider', true, provider),
-            stepMeta('kind', true, provider),
-            ...wif.rail,
-          ]
-    : inVertexFlow
-      ? [
-          stepMeta('provider', true, provider),
-          stepMeta('kind', true, provider),
-          ...vertex.rail,
-        ]
-      : inApiKeyFlow
+  const neutralCreateRail =
+    isCreate && (step === 'provider' || step === 'kind');
+  const rail = neutralCreateRail
+    ? [stepMeta('provider', true, provider), stepMeta('kind', true, provider)]
+    : inWifFlow
+      ? directWifStart
+        ? [...wif.rail]
+        : initialWifIdentityId
+          ? [stepMeta('provider', true, provider), ...wif.rail]
+          : [
+              stepMeta('provider', true, provider),
+              stepMeta('kind', true, provider),
+              ...wif.rail,
+            ]
+      : inVertexFlow
         ? [
             stepMeta('provider', true, provider),
             stepMeta('kind', true, provider),
-            ...apiKey.rail,
+            ...vertex.rail,
           ]
-        : steps.map((id) => stepMeta(id, isCreate, provider));
-  const stepIndex = inWifFlow
-    ? directWifStart
-      ? wif.activeIndex
-      : initialWifIdentityId
+        : inApiKeyFlow
+          ? [
+              stepMeta('provider', true, provider),
+              stepMeta('kind', true, provider),
+              ...apiKey.rail,
+            ]
+          : steps.map((id) => stepMeta(id, isCreate, provider));
+  const stepIndex = neutralCreateRail
+    ? step === 'provider'
+      ? 0
+      : 1
+    : inWifFlow
+      ? directWifStart
+        ? wif.activeIndex
+        : initialWifIdentityId
+          ? step === 'provider'
+            ? 0
+            : 1 + wif.activeIndex
+          : step === 'provider'
+            ? 0
+            : step === 'kind'
+              ? 1
+              : 2 + wif.activeIndex
+      : inVertexFlow
         ? step === 'provider'
-          ? 0
-          : 1 + wif.activeIndex
-        : step === 'provider'
           ? 0
           : step === 'kind'
             ? 1
-            : 2 + wif.activeIndex
-    : inVertexFlow
-      ? step === 'provider'
-        ? 0
-        : step === 'kind'
-          ? 1
-          : 2 + vertex.activeIndex
-      : inApiKeyFlow
-        ? step === 'provider'
-          ? 0
-          : step === 'kind'
-            ? 1
-            : 2 + apiKey.activeIndex
-        : step === 'apikey' || step === 'vertex' || step === 'wif'
-          ? 0
-          : Math.max(0, steps.indexOf(step as (typeof steps)[number]));
+            : 2 + vertex.activeIndex
+        : inApiKeyFlow
+          ? step === 'provider'
+            ? 0
+            : step === 'kind'
+              ? 1
+              : 2 + apiKey.activeIndex
+          : step === 'apikey' || step === 'vertex' || step === 'wif'
+            ? 0
+            : Math.max(0, steps.indexOf(step as (typeof steps)[number]));
 
   const requestClose = () => {
     if (busy) return;
@@ -606,7 +647,9 @@ function ConnectDialogBody({
   };
 
   const title = isCreate
-    ? 'New upstream'
+    ? initialWifIdentityId || initialCredentialMode === 'wif'
+      ? 'New WIF upstream'
+      : 'New upstream'
     : `${firstConnect ? 'Connect' : 'Reconnect'} ${upstream.name}`;
   const description = isCreate
     ? undefined
@@ -617,7 +660,10 @@ function ConnectDialogBody({
         : !usesPaste
           ? 'The current connection keeps working until you finish signing in.'
           : 'The current connection keeps working until you paste the new code.';
-  const wizardStepKey = `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
+  const wizardStepKey =
+    step === 'wif'
+      ? `${step}:${wif.stepKey}`
+      : `${step}:${stepIndex}:${rail[stepIndex]?.title ?? ''}`;
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (
@@ -637,7 +683,7 @@ function ConnectDialogBody({
   } else if (step === 'kind') {
     footer = (
       <>
-        {backButton('provider')}
+        {lockKindForLink ? null : backButton('provider')}
         {cancelButton}
       </>
     );
@@ -716,7 +762,7 @@ function ConnectDialogBody({
           activeIndex={stepIndex}
           stepKey={wizardStepKey}
           statusSlot={step === 'wif' ? wif.statusSlot : undefined}
-          hideRail={step === 'wif' && rail.length <= 1}
+          hideRail={step === 'wif' && (wif.hideRail || rail.length <= 1)}
         >
           {linkFromUpstream ? (
             <Notice tone="info" className="mb-4" role="status">
@@ -731,9 +777,12 @@ function ConnectDialogBody({
             <ProviderStep
               provider={provider}
               wifIdentityId={initialWifIdentityId}
+              loading={
+                Boolean(initialWifIdentityId) && Boolean(catalogQ?.isLoading)
+              }
               allowedProviders={(() => {
                 if (!initialWifIdentityId) return undefined;
-                const entry = catalogQ.data?.wif_runtime.identities.find(
+                const entry = catalogQ?.data?.wif_runtime?.identities.find(
                   (item) => item.id === initialWifIdentityId,
                 );
                 const raw = entry?.compatible_providers ?? [];
@@ -753,6 +802,12 @@ function ConnectDialogBody({
               provider={provider}
               kind={kind}
               credentialMode={credentialMode}
+              hideSubscription={lockKindForLink}
+              wifConfigured={
+                cachedCatalog?.wif_runtime
+                  ? cachedCatalog.wif_runtime.identities.length > 0
+                  : undefined
+              }
               onSelectAndContinue={continueWithKind}
             />
           ) : null}
@@ -1049,11 +1104,13 @@ function stepMeta(
 function ProviderStep({
   provider,
   wifIdentityId,
+  loading = false,
   allowedProviders,
   onSelectProvider,
 }: {
   provider: ProviderFamily;
   wifIdentityId?: string;
+  loading?: boolean;
   allowedProviders?: readonly ProviderFamily[];
   onSelectProvider: (provider: ProviderFamily) => void;
 }) {
@@ -1070,26 +1127,39 @@ function ProviderStep({
             : 'Add an upstream from any supported provider.'
         }
       />
-      <fieldset className="flex flex-col gap-2">
-        <legend className="sr-only">Provider</legend>
-        {options.map((option) => (
-          <ChoiceCard
-            key={option}
-            selected={provider === option}
-            icon={
-              <ProviderLogo
-                provider={option}
-                size={20}
-                className="shrink-0 text-text-muted"
-              />
-            }
-            title={
-              option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
-            }
-            onClick={() => onSelectProvider(option)}
-          />
-        ))}
-      </fieldset>
+      {wifIdentityId ? (
+        <div className="well px-3 py-2 text-caption text-text-muted">
+          Bound identity:{' '}
+          <span className="font-mono text-data text-text">{wifIdentityId}</span>
+        </div>
+      ) : null}
+      {loading ? (
+        <div className="flex flex-col gap-2">
+          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
+          <div className="h-12 w-full rounded-sm bg-overlay-2 animate-pulse" />
+        </div>
+      ) : (
+        <fieldset className="flex flex-col gap-2">
+          <legend className="sr-only">Provider</legend>
+          {options.map((option) => (
+            <ChoiceCard
+              key={option}
+              selected={provider === option}
+              icon={
+                <ProviderLogo
+                  provider={option}
+                  size={20}
+                  className="shrink-0 text-text-muted"
+                />
+              }
+              title={
+                option === 'gemini' ? 'Google Gemini' : PROVIDER_LABELS[option]
+              }
+              onClick={() => onSelectProvider(option)}
+            />
+          ))}
+        </fieldset>
+      )}
     </div>
   );
 }
@@ -1098,11 +1168,15 @@ function KindStep({
   provider,
   kind,
   credentialMode,
+  hideSubscription = false,
+  wifConfigured,
   onSelectAndContinue,
 }: {
   provider: ProviderFamily;
   kind: UpstreamKind;
   credentialMode: CredentialMode;
+  hideSubscription?: boolean;
+  wifConfigured?: boolean;
   onSelectAndContinue: (kind: UpstreamKind, mode: CredentialMode) => void;
 }) {
   const descriptions: Record<
@@ -1118,19 +1192,19 @@ function KindStep({
       subscription: 'Claude Pro/Max',
       apiKey: 'Anthropic Console',
       googleCloud: 'Not available for Anthropic',
-      wif: 'K8s, cloud metadata, Azure, or SPIFFE via RFC 7523',
+      wif: 'Short-lived tokens from your cluster or cloud',
     },
     openai: {
       subscription: 'ChatGPT Plus/Pro/Team via Codex',
       apiKey: 'OpenAI Platform',
       googleCloud: 'Not available for OpenAI',
-      wif: 'K8s, cloud metadata, Azure, or SPIFFE via RFC 8693',
+      wif: 'Short-lived tokens from your cluster or cloud',
     },
     gemini: {
       subscription: 'Google AI Pro/Ultra via Gemini/Antigravity',
       apiKey: 'Google AI Studio',
       googleCloud: 'Vertex AI Cloud and Express',
-      wif: 'Vertex AI or Gemini Direct via Google STS or metadata',
+      wif: 'Vertex AI or Gemini Direct API via STS or metadata',
     },
     xai: {
       subscription: 'Grok subscription sign-in',
@@ -1139,24 +1213,26 @@ function KindStep({
     },
   };
   const wifKind = wifUpstreamKindForProvider(provider);
+  const wifNotConfigured = wifConfigured === false;
 
   return (
     <div className="flex flex-col gap-4">
       <StepHeading title="How to connect" />
-      <fieldset className="flex flex-col gap-2">
-        <legend className="sr-only">How to connect</legend>
-        <ChoiceCard
-          selected={
-            credentialMode !== 'wif' &&
-            upstreamAuthMode(kind) === 'subscription'
-          }
-          icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
-          title="Subscription"
-          description={descriptions[provider].subscription}
-          onClick={() =>
-            onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
-          }
-        />
+      <div className="flex flex-col gap-2">
+        {hideSubscription ? null : (
+          <ChoiceCard
+            selected={
+              credentialMode !== 'wif' &&
+              upstreamAuthMode(kind) === 'subscription'
+            }
+            icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
+            title="Subscription"
+            description={descriptions[provider].subscription}
+            onClick={() =>
+              onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
+            }
+          />
+        )}
         <ChoiceCard
           selected={
             credentialMode !== 'wif' &&
@@ -1177,7 +1253,7 @@ function KindStep({
         {provider === 'gemini' ? (
           <ChoiceCard
             selected={credentialMode !== 'wif' && kind === 'vertex_api_key'}
-            icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
+            icon={<Cloud className="w-4 h-4" strokeWidth={1.75} />}
             title="Google Cloud"
             description={descriptions.gemini.googleCloud}
             onClick={() =>
@@ -1188,14 +1264,19 @@ function KindStep({
         {wifKind && descriptions[provider].wif ? (
           <ChoiceCard
             selected={credentialMode === 'wif'}
-            icon={<ShieldCheck className="w-4 h-4" strokeWidth={1.75} />}
+            icon={<Fingerprint className="w-4 h-4" strokeWidth={1.75} />}
             title="Workload identity (WIF)"
-            badge="Keyless"
-            description={descriptions[provider].wif}
+            badge={wifNotConfigured ? 'Not configured' : 'Keyless'}
+            badgeTone={wifNotConfigured ? 'neutral' : 'accent'}
+            description={
+              wifNotConfigured
+                ? 'Configure an identity in Settings → Workload identities first.'
+                : descriptions[provider].wif
+            }
             onClick={() => onSelectAndContinue(wifKind, 'wif')}
           />
         ) : null}
-      </fieldset>
+      </div>
     </div>
   );
 }

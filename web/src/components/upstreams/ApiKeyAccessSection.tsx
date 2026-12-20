@@ -25,6 +25,7 @@ import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   cx,
+  Hint,
   INPUT_SM_CLASS,
   Notice,
   StatusBadge,
@@ -40,6 +41,7 @@ import {
 } from './connect/apiKeyCopy';
 import {
   ANCHOR_CLASS,
+  ConsoleLink,
   QUIET_LINK_CLASS,
   WorkspaceIdHelp,
 } from './connect/parts';
@@ -90,6 +92,8 @@ export function ApiKeyAccessSection({
   onEndpointEditingChange,
   onReplace,
   onSwitchToWif,
+  wifSwitchDisabledHint,
+  onOpenOpenaiReporting,
   usageReportsStopped = false,
   usageAttribution = 'api_key',
 }: {
@@ -107,6 +111,10 @@ export function ApiKeyAccessSection({
   onReplace: () => void;
   /** Switches a stored-secret upstream to two-stage WIF in place. */
   onSwitchToWif?: () => void;
+  /** When set, `Switch to WIF` renders disabled with this prerequisite hint. */
+  wifSwitchDisabledHint?: string;
+  /** Opens the unified OpenAI reporting drawer from Access rows (RPT-3 A). */
+  onOpenOpenaiReporting?: () => void;
   /** Anthropic usage reports worked before and now fail. */
   usageReportsStopped?: boolean;
   /** Whose figures Anthropic reports: this key's, or the whole workspace's. */
@@ -186,9 +194,19 @@ export function ApiKeyAccessSection({
         </Button>
       )}
       {onSwitchToWif && canReplace ? (
-        <Button size="sm" variant="ghost" onClick={onSwitchToWif}>
-          Switch to WIF
-        </Button>
+        wifSwitchDisabledHint ? (
+          <Hint label={wifSwitchDisabledHint}>
+            <span>
+              <Button size="sm" variant="ghost" disabled>
+                Switch to WIF
+              </Button>
+            </span>
+          </Hint>
+        ) : (
+          <Button size="sm" variant="ghost" onClick={onSwitchToWif}>
+            Switch to WIF
+          </Button>
+        )
       ) : null}
     </div>
   );
@@ -284,6 +302,17 @@ export function ApiKeyAccessSection({
               <>
                 {inlineLink(fix.action, onReplace)} → {fix.result}
               </>
+            ) : fix.href ? (
+              <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <ConsoleLink href={fix.href}>{fix.action}</ConsoleLink>
+                <span>→ {fix.result}</span>
+                {canRecheck && !recheck.isPending ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {inlineLink('Re-check', recheckNow)}
+                  </>
+                ) : null}
+              </span>
             ) : (
               `${fix.action} → ${fix.result}`
             )}
@@ -341,6 +370,7 @@ export function ApiKeyAccessSection({
                     : 'gemini'
               }
               vertex={vertex ? upstream.vertex : null}
+              onOpenOpenaiReporting={onOpenOpenaiReporting}
             />
           ) : keyUsable ? (
             <>
@@ -359,7 +389,7 @@ export function ApiKeyAccessSection({
                 label="Usage data"
                 data-testid="api-key-usage-mode"
                 tabIndex={-1}
-                className="outline-none"
+                className="rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
               >
                 <div className="flex flex-col items-start gap-1">
                   {usageBadge}
@@ -380,10 +410,12 @@ function ProviderAccessRows({
   access,
   provider,
   vertex,
+  onOpenOpenaiReporting,
 }: {
   access: ApiKeyAccess;
   provider: 'openai' | 'gemini' | 'vertex';
   vertex: Upstream['vertex'];
+  onOpenOpenaiReporting?: () => void;
 }) {
   const state = access.provider_report_state;
   const projectSource =
@@ -463,7 +495,14 @@ function ProviderAccessRows({
         label="Usage data"
         data-testid="api-key-usage-mode"
         tabIndex={-1}
-        className="outline-none"
+        className="rounded-xs focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+        action={
+          showActionableReportNudge && onOpenOpenaiReporting ? (
+            <Button size="sm" variant="ghost" onClick={onOpenOpenaiReporting}>
+              Get reported usage
+            </Button>
+          ) : undefined
+        }
       >
         <div className="flex flex-col items-start gap-1">
           <div className="flex flex-wrap items-center gap-1.5">

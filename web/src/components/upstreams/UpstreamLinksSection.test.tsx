@@ -96,8 +96,8 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
 
-  // Unlinked subscription stays hidden until picker is opened from the header.
-  const { rerender, container } = render(
+  // Unlinked editable subscription renders a quiet 1-line section (CRD-1 A).
+  const { rerender } = render(
     <QueryClientProvider client={qc}>
       <UpstreamLinksSection
         upstream={sub}
@@ -112,9 +112,9 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
       />
     </QueryClientProvider>,
   );
-  expect(container.firstChild).toBeNull();
+  expect(screen.getByText('No API credit upstreams linked yet.')).toBeTruthy();
 
-  // Opening the picker from the Connection header exposes link + create actions.
+  // Opening the picker exposes link + create actions and hides empty well.
   rerender(
     <QueryClientProvider client={qc}>
       <UpstreamLinksSection
@@ -131,6 +131,7 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
       />
     </QueryClientProvider>,
   );
+  expect(screen.queryByText('No API credit upstreams linked yet.')).toBeNull();
 
   expect(screen.getByText('Linked API credits')).toBeTruthy();
   const panel = await screen.findByTestId('link-api-credits-panel');

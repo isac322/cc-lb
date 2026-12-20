@@ -397,6 +397,7 @@ pub(crate) async fn finish(
     if (outcome == ApiKeyProbeOutcome::Invalid && mode != "stored_secret")
         || (outcome == ApiKeyProbeOutcome::WifTerminal && mode != "wif")
     {
+        tx.rollback().await.map_err(map_sqlx_error)?;
         return Ok(false);
     }
     let query = match outcome {

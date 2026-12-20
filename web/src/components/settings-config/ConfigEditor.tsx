@@ -2581,6 +2581,38 @@ function SectionCard({
       suppressNullableToggle={root.path === singleNullablePath}
     />
   );
+  if (section.id === 'upstream-wif') {
+    return (
+      <section
+        data-testid="config-section-card"
+        data-config-section={section.id}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h4 className="text-title-card text-text">{section.label}</h4>
+            <Badge tone="neutral">Deployment-owned</Badge>
+            {section.description ? (
+              <HelpIcon
+                label={`${section.label} info`}
+                text={section.description}
+              />
+            ) : null}
+          </div>
+          <a
+            href="#workload-identities"
+            className="text-caption text-accent-text underline underline-offset-2 hover:text-text"
+          >
+            View workload identities
+          </a>
+        </div>
+        <p className="mt-2 text-body-sm text-text-muted">
+          Managed in <span className="font-mono">cc-lb.toml</span> or Helm
+          values and applied on restart. Runtime overrides are disabled for this
+          section.
+        </p>
+      </section>
+    );
+  }
   return (
     <section data-testid="config-section-card" data-config-section={section.id}>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">

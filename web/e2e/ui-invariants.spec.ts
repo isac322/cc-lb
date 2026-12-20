@@ -96,7 +96,8 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     routeKey: '/providers/$provider',
     url: '/providers/anthropic',
     expectedPath: '/providers/anthropic',
-    readySelector: '[data-testid="overview-top-cluster"]',
+    readySelector:
+      '[data-frame="document"]:has(h1:text-is("Anthropic")) [data-testid="overview-top-cluster"]',
     expectedScrollPolicy: 'page',
   },
   {
@@ -1060,7 +1061,7 @@ for (const vp of VIEWPORTS) {
     expect(wifAi.scrollTop, 'D4 step scrollTop reset on wif-ai').toBe(0);
 
     await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
-    await expect(dlg.getByRole('heading', { name: 'Register trust in Anthropic' })).toBeVisible();
+    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic WIF' })).toBeVisible();
     await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
     const step2 = await measureWizard();
     assertContained(step2, 'wif');
@@ -1140,22 +1141,23 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await page.goto('/settings', { waitUntil: 'domcontentloaded' });
   await expect(page.getByText('Workload identities')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('aws-sts')).toBeVisible();
-  await expect(page.getByText('gemini, vertex only')).toBeVisible();
+  await expect(page.getByText('gemini, vertex', { exact: true })).toBeVisible();
 
   // Single compatible provider (aws-sts -> gemini) launches directly into the Google WIF wizard.
   await page.getByTestId('wif-add-upstream-aws-sts').click();
   await expect(page).toHaveURL(/\/upstreams/);
   const googleDlg = page.locator('[role="dialog"]').last();
   await expect(
-    googleDlg.getByRole('heading', { name: 'Connect Gemini WIF' }),
+    googleDlg.getByRole('heading', { name: 'Connect Vertex AI WIF' }),
   ).toBeVisible();
   const sdk = uiSdkFor(page);
+  const openWifWizard = { component: 'dialog', label: 'New WIF upstream', state: { open: true } };
   const openWizard = { component: 'dialog', label: 'New upstream', state: { open: true } };
-  await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
+  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(1);
   await googleDlg.getByRole('button', { name: 'Cancel' }).click();
-  await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
+  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(0);
 
-  // Anthropic WIF Manual 2-step flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
+  // Anthropic WIF single-screen Manual flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await dlg.getByRole('button', { name: /Anthropic/i }).click();
@@ -1164,15 +1166,8 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
     dlg.getByRole('heading', { name: 'Connect Anthropic WIF' }),
   ).toBeVisible();
   await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
-  await expect(
-    dlg.getByRole('heading', { name: 'Register trust in Anthropic' }),
-  ).toBeVisible();
   await expect(dlg.getByText('kubectl get --raw /openid/v1/jwks')).toBeVisible();
-
-  await dlg.getByTestId('wif-wizard-next').click();
-  await expect(
-    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & save' }),
-  ).toBeVisible();
+  await expect(dlg.getByTestId('wif-wizard-next')).toHaveCount(0);
 
   // Quick-Paste fills all 4 Anthropic IDs at once; submit verifies and creates in one RPC.
   await dlg.getByLabel('Paste Claude Console Step 4 snippet').fill(

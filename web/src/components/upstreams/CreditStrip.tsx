@@ -62,17 +62,19 @@ const OPENAI_ERROR_CODES_URL =
   'https://developers.openai.com/api/docs/guides/error-codes';
 const GEMINI_API_ERRORS_URL =
   'https://ai.google.dev/gemini-api/docs/api-errors';
-const OPENAI_BILLING_URL =
-  'https://platform.openai.com/settings/organization/billing/overview';
 const OPENAI_LIMITS_URL =
   'https://platform.openai.com/settings/organization/limits';
-const GEMINI_BILLING_URL = 'https://aistudio.google.com/docs/billing';
 
 export type WifBillingRecovery = 'eligible' | 'disabled' | 'auth_blocked';
 
 function stopLabel(kind: string): string {
   return STOP_LABEL[kind as KeyBillingStopKind] ?? 'Billing stop';
 }
+
+const OPENAI_BILLING_URL =
+  'https://platform.openai.com/settings/organization/billing/overview';
+const GEMINI_BILLING_URL =
+  'https://aistudio.google.com/docs/billing#monitor-usage';
 
 function stopGuidance(
   kind: string,
@@ -99,19 +101,19 @@ function stopGuidance(
       return {
         action: wifRecovery
           ? 'Buy credits or turn on auto-reload.'
-          : 'Buy credits or turn on auto-reload in Console → Billing → requests resume.',
+          : 'Buy credits or turn on auto-reload in Console Billing to resume requests.',
       };
     case 'tier_spend_cap':
       return {
         action: wifRecovery
           ? 'Request a higher monthly spend tier.'
-          : `Request a tier increase in Console → resume before ${resumes}.`,
+          : `Request a tier increase in Console to resume before ${resumes}.`,
       };
     case 'spend_limit':
       return {
         action: wifRecovery
           ? 'Raise the configured spend limit.'
-          : 'Raise the limit in Console → Billing → requests resume.',
+          : 'Raise the limit in Console Billing to resume requests.',
       };
     case 'billing_error':
       if (provider !== 'anthropic') {
@@ -129,7 +131,7 @@ function stopGuidance(
       return {
         action: wifRecovery
           ? 'Check your credit balance, spend limits and payment settings.'
-          : 'Fix the payment method in Console → Billing → requests resume.',
+          : 'Fix the payment method in Console Billing to resume requests.',
       };
     case 'openai_credit_balance_exhausted':
       return {
@@ -318,6 +320,7 @@ export function CreditStrip({
   loadError = null,
   wifRecovery,
   vertexBillingHref,
+  balanceAction,
 }: {
   provider: ProviderFamily;
   month: KeyUsageMonth | undefined;
@@ -332,6 +335,8 @@ export function CreditStrip({
   loadError?: string | null;
   wifRecovery?: WifBillingRecovery;
   vertexBillingHref?: string;
+  /** Inline action placed inside the Balance cell (e.g. "Track credit grant"). */
+  balanceAction?: ReactNode;
 }) {
   const loading = month === undefined && isLoading;
   const reported = provenance?.source === 'reported';
@@ -347,6 +352,12 @@ export function CreditStrip({
   const billing =
     provider === 'anthropic' ? (
       <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>
+    ) : provider === 'openai' ? (
+      <ConsoleLink href={OPENAI_BILLING_URL}>Billing</ConsoleLink>
+    ) : vertexBillingHref ? (
+      <ConsoleLink href={vertexBillingHref}>Billing</ConsoleLink>
+    ) : provider === 'gemini' ? (
+      <ConsoleLink href={GEMINI_BILLING_URL}>Billing</ConsoleLink>
     ) : null;
   const stop = month?.billing_stop ?? null;
   const stopKind = stop?.kind;
@@ -361,6 +372,8 @@ export function CreditStrip({
     : null;
   const anthropicStop =
     provider === 'anthropic' && !!stopKind && isAnthropicStop(stopKind);
+  const showGrantInStrip =
+    !stop && creditGrant != null && !creditGrant.superseded_by_billing_stop;
   const tokens = month ? splitNum(month.tokens) : null;
   const pricing =
     provenance?.source === 'estimated'
@@ -406,12 +419,16 @@ export function CreditStrip({
                   ? 'cc-lb traffic only'
                   : provenance?.attribution === 'workspace'
                     ? 'Whole workspace'
-                    : 'Reported'
+                    : null
                 : null
           }
         />
         <Cell
-          label={provider === 'xai' ? 'Cost at list price' : 'Credits used'}
+          label={
+            provider === 'xai' || provider === 'openai' || provider === 'gemini'
+              ? 'Cost at list price'
+              : 'Credits used'
+          }
           className={RULED_CELL_CLASS}
           value={
             loading
@@ -433,11 +450,7 @@ export function CreditStrip({
           }
         />
         <Cell
-          label={
-            !stop && creditGrant && !creditGrant.superseded_by_billing_stop
-              ? 'Est. remaining'
-              : 'Balance'
-          }
+          label={showGrantInStrip ? 'Est. remaining' : 'Balance'}
           className={cx(
             'col-span-2 border-t border-border-row pt-3',
             '@md:col-span-1 @md:border-t-0 @md:pt-0',
@@ -455,7 +468,7 @@ export function CreditStrip({
                     : stopLabel(stop.kind)
                 }
               />
-            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+            ) : showGrantInStrip ? (
               <span data-testid="credit-grant-remaining">
                 {fmtUsdCents(creditGrant.estimated_remaining_usd_micros)} est.
                 remaining
@@ -487,7 +500,7 @@ export function CreditStrip({
                   </>
                 ) : null}
               </>
-            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+            ) : showGrantInStrip ? (
               <>
                 {formatCreditGrantSub(
                   creditGrant,
@@ -500,10 +513,22 @@ export function CreditStrip({
                   </>
                 ) : null}
               </>
-            ) : billing ? (
-              <>Not in API · {billing}</>
             ) : (
-              'Not in API'
+              <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span>Not in API</span>
+                {billing ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {billing}
+                  </>
+                ) : null}
+                {balanceAction ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {balanceAction}
+                  </>
+                ) : null}
+              </span>
             )
           }
         />

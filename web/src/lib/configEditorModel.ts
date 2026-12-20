@@ -59,7 +59,7 @@ export const CONFIG_EDITOR_CATEGORIES = [
     id: 'identity',
     label: 'Identity & access',
     description:
-      'Admin authentication, proxy keys, proxy federation, and OAuth.',
+      'Admin authentication, proxy keys, inbound federation (OIDC), upstream workload identity (WIF), and OAuth.',
     roots: [
       'admin',
       'proxy_keys',
@@ -476,7 +476,7 @@ export const CONFIG_EDITOR_SECTIONS = [
   {
     id: 'proxy-federation',
     categoryId: 'identity',
-    label: 'Proxy federation (WIF / OIDC)',
+    label: 'Proxy federation (OIDC)',
     description:
       'Bootstrap configuration for RFC 7523 federated proxy authentication and local test JWKS overrides.',
     paths: ['federation.**'],
@@ -3172,6 +3172,8 @@ function walkSchema(
       for (let index = 0; index < value.length; index += 1) indexes.add(index);
     }
     if (indexes.size === 0) {
+      // Skip flattening deployment-owned identity list templates into editable wildcard rows.
+      if (path.join('.') === 'upstream_wif.identities') return;
       walkSchema(activeContext, itemSchema, [...path, '*'], false, unknown);
     } else {
       for (const index of indexes) {
