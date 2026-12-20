@@ -316,15 +316,19 @@ pub(super) fn is_provider_native_identity(identity_hash: &str) -> bool {
 pub(super) fn native_cache_score_from_record(
     record: &ProviderPromptCacheObservationRecord,
 ) -> CacheScore {
+    native_read_score(
+        record.observed_cached_tokens.unwrap_or_default(),
+        record.expires_at_unix_secs,
+    )
+}
+
+pub(super) fn native_read_score(tokens: u64, expires: Option<u64>) -> CacheScore {
     CacheScore {
-        predicted_cache_read_tokens: record
-            .observed_cached_tokens
-            .unwrap_or_default()
-            .min(u64::from(u32::MAX)) as u32,
+        predicted_cache_read_tokens: tokens.min(u64::from(u32::MAX)) as u32,
         predicted_cache_creation_tokens_5m: 0,
         predicted_cache_creation_tokens_1h: 0,
         predicted_uncached_input_tokens: 0,
-        predicted_expires_at_unix_secs: record.expires_at_unix_secs,
+        predicted_expires_at_unix_secs: expires,
         matched_breakpoint_index: None,
         confidence: 1.0,
         ambiguity_reason: Some("provider_native_observation".to_owned()),
@@ -1380,6 +1384,24 @@ pub(crate) fn publish_prompt_cache_observations_with_usage(
     publish_provider_cache_observation(context, usage, now_unix_secs);
 }
 
+pub(super) fn publish_native_completion(
+    context: &PromptCacheObservationContext,
+    usage: PromptCacheUsage,
+    template: Option<&str>,
+    now: std::time::SystemTime,
+) {
+    if gemini_cache::is_implicit(context) {
+        gemini_cache::observe(
+            context,
+            usage,
+            template,
+            u64::try_from(cc_lb_clock::unix_millis(now)).unwrap_or(u64::MAX),
+        );
+    } else {
+        publish_provider_cache_observation(context, usage, unix_secs(now));
+    }
+}
+
 pub(super) fn publish_provider_cache_observation(
     context: &PromptCacheObservationContext,
     usage: PromptCacheUsage,
@@ -1395,17 +1417,7 @@ pub(super) fn publish_provider_cache_observation(
         usage.cache_write_evidence,
         usage.cache_write_input_tokens,
     );
-    let implicit = native.provider == "gemini" && native.mode == "implicit";
-    let expires_at_unix_secs = if implicit {
-        let Some(expiry) =
-            gemini_cache::expiry(native, &context.canonical_model_id, usage, now_unix_secs)
-        else {
-            return;
-        };
-        Some(expiry)
-    } else {
-        native_observation_expiry(native, now_unix_secs)
-    };
+    let expires_at_unix_secs = native_observation_expiry(native, now_unix_secs);
     let record = ProviderPromptCacheObservationRecord {
         upstream_id: context.upstream_id,
         provider: native.provider.clone(),
@@ -1413,11 +1425,7 @@ pub(super) fn publish_provider_cache_observation(
         mode: native.mode.clone(),
         isolation_scope: native.scope.clone().unwrap_or_default(),
         identity_hash: native.identity_hash.clone().unwrap_or_default(),
-        boundary: if implicit {
-            gemini_cache::BOUNDARY.to_owned()
-        } else {
-            native.boundary.clone().unwrap_or_default()
-        },
+        boundary: native.boundary.clone().unwrap_or_default(),
         evidence_source: native.evidence_source.clone().unwrap_or_default(),
         observed_cached_tokens,
         observed_write_tokens,
@@ -1676,7 +1684,7 @@ pub(crate) struct RequestCacheMetadata {
     pub(crate) cache_prefix_hash: Option<String>,
     pub(crate) bundles: PromptCacheBundles,
     pub(crate) native_cache: Option<cc_lb_request_log::RequestNativeCacheObservation>,
-    pub(super) gemini_prefixes: Vec<String>,
+    pub(super) gemini_prefixes: Vec<provider_cache::GeminiPrefix>,
     pub(super) canonical_model_id: String,
 }
 

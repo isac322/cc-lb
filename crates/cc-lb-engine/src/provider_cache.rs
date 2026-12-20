@@ -35,7 +35,7 @@ pub(crate) fn analyze_with_openai_interpretation(
     model: &str,
     headers: &http::HeaderMap,
     modern_interpretation: Option<Option<&crate::cache_keepalive::openai::Interpretation>>,
-    gemini_prefixes: &mut Vec<String>,
+    gemini_prefixes: &mut Vec<GeminiPrefix>,
 ) -> Option<RequestNativeCacheObservation> {
     let started = Instant::now();
     let mut observation = match capability {
@@ -183,7 +183,7 @@ fn analyze_gemini(body: &Value, model: &str) -> RequestNativeCacheObservation {
 fn analyze_gemini_prefixes(
     body: &Value,
     model: &str,
-    prefixes: &mut Vec<String>,
+    prefixes: &mut Vec<GeminiPrefix>,
 ) -> RequestNativeCacheObservation {
     let request = body
         .get("request")
@@ -228,7 +228,7 @@ fn analyze_gemini_prefixes(
         })
         .unwrap_or_else(|| {
             gemini_input_prefixes(request, prefixes);
-            (None, prefixes.last().cloned())
+            (None, prefixes.last().map(|prefix| prefix.hash.clone()))
         });
     RequestNativeCacheObservation {
         provider: "gemini".to_owned(),
@@ -274,56 +274,144 @@ fn gemini_supports_implicit_cache(model: &str) -> bool {
         || supports_gemini_cache(model)
 }
 
-// A previous request ends at a content boundary. Hash the input once, retaining
-// the last eight boundaries and 1, 3, 7, ... for older branches. A u32 history
-// therefore needs at most 40 keys. Do not route on a shared tool template alone.
-fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<String>) {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GeminiPrefix {
+    pub hash: String,
+    pub text_bytes: u64,
+    pub template: bool,
+}
+
+// Lengths and type tags keep distinct JSON trees disjoint without escaping,
+// allocating or copying long strings (including tool results) a second time.
+#[derive(Clone)]
+struct GeminiDigest {
+    state: Sha256,
+    text_bytes: u64,
+}
+
+impl GeminiDigest {
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.state.update((bytes.len() as u64).to_le_bytes());
+        self.state.update(bytes);
+    }
+
+    fn value(&mut self, value: &Value) {
+        match value {
+            Value::Null => self.state.update([0]),
+            Value::Bool(b) => self.state.update([1, u8::from(*b)]),
+            Value::Number(n) => {
+                self.state.update([2]);
+                self.bytes(n.to_string().as_bytes());
+            }
+            Value::String(s) => {
+                self.state.update([3]);
+                self.bytes(s.as_bytes());
+                self.text_bytes += s.len() as u64;
+            }
+            Value::Array(items) => {
+                self.state.update([4]);
+                self.state.update((items.len() as u64).to_le_bytes());
+                for item in items {
+                    self.value(item);
+                }
+            }
+            Value::Object(fields) => {
+                self.state.update([5]);
+                self.state.update((fields.len() as u64).to_le_bytes());
+                for (key, field) in fields {
+                    self.bytes(key.as_bytes());
+                    self.value(field);
+                }
+            }
+        }
+    }
+
+    fn checkpoint(&self, template: bool) -> GeminiPrefix {
+        GeminiPrefix {
+            hash: encode_identity(self.state.clone()),
+            text_bytes: self.text_bytes,
+            template,
+        }
+    }
+}
+
+fn gemini_input_prefixes(request: &Value, prefixes: &mut Vec<GeminiPrefix>) {
     let Some(contents) = request.get("contents").and_then(Value::as_array) else {
         return;
     };
     if contents.is_empty() || contents.len() > u32::MAX as usize {
         return;
     }
-    let system = request
-        .get("systemInstruction")
-        .or_else(|| request.get("system_instruction"))
-        .filter(|value| !value.is_null());
-    let tools = request
-        .get("tools")
-        .and_then(Value::as_array)
-        .filter(|tools| !tools.is_empty());
-    let tool_config = request
-        .get("toolConfig")
-        .or_else(|| request.get("tool_config"));
-    let mut digest = Sha256::new();
-    digest.update(b"cc-lb-gemini-input-v2\0");
-    if serde_json::to_writer(DigestWriter(&mut digest), &(system, tools, tool_config)).is_err() {
-        return;
+    let config = request
+        .get("generationConfig")
+        .or_else(|| request.get("generation_config"))
+        .unwrap_or(&Value::Null);
+    let setting = |camel: &str, snake: &str| {
+        config
+            .get(camel)
+            .or_else(|| config.get(snake))
+            .unwrap_or(&Value::Null)
+    };
+    let mut digest = GeminiDigest {
+        state: Sha256::new(),
+        text_bytes: 0,
+    };
+    digest.state.update(b"cc-lb-gemini-input-v3\0");
+    // https://ai.google.dev/gemini-api/docs/generate-content/caching#prompt-prefix-ordering
+    digest.value(setting("thinkingConfig", "thinking_config"));
+    let format = setting("responseMimeType", "response_mime_type");
+    digest.value(format);
+    let schemas = [
+        setting("responseSchema", "response_schema"),
+        setting("responseJsonSchema", "response_json_schema"),
+    ];
+    let inline_enum = format.as_str() == Some("text/x.enum");
+    if inline_enum {
+        for schema in schemas {
+            digest.value(schema);
+        }
     }
+    digest.value(&request["tools"]);
+    digest.value(
+        request
+            .get("toolConfig")
+            .or_else(|| request.get("tool_config"))
+            .unwrap_or(&Value::Null),
+    );
+    digest.value(
+        request
+            .get("systemInstruction")
+            .or_else(|| request.get("system_instruction"))
+            .unwrap_or(&Value::Null),
+    );
+    // A stateless common template is only a weak tie-breaker, never a hit.
+    if digest.text_bytes >= 4096 * 4 {
+        prefixes.push(digest.checkpoint(true));
+    }
+    let schema_before = if !inline_enum && schemas.iter().any(|s| !s.is_null()) {
+        contents
+            .iter()
+            .rposition(|v| v.get("role").and_then(Value::as_str) != Some("model"))
+    } else {
+        None
+    };
+    // Keep recent boundaries plus logarithmic history. All unselected turns
+    // still enter the digest, including signatures, tool calls and results.
     for (index, content) in contents.iter().enumerate() {
-        digest.update([0]);
-        if !content.is_object()
-            || serde_json::to_writer(DigestWriter(&mut digest), content).is_err()
-        {
+        if !content.is_object() {
             prefixes.clear();
             return;
         }
-        if contents.len() - index <= 8 || (index + 2).is_power_of_two() {
-            prefixes.push(encode_identity(digest.clone()));
+        if schema_before == Some(index) {
+            digest.state.update([6]);
+            for schema in schemas {
+                digest.value(schema);
+            }
         }
-    }
-}
-
-struct DigestWriter<'a>(&'a mut Sha256);
-
-impl std::io::Write for DigestWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
+        digest.value(content);
+        if contents.len() - index <= 16 || (index + 2).is_power_of_two() {
+            prefixes.push(digest.checkpoint(false));
+        }
     }
 }
 
@@ -678,7 +766,7 @@ mod tests {
             let mut branch = Vec::new();
             analyze_gemini_prefixes(&wrapped, model, &mut branch);
             assert_eq!(prior[0], branch[0]);
-            assert!(!branch.contains(&hash));
+            assert!(branch.iter().all(|p| p.hash != hash));
             let mut continued = original.clone();
             continued["contents"]
                 .as_array_mut()
@@ -686,7 +774,7 @@ mod tests {
                 .push(json!({"parts":[{"text":"next"}]}));
             let mut continuation = Vec::new();
             analyze_gemini_prefixes(&continued, model, &mut continuation);
-            assert_eq!(continuation[1], hash);
+            assert_eq!(continuation[1].hash, hash);
 
             for (pointer, changed) in [
                 ("/systemInstruction/parts/0/text", json!("new system")),
@@ -713,15 +801,62 @@ mod tests {
             .collect();
         let mut keys = Vec::new();
         gemini_input_prefixes(&json!({"contents":contents}), &mut keys);
-        assert!(keys.len() <= 40);
+        assert!(keys.len() <= 48);
         for end in [1, 3, 7, 998, 1000] {
             let id = analyze_gemini(&json!({"contents":&contents[..end]}), "gemini-helium")
                 .identity_hash
                 .unwrap();
-            assert!(keys.contains(&id));
+            assert!(keys.iter().any(|p| p.hash == id));
         }
         assert_eq!(gemini_minimum_tokens("gemini-3.1-pro-preview"), 6144);
         assert_eq!(gemini_minimum_tokens("gemini-helium"), 4096);
+    }
+
+    #[test]
+    fn gemini_configuration_invalidates_at_the_corresponding_prefix() {
+        let base = json!({
+            "generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"},"responseMimeType":"application/json","responseSchema":{"type":"string"}},
+            "tools":[{"name":"read"},{"name":"search"}],
+            "systemInstruction":{"parts":[{"text":"a".repeat(18000)}]},
+            "contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"thoughtSignature":"sig"}]},{"role":"user","parts":[{"text":"last"}]}]
+        });
+        let keys = |value: &Value| {
+            let mut keys = Vec::new();
+            gemini_input_prefixes(value, &mut keys);
+            keys
+        };
+        let original = keys(&base);
+        assert!(original[0].template);
+        for (path, value, keep) in [
+            ("/generationConfig/thinkingConfig/thinkingLevel", "HIGH", 0),
+            ("/generationConfig/responseMimeType", "text/plain", 0),
+            ("/generationConfig/responseSchema/type", "number", 3),
+            ("/contents/1/parts/0/thoughtSignature", "changed", 2),
+            ("/contents/0/parts/0/text", "other", 1),
+        ] {
+            let mut changed = base.clone();
+            *changed.pointer_mut(path).unwrap() = json!(value);
+            let other = keys(&changed);
+            assert_eq!(
+                original
+                    .iter()
+                    .zip(other.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count(),
+                keep,
+                "{path}"
+            );
+        }
+        let mut changed = base.clone();
+        changed["tools"].as_array_mut().unwrap().reverse();
+        assert_ne!(original[0], keys(&changed)[0]);
+        changed = base.clone();
+        changed["generationConfig"]["temperature"] = json!(0.7);
+        assert_eq!(original, keys(&changed));
+        changed["generationConfig"]["responseMimeType"] = json!("text/x.enum");
+        let before = keys(&changed);
+        changed["generationConfig"]["responseSchema"]["enum"] = json!(["yes", "no"]);
+        assert_ne!(before[0], keys(&changed)[0]);
     }
 
     #[test]

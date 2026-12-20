@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use cc_lb_domain::TtlClass;
 use cc_lb_storage_api::{
-    PromptCacheObservationRecord, PromptCacheObservationStore,
+    GeminiCacheHint, PromptCacheObservationRecord, PromptCacheObservationStore,
     ProviderPromptCacheObservationRecord, StorageError, StorageResult,
-    prompt_cache_observation::{MAX_GEMINI_PREFIX_HASHES, MAX_PROVIDER_NATIVE_CANDIDATES},
+    prompt_cache_observation::MAX_PROVIDER_NATIVE_CANDIDATES,
 };
 use sqlx::{Row, postgres::PgRow};
 
@@ -18,6 +18,55 @@ const PURGE_BATCH_SIZE: i64 = 1_000;
 // Bound work per call so a continuous influx of already-expired rows cannot pin
 // the purge in an unbounded loop; the scheduler re-runs the job to finish later.
 const PURGE_MAX_BATCHES: usize = 1_024;
+
+pub(super) const GEMINI_HINT_CHANNEL: &str = "cc_lb_gemini_hints_v1";
+// PostgreSQL requires a payload strictly smaller than 8000 bytes.
+const NOTIFY_LIMIT: usize = 8_000;
+
+fn valid_gemini_hints(hints: &[GeminiCacheHint]) -> bool {
+    fn digest(value: &str) -> bool {
+        value.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
+    (1..=16).contains(&hints.len())
+        && hints.iter().all(|hint| {
+            !hint.upstream_id.is_nil()
+                && digest(&hint.scope)
+                && digest(&hint.prefix)
+                && hint.prompt_tokens > 0
+                && hint
+                    .read_tokens
+                    .is_none_or(|read| read <= hint.prompt_tokens)
+                && hint.observed_at_ms > 0
+        })
+}
+
+fn encode_gemini_hints(hints: &[GeminiCacheHint]) -> StorageResult<String> {
+    if !valid_gemini_hints(hints) {
+        return Err(StorageError::InvalidInput {
+            field: "hints".to_owned(),
+            reason: "expected 1–16 valid Gemini cache hints".to_owned(),
+        });
+    }
+    let payload = serde_json::to_string(hints)?;
+    if payload.len() >= NOTIFY_LIMIT {
+        return Err(StorageError::InvalidInput {
+            field: "hints".to_owned(),
+            reason: "Gemini cache hints exceed the NOTIFY payload limit".to_owned(),
+        });
+    }
+    Ok(payload)
+}
+
+pub(super) fn decode_gemini_hints(payload: &str) -> Option<Vec<GeminiCacheHint>> {
+    if payload.len() >= NOTIFY_LIMIT {
+        return None;
+    }
+    let hints = serde_json::from_str::<Vec<GeminiCacheHint>>(payload).ok()?;
+    valid_gemini_hints(&hints).then_some(hints)
+}
 
 #[async_trait]
 impl PromptCacheObservationStore for PostgresStorage {
@@ -59,14 +108,7 @@ impl PromptCacheObservationStore for PostgresStorage {
         record: &ProviderPromptCacheObservationRecord,
     ) -> StorageResult<()> {
         sqlx::query(
-            "INSERT INTO provider_native_cache_observations (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary, evidence_source, observed_cached_tokens, observed_write_tokens, retention_secs, expires_at, last_observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary) DO UPDATE SET evidence_source = EXCLUDED.evidence_source, observed_cached_tokens = EXCLUDED.observed_cached_tokens, observed_write_tokens = EXCLUDED.observed_write_tokens, retention_secs = EXCLUDED.retention_secs, expires_at = EXCLUDED.expires_at, last_observed_at = EXCLUDED.last_observed_at WHERE EXCLUDED.last_observed_at > provider_native_cache_observations.last_observed_at \
-                OR (excluded.provider = 'gemini' AND excluded.mode = 'implicit' \
-                    AND excluded.boundary = 'input-v2' AND excluded.retention_secs IS NULL \
-                    AND provider_native_cache_observations.retention_secs IS NULL \
-                    AND excluded.last_observed_at = provider_native_cache_observations.last_observed_at \
-                    AND (COALESCE(excluded.observed_cached_tokens, -1), COALESCE(excluded.expires_at, -1)) \
-                      > (COALESCE(provider_native_cache_observations.observed_cached_tokens, -1), \
-                         COALESCE(provider_native_cache_observations.expires_at, -1)))",
+            "INSERT INTO provider_native_cache_observations (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary, evidence_source, observed_cached_tokens, observed_write_tokens, retention_secs, expires_at, last_observed_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) ON CONFLICT (upstream_id, provider, canonical_model_id, mode, isolation_scope, identity_hash, boundary) DO UPDATE SET evidence_source = EXCLUDED.evidence_source, observed_cached_tokens = EXCLUDED.observed_cached_tokens, observed_write_tokens = EXCLUDED.observed_write_tokens, retention_secs = EXCLUDED.retention_secs, expires_at = EXCLUDED.expires_at, last_observed_at = EXCLUDED.last_observed_at WHERE EXCLUDED.last_observed_at > provider_native_cache_observations.last_observed_at",
         )
         .bind(record.upstream_id)
         .bind(&record.provider)
@@ -164,57 +206,19 @@ impl PromptCacheObservationStore for PostgresStorage {
         rows.into_iter().map(row_to_provider_record).collect()
     }
 
-    async fn list_active_gemini_prefixes(
-        &self,
-        candidates: &[(uuid::Uuid, String)],
-        canonical_model_id: &str,
-        identity_hashes: &[String],
-        not_expired_at_unix_secs: u64,
-    ) -> StorageResult<Vec<ProviderPromptCacheObservationRecord>> {
-        if candidates.is_empty() || identity_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        for (field, len, limit) in [
-            (
-                "candidates",
-                candidates.len(),
-                MAX_PROVIDER_NATIVE_CANDIDATES,
-            ),
-            (
-                "identity_hashes",
-                identity_hashes.len(),
-                MAX_GEMINI_PREFIX_HASHES,
-            ),
-        ] {
-            if len > limit {
-                return Err(StorageError::InvalidInput {
-                    field: field.to_owned(),
-                    reason: format!("Gemini prefix lookup supports at most {limit} {field}"),
-                });
-            }
-        }
-        let (ids, scopes): (Vec<_>, Vec<_>) = candidates
-            .iter()
-            .map(|(id, scope)| (*id, scope.as_str()))
-            .unzip();
-        let rows = sqlx::query(
-            "SELECT o.* FROM provider_native_cache_observations o \
-             JOIN (SELECT DISTINCT id, scope FROM unnest($1::uuid[], $2::text[]) AS pairs(id, scope)) c \
-               ON o.upstream_id = c.id AND o.isolation_scope = c.scope \
-             WHERE o.identity_hash = ANY($3) \
-               AND o.canonical_model_id = $4 AND o.expires_at > $5 \
-               AND o.provider = 'gemini' AND o.mode = 'implicit' \
-               AND o.retention_secs IS NULL AND o.boundary = 'input-v2'",
-        )
-        .bind(ids)
-        .bind(scopes)
-        .bind(identity_hashes)
-        .bind(canonical_model_id)
-        .bind(u64_to_i64(not_expired_at_unix_secs, "native lookup cutoff")?)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-        rows.into_iter().map(row_to_provider_record).collect()
+    fn subscribe_gemini_hints(&self) -> Option<tokio::sync::broadcast::Receiver<GeminiCacheHint>> {
+        Some(self.gemini_hint_tx.subscribe())
+    }
+
+    async fn publish_gemini_hints(&self, hints: &[GeminiCacheHint]) -> StorageResult<()> {
+        let payload = encode_gemini_hints(hints)?;
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(GEMINI_HINT_CHANNEL)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(())
     }
 
     async fn list_active_for_candidates(
@@ -414,4 +418,78 @@ fn hash_schema_version_from_db(value: i16) -> StorageResult<u8> {
     u8::try_from(value).map_err(|_| StorageError::Corrupted {
         message: format!("invalid prompt cache hash_schema_version {value}"),
     })
+}
+
+#[cfg(test)]
+mod gemini_hint_tests {
+    use super::*;
+
+    fn hint() -> GeminiCacheHint {
+        GeminiCacheHint {
+            upstream_id: uuid::Uuid::from_u128(1),
+            scope: format!("sha256:{}", "a".repeat(64)),
+            prefix: format!("sha256:{}", "0".repeat(64)),
+            prompt_tokens: u64::MAX,
+            read_tokens: Some(u64::MAX),
+            observed_at_ms: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn maximum_width_batch_fits_one_notification() {
+        let hints = vec![hint(); 16];
+        let payload = encode_gemini_hints(&hints).unwrap();
+        assert!(payload.len() < 8_000);
+        assert_eq!(decode_gemini_hints(&payload).unwrap(), hints);
+        assert!(decode_gemini_hints(&format!("{payload:8000}")).is_none());
+    }
+
+    #[test]
+    fn invalid_hints_reject_the_entire_batch_in_both_directions() {
+        let reject = |bad| {
+            let batch = [hint(), bad];
+            assert!(matches!(
+                encode_gemini_hints(&batch),
+                Err(StorageError::InvalidInput { .. })
+            ));
+            assert!(decode_gemini_hints(&serde_json::to_string(&batch).unwrap()).is_none());
+        };
+        for value in [
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "a".repeat(65)),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "g".repeat(64)),
+            format!("sha512:{}", "a".repeat(64)),
+        ] {
+            reject(GeminiCacheHint {
+                scope: value.clone(),
+                ..hint()
+            });
+            reject(GeminiCacheHint {
+                prefix: value,
+                ..hint()
+            });
+        }
+        reject(GeminiCacheHint {
+            upstream_id: uuid::Uuid::nil(),
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            prompt_tokens: 0,
+            read_tokens: None,
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            prompt_tokens: 1,
+            read_tokens: Some(2),
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            observed_at_ms: 0,
+            ..hint()
+        });
+        let mut unknown = serde_json::json!([hint()]);
+        unknown[0]["project"] = serde_json::json!("raw-project");
+        assert!(decode_gemini_hints(&unknown.to_string()).is_none());
+    }
 }

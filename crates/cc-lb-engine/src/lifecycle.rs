@@ -4739,6 +4739,7 @@ impl Lifecycle {
         extracted.keys.extend(pending_request_keys.iter().cloned());
         let context = ResponseAffinityContext {
             capability,
+            gemini_template: None,
             usage_shape: None,
             precomputed_usage: None,
             openai_oauth_sent_service_tier: None,
@@ -5591,9 +5592,8 @@ impl Lifecycle {
                     &principal.id,
                     &ctx.canonical_model_id,
                     &cache_metadata.gemini_prefixes,
-                    unix_secs(self.clock.now()),
+                    u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX),
                 )
-                .await
             } else {
                 gemini_cache::Matches::default()
             };
@@ -8573,10 +8573,14 @@ impl Lifecycle {
             &routed.cache_bundle.cache_breakpoints,
             &routed.cache_bundle.cacheable_breakpoint_prefix_keys,
             routed.selected_cache_match.take(),
-            cache_metadata
-                .native_cache
-                .clone()
-                .map(|native| gemini_cache::for_dispatch(native, &principal.id, routed.record)),
+            cache_metadata.native_cache.clone().map(|native| {
+                gemini_cache::for_dispatch(
+                    native,
+                    &principal.id,
+                    &ctx.canonical_model_id,
+                    routed.record,
+                )
+            }),
         );
         cache_metadata.cache_control_message_indices = routed
             .cache_bundle
@@ -8625,6 +8629,11 @@ impl Lifecycle {
             });
         let response_affinity_context = ResponseAffinityContext {
             capability: request_capability,
+            gemini_template: cache_metadata
+                .gemini_prefixes
+                .first()
+                .filter(|key| key.template)
+                .map(|key| key.hash.clone()),
             usage_shape: (request_capability == ProviderCapability::OpenaiChatCompletions
                 && routed.record.kind == StorageUpstreamKind::OpenaiOauth)
                 .then_some(crate::provider_capability::UsageShape::OpenaiResponses),
@@ -10190,9 +10199,10 @@ impl Lifecycle {
                 || completed_successfully)
             && let Some(context) = prompt_cache_observation_context.as_ref()
         {
-            let now_unix_secs = unix_secs(self.clock.now());
+            let now = self.clock.now();
+            let now_unix_secs = unix_secs(now);
             let prompt_cache_usage = PromptCacheUsage::from(&usage);
-            if usage.has_billable_usage() {
+            if usage.has_billable_usage() && !gemini_cache::is_implicit(context) {
                 let decode = decode_prompt_cache_observations_pure(
                     context,
                     prompt_cache_usage,
@@ -10205,7 +10215,12 @@ impl Lifecycle {
                     now_unix_secs,
                 );
             } else {
-                publish_provider_cache_observation(context, prompt_cache_usage, now_unix_secs);
+                cache::publish_native_completion(
+                    context,
+                    prompt_cache_usage,
+                    response_affinity_context.gemini_template.as_deref(),
+                    now,
+                );
             }
         }
         // Hand the reservation to the reconcile subscriber for every buffered outcome:
@@ -14189,10 +14204,11 @@ impl Lifecycle {
                 && (response_affinity_context.capability != ProviderCapability::GeminiGenerateContent || !downstream_drop_guard.has_abnormal_stop())
                 && let Some(context) = prompt_cache_observation_context.as_ref()
             {
-                publish_provider_cache_observation(
+                cache::publish_native_completion(
                     context,
                     PromptCacheUsage::from(&usage),
-                    unix_secs(affinity_clock.now()),
+                    response_affinity_context.gemini_template.as_deref(),
+                    affinity_clock.now(),
                 );
             }
 

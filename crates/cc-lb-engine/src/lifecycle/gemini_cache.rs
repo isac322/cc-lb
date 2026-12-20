@@ -1,25 +1,27 @@
-//! Gemini has no implicit-cache creation receipt. A completed input can guide
-//! placement, but only a reported read may contribute to a cache cost estimate.
+//! Implicit Gemini locality is advisory. Explicit cachedContent ownership is
+//! resolved by the affinity store before this code runs.
 use super::*;
+use crate::provider_cache::GeminiPrefix;
+use cc_lb_control::gemini_cache::expires_at_ms;
 use cc_lb_request_log::{RequestCacheEvidence, RequestNativeCacheObservation};
+use cc_lb_storage_api::GeminiCacheHint;
 
-pub(super) const BOUNDARY: &str = "input-v2";
-// Local routing horizons, not provider retention. A weak hint covers an
-// immediate follow-up. Keep the existing five-minute horizon for actual reads.
-const PLACEMENT_SECS: u64 = 60;
-const READ_SECS: u64 = 300;
-
-fn scope(principal: &str, record: &UpstreamRecord) -> String {
+fn scope(principal: &str, model: &str, record: &UpstreamRecord) -> String {
     let mut digest = Sha256::new();
-    digest.update(b"gemini-placement-v2\0");
-    digest.update((principal.len() as u64).to_be_bytes());
-    digest.update(principal.as_bytes());
+    digest.update(b"gemini-placement-v3\0");
+    for field in [principal, model] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field.as_bytes());
+    }
     digest.update(record.owner_epoch.to_be_bytes());
     if record.base_url.is_none()
-        && let Some((project, location)) = routing::vertex_scope(record)
+        && let Some(cc_lb_domain::VertexTarget::Regional {
+            project_id,
+            location,
+        }) = record.vertex.as_ref().map(|v| &v.target)
     {
         digest.update(b"vertex\0");
-        digest.update(project.as_bytes());
+        digest.update(project_id.as_bytes());
         digest.update([0]);
         digest.update(location.as_bytes());
     } else {
@@ -32,68 +34,127 @@ fn scope(principal: &str, record: &UpstreamRecord) -> String {
 pub(super) fn for_dispatch(
     mut native: RequestNativeCacheObservation,
     principal: &str,
+    model: &str,
     record: &UpstreamRecord,
 ) -> RequestNativeCacheObservation {
     if native.provider == "gemini" && native.mode == "implicit" && native.identity_hash.is_some() {
-        native.scope = Some(scope(principal, record));
+        native.scope = Some(scope(principal, model, record));
     }
     native
 }
 
-pub(super) fn expiry(
-    native: &RequestNativeCacheObservation,
-    model: &str,
+pub(super) fn is_implicit(context: &PromptCacheObservationContext) -> bool {
+    context
+        .native_cache
+        .as_ref()
+        .is_some_and(|native| native.provider == "gemini" && native.mode == "implicit")
+}
+
+pub(super) fn observe(
+    context: &PromptCacheObservationContext,
     usage: PromptCacheUsage,
-    now: u64,
-) -> Option<u64> {
-    let total = usage.completed_gemini_tokens?;
-    native.scope.as_ref()?;
-    native.identity_hash.as_ref()?;
-    if total == 0
-        || usage.cache_read_input_tokens > total
+    template: Option<&str>,
+    now_ms: u64,
+) {
+    let Some(native) = &context.native_cache else {
+        return;
+    };
+    let (Some(index), Some(scope), Some(prefix), Some(prompt_tokens)) = (
+        context.sink.gemini_index(),
+        native.scope.as_ref(),
+        native.identity_hash.as_ref(),
+        usage.completed_gemini_tokens,
+    ) else {
+        return;
+    };
+    if prompt_tokens == 0
+        || usage.cache_read_input_tokens > prompt_tokens
         || usage.cache_write_evidence == RequestCacheEvidence::Invalid
     {
-        return None;
+        return;
     }
-    let horizon = match usage.cache_read_evidence {
-        RequestCacheEvidence::Positive if usage.cache_read_input_tokens > 0 => READ_SECS,
-        RequestCacheEvidence::Unreported
-            if total >= provider_cache::gemini_minimum_tokens(model) =>
-        {
-            PLACEMENT_SECS
+    let read_tokens = match usage.cache_read_evidence {
+        RequestCacheEvidence::Positive if usage.cache_read_input_tokens > 0 => {
+            Some(usage.cache_read_input_tokens)
         }
-        // Supersede older evidence without preferring a known miss.
-        RequestCacheEvidence::Zero => 0,
-        _ => return None,
+        RequestCacheEvidence::Unreported
+            if prompt_tokens
+                >= provider_cache::gemini_minimum_tokens(&context.canonical_model_id) =>
+        {
+            None
+        }
+        RequestCacheEvidence::Zero => Some(0),
+        _ => return,
     };
-    Some(now.saturating_add(horizon))
+    // A shared system prompt has no separately reported token count. Give it
+    // only a placement hint even when a longer input recorded a positive hit.
+    for (key, read) in std::iter::once((prefix.as_str(), read_tokens))
+        .chain(template.map(|t| (t, read_tokens.filter(|&n| n == 0))))
+    {
+        let hint = GeminiCacheHint {
+            upstream_id: context.upstream_id,
+            scope: scope.clone(),
+            prefix: key.to_owned(),
+            prompt_tokens,
+            read_tokens: read,
+            observed_at_ms: now_ms,
+        };
+        index.insert(hint.clone(), now_ms);
+        // Remote fanout is allowed to drop on saturation. Never await it.
+        let _ = context.sink.enqueue_gemini(hint);
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Matches {
     pub(super) scores: HashMap<Uuid, CacheScore>,
-    // Depth, then recency. Never expose placement as a scored cache hit.
     pub(super) placements: HashMap<Uuid, (usize, u64)>,
 }
 
-pub(super) async fn lookup(
+// Google documents a 2,050-token uncached suffix for Gemini 4. The size of
+// the added turn is estimated, never used for billing or quota accounting.
+fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 {
+    let Some(read) = hint.read_tokens.filter(|&t| t > 0) else {
+        return 0;
+    };
+    let family = model.rsplit('/').next().unwrap_or(model);
+    if family == "gemini-helium" || family == "gemini-4" || family.starts_with("gemini-4-") {
+        const WINDOW: u64 = 2050;
+        if added_bytes / 4 >= WINDOW {
+            hint.prompt_tokens
+        } else {
+            hint.prompt_tokens.saturating_sub(WINDOW)
+        }
+    } else {
+        read
+    }
+}
+
+pub(super) fn lookup(
     view: &DynamicView,
     principal: &str,
     model: &str,
-    keys: &[String],
-    now: u64,
+    keys: &[GeminiPrefix],
+    now_ms: u64,
 ) -> Matches {
-    if keys.is_empty() || model.is_empty() {
-        return Matches::default();
-    }
+    let mut result = Matches::default();
+    let Some(last) = keys.last() else {
+        return result;
+    };
+    let Some(index) = view.prompt_cache_observation_sink.gemini_index() else {
+        return result;
+    };
     let Some(allowed) = view.principal_view.allowed_upstreams(principal) else {
-        return Matches::default();
+        return result;
     };
-    let Some(store) = view.prompt_cache_observation_store_opt() else {
-        return Matches::default();
-    };
-    let candidates: Vec<_> = view
-        .upstreams_snapshot()
+    if model.is_empty() || allowed.len() == 1 {
+        return result;
+    }
+    let upstreams = view.upstreams_snapshot();
+    if upstreams.len() < 2 {
+        return result;
+    }
+    for u in upstreams
         .iter()
         .filter(|u| {
             u.enabled
@@ -102,77 +163,26 @@ pub(super) async fn lookup(
         })
         .filter(|u| allowed.is_empty() || allowed.contains(&u.id))
         .filter(|u| cache::upstream_credentials_routable(view, u))
-        .map(|u| (u.id, scope(principal, u)))
-        .collect();
-    match store
-        .list_active_gemini_prefixes(&candidates, model, keys, now)
-        .await
     {
-        Ok(rows) => rank(&candidates, model, keys, rows, now),
-        Err(error) => {
-            cc_lb_observability::inc_cache_observation_read_failed();
-            tracing::warn!(%error,"Gemini cache lookup failed, continuing without prefix preference");
-            Matches::default()
-        }
-    }
-}
-
-fn rank(
-    candidates: &[(Uuid, String)],
-    model: &str,
-    keys: &[String],
-    rows: Vec<ProviderPromptCacheObservationRecord>,
-    now: u64,
-) -> Matches {
-    let mut result = Matches::default();
-    if rows.is_empty() {
-        return result;
-    }
-    let by_id: HashMap<_, _> = candidates.iter().map(|(id, s)| (*id, s.as_str())).collect();
-    let mut by_scope = HashMap::new();
-    for row in &rows {
-        if row.provider != "gemini"
-            || row.mode != "implicit"
-            || row.canonical_model_id != model
-            || row.boundary != BOUNDARY
-            || row.retention_secs.is_some()
-            || row.evidence_source != "provider_usage_metadata"
-            || by_id.get(&row.upstream_id).copied() != Some(row.isolation_scope.as_str())
-            || !row.expires_at_unix_secs.is_some_and(|end| end > now)
-        {
-            continue;
-        }
-        let Some(depth) = keys.iter().position(|key| *key == row.identity_hash) else {
-            continue;
-        };
-        match row.observed_cached_tokens {
-            Some(0) => continue,
-            None => {
-                let rank = (depth, row.last_observed_at_unix_secs);
+        let scope = scope(principal, model, u);
+        // Longest matching complete input first. Never sum overlapping reads.
+        for (depth, key) in keys.iter().enumerate().rev() {
+            let Some(hint) = index.get(&scope, &key.hash, now_ms) else {
+                continue;
+            };
+            let read = predicted_read(model, &hint, last.text_bytes.saturating_sub(key.text_bytes));
+            if read > 0 && !key.template {
+                let mut score = cache::native_read_score(read, Some(expires_at_ms(&hint) / 1000));
+                score.ambiguity_reason = Some("gemini_implicit_prefix_estimate".to_owned());
+                result.scores.insert(u.id, score);
+                break;
+            }
+            if hint.upstream_id == u.id {
                 result
                     .placements
-                    .entry(row.upstream_id)
-                    .and_modify(|old| *old = (*old).max(rank))
-                    .or_insert(rank);
+                    .entry(u.id)
+                    .or_insert((depth, hint.observed_at_ms));
             }
-            Some(tokens) => {
-                // The entire previously submitted input must match. Its read count
-                // cannot exceed that input; never add overlapping parent reads.
-                let rank = (tokens, depth, row.last_observed_at_unix_secs);
-                let best = by_scope
-                    .entry(row.isolation_scope.as_str())
-                    .or_insert((rank, row));
-                if rank > best.0 {
-                    *best = (rank, row);
-                }
-            }
-        }
-    }
-    for (id, scope) in candidates {
-        if let Some((_, row)) = by_scope.get(scope.as_str()) {
-            result
-                .scores
-                .insert(*id, cache::native_cache_score_from_record(row));
         }
     }
     result
@@ -181,83 +191,79 @@ fn rank(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn completed_inputs_are_separate_from_cache_reads() {
+    fn gemini_scope_includes_principal_model_owner_and_destination() {
         let mut record = UpstreamRecord {
             id: Uuid::from_u128(1),
             ..Default::default()
         };
-        let native = for_dispatch(
-            RequestNativeCacheObservation {
-                provider: "gemini".into(),
-                mode: "implicit".into(),
-                identity_hash: Some("key".into()),
-                ..Default::default()
-            },
-            "alice",
-            &record,
-        );
-        let original = native.scope.as_deref().unwrap();
-        assert_ne!(original, scope("bob", &record));
+        let original = scope("alice", "gemini-helium", &record);
+        assert_ne!(original, scope("bob", "gemini-helium", &record));
+        assert_ne!(original, scope("alice", "gemini-4-hydrogen", &record));
         record.owner_epoch += 1;
-        assert_ne!(original, scope("alice", &record));
-        let model = "gemini-helium";
-        let mut usage = PromptCacheUsage::default();
-        assert_eq!(expiry(&native, model, usage, 100), None);
-        usage.completed_gemini_tokens = Some(4095);
-        assert_eq!(expiry(&native, model, usage, 100), None);
-        usage.completed_gemini_tokens = Some(4096);
-        assert_eq!(expiry(&native, model, usage, 100), Some(160));
-        usage.cache_read_evidence = RequestCacheEvidence::Zero;
-        assert_eq!(expiry(&native, model, usage, 100), Some(100));
-        usage.cache_read_evidence = RequestCacheEvidence::Invalid;
-        assert_eq!(expiry(&native, model, usage, 100), None);
-        usage.cache_read_evidence = RequestCacheEvidence::Positive;
-        usage.cache_read_input_tokens = 4000;
-        assert_eq!(expiry(&native, model, usage, 100), Some(400));
-        usage.cache_read_input_tokens = 5000;
-        assert_eq!(expiry(&native, model, usage, 100), None);
+        assert_ne!(original, scope("alice", "gemini-helium", &record));
+        record.owner_epoch -= 1;
+        record.id = Uuid::from_u128(2);
+        assert_ne!(original, scope("alice", "gemini-helium", &record));
     }
 
     #[test]
-    fn only_positive_reads_score_and_never_sum_overlapping_prefixes() {
-        let a = Uuid::from_u128(1);
-        let b = Uuid::from_u128(2);
-        let c = Uuid::from_u128(3);
-        let candidates = [(a, "west".into()), (b, "west".into()), (c, "east".into())];
-        let model = "gemini-helium";
-        let keys = ["first".into(), "deep".into()];
-        let observed = |id, scope: &str, key: &str, tokens| ProviderPromptCacheObservationRecord {
-            upstream_id: id,
-            provider: "gemini".into(),
-            mode: "implicit".into(),
-            canonical_model_id: model.into(),
-            isolation_scope: scope.into(),
-            identity_hash: key.into(),
-            boundary: BOUNDARY.into(),
-            evidence_source: "provider_usage_metadata".into(),
-            observed_cached_tokens: tokens,
-            observed_write_tokens: None,
-            retention_secs: None,
-            expires_at_unix_secs: Some(200),
-            last_observed_at_unix_secs: 100,
+    fn gemini_project_miss_cancels_a_peer_credentials_read_without_crossing_locations() {
+        let regional = |id, project: &str, region: &str| UpstreamRecord {
+            id: Uuid::from_u128(id),
+            kind: StorageUpstreamKind::VertexCredential,
+            vertex: Some(cc_lb_domain::VertexUpstreamConfig {
+                target: cc_lb_domain::VertexTarget::Regional {
+                    project_id: project.into(),
+                    location: region.into(),
+                },
+                api_version: Default::default(),
+            }),
+            ..Default::default()
         };
-        let rows = vec![
-            observed(a, "west", "first", Some(6000)),
-            observed(a, "west", "deep", Some(7000)),
-            observed(b, "west", "other", Some(9999)),
-            observed(c, "west", "deep", Some(10000)),
-            observed(c, "east", "first", None),
-            observed(c, "east", "deep", None),
-        ];
-        let result = rank(&candidates, model, &keys, rows.clone(), 120);
-        for id in [a, b] {
-            assert_eq!(result.scores[&id].predicted_cache_read_tokens, 7000);
+        let a = regional(1, "p1", "us-central1");
+        let b = regional(2, "p1", "us-central1");
+        let key = |u: &UpstreamRecord| scope("alice", "gemini-helium", u);
+        assert_eq!(key(&a), key(&b));
+        assert_ne!(key(&a), key(&regional(3, "p1", "europe-west4")));
+        assert_ne!(key(&a), key(&regional(4, "p2", "us-central1")));
+        let index = cc_lb_control::gemini_cache::GeminiIndex::default();
+        let prefix = format!("sha256:{:064x}", 17);
+        let mut hint = GeminiCacheHint {
+            upstream_id: a.id,
+            scope: key(&a),
+            prefix: prefix.clone(),
+            prompt_tokens: 10_000,
+            read_tokens: Some(7950),
+            observed_at_ms: 100,
+        };
+        index.insert(hint.clone(), 100);
+        assert!(index.get(&key(&b), &prefix, 101).is_some());
+        hint.upstream_id = b.id;
+        hint.observed_at_ms = 101;
+        hint.read_tokens = Some(0);
+        index.insert(hint, 101);
+        assert!(index.get(&key(&a), &prefix, 102).is_none());
+    }
+
+    #[test]
+    fn gemini_four_window_changes_estimate_only_for_reported_hits() {
+        let mut h = GeminiCacheHint {
+            upstream_id: Uuid::from_u128(1),
+            scope: String::new(),
+            prefix: String::new(),
+            prompt_tokens: 10000,
+            read_tokens: Some(8100),
+            observed_at_ms: 10,
+        };
+        for model in ["gemini-helium", "gemini-4-hydrogen"] {
+            assert_eq!(predicted_read(model, &h, 8199), 7950);
+            assert_eq!(predicted_read(model, &h, 8200), 10000);
         }
-        assert!(!result.scores.contains_key(&c));
-        assert_eq!(result.placements[&c], (1, 100));
-        let expired = rank(&candidates, model, &keys, rows, 200);
-        assert!(expired.placements.is_empty() && expired.scores.is_empty());
+        assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 8100);
+        h.read_tokens = None;
+        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
+        h.read_tokens = Some(0);
+        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
     }
 }

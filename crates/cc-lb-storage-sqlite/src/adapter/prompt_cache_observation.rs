@@ -3,7 +3,7 @@ use cc_lb_domain::TtlClass;
 use cc_lb_storage_api::{
     PromptCacheObservationRecord, PromptCacheObservationStore,
     ProviderPromptCacheObservationRecord, StorageError, StorageResult,
-    prompt_cache_observation::{MAX_GEMINI_PREFIX_HASHES, MAX_PROVIDER_NATIVE_CANDIDATES},
+    prompt_cache_observation::MAX_PROVIDER_NATIVE_CANDIDATES,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -69,14 +69,7 @@ impl PromptCacheObservationStore for SqliteStorage {
              observed_write_tokens = excluded.observed_write_tokens, \
              retention_secs = excluded.retention_secs, \
              expires_at = excluded.expires_at, last_observed_at = excluded.last_observed_at \
-             WHERE excluded.last_observed_at > provider_native_cache_observations.last_observed_at \
-                OR (excluded.provider = 'gemini' AND excluded.mode = 'implicit' \
-                    AND excluded.boundary = 'input-v2' AND excluded.retention_secs IS NULL \
-                    AND provider_native_cache_observations.retention_secs IS NULL \
-                    AND excluded.last_observed_at = provider_native_cache_observations.last_observed_at \
-                    AND (COALESCE(excluded.observed_cached_tokens, -1), COALESCE(excluded.expires_at, -1)) \
-                      > (COALESCE(provider_native_cache_observations.observed_cached_tokens, -1), \
-                         COALESCE(provider_native_cache_observations.expires_at, -1)))",
+             WHERE excluded.last_observed_at > provider_native_cache_observations.last_observed_at",
         )
         .bind(record.upstream_id.to_string())
         .bind(&record.provider)
@@ -171,58 +164,6 @@ impl PromptCacheObservationStore for SqliteStorage {
             not_expired_at_unix_secs,
             "native lookup cutoff",
         )?)
-        .fetch_all(self.pool())
-        .await
-        .map_err(map_sqlx_error)?;
-        rows.into_iter().map(row_to_provider_record).collect()
-    }
-
-    async fn list_active_gemini_prefixes(
-        &self,
-        candidates: &[(Uuid, String)],
-        canonical_model_id: &str,
-        identity_hashes: &[String],
-        not_expired_at_unix_secs: u64,
-    ) -> StorageResult<Vec<ProviderPromptCacheObservationRecord>> {
-        if candidates.is_empty() || identity_hashes.is_empty() {
-            return Ok(Vec::new());
-        }
-        for (field, len, limit) in [
-            (
-                "candidates",
-                candidates.len(),
-                MAX_PROVIDER_NATIVE_CANDIDATES,
-            ),
-            (
-                "identity_hashes",
-                identity_hashes.len(),
-                MAX_GEMINI_PREFIX_HASHES,
-            ),
-        ] {
-            if len > limit {
-                return Err(StorageError::InvalidInput {
-                    field: field.to_owned(),
-                    reason: format!("Gemini prefix lookup supports at most {limit} {field}"),
-                });
-            }
-        }
-        // Drive indexed probes from the bounded pair set, not the observations table.
-        let rows = sqlx::query(
-            "WITH candidates AS ( \
-                 SELECT DISTINCT json_extract(value, '$[0]') AS id, json_extract(value, '$[1]') AS scope \
-                 FROM json_each(?1) \
-             ) \
-             SELECT o.* FROM candidates c CROSS JOIN provider_native_cache_observations o \
-             WHERE o.upstream_id = c.id AND o.isolation_scope = c.scope \
-               AND o.identity_hash IN (SELECT value FROM json_each(?2)) \
-               AND o.canonical_model_id = ?3 AND o.expires_at > ?4 \
-               AND o.provider = 'gemini' AND o.mode = 'implicit' \
-               AND o.retention_secs IS NULL AND o.boundary = 'input-v2'",
-        )
-        .bind(serde_json::to_string(candidates)?)
-        .bind(serde_json::to_string(identity_hashes)?)
-        .bind(canonical_model_id)
-        .bind(u64_to_i64(not_expired_at_unix_secs, "native lookup cutoff")?)
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;

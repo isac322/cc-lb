@@ -54,7 +54,8 @@ pub use plugin_slot_kind::*;
 pub use pool_quota_history::*;
 pub use principal::*;
 pub use prompt_cache_observation::{
-    PromptCacheObservationRecord, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
+    GeminiCacheHint, PromptCacheObservationRecord, PromptCacheObservationStore,
+    ProviderPromptCacheObservationRecord,
 };
 pub use rbac::*;
 pub use request_event_list::*;

@@ -561,6 +561,31 @@ fn warmup_attempts_store_sqlite() {
     });
 }
 
+#[test]
+fn gemini_hints_are_local_only_sqlite() {
+    use cc_lb_storage_api::{GeminiCacheHint, PromptCacheObservationStore, StorageError};
+    use cc_lb_storage_conformance::harness::with_conformance_fixture;
+
+    run_sqlite_scenario("gemini_hints", |backend| {
+        with_conformance_fixture(backend, |storage| async move {
+            anyhow::ensure!(storage.subscribe_gemini_hints().is_none());
+            let hint = GeminiCacheHint {
+                upstream_id: uuid::Uuid::from_u128(1),
+                scope: format!("sha256:{}", "a".repeat(64)),
+                prefix: format!("sha256:{}", "b".repeat(64)),
+                prompt_tokens: 4096,
+                read_tokens: None,
+                observed_at_ms: 1_700_000_000_000,
+            };
+            anyhow::ensure!(matches!(
+                storage.publish_gemini_hints(&[hint]).await,
+                Err(StorageError::Unavailable { .. })
+            ));
+            Ok(())
+        })
+    });
+}
+
 macro_rules! prompt_cache_observation_sqlite_test {
     ($test_name:ident, $scenario:ident) => {
         #[test]
@@ -591,10 +616,6 @@ prompt_cache_observation_sqlite_test!(
 prompt_cache_observation_sqlite_test!(
     prompt_cache_observation_provider_newer_unreported_counts_replace_prior_counts_sqlite,
     provider_newer_unreported_counts_replace_prior_counts
-);
-prompt_cache_observation_sqlite_test!(
-    prompt_cache_observation_gemini_prefixes_sqlite,
-    gemini_prefixes
 );
 prompt_cache_observation_sqlite_test!(
     prompt_cache_observation_hydrate_after_restart_filters_expired_sqlite,

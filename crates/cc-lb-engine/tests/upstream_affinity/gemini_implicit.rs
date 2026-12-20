@@ -1,16 +1,16 @@
 use super::*;
+use cc_lb_control::gemini_cache::GeminiIndex;
 use cc_lb_control::{PromptCacheObservationEnqueueError, PromptCacheObservationSinkLike};
-use cc_lb_storage_api::{
-    PromptCacheObservationRecord, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
-};
+use cc_lb_storage_api::{GeminiCacheHint, PromptCacheObservationRecord};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const PATH: &str = "/v1beta/models/gemini-helium:generateContent";
 
-// Drain at the response boundary so the next request sees committed observations,
-// without relying on scheduling of the server's asynchronous writer.
 #[derive(Default)]
-struct GeminiSink(Mutex<Vec<ProviderPromptCacheObservationRecord>>);
+struct GeminiSink {
+    index: GeminiIndex,
+    hints: Mutex<Vec<GeminiCacheHint>>,
+}
 
 impl PromptCacheObservationSinkLike for GeminiSink {
     fn enqueue(
@@ -20,11 +20,14 @@ impl PromptCacheObservationSinkLike for GeminiSink {
         panic!("Gemini must publish provider-native observations")
     }
 
-    fn enqueue_provider(
+    fn gemini_index(&self) -> Option<&GeminiIndex> {
+        Some(&self.index)
+    }
+    fn enqueue_gemini(
         &self,
-        record: ProviderPromptCacheObservationRecord,
+        hint: GeminiCacheHint,
     ) -> Result<(), PromptCacheObservationEnqueueError> {
-        self.0.lock().unwrap().push(record);
+        self.hints.lock().unwrap().push(hint);
         Ok(())
     }
 }
@@ -53,13 +56,7 @@ async fn generate(proxy: &Lifecycle, body: &Value) {
 
 #[tokio::test]
 async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuations() {
-    let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
-    let store = Arc::new(
-        crate::common::templated_sqlite_storage(&dir.path().join("helium.sqlite"), clock.clone())
-            .await
-            .unwrap(),
-    );
     let sink = Arc::new(GeminiSink::default());
     let first = Uuid::from_u128(1);
     let second = Uuid::from_u128(2);
@@ -72,7 +69,6 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
             gemini_upstream_record(first, "first", true),
             gemini_upstream_record(second, "second", true),
         ])
-        .prompt_cache_observation_store(store.clone())
         .prompt_cache_observation_sink(sink.clone())
         .build();
     let answer = json!({"role":"model", "parts":[{"text":"Ready"}]});
@@ -81,7 +77,7 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
             "candidates":[{"content":answer, "finishReason":"STOP"}],
             "usageMetadata":{"promptTokenCount":8192, "candidatesTokenCount":1, "totalTokenCount":8193}
         }));
-        5
+        7
     ]);
     let mut proxy = Lifecycle::new_with_dynamic_view(
         authn.authn,
@@ -96,27 +92,15 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
         "contents":[{"role":"user", "parts":[{"text":"Inspect the following module.\n".repeat(1400)}]}]
     });
     generate(&proxy, &initial).await;
-    let records = std::mem::take(&mut *sink.0.lock().unwrap());
-    let input = records
-        .iter()
-        .find(|r| r.boundary == "input-v2")
-        .expect("completed Gemini input");
+    let input = sink.hints.lock().unwrap()[0].clone();
     assert_eq!(input.upstream_id, first);
-    assert_eq!(input.observed_cached_tokens, None);
-    for record in &records {
-        store.upsert_provider_observation(record).await.unwrap();
-    }
-    let active = store
-        .list_active_gemini_prefixes(
-            &[(first, input.isolation_scope.clone())],
-            "gemini-helium",
-            std::slice::from_ref(&input.identity_hash),
-            TEST_NOW_UNIX_SECS,
-        )
-        .await
-        .unwrap();
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].observed_cached_tokens, None);
+    assert_eq!(input.read_tokens, None);
+    assert_eq!(
+        sink.index
+            .get(&input.scope, &input.prefix, TEST_NOW_UNIX_SECS * 1000)
+            .as_deref(),
+        Some(&input)
+    );
 
     let mut continuation = initial.clone();
     continuation["contents"].as_array_mut().unwrap().extend([
@@ -129,9 +113,19 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
     let mut changed = continuation.clone();
     changed["systemInstruction"]["parts"][0]["text"] = json!("Translate the repository");
 
-    // Keep the same persisted snapshot. Ordinary Random chooses second, including
-    // on both controls. Only the exact append should override that decision.
-    for body in [&divergent, &changed, &continuation] {
+    let mut different_thinking = continuation.clone();
+    different_thinking["generationConfig"] = json!({"thinkingConfig":{"thinkingLevel":"HIGH"}});
+    let mut json_output = continuation.clone();
+    json_output["generationConfig"] = json!({"responseMimeType":"application/json"});
+    // No observation store is installed. Only the exact append should
+    // override the seeded random choice.
+    for body in [
+        &divergent,
+        &changed,
+        &different_thinking,
+        &json_output,
+        &continuation,
+    ] {
         proxy = proxy.with_terminal_rng_seed(seed_for_index(1));
         generate(&proxy, body).await;
     }
@@ -149,6 +143,8 @@ async fn sessionless_helium_prefers_successful_input_only_for_healthy_continuati
             (first_url.clone(), initial),
             (second_url.clone(), divergent),
             (second_url.clone(), changed),
+            (second_url.clone(), different_thinking),
+            (second_url.clone(), json_output),
             (first_url, continuation.clone()),
             (second_url, continuation),
         ]

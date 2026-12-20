@@ -629,19 +629,16 @@ async fn native_cache_gemini_url_model_reaches_lifecycle_observations() {
                 native.boundary.as_deref(),
                 Some("minimum_input_tokens=2048")
             );
-            let records = sink.provider_upserts();
-            let record = records.last().expect("provider observation published");
-            assert_eq!(record.provider, "gemini");
-            assert_eq!(record.canonical_model_id, "gemini-2.5-flash");
-            assert_eq!(record.evidence_source, "provider_usage_metadata");
-            assert_eq!(record.observed_cached_tokens, Some(64));
-            assert_eq!(record.observed_write_tokens, None);
-            assert_eq!(Some(&record.identity_hash), native.identity_hash.as_ref());
-            assert!(record.isolation_scope.starts_with("sha256:"));
-            assert_eq!(record.boundary, "input-v2");
-            assert_eq!(
-                record.expires_at_unix_secs,
-                Some(record.last_observed_at_unix_secs + 300)
+            assert!(sink.provider_upserts().is_empty());
+            let hints = sink.hints.lock().unwrap();
+            let hint = hints.last().expect("local Gemini hint");
+            assert_eq!(hint.read_tokens, Some(64));
+            assert_eq!(hint.prompt_tokens, 1200);
+            assert_eq!(native.identity_hash.as_ref(), Some(&hint.prefix));
+            assert!(
+                sink.gemini
+                    .get(&hint.scope, &hint.prefix, hint.observed_at_ms)
+                    .is_some()
             );
         }
     }
@@ -3043,6 +3040,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
     };
     let affinity_ctx = ResponseAffinityContext {
         capability: ProviderCapability::AnthropicMessages,
+        gemini_template: None,
         usage_shape: None,
         precomputed_usage: None,
         openai_oauth_sent_service_tier: None,
@@ -4974,6 +4972,8 @@ fn request_cache_breakpoint_hashes_ignore_later_prompt_suffixes() {
 }
 
 struct RecordingPromptCacheObservationSink {
+    gemini: cc_lb_control::gemini_cache::GeminiIndex,
+    hints: Mutex<Vec<cc_lb_storage_api::GeminiCacheHint>>,
     records: Mutex<Vec<PromptCacheObservationRecord>>,
     provider_records: Mutex<Vec<ProviderPromptCacheObservationRecord>>,
     clock_now: u64,
@@ -4982,6 +4982,8 @@ struct RecordingPromptCacheObservationSink {
 impl RecordingPromptCacheObservationSink {
     fn new(_entries: Vec<WarmCacheEntry>) -> Self {
         Self {
+            gemini: Default::default(),
+            hints: Default::default(),
             records: Mutex::new(Vec::new()),
             provider_records: Mutex::new(Vec::new()),
             clock_now: 0,
@@ -5013,6 +5015,17 @@ impl RecordingPromptCacheObservationSink {
     }
 }
 impl PromptCacheObservationSinkLike for RecordingPromptCacheObservationSink {
+    fn gemini_index(&self) -> Option<&cc_lb_control::gemini_cache::GeminiIndex> {
+        Some(&self.gemini)
+    }
+
+    fn enqueue_gemini(
+        &self,
+        hint: cc_lb_storage_api::GeminiCacheHint,
+    ) -> Result<(), PromptCacheObservationEnqueueError> {
+        self.hints.lock().unwrap().push(hint);
+        Ok(())
+    }
     fn enqueue(
         &self,
         record: PromptCacheObservationRecord,

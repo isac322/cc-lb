@@ -3,20 +3,26 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use cc_lb_control::{PromptCacheObservationEnqueueError, PromptCacheObservationSinkLike};
+use cc_lb_clock::{Clock, SystemClock, unix_millis};
+use cc_lb_control::{
+    PromptCacheObservationEnqueueError, PromptCacheObservationSinkLike, gemini_cache::GeminiIndex,
+};
 use cc_lb_observability::{
     cache_observation_dropped_reason, inc_cache_observation_dropped,
     inc_cache_observation_write_failed,
 };
 use cc_lb_storage_api::{
-    PromptCacheObservationRecord, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
+    GeminiCacheHint, PromptCacheObservationRecord, PromptCacheObservationStore,
+    ProviderPromptCacheObservationRecord,
 };
 use thiserror::Error;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{self, Receiver, Sender, error::TrySendError};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_PROMPT_CACHE_OBSERVATION_CHANNEL_CAPACITY: usize = 4096;
+const GEMINI_HINT_BATCH_SIZE: usize = 16;
 
 #[derive(Debug)]
 enum Observation {
@@ -27,6 +33,8 @@ enum Observation {
 #[derive(Clone, Debug)]
 pub struct PromptCacheObservationSink {
     tx: Sender<Observation>,
+    gemini_index: Arc<GeminiIndex>,
+    gemini_tx: Option<Sender<GeminiCacheHint>>,
     dropped_counter: Arc<AtomicU64>,
 }
 
@@ -49,7 +57,8 @@ impl PromptCacheObservationSink {
     }
 
     /// Spawns the writer task with a cancellation token that drains queued
-    /// observations on shutdown even while sink clones remain alive.
+    /// observations on shutdown even while sink clones remain alive. Ephemeral
+    /// Gemini notifications are discarded rather than delaying the drain.
     pub fn new_with_cancel(
         store: Arc<dyn PromptCacheObservationStore + Send + Sync>,
         capacity: usize,
@@ -57,34 +66,45 @@ impl PromptCacheObservationSink {
         cancel: CancellationToken,
     ) -> (Self, JoinHandle<()>) {
         let bounded_capacity = capacity.max(1);
-        let (tx, mut rx) = mpsc::channel(bounded_capacity);
-        let sink = Self {
+        let (tx, rx) = mpsc::channel(bounded_capacity);
+        let mut sink = Self {
             tx,
+            gemini_index: Arc::default(),
+            gemini_tx: None,
             dropped_counter: Arc::new(AtomicU64::new(0)),
         };
 
+        let Some(incoming) = store.subscribe_gemini_hints() else {
+            let writer = tokio::spawn(write_observations(rx, store, store_kind, cancel));
+            return (sink, writer);
+        };
+        let (gemini_tx, outgoing) = mpsc::channel(bounded_capacity);
+        sink.gemini_tx = Some(gemini_tx);
+        let index = Arc::clone(&sink.gemini_index);
         let writer = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        drain_remaining(&mut rx, &store, store_kind).await;
-                        return;
-                    }
-                    observation = rx.recv() => match observation {
-                        Some(observation) => {
-                            persist_observation(&store, store_kind, observation).await;
-                        }
-                        None => return,
-                    }
-                }
+            let durable = write_observations(rx, store.clone(), store_kind, cancel.clone());
+            tokio::pin!(durable);
+            // Keep all three futures under the one abortable writer handle. A
+            // stalled publish must not delay peer hints or durable observations.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {},
+                () = &mut durable => return,
+                () = async {
+                    tokio::join!(
+                        publish_gemini_hints(outgoing, store.as_ref(), store_kind),
+                        receive_gemini_hints(incoming, &index, &SystemClock),
+                    );
+                } => {}
             }
+            durable.await;
         });
 
         (sink, writer)
     }
 
-    fn try_enqueue(&self, observation: Observation) -> Result<(), EnqueueError> {
-        match self.tx.try_send(observation) {
+    fn try_enqueue<T>(&self, tx: &Sender<T>, observation: T) -> Result<(), EnqueueError> {
+        match tx.try_send(observation) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => {
                 self.dropped_counter.fetch_add(1, Ordering::Relaxed);
@@ -101,7 +121,7 @@ impl PromptCacheObservationSink {
 
     /// Non-blocking enqueue. On full channel, increments dropped_counter and returns Err.
     pub fn enqueue(&self, record: PromptCacheObservationRecord) -> Result<(), EnqueueError> {
-        self.try_enqueue(Observation::Anthropic(record))
+        self.try_enqueue(&self.tx, Observation::Anthropic(record))
     }
 
     /// Non-blocking enqueue for provider-native cache observations.
@@ -109,12 +129,62 @@ impl PromptCacheObservationSink {
         &self,
         record: ProviderPromptCacheObservationRecord,
     ) -> Result<(), EnqueueError> {
-        self.try_enqueue(Observation::Provider(record))
+        self.try_enqueue(&self.tx, Observation::Provider(record))
     }
 
     /// Reads the dropped counter.
     pub fn dropped_total(&self) -> u64 {
         self.dropped_counter.load(Ordering::Relaxed)
+    }
+}
+
+async fn write_observations(
+    mut rx: Receiver<Observation>,
+    store: Arc<dyn PromptCacheObservationStore + Send + Sync>,
+    store_kind: &'static str,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                drain_remaining(&mut rx, &store, store_kind).await;
+                return;
+            }
+            observation = rx.recv() => match observation {
+                Some(observation) => persist_observation(&store, store_kind, observation).await,
+                None => return,
+            }
+        }
+    }
+}
+
+async fn publish_gemini_hints(
+    mut outgoing: Receiver<GeminiCacheHint>,
+    store: &dyn PromptCacheObservationStore,
+    store_kind: &'static str,
+) {
+    let mut batch = Vec::with_capacity(GEMINI_HINT_BATCH_SIZE);
+    while outgoing.recv_many(&mut batch, GEMINI_HINT_BATCH_SIZE).await != 0 {
+        if store.publish_gemini_hints(&batch).await.is_err() {
+            inc_cache_observation_write_failed(store_kind);
+        }
+        batch.clear();
+    }
+}
+
+async fn receive_gemini_hints(
+    mut incoming: broadcast::Receiver<GeminiCacheHint>,
+    index: &GeminiIndex,
+    clock: &dyn Clock,
+) {
+    loop {
+        match incoming.recv().await {
+            Ok(hint) => {
+                index.insert(hint, unix_millis(clock.now()) as u64);
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
     }
 }
 
@@ -144,25 +214,41 @@ async fn drain_remaining(
     }
 }
 
+fn enqueue_error(error: EnqueueError) -> PromptCacheObservationEnqueueError {
+    match error {
+        EnqueueError::ChannelFull => PromptCacheObservationEnqueueError::ChannelFull,
+        EnqueueError::ChannelClosed => PromptCacheObservationEnqueueError::ChannelClosed,
+    }
+}
+
 impl PromptCacheObservationSinkLike for PromptCacheObservationSink {
+    fn gemini_index(&self) -> Option<&GeminiIndex> {
+        Some(&self.gemini_index)
+    }
+
+    fn enqueue_gemini(
+        &self,
+        hint: GeminiCacheHint,
+    ) -> Result<(), PromptCacheObservationEnqueueError> {
+        // The engine already inserted this hint locally, even on SQLite.
+        let Some(tx) = &self.gemini_tx else {
+            return Ok(());
+        };
+        self.try_enqueue(tx, hint).map_err(enqueue_error)
+    }
+
     fn enqueue(
         &self,
         record: PromptCacheObservationRecord,
     ) -> Result<(), PromptCacheObservationEnqueueError> {
-        PromptCacheObservationSink::enqueue(self, record).map_err(|error| match error {
-            EnqueueError::ChannelFull => PromptCacheObservationEnqueueError::ChannelFull,
-            EnqueueError::ChannelClosed => PromptCacheObservationEnqueueError::ChannelClosed,
-        })
+        PromptCacheObservationSink::enqueue(self, record).map_err(enqueue_error)
     }
 
     fn enqueue_provider(
         &self,
         record: ProviderPromptCacheObservationRecord,
     ) -> Result<(), PromptCacheObservationEnqueueError> {
-        PromptCacheObservationSink::enqueue_provider(self, record).map_err(|error| match error {
-            EnqueueError::ChannelFull => PromptCacheObservationEnqueueError::ChannelFull,
-            EnqueueError::ChannelClosed => PromptCacheObservationEnqueueError::ChannelClosed,
-        })
+        PromptCacheObservationSink::enqueue_provider(self, record).map_err(enqueue_error)
     }
 }
 
@@ -177,7 +263,7 @@ mod tests {
     use cc_lb_storage_api::{
         PromptCacheObservationRecord, ProviderPromptCacheObservationRecord, StorageResult,
     };
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
     use super::*;
@@ -211,6 +297,67 @@ mod tests {
                 .push(record.clone());
             Ok(())
         }
+    }
+
+    type Publication = (Vec<GeminiCacheHint>, oneshot::Sender<StorageResult<()>>);
+
+    struct PeerStore {
+        peers: broadcast::Sender<GeminiCacheHint>,
+        published: Sender<Publication>,
+        persisted: Sender<PromptCacheObservationRecord>,
+    }
+
+    #[async_trait]
+    impl PromptCacheObservationStore for PeerStore {
+        fn subscribe_gemini_hints(&self) -> Option<broadcast::Receiver<GeminiCacheHint>> {
+            Some(self.peers.subscribe())
+        }
+
+        async fn publish_gemini_hints(&self, hints: &[GeminiCacheHint]) -> StorageResult<()> {
+            let (finish, result) = oneshot::channel();
+            self.published.try_send((hints.to_vec(), finish)).unwrap();
+            result.await.expect("test controls the in-flight publish")
+        }
+
+        async fn upsert_observation(
+            &self,
+            record: &PromptCacheObservationRecord,
+        ) -> StorageResult<()> {
+            self.persisted.try_send(record.clone()).unwrap();
+            Ok(())
+        }
+    }
+
+    fn peer_store() -> (
+        Arc<PeerStore>,
+        Receiver<Publication>,
+        Receiver<PromptCacheObservationRecord>,
+    ) {
+        let (published, batches) = mpsc::channel(1);
+        let (persisted, records) = mpsc::channel(2);
+        let store = PeerStore {
+            peers: broadcast::channel(1).0,
+            published,
+            persisted,
+        };
+        (Arc::new(store), batches, records)
+    }
+
+    fn hint(id: u64) -> GeminiCacheHint {
+        GeminiCacheHint {
+            upstream_id: Uuid::from_u128(1),
+            scope: format!("sha256:{:064x}", 1),
+            prefix: format!("sha256:{id:064x}"),
+            prompt_tokens: 8192,
+            read_tokens: Some(4096),
+            observed_at_ms: unix_millis(SystemClock.now()) as u64,
+        }
+    }
+
+    async fn promptly<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), future)
+            .await
+            .expect("writer made no progress")
     }
 
     fn record(index: u64) -> PromptCacheObservationRecord {
@@ -247,11 +394,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_shares_only_the_engine_inserted_hint_without_a_queue() {
+        let store = Arc::new(MockStore::default());
+        let (sink, writer) = PromptCacheObservationSink::new(store.clone(), 1, "sqlite");
+        let local = hint(1);
+        let now = local.observed_at_ms;
+        let index = sink.gemini_index().unwrap();
+        assert!(sink.gemini_tx.is_none());
+        sink.enqueue_gemini(local.clone()).unwrap();
+        assert_eq!(index.get(&local.scope, &local.prefix, now), None);
+        index.insert(local.clone(), now);
+        let shared = sink.clone();
+        let stored = shared
+            .gemini_index()
+            .unwrap()
+            .get(&local.scope, &local.prefix, now);
+        assert_eq!(stored.as_deref(), Some(&local));
+        drop(shared);
+        drop(sink);
+        promptly(writer).await.unwrap();
+        assert!(store.records.lock().unwrap().is_empty());
+        assert!(store.provider_records.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gemini_publishes_ready_batches_of_at_most_sixteen_and_recovers_from_failure() {
+        let (store, mut batches, _records) = peer_store();
+        let (sink, writer) = PromptCacheObservationSink::new(store, 17, "postgres");
+        let hints: Vec<_> = (0..17).map(hint).collect();
+        // The current-thread runtime cannot poll the worker until the first await.
+        for item in &hints {
+            sink.enqueue_gemini(item.clone()).unwrap();
+        }
+        let (first, finish) = promptly(batches.recv()).await.unwrap();
+        assert_eq!(first, hints[..16]);
+        finish
+            .send(Err(cc_lb_storage_api::StorageError::Unavailable {
+                message: "notification failed".into(),
+            }))
+            .unwrap();
+        let (last, finish) = promptly(batches.recv()).await.unwrap();
+        assert_eq!(last, hints[16..]);
+        finish.send(Ok(())).unwrap();
+        let item = &hints[0];
+        let index = sink.gemini_index().unwrap();
+        assert_eq!(
+            index.get(&item.scope, &item.prefix, item.observed_at_ms),
+            None
+        );
+        drop(sink);
+        promptly(writer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn gemini_pressure_does_not_block_durable_writes_or_peer_updates_and_cancel_drains() {
+        let (store, mut batches, mut records) = peer_store();
+        let cancel = CancellationToken::new();
+        let (sink, writer) = PromptCacheObservationSink::new_with_cancel(
+            store.clone(),
+            1,
+            "postgres",
+            cancel.clone(),
+        );
+        sink.enqueue_gemini(hint(1)).unwrap();
+        let (_, stalled) = promptly(batches.recv()).await.unwrap();
+        sink.enqueue_gemini(hint(2)).unwrap();
+        assert_eq!(
+            sink.enqueue_gemini(hint(3)),
+            Err(PromptCacheObservationEnqueueError::ChannelFull)
+        );
+        assert_eq!(sink.dropped_total(), 1);
+        sink.enqueue(record(1)).unwrap();
+        assert_eq!(promptly(records.recv()).await, Some(record(1)));
+
+        // Overflow the one-slot broadcast before the worker can poll it.
+        let remote = hint(5);
+        store.peers.send(hint(4)).unwrap();
+        store.peers.send(remote.clone()).unwrap();
+        let index = sink.gemini_index().unwrap();
+        let received = promptly(async {
+            loop {
+                let found = index.get(&remote.scope, &remote.prefix, remote.observed_at_ms);
+                if found.is_some() {
+                    break found;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(received.as_deref(), Some(&remote));
+        assert_eq!(sink.dropped_total(), 1, "peer hint was re-enqueued");
+
+        sink.enqueue(record(2)).unwrap();
+        cancel.cancel();
+        promptly(writer).await.unwrap();
+        assert_eq!(records.try_recv().unwrap(), record(2));
+        assert!(stalled.is_closed());
+        assert_eq!(store.peers.receiver_count(), 0);
+        assert_eq!(
+            sink.enqueue_gemini(hint(6)),
+            Err(PromptCacheObservationEnqueueError::ChannelClosed)
+        );
+    }
+
+    #[tokio::test]
+    async fn last_sink_drop_and_writer_abort_both_release_stalled_publish_and_subscription() {
+        for abort in [false, true] {
+            let (store, mut batches, _records) = peer_store();
+            let (sink, writer) = PromptCacheObservationSink::new(store.clone(), 1, "postgres");
+            sink.enqueue_gemini(hint(1)).unwrap();
+            let (_, stalled) = promptly(batches.recv()).await.unwrap();
+            if abort {
+                writer.abort();
+                assert!(promptly(writer).await.unwrap_err().is_cancelled());
+            } else {
+                drop(sink);
+                promptly(writer).await.unwrap();
+            }
+            assert!(stalled.is_closed());
+            assert_eq!(store.peers.receiver_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_peer_channel_still_applies_the_last_hint_then_stops() {
+        let (peers, incoming) = broadcast::channel(1);
+        let remote = hint(1);
+        let index = GeminiIndex::default();
+        peers.send(remote.clone()).unwrap();
+        drop(peers);
+        promptly(receive_gemini_hints(incoming, &index, &SystemClock)).await;
+        let received = index.get(&remote.scope, &remote.prefix, remote.observed_at_ms);
+        assert_eq!(received.as_deref(), Some(&remote));
+    }
+
+    #[tokio::test]
     async fn overflow_drops_and_counts() {
         let (tx, rx) = mpsc::channel(2);
         let _rx = rx;
         let sink = PromptCacheObservationSink {
             tx,
+            gemini_index: Arc::default(),
+            gemini_tx: None,
             dropped_counter: Arc::new(AtomicU64::new(0)),
         };
 
@@ -276,12 +560,9 @@ mod tests {
             sink.enqueue(record(index)).expect("record enqueued");
         }
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert_eq!(records.lock().expect("mock store lock").len(), 3);
-
         drop(sink);
-        writer.await.expect("writer exits cleanly");
+        promptly(writer).await.expect("writer exits cleanly");
+        assert_eq!(records.lock().expect("mock store lock").len(), 3);
     }
 
     #[tokio::test]
@@ -294,15 +575,12 @@ mod tests {
         sink.enqueue_provider(expected.clone())
             .expect("provider record enqueued");
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
+        drop(sink);
+        promptly(writer).await.expect("writer exits cleanly");
         assert_eq!(
             records.lock().expect("mock provider store lock").as_slice(),
             &[expected]
         );
-
-        drop(sink);
-        writer.await.expect("writer exits cleanly");
     }
 
     #[tokio::test]
