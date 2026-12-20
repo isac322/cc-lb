@@ -30,6 +30,9 @@ const effectivePolicy = {
   logprobs: 'drop',
   truncation_auto: 'emulate',
   prompt_cache_in_memory: 'drop',
+  prompt_cache_breakpoint: 'drop',
+  prompt_cache_options: 'drop',
+  system_message_type: 'drop',
   service_tier: 'coerce',
   web_search_preview: 'coerce',
   metadata: 'drop_echo',
@@ -210,6 +213,98 @@ describe('OpenaiOauthCompatCard', () => {
         id: 'principal-1',
         expected_revision: 7,
         openai_oauth_compat: { sampling: 'reject', store_true: 'reject' },
+      },
+      expect.any(Object),
+    );
+  });
+
+  it('inherits the server drop default for the prompt-cache and system-message fields', () => {
+    renderCard();
+    for (const key of [
+      'prompt_cache_breakpoint',
+      'prompt_cache_options',
+      'system_message_type',
+    ]) {
+      const row = screen.getByTestId(`openai-oauth-compat-row-${key}`);
+      expect(row.textContent, key).toContain(
+        'Inherit (server: Ignore the unsupported option)',
+      );
+      expect(row.textContent, key).not.toContain('Override');
+    }
+  });
+
+  it('shows a non-default server policy as the inherited value', () => {
+    vi.spyOn(queries, 'useConfigEditor').mockReturnValue({
+      data: {
+        effective_config: {
+          openai_oauth_compat: {
+            ...effectivePolicy,
+            prompt_cache_breakpoint: 'passthrough',
+            system_message_type: 'reject',
+          },
+        },
+      },
+      isLoading: false,
+    } as never);
+    renderCard();
+
+    expect(
+      screen.getByTestId('openai-oauth-compat-row-prompt_cache_breakpoint')
+        .textContent,
+    ).toContain('Inherit (server: Forward unchanged)');
+    expect(
+      screen.getByTestId('openai-oauth-compat-row-system_message_type')
+        .textContent,
+    ).toContain('Inherit (server: Reject the request)');
+  });
+
+  it('saves passthrough and reject overrides and drops a key returned to inherit', async () => {
+    const sdk = createSdkTestAgent();
+    renderCard({
+      ...mockPrincipal,
+      openai_oauth_compat: {
+        sampling: 'reject',
+        prompt_cache_options: 'reject',
+      },
+    });
+    const user = userEvent.setup();
+
+    await user.click(
+      screen.getByRole('combobox', { name: 'Prompt cache breakpoints' }),
+    );
+    await user.click(
+      await within(screen.getByTestId('select-popup')).findByRole('option', {
+        name: 'Forward unchanged',
+      }),
+    );
+    const [systemType] = await sdk.query({
+      kind: 'select',
+      text: 'System message type',
+    });
+    const [options] = await sdk.query({
+      kind: 'select',
+      text: 'Implicit prompt cache options',
+    });
+    await sdk.act([
+      { ref: systemType!.ref, action: 'setValue', args: ['reject'] },
+      { ref: options!.ref, action: 'setValue', args: [''] },
+    ]);
+    expect(
+      screen.getByTestId('openai-oauth-compat-row-prompt_cache_breakpoint')
+        .textContent,
+    ).toContain('Override');
+
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(mutate).toHaveBeenCalledWith(
+      {
+        id: 'principal-1',
+        expected_revision: 7,
+        openai_oauth_compat: {
+          sampling: 'reject',
+          prompt_cache_breakpoint: 'passthrough',
+          system_message_type: 'reject',
+        },
       },
       expect.any(Object),
     );
