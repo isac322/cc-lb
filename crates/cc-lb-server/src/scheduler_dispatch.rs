@@ -3,6 +3,7 @@ mod cache_keepalive;
 mod cron;
 mod http;
 mod limit_resets;
+mod model_support;
 mod oauth;
 mod outcomes;
 mod storage;
@@ -96,6 +97,7 @@ pub(super) struct SchedulerDispatch {
     pub(super) oauth_usage_poll_rotation: Arc<parking_lot::Mutex<(Option<u64>, usize)>>,
     pub(super) xai_overlay_loader: Arc<cc_lb_pricing::XaiOverlayLoader>,
     wif_usage_tokens: Arc<api_key_usage::WifUsageTokens>,
+    model_support_ticks: Arc<model_support::ModelSupportTicks>,
 }
 
 pub(crate) fn build_scheduler_ctx(
@@ -104,6 +106,7 @@ pub(crate) fn build_scheduler_ctx(
     SchedulerCtx,
     Arc<dyn cc_lb_control::LimitResetUsageRefreshPort>,
     Arc<dyn cc_lb_control::WarmupWindowVerifier>,
+    impl Future<Output = ()> + Send + 'static,
 ) {
     let dispatch = SchedulerDispatch::new(deps);
     let ctx = SchedulerCtx::new(
@@ -112,7 +115,13 @@ pub(crate) fn build_scheduler_ctx(
         dispatch.clone().cron_dispatch(),
         dispatch.clock.clone(),
     );
-    (ctx, Arc::new(dispatch.clone()), Arc::new(dispatch))
+    let model_support_worker = dispatch.clone().run_model_support_refresh();
+    (
+        ctx,
+        Arc::new(dispatch.clone()),
+        Arc::new(dispatch),
+        model_support_worker,
+    )
 }
 
 impl SchedulerDispatch {
@@ -150,6 +159,7 @@ impl SchedulerDispatch {
             oauth_usage_poll_rotation: Arc::new(parking_lot::Mutex::new((None, 0))),
             xai_overlay_loader,
             wif_usage_tokens: Arc::new(api_key_usage::WifUsageTokens::default()),
+            model_support_ticks: Arc::new(model_support::ModelSupportTicks::default()),
         }
     }
 

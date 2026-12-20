@@ -268,6 +268,13 @@ impl Lifecycle {
                 &HashMap::new(),
                 &*self.clock,
             );
+            let eligibility = model_support::Eligibility::filter(
+                &view,
+                &ctx,
+                None,
+                &mut candidates,
+                unix_secs(self.clock.now()),
+            );
             let openai_kind_eligible = |candidate_kind: CandidateUpstreamKind| {
                 if codex_backend {
                     candidate_kind == CandidateUpstreamKind::OpenaiOauth
@@ -298,13 +305,20 @@ impl Lifecycle {
                     }
                 }
             }
+            let fallback = if sideband_upstream_id.is_none() {
+                eligibility.prefer(&mut candidates, |_| true)
+            } else {
+                None
+            };
             let started = Instant::now();
-            let mut filtered = execute_filter_pipeline(
-                pipeline.filters_for(kind.provider()),
-                &ctx,
-                &principal,
-                candidates,
-            );
+            let filters = pipeline.filters_for(kind.provider());
+            let mut filtered = execute_filter_pipeline(filters, &ctx, &principal, candidates);
+            if filtered.failure.is_none()
+                && filtered.candidates.is_empty()
+                && let Some(pool) = fallback
+            {
+                filtered = execute_filter_pipeline(filters, &ctx, &principal, pool);
+            }
             if let Some(observer) = observer.as_ref() {
                 for error in filtered.internal_errors.drain(..) {
                     observer.record_internal_error(error);

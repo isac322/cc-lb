@@ -95,6 +95,80 @@ pub enum CredentialKind {
     Oauth,
 }
 
+/// Restrictions advertised by the token exchange. A matching permission
+/// still depends on the service account's own project and model access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InferenceScope {
+    list: bool,
+    infer: bool,
+}
+
+impl InferenceScope {
+    /// Missing, malformed or unrecognized grants convey no restriction.
+    pub fn from_grant(kind: UpstreamKind, scopes: &[String]) -> Option<Self> {
+        if scopes.is_empty() {
+            return None;
+        }
+        let has = |name| scopes.iter().any(|s| s == name);
+        match kind {
+            UpstreamKind::OpenaiApiKey
+                if scopes
+                    .iter()
+                    .all(|s| s.starts_with("api.") && !s.contains('*')) =>
+            {
+                Some(Self {
+                    list: has("api.model.read"),
+                    infer: has("api.model.request"),
+                })
+            }
+            UpstreamKind::AnthropicApiKey
+                if scopes.iter().all(|s| {
+                    matches!(
+                        s.as_str(),
+                        "workspace:inference"
+                            | "workspace:developer"
+                            | "org:admin"
+                            | "workspace:manage_tunnels"
+                    )
+                }) =>
+            {
+                let infer = has("workspace:inference") || has("workspace:developer");
+                Some(Self { list: infer, infer })
+            }
+            _ => None,
+        }
+    }
+
+    /// Only apply grants to operations covered by their permission contract.
+    pub fn denies(self, path: &str) -> bool {
+        if path == "/v1/models" || path.starts_with("/v1/models/") {
+            !self.list
+        } else {
+            !self.infer
+                && matches!(
+                    path,
+                    "/v1/messages"
+                        | "/v1/messages/count_tokens"
+                        | "/v1/complete"
+                        | "/v1/responses"
+                        | "/v1/responses/compact"
+                        | "/v1/responses/input_tokens"
+                        | "/v1/chat/completions"
+                        | "/v1/completions"
+                        | "/v1/embeddings"
+                        | "/v1/images/generations"
+                        | "/v1/images/edits"
+                        | "/v1/images/variations"
+                        | "/v1/audio/speech"
+                        | "/v1/audio/transcriptions"
+                        | "/v1/audio/translations"
+                        | "/v1/realtime"
+                        | "/v1/realtime/calls"
+                )
+        }
+    }
+}
+
 /// Upstream record kind exposed to router plugins for candidate selection.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

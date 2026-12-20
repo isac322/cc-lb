@@ -15,6 +15,7 @@ use uuid::Uuid;
 use crate::api_key_stops::ApiKeyStops;
 use crate::api_keys::principal_view::PrincipalView;
 use crate::codex_model_catalog::CodexModelCatalogCache;
+use crate::model_support::ModelSupport;
 use crate::traits::{
     NoopPromptCacheObservationSink, NoopSubscriptionQuotaCache, PromptCacheObservationSinkLike,
     SubscriptionQuotaCacheLike,
@@ -27,6 +28,7 @@ pub struct DynamicView {
     pub api_key_stops: Arc<ApiKeyStops>,
     pub upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
     pub codex_model_catalog_cache: Arc<RwLock<CodexModelCatalogCache>>,
+    pub model_support: Arc<ModelSupport>,
     pub subscription_quota_cache: Arc<dyn SubscriptionQuotaCacheLike>,
     pub subscription_quota_routing_max_staleness_secs: u64,
     pub prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
@@ -36,6 +38,7 @@ pub struct DynamicView {
     pub xai_replay_teams: HashMap<Uuid, Uuid>,
     pub generation: u64,
     upstream_records: Vec<UpstreamRecord>,
+    upstream_index: HashMap<Uuid, usize>,
     readiness_summary: OnceLock<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
 }
@@ -47,6 +50,12 @@ pub struct UpstreamReadinessSummary {
 }
 
 impl DynamicView {
+    pub fn upstream_by_id(&self, id: Uuid) -> Option<&UpstreamRecord> {
+        self.upstream_index
+            .get(&id)
+            .map(|&i| &self.upstream_records[i])
+    }
+
     pub fn upstreams_snapshot(&self) -> &[UpstreamRecord] {
         &self.upstream_records
     }
@@ -289,6 +298,7 @@ pub struct DynamicViewBuilder {
     api_key_stops: Option<Arc<ApiKeyStops>>,
     upstream_rate_limit_cache: Option<Arc<RwLock<UpstreamRateLimitCache>>>,
     codex_model_catalog_cache: Option<Arc<RwLock<CodexModelCatalogCache>>>,
+    model_support: Option<Arc<ModelSupport>>,
     subscription_quota_cache: Option<Arc<dyn SubscriptionQuotaCacheLike>>,
     subscription_quota_routing_max_staleness_secs: Option<u64>,
     prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
@@ -311,6 +321,7 @@ impl DynamicViewBuilder {
             api_key_stops: None,
             upstream_rate_limit_cache: None,
             codex_model_catalog_cache: None,
+            model_support: None,
             subscription_quota_cache: None,
             subscription_quota_routing_max_staleness_secs: None,
             prompt_cache_observation_store: None,
@@ -333,6 +344,7 @@ impl DynamicViewBuilder {
             api_key_stops: Some(Arc::clone(&view.api_key_stops)),
             upstream_rate_limit_cache: Some(Arc::clone(&view.upstream_rate_limit_cache)),
             codex_model_catalog_cache: Some(Arc::clone(&view.codex_model_catalog_cache)),
+            model_support: Some(Arc::clone(&view.model_support)),
             subscription_quota_cache: Some(Arc::clone(&view.subscription_quota_cache)),
             subscription_quota_routing_max_staleness_secs: Some(
                 view.subscription_quota_routing_max_staleness_secs,
@@ -374,6 +386,11 @@ impl DynamicViewBuilder {
 
     pub fn upstream_rate_limit_cache(mut self, cache: Arc<RwLock<UpstreamRateLimitCache>>) -> Self {
         self.upstream_rate_limit_cache = Some(cache);
+        self
+    }
+
+    pub fn model_support(mut self, support: Arc<ModelSupport>) -> Self {
+        self.model_support = Some(support);
         self
     }
 
@@ -455,6 +472,7 @@ impl DynamicViewBuilder {
             upstream_rate_limit_cache: self
                 .upstream_rate_limit_cache
                 .unwrap_or_else(|| Arc::new(RwLock::new(UpstreamRateLimitCache::default()))),
+            model_support: self.model_support.unwrap_or_default(),
             codex_model_catalog_cache: self
                 .codex_model_catalog_cache
                 .unwrap_or_else(|| Arc::new(RwLock::new(CodexModelCatalogCache::default()))),
@@ -472,6 +490,12 @@ impl DynamicViewBuilder {
             plan_info_by_upstream: self.plan_info_by_upstream,
             xai_replay_teams: self.xai_replay_teams,
             generation: self.previous_generation.saturating_add(1),
+            upstream_index: self
+                .upstream_records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.id, i))
+                .collect(),
             upstream_records: self.upstream_records,
             readiness_summary,
             has_retryable_plugin_failure: self.has_retryable_plugin_failure,

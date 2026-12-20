@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cc_lb_credential_runtime::{FailurePolicy, MintError};
+use cc_lb_control::model_support::ModelSupport;
+use cc_lb_credential_runtime::{
+    CredentialMinter, FailurePolicy, MintError, MintedCredential, RefreshPolicy,
+};
 use cc_lb_domain::CredentialMode;
 use cc_lb_storage_api::{
     StorageError, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
@@ -169,6 +172,65 @@ impl VertexStatusSink {
             }
         }
         drop(guard);
+    }
+}
+
+/// Publish the grant when the cache installs or invalidates its current bearer.
+pub(crate) struct ReportingWifMinter<M> {
+    minter: M,
+    upstream: UpstreamRecord,
+    model_support: Arc<ModelSupport>,
+}
+
+impl<M> ReportingWifMinter<M> {
+    pub(crate) fn new(
+        minter: M,
+        upstream: UpstreamRecord,
+        model_support: Arc<ModelSupport>,
+    ) -> Self {
+        Self {
+            minter,
+            upstream,
+            model_support,
+        }
+    }
+}
+
+impl<M: CredentialMinter> std::fmt::Debug for ReportingWifMinter<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.minter.fmt(f)
+    }
+}
+
+#[async_trait]
+impl<M: CredentialMinter> CredentialMinter for ReportingWifMinter<M> {
+    async fn mint(&self) -> Result<MintedCredential, MintError> {
+        self.minter.mint().await
+    }
+
+    fn cached_scopes_changed(&self, scopes: &[String], expires_at_unix: u64) {
+        self.model_support
+            .observe_scopes(&self.upstream, scopes, expires_at_unix);
+    }
+
+    fn metric_provider(&self) -> &'static str {
+        self.minter.metric_provider()
+    }
+
+    fn metric_auth_kind(&self) -> &'static str {
+        self.minter.metric_auth_kind()
+    }
+
+    fn quota_project(&self) -> Option<&str> {
+        self.minter.quota_project()
+    }
+
+    fn failure_policy(&self) -> FailurePolicy {
+        self.minter.failure_policy()
+    }
+
+    fn refresh_policy(&self) -> RefreshPolicy {
+        self.minter.refresh_policy()
     }
 }
 
@@ -377,6 +439,7 @@ mod tests {
                     expires_at_unix: 1600,
                     quota_project: None,
                     anthropic_grant: None,
+                    openai_grant: None,
                 });
             }
             self.refreshing.notify_one();

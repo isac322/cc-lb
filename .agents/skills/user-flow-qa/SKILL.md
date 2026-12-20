@@ -64,5 +64,6 @@ Create `references/scenarios/<feature>.md`, then add a row to the Scenario index
 | Principal API-key issuance and revoke | isolated SQLite → admin API → real browser; exact-one issuance under repeated clicks, protected one-time plaintext, and deterministic pending/revoke transitions | `references/scenarios/principal-api-key-issuance.md` |
 | Frontend state boundaries | isolated SQLite/admin API/browser: editor identity and revisions, shared preferences, SSE/render lifecycle, lazy navigation, Audit filters, and work-count counterproof | `references/scenarios/frontend-state-boundaries.md` |
 | WIF billing recovery | upgrade history, identity changes, routing, split verification and UI recovery | `references/scenarios/wif-billing-recovery.md` |
+| Model support | Mixed subscription/API routing, catalog changes, credential rotation and retry | `references/scenarios/model-support.md` |
 
 _Add a row here for every new scenario._

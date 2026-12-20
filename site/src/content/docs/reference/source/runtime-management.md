@@ -104,6 +104,14 @@ Provider-owned state referenced inside a supported HTTP generation request is fo
 
 Admin preflight is separate from client proxy routing: `GET /v1/models` and `POST /v1/messages/count_tokens` (Anthropic), `GET /v1/models` (OpenAI), and `GET /v1beta/models` (Gemini) run as direct upstream probes during key verification.
 
+#### Model and credential selection
+
+For public API requests, cc-lb excludes upstreams with explicit model, feature, or permission restrictions before applying the existing routing policy. It prefers confirmed support over an inconclusive catalog entry when the confirmed candidate is usable. Missing or expired catalogs preserve the usual routing order. A rejected state owner cannot be replaced by an unrelated account.
+
+Model discovery runs alongside regular usage polling. It uses the configured upstream credentials to read provider model metadata and, for native xAI API keys, key access rules. Some providers expose only model names. A successful listing does not establish permission to run inference. A short-lived model rejection applies only to the credential, operation, and model that received it.
+
+On public OpenAI image generation and edit routes, a ChatGPT subscription can serve an explicit selection of the image model used by the pinned Codex client. For other explicit image models, including GPT Image 2.5 and 2.6, configure an OpenAI API key or WIF upstream. These requests can incur API charges. If no eligible upstream remains, cc-lb returns an error. Native Codex requests and built-in tools keep their existing behavior.
+
 #### Anthropic endpoint reference
 
 | Method | Client path | Credentials |

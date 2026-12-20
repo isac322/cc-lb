@@ -963,6 +963,7 @@ impl Fixture {
             organization_metadata: self.storage_dyn.clone(),
             plan_tiers: self.storage_dyn.clone(),
             prompt_cache_observations: self.storage_dyn.clone(),
+            meta: self.storage_dyn.clone(),
             anthropic_compatibility_kv: self.storage_dyn.clone(),
             audit: Some(self.storage_dyn.clone()),
             federation: None,

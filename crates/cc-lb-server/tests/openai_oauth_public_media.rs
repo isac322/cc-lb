@@ -116,7 +116,7 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
         "/backend-api/codex/images/edits" => {
             axum::Json(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]})).into_response()
         }
-        "/backend-api/codex/images/generations" => {
+        "/v1/images/generations" | "/backend-api/codex/images/generations" => {
             // The backend ignores `stream` and always answers with JSON.
             axum::Json(json!({"created":1,"data":[{"b64_json":"ZmFrZQ=="}]})).into_response()
         }
@@ -211,6 +211,62 @@ pub(crate) async fn setup(s: &common::TestServer, f: &Fake, c: &reqwest::Client)
 }
 
 #[tokio::test]
+async fn public_image_model_filters_mixed_credentials_before_first_dispatch() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    let upstream = spawn().await;
+    let client = reqwest::Client::new();
+    setup(&server, &upstream, &client).await;
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        "admin-token",
+        json!({
+            "name": "image-platform",
+            "kind": "openai_api_key",
+            "base_url": upstream.base.trim_end_matches("/backend-api/codex"),
+        }),
+        common::FixtureCredential::ApiKey("sk-test-control"),
+    )
+    .await;
+
+    for (model, expected) in [
+        ("gpt-image-2", "/backend-api/codex/images/generations"),
+        ("gpt-image-2.6-sunburst", "/v1/images/generations"),
+        ("gpt-image-2.6-flare", "/v1/images/generations"),
+        ("gpt-image-2.5-sunburst", "/v1/images/generations"),
+        ("gpt-image-2.5-flare", "/v1/images/generations"),
+    ] {
+        upstream.state.0.lock().unwrap().clear();
+        let request = json!({"model":model,"prompt":"a red square"});
+        let response = client
+            .post(format!(
+                "http://{}/openai/v1/images/generations",
+                server.proxy_addr
+            ))
+            .bearer_auth(&server.managed_key.plaintext)
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{model}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["data"][0]["b64_json"], "ZmFrZQ==");
+        let calls = upstream.state.0.lock().unwrap();
+        let mut images = calls
+            .iter()
+            .filter(|call| call.0.ends_with("/images/generations"));
+        let call = images.next().expect("image dispatch");
+        assert_eq!(call.0, expected, "first dispatch for {model}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&call.3).unwrap()["model"],
+            model
+        );
+        assert!(images.next().is_none(), "duplicate dispatch for {model}");
+    }
+}
+
+#[tokio::test]
 async fn openai_oauth_public_media_and_realtime_contract() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let f = spawn().await;
@@ -246,7 +302,7 @@ async fn openai_oauth_public_media_and_realtime_contract() {
             s.proxy_addr
         ))
         .bearer_auth(key)
-        .json(&json!({"model":"x","prompt":"p","stream":true}))
+        .json(&json!({"model":"gpt-image-2","prompt":"p","stream":true}))
         .send()
         .await
         .unwrap();

@@ -1114,6 +1114,7 @@ impl DispatchFixture {
             organization_metadata: storage.clone(),
             plan_tiers: storage.clone(),
             prompt_cache_observations: storage.clone(),
+            meta: storage.clone(),
             anthropic_compatibility_kv: storage.clone(),
             audit: Some(storage_dyn.clone()),
             federation: None,
@@ -1148,6 +1149,7 @@ impl DispatchFixture {
             organization_metadata: storage.clone(),
             plan_tiers: storage.clone(),
             prompt_cache_observations: storage.clone(),
+            meta: storage.clone(),
             anthropic_compatibility_kv: Arc::new(CountingCompatibilityKvStore {
                 inner: storage.clone(),
                 reads: latest_version_reads.clone(),

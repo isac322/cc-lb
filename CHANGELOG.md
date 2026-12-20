@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Breaking
 
+- Public OpenAI image generation and editing now require an eligible API key or WIF upstream when you select a model other than the Codex client's image model. Configure API access for GPT Image 2.5 and 2.6. These requests can use API credits or incur charges. Public API routing also excludes upstreams with known model, feature, or credential restrictions.
+
 - If your client reads cc-lb's local rate-limit headers on OpenAI or Gemini routes, switch from the Anthropic header names to `x-ratelimit-*` for OpenAI or `x-cc-lb-ratelimit-*` for Gemini and parse reset values as durations in seconds. Anthropic retains its `anthropic-ratelimit-*` headers and timestamp resets.
 - Local OpenAI and Gemini authentication and streaming failures use provider-specific error formats instead of Anthropic-style responses. Provider errors retain their own semantics. Oversized OpenAI and Gemini requests still return HTTP `413`, now with the matching provider's error envelope. If your client inspects the body, parse the matching provider's format instead of assuming the Anthropic format. ([#1138](https://github.com/isac322/cc-lb/pull/1138)) ([#1424](https://github.com/isac322/cc-lb/pull/1424))
 - `GET /admin/health/state` is removed; use `/readyz` and authenticated `GET /admin/v1/status` for readiness and status. ([#1386](https://github.com/isac322/cc-lb/pull/1386))

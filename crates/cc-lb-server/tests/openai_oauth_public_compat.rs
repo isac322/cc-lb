@@ -1472,7 +1472,7 @@ async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwrit
         ))
         .bearer_auth(&server.managed_key.plaintext)
         .header("user-agent", "python-urllib/3.12")
-        .json(&json!({"model": "gpt-image-2.5", "prompt": "a red square"}))
+        .json(&json!({"model": "gpt-image-2", "prompt": "a red square"}))
         .send()
         .await
         .unwrap();
@@ -1487,7 +1487,7 @@ async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwrit
         .bearer_auth(&server.managed_key.plaintext)
         .header("originator", "custom-originator")
         .header("user-agent", "custom-client/2.0")
-        .json(&json!({"model": "gpt-image-2.5", "prompt": "a blue square"}))
+        .json(&json!({"model": "gpt-image-2", "prompt": "a blue square"}))
         .send()
         .await
         .unwrap();
@@ -1534,7 +1534,7 @@ async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwrit
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let rows = sqlx::query(
-            "SELECT client_app FROM request_events_v1 WHERE model = 'gpt-image-2.5' ORDER BY id ASC",
+            "SELECT client_app FROM request_events_v1 WHERE model = 'gpt-image-2' ORDER BY id ASC",
         )
         .fetch_all(&pool)
         .await

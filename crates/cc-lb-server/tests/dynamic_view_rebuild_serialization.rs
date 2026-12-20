@@ -508,6 +508,7 @@ async fn fixture() -> Fixture {
         organization_metadata: storage.clone(),
         plan_tiers: storage.clone(),
         prompt_cache_observations: storage.clone(),
+        meta: storage.clone(),
         anthropic_compatibility_kv: storage.clone(),
         audit: None,
         federation: None,

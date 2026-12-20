@@ -12,7 +12,7 @@ pub use google_iam::{
 };
 pub use minter::{
     AnthropicGrant, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES, MintError,
-    MintedCredential, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
-    TransportError,
+    MintedCredential, OpenaiGrant, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse,
+    TokenTransport, TransportError,
 };
 pub use registry::CredentialRegistry;

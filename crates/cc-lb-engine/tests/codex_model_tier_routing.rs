@@ -110,7 +110,7 @@ impl UpstreamDispatch for MockDispatcher {
                 MockReply::Json(
                     StatusCode::OK,
                     json!({
-                        "id": "resp_ok",
+                        "id": format!("resp_{}", upstream_id.simple()),
                         "object": "response",
                         "status": "completed",
                         "service_tier": "default",
@@ -145,6 +145,155 @@ fn oauth_upstream(id: Uuid, name: &str) -> UpstreamRecord {
         enabled: true,
         ..UpstreamRecord::default()
     }
+}
+
+fn api_upstream(id: Uuid) -> UpstreamRecord {
+    UpstreamRecord {
+        id,
+        name: format!("platform-{id}"),
+        enabled: true,
+        kind: UpstreamKind::OpenaiApiKey,
+        ..Default::default()
+    }
+}
+
+fn public_post(path: &str, body: Value) -> Request<Bytes> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("x-api-key", managed_api_key())
+        .header(CONTENT_TYPE, "application/json")
+        .body(Bytes::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
+    request
+}
+
+#[tokio::test]
+async fn image_retry_never_reintroduces_incompatible_subscription() {
+    let oauth = Uuid::from_u128(1);
+    let api = Uuid::from_u128(2);
+    let wif = Uuid::from_u128(3);
+    let mut federated = api_upstream(wif);
+    federated.credential_mode = cc_lb_storage_api::CredentialMode::Wif;
+    let dispatcher = Arc::new(MockDispatcher::new(HashMap::from([
+        (api, vec![MockReply::RateLimit]),
+        (
+            wif,
+            vec![MockReply::Json(
+                StatusCode::OK,
+                json!({"data":[{"b64_json":"YQ=="}]}),
+            )],
+        ),
+    ])));
+    let lifecycle = build_lifecycle(
+        vec![
+            federated,
+            api_upstream(api),
+            oauth_upstream(oauth, "subscription"),
+        ],
+        Default::default(),
+        vec![],
+        dispatcher.clone(),
+        None,
+    )
+    .await;
+    let request = public_post(
+        "/v1/images/generations",
+        json!({"model":"gpt-image-2.6-flare","prompt":"red"}),
+    );
+    let (status, _, _) = send(&lifecycle, request).await;
+    assert_eq!(dispatcher.seen_upstreams(), [api, wif]);
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn explicit_image_selection_without_platform_never_dispatches() {
+    let dispatcher = Arc::new(MockDispatcher::new(HashMap::new()));
+    let lifecycle = build_lifecycle(
+        vec![oauth_upstream(Uuid::new_v4(), "subscription")],
+        Default::default(),
+        vec![],
+        dispatcher.clone(),
+        None,
+    )
+    .await;
+    for path in ["/v1/images/generations", "/v1/images/edits"] {
+        let (status, _, _) = send(
+            &lifecycle,
+            public_post(path, json!({"model":"gpt-image-2.5-flare","prompt":"red"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(dispatcher.seen_upstreams().is_empty());
+}
+
+#[tokio::test]
+async fn model_evidence_changes_selection_without_losing_cold_fallback() {
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let dispatcher = Arc::new(MockDispatcher::new(HashMap::new()));
+    let lifecycle = build_lifecycle(
+        vec![api_upstream(b), api_upstream(a)],
+        Default::default(),
+        vec![],
+        dispatcher.clone(),
+        None,
+    )
+    .await;
+    let request = || {
+        public_post(
+            "/v1/responses",
+            json!({"model":"new-model","input":"hi","store":false}),
+        )
+    };
+    let holder = lifecycle.dynamic_view();
+    let view = holder.load();
+    let support = &view.model_support;
+    support.observe_catalog(&api_upstream(b), &json!({"data":[{"id":"new-model"}]}), NOW);
+    assert_eq!(send(&lifecycle, request()).await.0, StatusCode::OK);
+    support.observe_catalog(&api_upstream(a), &json!({"data":[{"id":"unrelated"}]}), NOW);
+    assert_eq!(send(&lifecycle, request()).await.0, StatusCode::OK);
+    support.observe_catalog(&api_upstream(a), &json!({"data":[{"id":"new-model"}]}), NOW);
+    assert_eq!(send(&lifecycle, request()).await.0, StatusCode::OK);
+    assert_eq!(dispatcher.seen_upstreams(), [a, b, a]);
+}
+
+#[tokio::test]
+async fn explicit_model_rejection_isolated_to_that_upstream_and_operation() {
+    let a = Uuid::from_u128(1);
+    let b = Uuid::from_u128(2);
+    let dispatcher = Arc::new(MockDispatcher::new(HashMap::from([(
+        a,
+        vec![MockReply::Json(
+            StatusCode::NOT_FOUND,
+            json!({"error":{"code":"model_not_found","param":"model","message":"not found"}}),
+        )],
+    )])));
+    let lifecycle = build_lifecycle(
+        vec![api_upstream(a), api_upstream(b)],
+        Default::default(),
+        vec![],
+        dispatcher.clone(),
+        None,
+    )
+    .await;
+    let request = |model| {
+        public_post(
+            "/v1/responses",
+            json!({"model":model,"input":"hi","store":false}),
+        )
+    };
+    assert_eq!(
+        send(&lifecycle, request("missing")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(send(&lifecycle, request("missing")).await.0, StatusCode::OK);
+    assert_eq!(send(&lifecycle, request("other")).await.0, StatusCode::OK);
+    assert_eq!(dispatcher.seen_upstreams(), [a, b, a]);
 }
 
 async fn build_lifecycle(
@@ -189,6 +338,35 @@ async fn build_lifecycle(
             .await
             .expect("sqlite in-memory"),
     );
+    cc_lb_storage_api::MetaStore::initialize(affinity_store.as_ref())
+        .await
+        .unwrap();
+    for record in view
+        .upstreams_snapshot()
+        .iter()
+        .filter(|r| r.kind == UpstreamKind::OpenaiApiKey)
+    {
+        cc_lb_storage_api::UpstreamStore::create(
+            affinity_store.as_ref(),
+            cc_lb_storage_api::UpstreamCreate {
+                id: record.id,
+                name: record.name.clone(),
+                kind: record.kind,
+                base_url: None,
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
     let mut lifecycle = Lifecycle::new_with_dynamic_view(
         managed_authn(PRINCIPAL),
         Arc::new(DynamicViewHolder::new(view)),
