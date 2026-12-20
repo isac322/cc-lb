@@ -231,6 +231,19 @@ for (const { width, hasUsage } of [
     await fixtures.poll(null);
     await expect(rejection.getByText(reason, { exact: true })).toBeVisible();
     await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(1);
+    const controls = await sdk.read(openCouponDialog);
+    expect(controls).toMatchObject([{ open: true }]);
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...openCouponDialog, ref },
+      action: 'setOpen',
+      args: [false],
+    })).toEqual({ ok: true });
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => sdk.read(openCouponDialog)).toHaveLength(0);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'dialog', key: 'open', source: 'agent',
+    }));
     expect(claims).toEqual([{
       account_id: accountId,
       organization_id: null,

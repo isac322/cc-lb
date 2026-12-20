@@ -1,4 +1,5 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { checkPattern } from '@ui-sdk/core/testing';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSdkUser } from '../../lib/test-utils/ui-sdk';
@@ -175,5 +176,29 @@ describe('Select', () => {
     });
     expect(trigger.textContent).toContain('Korean');
     expect(onChange).toHaveBeenCalledTimes(1);
+
+    await user.keyboard('{ArrowDown}');
+    const listbox = await screen.findByRole('listbox', { name: 'Locale' });
+    expect(trigger.getAttribute('aria-controls')).toBe(listbox.id);
+    // This select moves DOM focus into its popup rather than using
+    // aria-activedescendant on the trigger.
+    await checkPattern(listbox, 'listbox');
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByRole('option', { selected: true })).toEqual([
+      screen.getByRole('option', { name: 'Korean' }),
+    ]);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('listbox')).toBeNull());
+
+    const [locale] = await agent.query({ kind: 'select', text: 'Locale' });
+    expect(locale).toMatchObject({ open: false, value: 'ko-KR' });
+    await agent.act([
+      { ref: locale!.ref, action: 'setValue', args: ['en-US'] },
+    ]);
+    expect(trigger.textContent).toContain('English');
+    expect(onChange.mock.calls).toEqual([['ko-KR'], ['en-US']]);
+    expect(agent.snapshot()).toContainEqual(
+      expect.objectContaining({ ref: locale!.ref, value: 'en-US' }),
+    );
   });
 });

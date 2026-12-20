@@ -454,9 +454,21 @@ test.describe('WarmupCard', () => {
     await page.getByTestId('warmup-history-button').click();
     await expect(page.getByTestId('warmup-history-drawer')).toBeVisible();
     await expect.poll(() => fixtures.warmupAttemptRequests()).toBe(1);
-    await expect
-      .poll(() => uiSdkFor(page).read({ component: 'dialog', label: 'Warm-up history' }))
-      .toMatchObject([{ open: true }]);
+    const sdk = uiSdkFor(page);
+    const drawer = { component: 'dialog', label: 'Warm-up history' };
+    await expect.poll(() => sdk.read(drawer)).toMatchObject([{ open: true }]);
+    const controls = await sdk.read(drawer);
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...drawer, ref },
+      action: 'setOpen',
+      args: [false],
+    })).toEqual({ ok: true });
+    await expect(page.getByTestId('warmup-history-drawer')).toBeHidden();
+    await expect.poll(() => sdk.read({ ...drawer, state: { open: true } })).toHaveLength(0);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'dialog', key: 'open', source: 'agent',
+    }));
   });
 
   test('Scenario 2: Fire-now confirm + 200 success', async ({ page }, testInfo) => {

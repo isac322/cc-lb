@@ -2,6 +2,7 @@
 // and API key), so the paths differ in choreography, not in how a single
 // concept is rendered.
 
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Radio, RadioIndicator } from '@ui-sdk/react/radio';
 import {
   Check,
@@ -963,7 +964,7 @@ export function ChoiceCard({
   onClick: () => void;
 }) {
   return (
-    <button
+    <SdkButton
       type="button"
       onClick={onClick}
       className={cx(
@@ -998,7 +999,7 @@ export function ChoiceCard({
         className="size-4 shrink-0 text-text-faint"
         aria-hidden="true"
       />
-    </button>
+    </SdkButton>
   );
 }
 

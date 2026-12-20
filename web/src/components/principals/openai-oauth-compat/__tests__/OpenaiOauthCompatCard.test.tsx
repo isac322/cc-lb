@@ -9,6 +9,7 @@ import {
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as queries from '../../../../lib/queries';
+import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
 import { OpenaiOauthCompatCard } from '../OpenaiOauthCompatCard';
 
 const mockPrincipal: queries.Principal = {
@@ -93,7 +94,8 @@ describe('OpenaiOauthCompatCard', () => {
     expect(screen.getByLabelText('Sampling controls details')).toBeDefined();
   });
 
-  it('stays read-only and claims no server value when the policy is unavailable', () => {
+  it('stays read-only and claims no server value when the policy is unavailable', async () => {
+    const sdk = createSdkTestAgent();
     vi.spyOn(queries, 'useConfigEditor').mockReturnValue({
       data: undefined,
       isLoading: false,
@@ -119,9 +121,19 @@ describe('OpenaiOauthCompatCard', () => {
         .getByRole('button', { name: 'Reset to defaults' })
         .hasAttribute('disabled'),
     ).toBe(true);
+    const [store] = await sdk.query({
+      kind: 'select',
+      text: 'Store requests marked true',
+    });
+    expect(store).toMatchObject({ disabled: true, actions: [] });
+    await expect(
+      sdk.act([{ ref: store!.ref, action: 'setValue', args: ['reject'] }]),
+    ).rejects.toThrow(/disabled|takes no setValue/i);
+    expect(mutate).not.toHaveBeenCalled();
   });
 
   it('confirms the 30-day retention before enabling transcription', async () => {
+    const sdk = createSdkTestAgent();
     renderCard();
     const user = userEvent.setup();
     await user.click(
@@ -137,6 +149,23 @@ describe('OpenaiOauthCompatCard', () => {
     expect(
       await screen.findByText('Enable audio transcription?'),
     ).toBeDefined();
+    const [review] = await sdk.query({
+      kind: 'dialog',
+      text: 'Enable audio transcription?',
+    });
+    expect(review).toMatchObject({ open: true });
+    await sdk.act([{ ref: review!.ref, action: 'press', args: ['Cancel'] }]);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(mutate).not.toHaveBeenCalled();
+
+    await user.click(
+      screen.getByRole('combobox', { name: 'Audio transcription' }),
+    );
+    await user.click(
+      await within(screen.getByTestId('select-popup')).findByRole('option', {
+        name: 'Enabled',
+      }),
+    );
     await user.click(
       screen.getByRole('button', { name: 'Enable transcription' }),
     );
@@ -154,8 +183,18 @@ describe('OpenaiOauthCompatCard', () => {
   });
 
   it('saves only the changed override keys merged with existing overrides', async () => {
+    const sdk = createSdkTestAgent();
     renderCard();
     const user = userEvent.setup();
+    const [store] = await sdk.query({
+      kind: 'select',
+      text: 'Store requests marked true',
+    });
+    await sdk.act([{ ref: store!.ref, action: 'setValue', args: ['coerce'] }]);
+    expect(sdk.snapshot()).toContainEqual(
+      expect.objectContaining({ ref: store!.ref, value: 'coerce' }),
+    );
+    expect(mutate).not.toHaveBeenCalled();
 
     await user.click(
       screen.getByRole('combobox', { name: 'Store requests marked true' }),

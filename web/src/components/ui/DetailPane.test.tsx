@@ -1,35 +1,45 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { checkPattern } from '@ui-sdk/core/testing';
+import { useState } from 'react';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 import { DetailHeader, DetailPane, DetailSection } from './DetailPane';
 
 afterEach(cleanup);
 
 function renderPane(onEnabledChange = vi.fn()) {
-  return render(
-    <DetailPane
-      header={
-        <DetailHeader
-          backLabel="All things"
-          onBack={() => {}}
-          title="thing-1"
-          titleId="thing-title"
-          id="id-1"
-          idLabel="Thing ID"
-          enabled
-          onEnabledChange={onEnabledChange}
-          onDelete={() => {}}
-        />
-      }
-    >
-      <DetailSection title="Primary">body</DetailSection>
-      <DetailSection title="Secondary" collapsible>
-        hidden body
-      </DetailSection>
-      <DetailSection title="Opened" collapsible defaultOpen>
-        open body
-      </DetailSection>
-    </DetailPane>,
-  );
+  function Pane() {
+    const [enabled, setEnabled] = useState(true);
+    return (
+      <DetailPane
+        header={
+          <DetailHeader
+            backLabel="All things"
+            onBack={() => {}}
+            title="thing-1"
+            titleId="thing-title"
+            id="id-1"
+            idLabel="Thing ID"
+            enabled={enabled}
+            onEnabledChange={(next) => {
+              onEnabledChange(next);
+              setEnabled(next);
+            }}
+            onDelete={() => {}}
+          />
+        }
+      >
+        <DetailSection title="Primary">body</DetailSection>
+        <DetailSection title="Secondary" collapsible>
+          hidden body
+        </DetailSection>
+        <DetailSection title="Opened" collapsible defaultOpen>
+          open body
+        </DetailSection>
+      </DetailPane>
+    );
+  }
+
+  return render(<Pane />);
 }
 
 describe('DetailPane', () => {
@@ -63,10 +73,21 @@ describe('DetailPane', () => {
     expect(opened?.open).toBe(true);
   });
 
-  test('the enabled switch reports the requested state', () => {
+  test('the enabled switch reports the requested state', async () => {
     const onEnabledChange = vi.fn();
     renderPane(onEnabledChange);
-    fireEvent.click(screen.getByRole('switch', { name: 'Enabled' }));
+    const toggle = screen.getByRole('switch', {
+      name: 'Enabled',
+      checked: true,
+    });
+    fireEvent.click(toggle);
     expect(onEnabledChange).toHaveBeenCalledWith(false);
+    expect(
+      screen.getByRole('switch', { name: 'Enabled', checked: false }),
+    ).toBe(toggle);
+
+    await checkPattern(toggle, 'switch');
+    expect(onEnabledChange.mock.calls).toEqual([[false], [true], [false]]);
+    expect(document.activeElement).toBe(toggle);
   });
 });

@@ -1487,6 +1487,34 @@ test('UI-02 preserves the real stale-revision 409 toggle behavior', async ({
         sdk.read({ component: 'switch', label: 'Toggle cache keepalive' }),
       )
       .toMatchObject([{ component: 'switch', checked: true }]);
+
+    if (PHASE === 'candidate') {
+      // Unlike the card switch, this switch edits only a local draft.
+      await page.getByTestId('cache-keepalive-card').getByRole('button', {
+        name: 'Settings',
+        exact: true,
+      }).click();
+      const settings = page.getByRole('dialog', { name: 'Cache keepalive settings' });
+      const draft = settings.getByRole('switch', { name: 'Cache keepalive enabled' });
+      await expect(draft).toBeChecked();
+      const target = { component: 'switch', label: 'Cache keepalive enabled' };
+      await expect.poll(() => sdk.read(target)).toMatchObject([{ checked: true }]);
+      const [{ ref }] = await sdk.read(target);
+      expect(await sdk.act({
+        target: { ...target, ref, state: { checked: true } },
+        action: 'setChecked',
+        args: [false],
+      })).toEqual({ ok: true });
+      await expect(draft).not.toBeChecked();
+      await expect.poll(() => sdk.read({ ...target, ref })).toMatchObject([{ checked: false }]);
+      expect(await sdk.changes()).toContainEqual({
+        ref, component: 'switch', key: 'checked', source: 'agent', reason: 'imperative',
+      });
+      await page.keyboard.press('Escape');
+      await expect(settings).toBeHidden();
+      await expect(toggle).toBeChecked();
+      await toggle.focus();
+    }
   }
 });
 
@@ -1523,6 +1551,8 @@ test('UI-04 verifies 21 wire horizon/filter combinations and all three UI horizo
 }) => {
   const filters = ['all', 'renewed', 'scheduled', 'capped', 'expired', 'not_tracked', 'error'] as const;
   const first = await openDrawer(page);
+  const sdk = uiSdkFor(page);
+  const inspectSdk = PHASE === 'candidate' && await sdk.available();
   for (const horizon of CURSOR_HORIZONS) {
     const browser = horizon === '24h' ? first : await selectHorizon(page, horizon);
     expect(browser.status()).toBe(200);
@@ -1538,7 +1568,19 @@ test('UI-04 verifies 21 wire horizon/filter combinations and all three UI horizo
       body.rows.map(({ id, state }) => ({ id, state })),
     );
     await expect.poll(() => visibleIds(page)).toEqual(groupedIds(body.groups, body.rows));
-    await expect(horizonRadio(page, horizon === 'all' ? 'All time' : horizon)).toBeChecked();
+    const horizonLabel = horizon === 'all' ? 'All time' : horizon;
+    await expect(horizonRadio(page, horizonLabel)).toBeChecked();
+    if (inspectSdk) {
+      const selected = { component: 'radio', label: 'Time range', selectedLabel: horizonLabel };
+      await expect.poll(() => sdk.read(selected)).toMatchObject([{ component: 'radio' }]);
+      if (horizon !== '24h') {
+        const [{ ref }] = await sdk.read(selected);
+        const selections = (await sdk.changes()).filter((change) =>
+          change.ref === ref && change.component === 'radio' && change.key === 'value' &&
+          change.source === 'mouse' && change.reason === 'item-press');
+        expect(selections).toHaveLength(horizon === '7d' ? 1 : 2);
+      }
+    }
     // The drawer shows visible sessions; the server still supports the original filter matrix.
     for (const filter of filters) {
       const params = new URLSearchParams({ horizon });

@@ -12,18 +12,14 @@ import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs';
 import {
   ArrowDown,
   ArrowUp,
-  ArrowUpDown,
   ArrowUpRight,
   Ban,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   KeyRound,
   Plus,
-  Search,
-  SlidersHorizontal,
   Trash2,
   Unlink,
   X,
@@ -54,9 +50,11 @@ import {
   DetailSectionGrid,
 } from '../components/ui/DetailPane';
 import {
+  EntityFilter,
   EntityList,
   type EntityListView,
   type EntityListViewConfig,
+  EntityToolbar,
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
@@ -74,7 +72,6 @@ import {
   Hint,
   IconButton,
   INPUT_CLASS,
-  INPUT_SM_CLASS,
   Modal,
   Notice,
   SECTION_LINK_CLASS,
@@ -331,9 +328,6 @@ function PrincipalSidebarToolbar({
   }) => void;
   onClearFacets: () => void;
 }) {
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [sortOpen, setSortOpen] = useState(false);
-
   const activeLabels = [
     status === 'disabled'
       ? 'Disabled'
@@ -350,234 +344,62 @@ function PrincipalSidebarToolbar({
           : null,
   ].filter((x): x is string => x !== null);
 
-  const sortLabel = sort === 'active' ? 'Most active' : 'Name';
-
   return (
-    <div
-      className="flex flex-col gap-2"
-      data-testid="principal-sidebar-toolbar"
+    <EntityToolbar<PrincipalSort>
+      entity="principal"
+      query={q}
+      onSearch={(q) => onChange({ q })}
+      activeLabels={activeLabels}
+      onClear={onClearFacets}
+      sort={{
+        value: sort,
+        label: sort === 'active' ? 'Most active' : 'Name',
+        options: [
+          { id: 'name', label: 'Name (A–Z)' },
+          { id: 'active', label: 'Most active' },
+        ],
+        onChange: (sort) => onChange({ sort }),
+      }}
     >
-      <label className="relative block">
-        <span className="sr-only">Search principals</span>
-        <Search
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
-        />
-        <input
-          type="search"
-          value={q}
-          placeholder="Search principals"
-          onChange={(e) => onChange({ q: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && q !== '') {
-              e.preventDefault();
-              onChange({ q: '' });
-            }
-          }}
-          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
-          data-testid="entity-list-search"
-        />
-      </label>
-
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-            <PopoverTrigger
-              type="button"
-              data-testid="principal-filter-trigger"
-              className={cx(
-                buttonClassName(
-                  activeLabels.length > 0 ? 'secondary' : 'ghost',
-                  'sm',
-                ),
-                'h-7 px-2 max-md:h-10',
-              )}
-            >
-              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-              <span>Filter</span>
-            </PopoverTrigger>
-            <PopoverContent
-              align="start"
-              sideOffset={6}
-              data-testid="principal-filter-popover"
-              className="glass-strong z-50 w-64 rounded-md p-2.5 shadow-overlay outline-none"
-            >
-              <div className="space-y-2.5">
-                <div>
-                  <div className="px-2 pb-1 text-overline text-text-faint">
-                    Status
-                  </div>
-                  {(
-                    [
-                      { id: 'all', label: 'All statuses' },
-                      { id: 'enabled', label: 'Enabled only' },
-                      {
-                        id: 'disabled',
-                        label:
-                          disabledCount > 0
-                            ? `Disabled only (${disabledCount})`
-                            : 'Disabled only',
-                      },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() =>
-                        onChange({ filter: 'all', status: opt.id })
-                      }
-                      className={cx(
-                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                        status === opt.id
-                          ? 'bg-selected font-medium text-text'
-                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      {status === opt.id ? (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="border-t border-row pt-2">
-                  <div className="px-2 pb-1 text-overline text-text-faint">
-                    Kind
-                  </div>
-                  {(
-                    [
-                      { id: 'all', label: 'Any kind' },
-                      { id: 'human', label: 'Human' },
-                      { id: 'machine', label: 'Machine' },
-                      { id: 'admin', label: 'Admin' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => onChange({ filter: 'all', kind: opt.id })}
-                      className={cx(
-                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                        kind === opt.id
-                          ? 'bg-selected font-medium text-text'
-                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      {kind === opt.id ? (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="border-t border-row pt-2">
-                  <div className="px-2 pb-1 text-overline text-text-faint">
-                    Policy
-                  </div>
-                  {(
-                    [
-                      { id: 'all', label: 'Any policy' },
-                      { id: 'restricted', label: 'Restricted access' },
-                      { id: 'keepalive', label: 'Keepalive active' },
-                      { id: 'compat', label: 'OpenAI compat overrides' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() =>
-                        onChange({ filter: 'all', policy: opt.id })
-                      }
-                      className={cx(
-                        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                        policy === opt.id
-                          ? 'bg-selected font-medium text-text'
-                          : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                      )}
-                    >
-                      <span>{opt.label}</span>
-                      {policy === opt.id ? (
-                        <Check className="size-3.5" aria-hidden="true" />
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </PopoverContent>
-          </Popover>
-
-          {activeLabels.length > 0 ? (
-            <span
-              data-testid="principal-active-filter-pill"
-              className="inline-flex h-6 max-w-[9.5rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
-              title={activeLabels.join(' · ')}
-            >
-              <span className="truncate">{activeLabels.join(' · ')}</span>
-              <button
-                type="button"
-                aria-label="Clear active filters"
-                onClick={onClearFacets}
-                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
-              >
-                <X className="size-3" aria-hidden="true" />
-              </button>
-            </span>
-          ) : null}
-        </div>
-
-        <Popover open={sortOpen} onOpenChange={setSortOpen}>
-          <PopoverTrigger
-            type="button"
-            data-testid="principal-sort-trigger"
-            className={cx(
-              buttonClassName('ghost', 'sm'),
-              'h-7 shrink-0 px-2 max-md:h-10',
-            )}
-          >
-            <ArrowUpDown className="size-3.5" aria-hidden="true" />
-            <span className="text-text-muted">
-              Sort: <span className="font-medium text-text">{sortLabel}</span>
-            </span>
-          </PopoverTrigger>
-          <PopoverContent
-            align="end"
-            sideOffset={6}
-            data-testid="principal-sort-popover"
-            className="glass-strong z-50 w-44 rounded-md p-1.5 shadow-overlay outline-none"
-          >
-            {(
-              [
-                { id: 'name', label: 'Name (A–Z)' },
-                { id: 'active', label: 'Most active' },
-              ] as const
-            ).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => {
-                  onChange({ sort: opt.id });
-                  setSortOpen(false);
-                }}
-                className={cx(
-                  'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
-                  sort === opt.id
-                    ? 'bg-selected font-medium text-text'
-                    : 'text-text-muted hover:bg-hover-bg hover:text-text',
-                )}
-              >
-                <span>{opt.label}</span>
-                {sort === opt.id ? (
-                  <Check className="size-3.5" aria-hidden="true" />
-                ) : null}
-              </button>
-            ))}
-          </PopoverContent>
-        </Popover>
-      </div>
-    </div>
+      <EntityFilter<PrincipalStatusFilter>
+        title="Status"
+        value={status}
+        onChange={(status) => onChange({ filter: 'all', status })}
+        options={[
+          { id: 'all', label: 'All statuses' },
+          { id: 'enabled', label: 'Enabled only' },
+          {
+            id: 'disabled',
+            label:
+              disabledCount > 0
+                ? `Disabled only (${disabledCount})`
+                : 'Disabled only',
+          },
+        ]}
+      />
+      <EntityFilter<PrincipalKindFilter>
+        title="Kind"
+        value={kind}
+        onChange={(kind) => onChange({ filter: 'all', kind })}
+        options={[
+          { id: 'all', label: 'Any kind' },
+          { id: 'human', label: 'Human' },
+          { id: 'machine', label: 'Machine' },
+          { id: 'admin', label: 'Admin' },
+        ]}
+      />
+      <EntityFilter<PrincipalPolicyFilter>
+        title="Policy"
+        value={policy}
+        onChange={(policy) => onChange({ filter: 'all', policy })}
+        options={[
+          { id: 'all', label: 'Any policy' },
+          { id: 'restricted', label: 'Restricted access' },
+          { id: 'keepalive', label: 'Keepalive active' },
+          { id: 'compat', label: 'OpenAI compat overrides' },
+        ]}
+      />
+    </EntityToolbar>
   );
 }
 

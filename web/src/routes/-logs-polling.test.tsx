@@ -828,17 +828,19 @@ describe('logs polling surfaces', () => {
     await user.click(screen.getByRole('button', { name: /^Filters\s*1$/ }));
     const [kind] = await sdk.query({ kind: 'select', text: 'Kind' });
     expect(kind?.actions).toContain('setValue');
-    routeState.navigate.mockImplementationOnce(
-      ({ search }: { search: typeof routeState.search }) => {
-        routeState.search = search;
-        // The new query key gets a fresh response; keep both kinds to test row filtering.
-        routeState.recent = {
-          ...routeState.recent,
-          data: pageFromEvents(historyEvents),
-        };
-        view.rerenderLogs();
-      },
-    );
+    const applyFilter = ({ search }: { search: typeof routeState.search }) => {
+      routeState.search = search;
+      // Each query key gets a fresh response; keep both kinds to test row filtering.
+      routeState.recent = {
+        ...routeState.recent,
+        data: pageFromEvents(historyEvents),
+      };
+      view.rerenderLogs();
+    };
+    routeState.navigate
+      .mockImplementationOnce(applyFilter)
+      .mockImplementationOnce(applyFilter)
+      .mockImplementationOnce(applyFilter);
     await sdk.act([{ ref: kind!.ref, action: 'setValue', args: ['messages'] }]);
 
     expect(routeState.navigate).toHaveBeenCalledWith(
@@ -852,6 +854,32 @@ describe('logs polling surfaces', () => {
     expect(routeState.recentCalls.at(-1)?.filters.event_kind).toBe('messages');
     expect(routeState.histogramCalls.at(-1)?.event_kind).toBe('messages');
     expect(routeState.liveCalls.at(-1)?.event_kind).toBe('messages');
+
+    const [errors] = await sdk.query({ kind: 'toggle', text: 'Errors only' });
+    expect(errors).toMatchObject({
+      pressed: false,
+      actions: expect.arrayContaining(['setPressed']),
+    });
+    await sdk.act([{ ref: errors!.ref, action: 'setPressed', args: [true] }]);
+    expect(
+      screen
+        .getByRole('button', { name: 'Errors only' })
+        .getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(screen.queryByText('messages-request')).toBeNull();
+    expect(routeState.recentCalls.at(-1)?.filters).toMatchObject({
+      event_kind: 'messages',
+      status_class: 'errors',
+    });
+    expect(routeState.histogramCalls.at(-1)).toMatchObject({
+      event_kind: 'messages',
+      status_class: 'errors',
+    });
+    expect(routeState.liveCalls.at(-1)).not.toHaveProperty('status_class');
+
+    await sdk.act([{ ref: errors!.ref, action: 'setPressed', args: [false] }]);
+    expect(await screen.findByText('messages-request')).toBeDefined();
+    expect(routeState.recentCalls.at(-1)?.filters.status_class).toBeUndefined();
   });
 
   test('keeps history and live renewals in All kinds and removes them on Messages', async () => {

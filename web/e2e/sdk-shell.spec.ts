@@ -147,6 +147,20 @@ for (const viewport of [
     await expect(suggestions.getByRole('option', { name: 'Go to Overview', exact: true })).toBeVisible();
     await expectResult(upstream.name, upstream.name, `upstream-${upstream.name}`);
     await expectResult(principal.name, principal.name, `principal-${principal.name}`);
+    const command = { component: 'command', label: paletteName };
+    // An exact item label is resolved to its command ID by the SDK agent.
+    expect(await sdk.act({ target: command, action: 'setQuery', args: ['go to plug'] })).toEqual({ ok: true });
+    await expect(search).toHaveValue('go to plug');
+    await expect(options).toHaveText(['Go to Plugins']);
+    const changes = await sdk.changes();
+    expect(changes).toContainEqual(expect.objectContaining({
+      component: 'command', key: 'query', source: 'agent',
+    }));
+    // Change history crosses the browser boundary, including for text inputs.
+    for (const change of changes) {
+      expect(Object.keys(change).sort()).toEqual(['component', 'key', 'reason', 'ref', 'source']);
+    }
+    await expect(page).toHaveURL(/\/connect$/);
     await search.fill('zzzz-no-matching-command');
     await expect(palette.getByText('No matches found.', { exact: true })).toBeVisible();
     await expect(options).toHaveCount(0);

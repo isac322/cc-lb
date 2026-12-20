@@ -14,6 +14,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import { type PluginEntry, type PluginReference, qk } from '../../lib/queries';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { PluginDetail } from './PluginDetail';
 
 const clients: QueryClient[] = [];
@@ -231,6 +232,50 @@ test('QA-10: a stale usage error retains references with a busy Retry until refr
   ).toBeDefined();
   expect(screen.queryAllByRole('alert')).toHaveLength(0);
   expect(referenceRequest).toHaveBeenCalledTimes(3);
+});
+
+test('SDK usage retry cannot issue another request while the last good references remain visible', async () => {
+  const sdk = createSdkTestAgent();
+  const recovery = Promise.withResolvers<Response>();
+  const referenceRequest = vi
+    .fn<() => Promise<Response>>()
+    .mockResolvedValueOnce(usageResponse())
+    .mockResolvedValueOnce(json({ message: 'Usage unavailable' }, 503))
+    .mockReturnValueOnce(recovery.promise);
+  stubApi(referenceRequest);
+  const client = renderDetail();
+  await screen.findByRole('link', { name: 'Production principal' });
+
+  await act(async () => {
+    await client.refetchQueries({ queryKey: qk.pluginReferences(plugin.id) });
+  });
+  expect((await screen.findByRole('status')).textContent).toContain(
+    'Could not refresh plugin usage',
+  );
+  const [retry] = await sdk.query({ kind: 'button', text: 'Retry' });
+  expect(retry?.actions).toContain('press');
+  await sdk.act([{ ref: retry!.ref, action: 'press' }]);
+
+  await waitFor(() => {
+    expect(sdk.snapshot()).toContainEqual(
+      expect.objectContaining({ ref: retry!.ref, disabled: true, actions: [] }),
+    );
+  });
+  expect(
+    screen.getByRole('link', { name: 'Production principal' }),
+  ).toBeDefined();
+  await expect(sdk.act([{ ref: retry!.ref, action: 'press' }])).rejects.toThrow(
+    /disabled|nothing to press/i,
+  );
+  expect(referenceRequest).toHaveBeenCalledTimes(3);
+
+  await act(async () => recovery.resolve(usageResponse([])));
+  expect(await screen.findByText(emptyMessage)).toBeDefined();
+  expect(
+    screen.queryByRole('link', { name: 'Production principal' }),
+  ).toBeNull();
+  const remaining = await sdk.query({ kind: 'button', text: 'Retry' });
+  expect(remaining.filter(({ offPage }) => !offPage)).toEqual([]);
 });
 
 test('a healthy empty usage response still explains that the plugin is unused', async () => {

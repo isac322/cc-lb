@@ -398,13 +398,36 @@ test.describe('Upstream quota history series browser behavior (mock API)', () =>
     await expectSelectedQuotaHistoryRange(page, '7d');
 
     fixtures.showSeriesData();
-    const seriesCountBeforeRecovery = fixtures.seriesRequests.length;
+    const seriesRequestsBeforeRecovery = [...fixtures.seriesRequests];
     await quotaHistoryRange(page, '24h').click();
-    await expect
-      .poll(() => fixtures.seriesRequests.length)
-      .toBeGreaterThan(seriesCountBeforeRecovery);
+    await expect.poll(() => fixtures.seriesRequests.find(
+      (bounds) => !seriesRequestsBeforeRecovery.includes(bounds) &&
+        bounds.untilUnixSecs - bounds.sinceUnixSecs === 86_400,
+    )).toBeDefined();
     await expect(chart).toBeVisible();
     await expectSelectedQuotaHistoryRange(page, '24h');
+    await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
+
+    const beforeAgent = fixtures.seriesRequests.length;
+    const sdk = uiSdkFor(page);
+    const range = { component: 'radio', label: 'Quota history range' };
+    const controls = await sdk.read(range);
+    expect(controls).toMatchObject([{ actions: expect.arrayContaining(['setValue']) }]);
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...range, ref },
+      action: 'setValue',
+      args: ['6h'],
+    })).toEqual({ ok: true });
+    await expect(quotaHistoryRange(page, '6h')).toBeChecked();
+    await expect.poll(() => fixtures.seriesRequests.slice(beforeAgent).some(
+      bounds => bounds.untilUnixSecs - bounds.sinceUnixSecs === 21_600,
+    )).toBe(true);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'radio', key: 'value', source: 'agent',
+    }));
+    await expect(chart).toBeVisible();
+    await expectSelectedQuotaHistoryRange(page, '6h');
     await expect(quotaSection.getByText('No data in range')).toHaveCount(0);
     expect(pageErrors).toEqual([]);
   });

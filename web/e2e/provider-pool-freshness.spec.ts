@@ -468,6 +468,23 @@ test(`7d pool tooltip follows exact minutes through changes and outages at ${wid
   await control.press('ArrowLeft');
   await expect(tooltip).toContainText('44% used');
   await expect(card.locator('[data-slot="pool-quota-legend-used"]')).toHaveText('64%');
+
+  const ranges = await selectedRange('1h');
+  expect(ranges).toHaveLength(1);
+  const ref = ranges[0]!.ref;
+  expect(await sdk.act({
+    target: { component: 'radio', label: 'Usage range', ref },
+    action: 'setValue',
+    args: ['7d'],
+  })).toEqual({ ok: true });
+  await expect.poll(() => selectedRange('7d')).toHaveLength(1);
+  await expect(control).toHaveAttribute('aria-valuemin', String(start / 60));
+  await control.press('Home');
+  await control.press('ArrowRight');
+  await expect(tooltip).toContainText('20% used');
+  expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+    ref, component: 'radio', key: 'value', source: 'agent',
+  }));
   expect(aggregateRequests).toEqual([]);
   expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 });

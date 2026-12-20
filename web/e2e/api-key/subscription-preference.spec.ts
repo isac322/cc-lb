@@ -186,11 +186,20 @@ function undoFor(page: Page, message: string) {
 
 async function setPreference(page: Page, checked: boolean): Promise<void> {
   await expect(page.getByRole('switch', { name: SWITCH_NAME, exact: true })).toBeEnabled();
-  expect(await uiSdkFor(page).act({
-    target: PREFERENCE_SWITCH,
+  const sdk = uiSdkFor(page);
+  const switches = await sdk.read(PREFERENCE_SWITCH);
+  expect(switches).toMatchObject([{ checked: !checked }]);
+  const ref = switches[0]!.ref;
+  const agentChecks = async () => (await sdk.changes()).filter(
+    (change) => change.ref === ref && change.key === 'checked' && change.source === 'agent',
+  ).length;
+  const before = await agentChecks();
+  expect(await sdk.act({
+    target: { ...PREFERENCE_SWITCH, ref },
     action: 'setChecked',
     args: [checked],
   })).toMatchObject({ ok: true });
+  await expect.poll(agentChecks).toBeGreaterThan(before);
 }
 
 async function expectPersisted(

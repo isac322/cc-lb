@@ -43,15 +43,26 @@ describe('Hint', () => {
     expect(screen.getByText('Tooltip Content')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Run action' })).toBe(trigger);
     expect(document.activeElement).toBe(trigger);
-    expect(await agent.query({ kind: 'tooltip', text: 'Run action' })).toEqual([
+    const hints = await agent.query({ kind: 'tooltip', text: 'Run action' });
+    expect(hints).toEqual([
       expect.objectContaining({ component: 'tooltip', open: true }),
     ]);
+    const [hint] = hints;
 
     await user.pointer({ target: trigger, keys: '[/MouseLeft]' });
     expect(onClick).toHaveBeenCalledOnce();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
     expect(document.activeElement).toBe(trigger);
+
+    await agent.act([{ ref: hint!.ref, action: 'setOpen', args: [true] }]);
+    const tooltip = screen.getByRole('tooltip');
+    expect(trigger.getAttribute('aria-describedby')).toBe(tooltip.id);
+    expect(tooltip.textContent).toBe('Tooltip Content');
+    expect(document.activeElement).toBe(trigger);
+    await agent.act([{ ref: hint!.ref, action: 'setOpen', args: [false] }]);
+    await waitFor(() => expect(screen.queryByRole('tooltip')).toBeNull());
+    expect(onClick).toHaveBeenCalledOnce();
   });
 
   it.each([

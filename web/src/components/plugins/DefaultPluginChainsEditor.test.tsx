@@ -368,6 +368,7 @@ afterEach(() => {
 
 test('renders Router and Shape sections and inserts, reorders, and removes default router entries', async () => {
   const user = createSdkUser();
+  const { sdk } = user;
   const client = makeClient();
   render(
     <QueryClientProvider client={client}>
@@ -377,6 +378,19 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
 
   await screen.findByText('subscription-preference');
   expect(screen.getByText('Step 1')).toBeTruthy();
+
+  const [addFilter] = await sdk.query({ kind: 'popover', text: 'Add filter' });
+  expect(addFilter).toMatchObject({ open: false });
+  await sdk.act([{ ref: addFilter!.ref, action: 'setOpen', args: [true] }]);
+  const review = screen.getByRole('dialog', { name: 'Add filter' });
+  expect(
+    within(review)
+      .getByRole('button', { name: /subscription-preference/ })
+      .hasAttribute('disabled'),
+  ).toBe(true);
+  await sdk.act([{ ref: addFilter!.ref, action: 'setOpen', args: [false] }]);
+  expect(screen.queryByRole('dialog', { name: 'Add filter' })).toBeNull();
+  expect(recordedCalls.some(({ method }) => method === 'POST')).toBe(false);
 
   await user.click(screen.getByRole('button', { name: 'Add filter' }));
   const picker = await screen.findByRole('dialog', { name: 'Add filter' });

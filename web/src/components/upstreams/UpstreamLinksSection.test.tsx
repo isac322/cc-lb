@@ -8,6 +8,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { Upstream } from '../../lib/api';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { UpstreamLinksSection } from './UpstreamLinksSection';
 
 function makeUpstream(overrides: Partial<Upstream> = {}): Upstream {
@@ -37,6 +38,7 @@ afterEach(() => {
 });
 
 test('subscription upstream links existing API credit upstream inline, jumps, unlinks, and launches WIF create-and-link', async () => {
+  const agent = createSdkTestAgent();
   const calls: Array<{ method: string; url: string; body?: unknown }> = [];
   vi.stubGlobal(
     'fetch',
@@ -81,6 +83,12 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     kind: 'anthropic_api_key',
     credential_mode: 'wif',
   });
+  const apiKeyPeer = makeUpstream({
+    id: 'u-key-1',
+    name: 'Anthropic API Credits',
+    kind: 'anthropic_api_key',
+    credential_mode: 'stored_secret',
+  });
   const onSelectUpstream = vi.fn();
   const onCreateAndLinkWif = vi.fn();
   const onCreateAndLinkApiKey = vi.fn();
@@ -111,7 +119,7 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
     <QueryClientProvider client={qc}>
       <UpstreamLinksSection
         upstream={sub}
-        allUpstreams={[sub, wifPeer]}
+        allUpstreams={[sub, apiKeyPeer, wifPeer]}
         canUpdate
         canCreate
         wifRuntimeEnabled
@@ -126,16 +134,28 @@ test('subscription upstream links existing API credit upstream inline, jumps, un
 
   expect(screen.getByText('Linked API credits')).toBeTruthy();
   const panel = await screen.findByTestId('link-api-credits-panel');
+  const picker = 'Credit upstream to link';
+  expect(await agent.query({ kind: 'select', text: picker })).toEqual([
+    expect.objectContaining({ value: apiKeyPeer.id }),
+  ]);
+  await agent.act([{ ref: picker, action: 'setValue', args: [wifPeer.id] }]);
+  expect(within(panel).getByRole('combobox').textContent).toContain(
+    'Anthropic WIF Credits',
+  );
+  expect(calls.some((c) => c.method === 'POST')).toBe(false);
   fireEvent.click(within(panel).getByTestId('confirm-link-upstream-btn'));
 
   await vi.waitFor(() => {
     expect(
-      calls.some(
+      calls.find(
         (c) =>
           c.method === 'POST' &&
           c.url.endsWith('/admin/v1/upstreams/u-sub-1/links'),
-      ),
-    ).toBe(true);
+      )?.body,
+    ).toEqual({
+      target_upstream_id: wifPeer.id,
+      relation: 'subscription_credits',
+    });
   });
 
   // Launch WIF and API key create-and-link callbacks.

@@ -20,6 +20,7 @@ import type { Upstream } from '../lib/queries';
 import * as queries from '../lib/queries';
 import { pendingQuery } from '../lib/test-utils/hook-results';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
+import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
 import { Route } from './upstreams';
 
@@ -1468,7 +1469,8 @@ describe('/upstreams quota request cadence', () => {
     });
   });
 
-  test('reads the shared persisted preset and writes it on selection', () => {
+  test('reads the shared persisted preset and writes it on selection', async () => {
+    const sdk = createSdkTestAgent();
     window.localStorage.setItem('cclb.timeRange', '24h');
     const first = renderRoute();
     expect(
@@ -1487,6 +1489,23 @@ describe('/upstreams quota request cadence', () => {
     expect(
       vi.mocked(queries.useSubscriptionQuotaSeries).mock.calls.at(-1)?.[0],
     ).toMatchObject({ rangeSecs: 21600, bucketSecs: 60 });
+
+    const [range] = await sdk.query({
+      kind: 'radio',
+      text: 'Quota history range',
+    });
+    expect(range).toMatchObject({
+      value: '6h',
+      actions: expect.arrayContaining(['setValue']),
+    });
+    await sdk.act([{ ref: range!.ref, action: 'setValue', args: ['7d'] }]);
+    expect(
+      screen.getByRole('radio', { name: '7d' }).getAttribute('aria-checked'),
+    ).toBe('true');
+    expect(window.localStorage.getItem('cclb.timeRange')).toBe('7d');
+    expect(
+      vi.mocked(queries.useSubscriptionQuotaSeries).mock.calls.at(-1)?.[0],
+    ).toMatchObject({ rangeSecs: 604800, bucketSecs: 1800 });
   });
 });
 

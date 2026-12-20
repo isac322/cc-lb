@@ -1,11 +1,8 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { checkPattern, settle } from '@ui-sdk/core/testing';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  checkSdkPattern,
-  createSdkUser,
-  settleSdk,
-} from '../../lib/test-utils/ui-sdk';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { Button, ConfirmDialog, Modal } from './primitives';
 
 afterEach(cleanup);
@@ -110,9 +107,9 @@ describe('Modal geometry and slots (D1-D6)', () => {
     expect(document.activeElement).toBe(opener);
     await user.keyboard('{Enter}');
     const dialog = await screen.findByRole('dialog', { name: 'Edit settings' });
-    await settleSdk();
+    await act(settle);
 
-    await checkSdkPattern(dialog, 'dialog');
+    await checkPattern(dialog, 'dialog');
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).toBeNull();
       expect(document.activeElement).toBe(opener);
@@ -137,7 +134,7 @@ describe('Modal geometry and slots (D1-D6)', () => {
     const dialog = await screen.findByRole('dialog', {
       name: 'Saving settings',
     });
-    await settleSdk();
+    await act(settle);
     expect(dialog.contains(document.activeElement)).toBe(true);
     const close = screen.getByRole('button', { name: 'Close dialog' });
     await user.keyboard('{Escape}');
@@ -235,6 +232,23 @@ describe('ConfirmDialog sizing and slots (D1-D3)', () => {
     const cancel = screen.getByRole('button', { name: 'Cancel' });
     await waitFor(() => expect(document.activeElement).toBe(cancel));
     await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    });
+    expect(onConfirm).not.toHaveBeenCalled();
+
+    await user.click(opener);
+    const alert = await screen.findByRole('alertdialog', {
+      name: 'Remove settings?',
+      description: 'This cannot be undone.',
+    });
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Cancel' }),
+      ),
+    );
+    await checkPattern(alert, 'alertdialog');
     await waitFor(() => {
       expect(screen.queryByRole('alertdialog')).toBeNull();
       expect(document.activeElement).toBe(opener);

@@ -6,6 +6,7 @@
 import type { Page } from '@playwright/test';
 import type { ApiKeyAccess, Upstream } from '../../src/lib/api';
 import { apiKey, expect, openUpstream, test } from './harness';
+import { uiSdkFor } from '../ui-sdk';
 
 const UNAUTHORIZED = {
   kind: 'status',
@@ -258,6 +259,13 @@ test.describe('Access', () => {
     await access(page).getByRole('button', { name: 'Change workspace' }).click();
     await access(page).getByRole('combobox', { name: 'Workspace' }).click();
     await page.getByRole('option', { name: /Staging/ }).click();
+    const sdk = uiSdkFor(page);
+    const workspace = { component: 'select', label: 'Workspace' };
+    await expect.poll(() => sdk.read({ ...workspace, state: { value: 'wrkspc_01Stag00bb' } })).toHaveLength(1);
+    expect(await sdk.act({ target: workspace, action: 'setOpen', args: [true] })).toEqual({ ok: true });
+    await expect(page.getByRole('option', { name: /Staging/, selected: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(access(page).getByRole('combobox', { name: 'Workspace' })).toBeFocused();
     const put = page.waitForRequest(
       (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
     );

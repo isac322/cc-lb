@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PrincipalDefaultLimit } from '../../lib/queries';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { LimitsEditor } from './LimitsEditor';
 
 const formatter = new Intl.NumberFormat();
@@ -130,6 +131,24 @@ describe('LimitsEditor', () => {
     await user.keyboard('{ArrowDown}');
     expect(windowInput.value).toBe(formatter.format(604_799));
     await expectSaved({ window_secs: 604_799 });
+  });
+
+  it('changes the window through the SDK and saves the resulting limit', async () => {
+    const sdk = createSdkTestAgent();
+    const { expectSaved } = renderEditor();
+    const [windowField] = await sdk.query({
+      kind: 'number-input',
+      text: 'Window (sec)',
+    });
+    expect(windowField).toMatchObject({ value: 60 });
+
+    await sdk.act([
+      { ref: windowField!.ref, action: 'setValue', args: [604_800] },
+    ]);
+    expect(sdk.snapshot()).toContainEqual(
+      expect.objectContaining({ ref: windowField!.ref, value: 604_800 }),
+    );
+    await expectSaved({ window_secs: 604_800 });
   });
 
   it('floors a fractional request cap when saving', async () => {

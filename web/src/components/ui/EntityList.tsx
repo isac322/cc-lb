@@ -3,7 +3,15 @@
 // enough to need it, a result line while filtered, and a single-tab-stop
 // list of compact two-line rows. Selection is a neutral fill plus the name
 // in full ink (DESIGN.md selection language); never an edge or a stripe.
-import { Search } from 'lucide-react';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTrigger,
+} from '@ui-sdk/react/popover';
+import { ArrowUpDown, Check, Search, SlidersHorizontal, X } from 'lucide-react';
 import {
   type KeyboardEvent,
   type ReactNode,
@@ -12,7 +20,14 @@ import {
   useRef,
   useState,
 } from 'react';
-import { Button, cx, INPUT_SM_CLASS, PageHeader, Skeleton } from './primitives';
+import {
+  Button,
+  buttonClassName,
+  cx,
+  INPUT_SM_CLASS,
+  PageHeader,
+  Skeleton,
+} from './primitives';
 import { Select, type SelectOption } from './Select';
 
 /** Lists shorter than this get no toolbar: with a handful of rows it is noise. */
@@ -183,6 +198,184 @@ function RowSkeleton({ testId }: { testId: string }) {
   );
 }
 
+function EntitySearch({
+  noun,
+  value,
+  onChange,
+}: {
+  noun: string;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <label className="relative block">
+      <span className="sr-only">Search {noun}</span>
+      <Search
+        aria-hidden="true"
+        strokeWidth={1.75}
+        className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+      />
+      <Input
+        type="search"
+        value={value}
+        placeholder={`Search ${noun}`}
+        onValueChange={onChange}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape' && value) {
+            event.preventDefault();
+            onChange('');
+          }
+        }}
+        className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
+        data-testid="entity-list-search"
+      />
+    </label>
+  );
+}
+
+type Choices<T extends string> = {
+  value: T;
+  options: readonly { id: T; label: string }[];
+  onChange: (value: T) => void;
+};
+
+function Options<T extends string>({
+  value,
+  options,
+  onChange,
+  close,
+}: Choices<T> & { close?: boolean }) {
+  const Option = close ? PopoverClose : SdkButton;
+  return options.map(({ id, label }) => (
+    <Option
+      key={id}
+      type="button"
+      onClick={() => void onChange(id)}
+      className={cx(
+        'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+        value === id
+          ? 'bg-selected font-medium text-text'
+          : 'text-text-muted hover:bg-hover-bg hover:text-text',
+      )}
+    >
+      <span>{label}</span>
+      {value === id ? <Check className="size-3.5" aria-hidden="true" /> : null}
+    </Option>
+  ));
+}
+
+export function EntityFilter<T extends string>({
+  title,
+  ...choices
+}: Choices<T> & { title: string }) {
+  return (
+    <div className="not-first:border-t not-first:border-row not-first:pt-2">
+      <div className="px-2 pb-1 text-overline text-text-faint">{title}</div>
+      <Options {...choices} />
+    </div>
+  );
+}
+
+export function EntityToolbar<T extends string>({
+  entity,
+  query,
+  onSearch,
+  activeLabels,
+  onClear,
+  sort,
+  children,
+}: {
+  entity: 'principal' | 'upstream';
+  query: string;
+  onSearch: (query: string) => void;
+  activeLabels: string[];
+  onClear: () => void;
+  sort: Choices<T> & { label: string };
+  children: ReactNode;
+}) {
+  const upstream = entity === 'upstream';
+  const summary = activeLabels.join(' · ');
+  return (
+    <div
+      className="flex flex-col gap-2"
+      data-testid={`${entity}-sidebar-toolbar`}
+    >
+      <EntitySearch noun={`${entity}s`} value={query} onChange={onSearch} />
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Popover>
+            <PopoverTrigger
+              type="button"
+              data-testid={`${entity}-filter-trigger`}
+              className={cx(
+                buttonClassName(summary ? 'secondary' : 'ghost', 'sm'),
+                'h-7 px-2 max-md:h-10',
+              )}
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Filter</span>
+            </PopoverTrigger>
+            <PopoverContent
+              align="start"
+              sideOffset={6}
+              data-testid={`${entity}-filter-popover`}
+              className="glass-strong z-50 w-64 rounded-md p-2.5 shadow-overlay outline-none"
+            >
+              <div className="space-y-2.5">{children}</div>
+            </PopoverContent>
+          </Popover>
+          {summary ? (
+            <span
+              data-testid={`${entity}-active-filter-pill`}
+              className={cx(
+                'inline-flex h-6 items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text',
+                upstream ? 'max-w-[11rem]' : 'max-w-[9.5rem]',
+              )}
+              title={summary}
+            >
+              <span className="truncate">{summary}</span>
+              <SdkButton
+                type="button"
+                aria-label="Clear active filters"
+                onClick={() => void onClear()}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </SdkButton>
+            </span>
+          ) : null}
+        </div>
+        <Popover>
+          <PopoverTrigger
+            type="button"
+            data-testid={`${entity}-sort-trigger`}
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'h-7 shrink-0 px-2 max-md:h-10',
+            )}
+          >
+            <ArrowUpDown className="size-3.5" aria-hidden="true" />
+            <span className="text-text-muted">
+              Sort: <span className="font-medium text-text">{sort.label}</span>
+            </span>
+          </PopoverTrigger>
+          <PopoverContent
+            align="end"
+            sideOffset={6}
+            data-testid={`${entity}-sort-popover`}
+            className={cx(
+              'glass-strong z-50 rounded-md p-1.5 shadow-overlay outline-none',
+              upstream ? 'w-48' : 'w-44',
+            )}
+          >
+            <Options {...sort} close />
+          </PopoverContent>
+        </Popover>
+      </div>
+    </div>
+  );
+}
+
 function Toolbar<F extends string, S extends string>({
   noun,
   toolbar,
@@ -193,28 +386,11 @@ function Toolbar<F extends string, S extends string>({
   const { view, filterOptions, sortOptions, onViewChange } = toolbar;
   return (
     <div className="flex flex-col gap-2">
-      <label className="relative block">
-        <span className="sr-only">Search {noun}</span>
-        <Search
-          aria-hidden="true"
-          strokeWidth={1.75}
-          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
-        />
-        <input
-          type="search"
-          value={view.q}
-          placeholder={`Search ${noun}`}
-          onChange={(e) => onViewChange({ q: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape' && view.q !== '') {
-              e.preventDefault();
-              onViewChange({ q: '' });
-            }
-          }}
-          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
-          data-testid="entity-list-search"
-        />
-      </label>
+      <EntitySearch
+        noun={noun}
+        value={view.q}
+        onChange={(q) => onViewChange({ q })}
+      />
       {/* From md, auto tracks: each select starts at its label's width and
       the two share what is left, so "Needs attention first" fits a 360px
       pane. On phones they read as one quiet line under the search, filter

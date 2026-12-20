@@ -11,6 +11,7 @@ import type {
   UsageBucket,
   UpstreamKeyUsageResponse,
 } from '../../src/lib/api';
+import { uiSdkFor } from '../ui-sdk';
 import { apiKey, expect, openUpstream, test } from './harness';
 
 type RouteEnvelope = (
@@ -257,6 +258,24 @@ test.describe('API usage card', () => {
     await expect(tooltip).toContainText('$2.5000 (1 unpriced)');
     await expect(tooltip.getByText('ts', { exact: true })).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+    const sdk = uiSdkFor(page);
+    const metric = { component: 'radio', label: 'Metric' };
+    const controls = await sdk.read({ ...metric, selectedLabel: 'Cost' });
+    expect(controls).toHaveLength(1);
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...metric, ref },
+      action: 'setValue',
+      args: ['tokens'],
+    })).toEqual({ ok: true });
+    await expect(card(page).getByRole('radio', { name: 'Tokens' })).toBeChecked();
+    await expect(reading('ordinary')).toHaveText('ordinary100');
+    await expect(reading('ts')).toHaveText('ts100');
+    await expect(legend).not.toContainText('$');
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'radio', key: 'value', source: 'agent',
+    }));
   });
 
   // UI-U-05, UI-U-13: reported key usage, strip cells, "Other" model.

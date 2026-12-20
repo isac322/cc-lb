@@ -133,7 +133,9 @@ for (const viewport of [
       await page.screenshot({ path: testInfo.outputPath(`plugin-catalog-stale-warning-${viewport.width}-${theme}.png`) });
 
       state.registry = 'populated';
-      await warning.getByRole('button', { name: 'Retry', exact: true }).click();
+      const staleRetry = warning.getByRole('button', { name: 'Retry', exact: true });
+      await expect(staleRetry).toBeEnabled();
+      await staleRetry.click();
       await expect(warning).toHaveCount(0);
       await (
         viewport.width < 768
@@ -171,4 +173,14 @@ test('Healthy empty plugin registry remains a genuine empty library', async ({ p
   await expect(page.getByRole('alert')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
+
+  const sdk = uiSdkFor(page);
+  const target = { component: 'document-tabs', label: 'Plugins views' };
+  expect(await sdk.act({ target, action: 'setValue', args: ['defaults'] })).toEqual({ ok: true });
+  await expect(page.getByRole('tab', { name: /^Default chains/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(page).toHaveURL(/tab=defaults/);
+  await expect(page.getByTestId('plugin-count-slot')).toHaveCount(0);
+  expect(await sdk.act({ target, action: 'setValue', args: ['library'] })).toEqual({ ok: true });
+  await expect(page.getByRole('cell', { name: 'No plugins uploaded.', exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
 });

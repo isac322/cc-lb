@@ -5,9 +5,11 @@ import {
   screen,
   within,
 } from '@testing-library/react';
+import { type ObservedChange, observe } from '@ui-sdk/core/observe';
+import { checkPattern } from '@ui-sdk/core/testing';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { checkSdkPattern, createSdkUser } from '../../lib/test-utils/ui-sdk';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { Tabs, tabPanelProps } from './Tabs';
 
 const EXTERNAL_ITEMS = [
@@ -16,13 +18,16 @@ const EXTERNAL_ITEMS = [
   { value: 'last', label: 'Last' },
 ] as const;
 
+type ExternalTab = (typeof EXTERNAL_ITEMS)[number]['value'];
+
 function TabsWithExternalPanels({
   activation,
+  initialValue = 'first',
 }: {
   activation?: 'automatic' | 'manual';
+  initialValue?: ExternalTab;
 }) {
-  const [value, setValue] =
-    useState<(typeof EXTERNAL_ITEMS)[number]['value']>('first');
+  const [value, setValue] = useState<ExternalTab>(initialValue);
 
   return (
     <div data-testid="external-tabs">
@@ -162,7 +167,60 @@ describe('Tabs', () => {
     expect(panel.id).toBe('external-panel-first');
     expect(panel.getAttribute('aria-labelledby')).toBe(tab.id);
 
-    await checkSdkPattern(screen.getByTestId('external-tabs'), 'tabs');
+    await checkPattern(screen.getByTestId('external-tabs'), 'tabs');
+  });
+
+  it('selects external panels through the SDK without activating disabled tabs', async ({
+    onTestFinished,
+  }) => {
+    const { sdk } = createSdkUser();
+    const changes = vi.fn<(change: ObservedChange) => void>();
+    onTestFinished(observe(changes));
+    render(<TabsWithExternalPanels initialValue="last" />);
+
+    const label = 'External panels';
+    const component = 'document-tabs';
+    const first = screen.getByRole('tab', { name: 'First' });
+    const last = screen.getByRole('tab', { name: 'Last', selected: true });
+    const unavailable = screen.getByRole('tab', { name: 'Unavailable' });
+    expect(first.tabIndex).toBe(-1);
+    expect(last.tabIndex).toBe(0);
+    expect(unavailable.tabIndex).toBe(-1);
+    expect(unavailable).toHaveProperty('disabled', true);
+    expect(await sdk.query({ kind: component, text: label })).toEqual([
+      expect.objectContaining({
+        label,
+        value: 'last',
+        actions: ['setValue'],
+      }),
+    ]);
+
+    const choose = (value: ExternalTab) =>
+      sdk.act([{ ref: label, action: 'setValue', args: [value] }]);
+    const result = await choose('first');
+    expect(result.steps[0]?.changes).toContainEqual(
+      expect.objectContaining({ component, key: 'value', value: 'first' }),
+    );
+    const panel = screen.getByRole('tabpanel', { name: 'First' });
+    expect(screen.getByRole('tab', { name: 'First', selected: true })).toBe(
+      first,
+    );
+    expect(first.getAttribute('aria-controls')).toBe(panel.id);
+    expect(panel.getAttribute('aria-labelledby')).toBe(first.id);
+
+    await expect(choose('disabled')).rejects.toThrow(/Unavailable.*disabled/);
+    expect(screen.getByRole('tabpanel', { name: 'First' })).toBe(panel);
+    expect(screen.queryByRole('tabpanel', { name: 'Unavailable' })).toBeNull();
+    expect(changes).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        component,
+        key: 'value',
+        previous: 'last',
+        value: 'first',
+        reason: 'imperative',
+        source: 'agent',
+      }),
+    );
   });
 
   it('moves manual focus past disabled tabs without selecting until activation', async () => {
@@ -177,6 +235,13 @@ describe('Tabs', () => {
     await user.keyboard('{ArrowRight}');
     expect(document.activeElement).toBe(last);
     expect(screen.getByRole('tabpanel', { name: 'First' })).not.toBeNull();
+    expect(user.sdk.snapshot()).toContainEqual(
+      expect.objectContaining({
+        component: 'document-tabs',
+        label: 'External panels',
+        value: 'first',
+      }),
+    );
 
     await user.keyboard('{Enter}');
     expect(screen.getByRole('tab', { name: 'Last', selected: true })).toBe(

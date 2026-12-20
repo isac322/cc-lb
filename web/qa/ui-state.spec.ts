@@ -336,13 +336,33 @@ test('reads Connect and Settings and preserves keyboard selection and focus', as
   const output = main.getByRole('radiogroup', { name: 'Setup output format' });
   const prompt = output.getByRole('radio', { name: 'Agent prompt', exact: true });
   const manual = output.getByRole('radio', { name: 'Manual snippets', exact: true });
-  await expectSdk(page, { component: 'radio', label: 'Setup output format', selectedLabel: 'Agent prompt' });
+  const format = { component: 'radio', label: 'Setup output format' };
+  await expectSdk(page, { ...format, selectedLabel: 'Agent prompt' });
   await prompt.press('ArrowRight');
   await expect(manual).toBeFocused();
   await expect(manual).toBeChecked();
-  await expect(main.getByRole('heading', { name: 'Codex CLI prompt', exact: true })).toHaveCount(0);
-  await expectSdk(page, { component: 'radio', label: 'Setup output format', selectedLabel: 'Manual snippets' });
+  const codexPrompt = main.getByRole('heading', { name: 'Codex CLI prompt', exact: true });
+  await expect(codexPrompt).toHaveCount(0);
+  await expectSdk(page, { ...format, selectedLabel: 'Manual snippets' });
   await admin.expectRead('/admin/v1/status');
+  if (!baseline) {
+    const sdk = uiSdkFor(page);
+    const [control] = await sdk.read({ ...format, selectedLabel: 'Manual snippets' });
+    expect(control.actions).toContain('setValue');
+    const { ref } = control;
+    expect(await sdk.act({
+      target: { ...format, ref, selectedLabel: 'Manual snippets' },
+      action: 'setValue',
+      args: ['prompt'],
+    })).toEqual({ ok: true });
+    await expect(prompt).toBeChecked();
+    await expect(codexPrompt).toBeVisible();
+    await expectSdk(page, { ...format, ref, selectedLabel: 'Agent prompt' });
+    expect(await sdk.changes()).toEqual(expect.arrayContaining([
+      { ref, component: 'radio', key: 'value', source: 'keyboard', reason: 'list-navigation' },
+      { ref, component: 'radio', key: 'value', source: 'agent', reason: 'imperative' },
+    ]));
+  }
 
   await admin.open('/settings');
   await expect(main.getByRole('heading', { name: 'Configuration', exact: true })).toBeVisible();

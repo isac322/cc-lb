@@ -347,6 +347,21 @@ for (const transport of ['direct', 'forward', 'redirect'] as const) {
         detailResponses.push({ kind: 'event', id, status: response.status(), body: response.status() === 200 ? await response.json() : await response.text() });
         await observeDialog(kind === 'renewal' ? 'renewal' : 'ordinary', 'Request detail');
       }
+      if (splitDrawer && await sdk.available()) {
+        // All detail reads and their browser assertions are complete. Dismiss
+        // the verified drawer without triggering a second detail request.
+        const target = { component: 'dialog', label: 'Request detail', state: { open: true } };
+        const [control] = await sdk.read(target);
+        expect(control.actions).toContain('setOpen');
+        const { ref } = control;
+        expect(await sdk.act({ target: { ...target, ref }, action: 'setOpen', args: [false] }))
+          .toEqual({ ok: true });
+        await expect(page.getByRole('dialog', { name: 'Request detail' })).toBeHidden();
+        await expect(page.getByRole('main').getByRole('heading', { name: 'Logs', exact: true })).toBeAttached();
+        expect(await sdk.changes()).toContainEqual({
+          ref, component: 'dialog', key: 'open', source: 'agent', reason: 'imperative',
+        });
+      }
       expect(unhandledPageErrors).toEqual([]);
       expect(identifierSnapshot()).toEqual(manifest.db_snapshot_before);
       consoleOracle = enforceConsoleOracle(transport, consoleErrors);

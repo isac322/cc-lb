@@ -385,6 +385,14 @@ test.describe('pending admin actions', () => {
       )
       .toHaveLength(1);
 
+    const sdk = uiSdkFor(page);
+    const pendingIssue = { component: 'button', label: 'Issuing...', state: { disabled: true } };
+    await expect.poll(() => sdk.read(pendingIssue)).toMatchObject([{ actions: [], disabled: true }]);
+    expect(await sdk.act({ target: pendingIssue, action: 'press' })).toEqual({
+      ok: false,
+      reason: 'action-refused',
+    });
+    await expect(dialog).toBeVisible();
     expect(fixtures.issuePostCount()).toBe(1);
     expect(fixtures.issueBodies).toEqual([{ label: 'e2e-ci' }]);
 

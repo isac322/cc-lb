@@ -169,6 +169,14 @@ describe('CalendarPopover', () => {
     await user.click(screen.getByRole('button', { name: 'Since calendar' }));
 
     const grid = await screen.findByRole('grid');
+    const [calendar] = await user.sdk.query({ kind: 'calendar' });
+    await user.sdk.act([{ ref: calendar!.ref, action: 'next' }]);
+    expect(
+      within(grid).getByRole('button', { name: /August 16, 2026/ }),
+    ).toBeDefined();
+    expect(onPickDate).not.toHaveBeenCalled();
+    await user.sdk.act([{ ref: calendar!.ref, action: 'previous' }]);
+
     const day = within(grid).getByRole('button', { name: /July 16, 2026/ });
     await user.click(day);
 

@@ -6,7 +6,16 @@ import {
   waitFor,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { observe } from '@ui-sdk/core/observe';
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from 'vitest';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { FederationSetupPanel } from './FederationSetupPanel';
 
 beforeEach(() => {
@@ -28,6 +37,13 @@ test('renders Automated setup prompt, updates Copy prompt/Copied state on Proxy 
     .spyOn(navigator.clipboard, 'writeText')
     .mockResolvedValue(undefined);
   const onOpenConfiguration = vi.fn();
+  const sdk = createSdkTestAgent();
+  const formatChanges: string[] = [];
+  onTestFinished(
+    observe(({ component, key, source }) => {
+      if (component === 'radio' && key === 'value') formatChanges.push(source);
+    }),
+  );
   render(
     <FederationSetupPanel
       issuerCount={2}
@@ -81,9 +97,30 @@ test('renders Automated setup prompt, updates Copy prompt/Copied state on Proxy 
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
   expect(screen.queryByText(/"enabled": true/)).toBeNull();
 
+  const outputFormat = { kind: 'radio', text: 'Setup output format' };
+  expect(
+    (await sdk.query(outputFormat)).filter(({ offPage }) => !offPage),
+  ).toEqual([]);
+
   // Clearing invalid claim filter restores generated output.
   fireEvent.change(claimInput, { target: { value: '' } });
   expect(screen.getByRole('button', { name: 'Copy prompt' })).toBeDefined();
+
+  const format = (await sdk.query(outputFormat)).find(
+    ({ offPage }) => !offPage,
+  );
+  expect(format).toMatchObject({ value: 'prompt' });
+  await sdk.act([{ ref: format!.ref, action: 'setValue', args: ['manual'] }]);
+  expect(
+    screen.getByText(
+      '1. Register issuer and mapping rule via Admin API (curl)',
+    ),
+  ).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+  expect(sdk.snapshot()).toContainEqual(
+    expect.objectContaining({ ref: format!.ref, value: 'manual' }),
+  );
+  expect(formatChanges.at(-1)).toBe('agent');
 
   // Configuration handoff callback works.
   fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));

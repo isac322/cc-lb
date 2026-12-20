@@ -300,7 +300,20 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
         state: { open: true },
       });
     await expect.poll(readCompatDrawer).toHaveLength(1);
-    await page.getByRole('dialog', { name: 'Public OpenAI API compatibility' }).getByRole('button', { name: 'Close' }).click();
+
+    const drawer = page.getByRole('dialog', { name: 'Public OpenAI API compatibility' });
+    const overrides = drawer.getByRole('button', { name: 'Overrides only (2)', exact: true });
+    const sampling = drawer.getByRole('combobox', { name: 'Sampling controls', exact: true });
+    const sdk = uiSdkFor(page);
+    const overrideToggle = { component: 'button', label: 'Overrides only (2)' };
+    await expect(overrides).toHaveAttribute('aria-pressed', 'true');
+    await expect(drawer.getByRole('combobox')).toHaveCount(2);
+    expect(await sdk.act({ target: overrideToggle, action: 'press' })).toEqual({ ok: true });
+    await expect(overrides).toHaveAttribute('aria-pressed', 'false');
+    await expect(drawer.getByRole('combobox')).toHaveCount(16);
+    await expect(sampling).toHaveText('Reject the request');
+    await expect(drawer.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    await drawer.getByRole('button', { name: 'Close' }).click();
     await expect.poll(readCompatDrawer).toHaveLength(0);
 
     // 5. Exception-first Access on unrestricted principal
@@ -355,6 +368,20 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     await page.getByRole('button', { name: 'Name (A–Z)' }).click();
     await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
     await expect.poll(readOpenSort).toHaveLength(0);
+
+    const sdk = uiSdkFor(page);
+    expect(await sdk.act({
+      target: { component: 'popover', label: 'Filter' }, action: 'setOpen', args: [true],
+    })).toEqual({ ok: true });
+    await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
+    expect(await sdk.act({
+      target: { component: 'button', label: 'Subscription' }, action: 'press',
+    })).toEqual({ ok: true });
+    await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
+    await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('upstream-filter-popover')).toBeHidden();
+    await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
 
     expect(errors).toEqual([]);
   });

@@ -19,6 +19,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import { checkPattern } from '@ui-sdk/core/testing';
 import {
   type ComponentProps,
   type ComponentType,
@@ -32,6 +33,7 @@ import type { RecentEventsPayload, RequestEvent } from '../lib/api';
 import { filterLogRows } from '../lib/logRows';
 import type * as queries from '../lib/queries';
 import type { RequestEventWithPhase } from '../lib/RequestEventTypes';
+import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
 import type { LiveEventMap } from '../lib/upsertReducer';
 import { Route } from '../routes/logs';
 import type * as RequestEventsTableModule from './ui/RequestEventsTable';
@@ -636,6 +638,42 @@ describe('LogsPage', () => {
     expect(router.state.location.search.status).toBe('4xx');
     fireEvent.click(filtersButton);
     expect(filtersButton.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('changes the status filter through the SDK and requests matching rows', async () => {
+    vi.useRealTimers();
+    const sdk = createSdkTestAgent();
+    const events = [
+      { ...mockEvents[0], request_id: 'success' },
+      { ...mockEvents[1], request_id: 'rejected', status: 404 },
+    ];
+    queryMocks.fetchRecentEventsPage.mockImplementation((filters, pageParam) =>
+      makeRecentPage(filters, pageParam, events),
+    );
+
+    const { router } = await renderLogs({ status: '4xx' });
+    const table = screen.getByRole('table');
+    await waitFor(() =>
+      expect(rowIds(table)).toEqual(['View request rejected']),
+    );
+    const filtersButton = screen.getByRole('button', { name: /^Filters/ });
+    await checkPattern(filtersButton, 'disclosure');
+    fireEvent.click(filtersButton);
+
+    const [status] = await sdk.query({ kind: 'select', text: 'Status' });
+    expect(status).toMatchObject({ label: 'Status', value: '4xx' });
+    await sdk.act([{ ref: status!.ref, action: 'setValue', args: ['2xx'] }]);
+
+    await waitFor(() => {
+      expect(router.state.location.search.status).toBe('2xx');
+      expect(
+        queryMocks.fetchRecentEventsPage.mock.calls.at(-1)?.[0],
+      ).toMatchObject({ status_class: '2xx' });
+      expect(rowIds(table)).toEqual(['View request success']);
+    });
+    expect(await sdk.query({ kind: 'select', text: 'Status' })).toContainEqual(
+      expect.objectContaining({ ref: status!.ref, value: '2xx' }),
+    );
   });
 
   it('commits the model filter once typing settles', async () => {
