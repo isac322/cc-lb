@@ -167,50 +167,7 @@ impl PromptCacheObservationStore for SqliteStorage {
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(ProviderPromptCacheObservationRecord {
-                    upstream_id: uuid_from_db(
-                        &row.try_get::<String, _>("upstream_id")
-                            .map_err(map_sqlx_error)?,
-                        "native upstream_id",
-                    )?,
-                    provider: row.try_get("provider").map_err(map_sqlx_error)?,
-                    canonical_model_id: row
-                        .try_get("canonical_model_id")
-                        .map_err(map_sqlx_error)?,
-                    mode: row.try_get("mode").map_err(map_sqlx_error)?,
-                    isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
-                    identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
-                    boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
-                    evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
-                    observed_cached_tokens: row
-                        .try_get::<Option<i64>, _>("observed_cached_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native cached tokens"))
-                        .transpose()?,
-                    observed_write_tokens: row
-                        .try_get::<Option<i64>, _>("observed_write_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native write tokens"))
-                        .transpose()?,
-                    retention_secs: row
-                        .try_get::<Option<i64>, _>("retention_secs")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native retention"))
-                        .transpose()?,
-                    expires_at_unix_secs: row
-                        .try_get::<Option<i64>, _>("expires_at")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native expiry"))
-                        .transpose()?,
-                    last_observed_at_unix_secs: i64_to_u64(
-                        row.try_get("last_observed_at").map_err(map_sqlx_error)?,
-                        "native observed_at",
-                    )?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(row_to_provider_record).collect()
     }
 
     async fn list_active_for_candidates(
@@ -301,6 +258,49 @@ impl PromptCacheObservationStore for SqliteStorage {
             .map_err(map_sqlx_error)?;
         i64_to_u64(count, "prompt cache observation count")
     }
+}
+
+fn row_to_provider_record(
+    row: sqlx::sqlite::SqliteRow,
+) -> StorageResult<ProviderPromptCacheObservationRecord> {
+    Ok(ProviderPromptCacheObservationRecord {
+        upstream_id: uuid_from_db(
+            &row.try_get::<String, _>("upstream_id")
+                .map_err(map_sqlx_error)?,
+            "native upstream_id",
+        )?,
+        provider: row.try_get("provider").map_err(map_sqlx_error)?,
+        canonical_model_id: row.try_get("canonical_model_id").map_err(map_sqlx_error)?,
+        mode: row.try_get("mode").map_err(map_sqlx_error)?,
+        isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
+        identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
+        boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
+        evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
+        observed_cached_tokens: row
+            .try_get::<Option<i64>, _>("observed_cached_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native cached tokens"))
+            .transpose()?,
+        observed_write_tokens: row
+            .try_get::<Option<i64>, _>("observed_write_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native write tokens"))
+            .transpose()?,
+        retention_secs: row
+            .try_get::<Option<i64>, _>("retention_secs")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native retention"))
+            .transpose()?,
+        expires_at_unix_secs: row
+            .try_get::<Option<i64>, _>("expires_at")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native expiry"))
+            .transpose()?,
+        last_observed_at_unix_secs: i64_to_u64(
+            row.try_get("last_observed_at").map_err(map_sqlx_error)?,
+            "native observed_at",
+        )?,
+    })
 }
 
 fn row_to_record(row: sqlx::sqlite::SqliteRow) -> StorageResult<PromptCacheObservationRecord> {

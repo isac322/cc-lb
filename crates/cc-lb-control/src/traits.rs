@@ -27,6 +27,19 @@ pub trait SubscriptionQuotaCacheLike: Send + Sync {
 }
 
 pub trait PromptCacheObservationSinkLike: Send + Sync {
+    /// The process-local index survives dynamic view reloads with the sink.
+    fn gemini_index(&self) -> Option<&crate::gemini_cache::GeminiIndex> {
+        None
+    }
+
+    /// Best-effort fanout only. Local routing has already observed this hint.
+    fn enqueue_gemini(
+        &self,
+        _hint: cc_lb_storage_api::GeminiCacheHint,
+    ) -> Result<(), PromptCacheObservationEnqueueError> {
+        Ok(())
+    }
+
     fn enqueue(
         &self,
         record: cc_lb_storage_api::PromptCacheObservationRecord,

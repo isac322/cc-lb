@@ -12,15 +12,17 @@ use sqlx::postgres::PgListener;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-use crate::adapter::PostgresStorage;
+use crate::adapter::{
+    PostgresStorage,
+    prompt_cache_observation::{GEMINI_HINT_CHANNEL, decode_gemini_hints},
+};
 
 const INITIAL_RECONNECT_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(5);
 const BROADCAST_CAPACITY: usize = 1024;
 
-pub(crate) fn change_sender() -> tokio::sync::broadcast::Sender<ChangeEvent> {
-    let (change_tx, _) = tokio::sync::broadcast::channel(BROADCAST_CAPACITY);
-    change_tx
+pub(super) fn sender<T: Clone>() -> tokio::sync::broadcast::Sender<T> {
+    tokio::sync::broadcast::channel(BROADCAST_CAPACITY).0
 }
 
 fn reconnect_backoff() -> backon::ExponentialBackoff {
@@ -96,7 +98,8 @@ impl PostgresStorage {
             .listen_all(
                 ChangeChannel::ALL
                     .iter()
-                    .map(|channel| channel.postgres_channel()),
+                    .map(|channel| channel.postgres_channel())
+                    .chain([GEMINI_HINT_CHANNEL]),
             )
             .await?;
         *established = true;
@@ -120,6 +123,17 @@ impl PostgresStorage {
             let Some(notification) = notification else {
                 return Err(ListenerLoopError::Lost);
             };
+
+            if notification.channel() == GEMINI_HINT_CHANNEL {
+                if self.gemini_hint_tx.receiver_count() != 0
+                    && let Some(hints) = decode_gemini_hints(notification.payload())
+                {
+                    for hint in hints {
+                        let _ = self.gemini_hint_tx.send(hint);
+                    }
+                }
+                continue;
+            }
 
             let Some(channel) = ChangeChannel::from_postgres_channel(notification.channel()) else {
                 continue;

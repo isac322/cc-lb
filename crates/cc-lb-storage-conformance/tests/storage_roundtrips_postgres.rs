@@ -739,6 +739,128 @@ fn plan_tier_store_postgres() {
     run_postgres_scenario("plan_tier_store", plan_tier_store::run_all);
 }
 
+#[tokio::test]
+async fn gemini_hints_propagate_without_tables_or_admin_reload_postgres() -> anyhow::Result<()> {
+    use cc_lb_storage_api::RuntimeChangeNotifier;
+    use tokio_util::sync::CancellationToken;
+
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL or PG_URL not set");
+        return Ok(());
+    };
+    // LISTEN is database-wide. An empty database also rules out a table dependency.
+    let db = crate::pg_template_helper::IsolatedPg::create_empty(&url).await?;
+    let result = async {
+        let publisher = PostgresStorage::new(db.pool(2).await?, system_clock());
+        let peer = PostgresStorage::new_with_listener_pool(
+            db.pool(1).await?,
+            db.pool(1).await?,
+            system_clock(),
+        );
+        let mut changes = peer.subscribe().await?;
+        let exercise = async {
+            // The notifier emits this only after LISTEN has completed.
+            anyhow::ensure!(changes.recv().await?.payload == "postgres-listener-established");
+            exercise_gemini_hints(&publisher, &peer).await?;
+            // Use an ordered notification as a barrier, not a negative timeout.
+            sqlx::query("SELECT pg_notify($1, 'after-hints')")
+                .bind(ChangeChannel::Upstream.postgres_channel())
+                .execute(publisher.pool())
+                .await?;
+            let event = changes.recv().await?;
+            anyhow::ensure!(
+                event.channel == ChangeChannel::Upstream && event.payload == "after-hints"
+            );
+            Ok(())
+        };
+        tokio::select! {
+            result = peer.run(CancellationToken::new()) => anyhow::bail!("listener exited: {result:?}"),
+            result = tokio::time::timeout(std::time::Duration::from_secs(15), exercise) => result?,
+        }
+    }
+    .await;
+    db.drop().await?;
+    result
+}
+
+async fn exercise_gemini_hints(
+    publisher: &PostgresStorage,
+    peer: &PostgresStorage,
+) -> anyhow::Result<()> {
+    use cc_lb_storage_api::{GeminiCacheHint, PromptCacheObservationStore, StorageError};
+    use tokio::sync::broadcast::error::RecvError;
+
+    const CHANNEL: &str = "cc_lb_gemini_hints_v1";
+    let mut fast = peer.subscribe_gemini_hints().expect("Postgres hints");
+    let mut slow = fast.resubscribe();
+    let mut wire = PgListener::connect_with(publisher.pool()).await?;
+    wire.listen(CHANNEL).await?;
+    let mut batch: Vec<_> = (0..16)
+        .map(|i| GeminiCacheHint {
+            upstream_id: uuid::Uuid::from_u128(1),
+            scope: format!("sha256:{}", "a".repeat(64)),
+            prefix: format!("sha256:{i:064x}"),
+            prompt_tokens: 8192,
+            read_tokens: Some(4096),
+            observed_at_ms: 1_700_000_000_000,
+        })
+        .collect();
+    publisher.publish_gemini_hints(&batch).await?;
+    let notification = wire.recv().await?;
+    anyhow::ensure!(serde_json::from_str::<Vec<GeminiCacheHint>>(notification.payload())? == batch);
+    drop(wire);
+    for hint in &batch {
+        anyhow::ensure!(fast.recv().await? == *hint);
+    }
+
+    let mut malformed = batch[..2].to_vec();
+    malformed[1].scope = "raw-project".into();
+    let oversized = vec![batch[0].clone(); 17];
+    for invalid in [&[][..], &malformed, &oversized] {
+        anyhow::ensure!(matches!(
+            publisher.publish_gemini_hints(invalid).await,
+            Err(StorageError::InvalidInput { .. })
+        ));
+    }
+    for payload in [
+        "{".to_owned(),
+        serde_json::to_string(&malformed)?,
+        serde_json::to_string(&oversized)?,
+    ] {
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(CHANNEL)
+            .bind(payload)
+            .execute(publisher.pool())
+            .await?;
+    }
+
+    // Drain one subscriber while the other falls behind the 1024-hint ring.
+    for _ in 0..64 {
+        for hint in &mut batch {
+            hint.observed_at_ms += 1;
+        }
+        publisher.publish_gemini_hints(&batch).await?;
+        for hint in &batch {
+            anyhow::ensure!(fast.recv().await? == *hint);
+        }
+    }
+    anyhow::ensure!(matches!(slow.recv().await, Err(RecvError::Lagged(_))));
+    let mut last = batch.pop().unwrap();
+    last.read_tokens = None;
+    publisher
+        .publish_gemini_hints(std::slice::from_ref(&last))
+        .await?;
+    anyhow::ensure!(fast.recv().await? == last);
+    loop {
+        match slow.recv().await {
+            Ok(hint) if hint == last => break,
+            Ok(_) | Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => anyhow::bail!("hint listener closed after lag"),
+        }
+    }
+    Ok(())
+}
+
 macro_rules! prompt_cache_observation_postgres_test {
     ($test_name:ident, $scenario:ident) => {
         #[test]

@@ -307,21 +307,30 @@ where
         newer.observed_write_tokens = None;
         newer.last_observed_at_unix_secs = now + 1;
 
+        let active = async || {
+            storage
+                .list_active_provider_observations_for_candidates(
+                    &[upstream_id],
+                    "openai",
+                    "gpt-5.6",
+                    "implicit",
+                    "scope",
+                    "sha256:identity",
+                    Some(1_800),
+                    now,
+                )
+                .await
+        };
         storage.upsert_provider_observation(&older).await?;
+        let mut tied = older.clone();
+        tied.observed_cached_tokens = Some(4096);
+        storage.upsert_provider_observation(&tied).await?;
+        ensure!(
+            active().await? == vec![older],
+            "equal timestamps must keep the stored row"
+        );
         storage.upsert_provider_observation(&newer).await?;
-
-        let records = storage
-            .list_active_provider_observations_for_candidates(
-                &[upstream_id],
-                "openai",
-                "gpt-5.6",
-                "implicit",
-                "scope",
-                "sha256:identity",
-                Some(1_800),
-                now,
-            )
-            .await?;
+        let records = active().await?;
         ensure!(
             records == vec![newer],
             "newer unreported counts must replace prior counts, got {records:?}"

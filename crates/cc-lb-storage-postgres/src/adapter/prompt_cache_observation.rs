@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use cc_lb_domain::TtlClass;
 use cc_lb_storage_api::{
-    PromptCacheObservationRecord, PromptCacheObservationStore,
+    GeminiCacheHint, PromptCacheObservationRecord, PromptCacheObservationStore,
     ProviderPromptCacheObservationRecord, StorageError, StorageResult,
     prompt_cache_observation::MAX_PROVIDER_NATIVE_CANDIDATES,
 };
@@ -18,6 +18,55 @@ const PURGE_BATCH_SIZE: i64 = 1_000;
 // Bound work per call so a continuous influx of already-expired rows cannot pin
 // the purge in an unbounded loop; the scheduler re-runs the job to finish later.
 const PURGE_MAX_BATCHES: usize = 1_024;
+
+pub(super) const GEMINI_HINT_CHANNEL: &str = "cc_lb_gemini_hints_v1";
+// PostgreSQL requires a payload strictly smaller than 8000 bytes.
+const NOTIFY_LIMIT: usize = 8_000;
+
+fn valid_gemini_hints(hints: &[GeminiCacheHint]) -> bool {
+    fn digest(value: &str) -> bool {
+        value.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
+    (1..=16).contains(&hints.len())
+        && hints.iter().all(|hint| {
+            !hint.upstream_id.is_nil()
+                && digest(&hint.scope)
+                && digest(&hint.prefix)
+                && hint.prompt_tokens > 0
+                && hint
+                    .read_tokens
+                    .is_none_or(|read| read <= hint.prompt_tokens)
+                && hint.observed_at_ms > 0
+        })
+}
+
+fn encode_gemini_hints(hints: &[GeminiCacheHint]) -> StorageResult<String> {
+    if !valid_gemini_hints(hints) {
+        return Err(StorageError::InvalidInput {
+            field: "hints".to_owned(),
+            reason: "expected 1–16 valid Gemini cache hints".to_owned(),
+        });
+    }
+    let payload = serde_json::to_string(hints)?;
+    if payload.len() >= NOTIFY_LIMIT {
+        return Err(StorageError::InvalidInput {
+            field: "hints".to_owned(),
+            reason: "Gemini cache hints exceed the NOTIFY payload limit".to_owned(),
+        });
+    }
+    Ok(payload)
+}
+
+pub(super) fn decode_gemini_hints(payload: &str) -> Option<Vec<GeminiCacheHint>> {
+    if payload.len() >= NOTIFY_LIMIT {
+        return None;
+    }
+    let hints = serde_json::from_str::<Vec<GeminiCacheHint>>(payload).ok()?;
+    valid_gemini_hints(&hints).then_some(hints)
+}
 
 #[async_trait]
 impl PromptCacheObservationStore for PostgresStorage {
@@ -154,46 +203,22 @@ impl PromptCacheObservationStore for PostgresStorage {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx_error)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(ProviderPromptCacheObservationRecord {
-                    upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
-                    provider: row.try_get("provider").map_err(map_sqlx_error)?,
-                    canonical_model_id: row
-                        .try_get("canonical_model_id")
-                        .map_err(map_sqlx_error)?,
-                    mode: row.try_get("mode").map_err(map_sqlx_error)?,
-                    isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
-                    identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
-                    boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
-                    evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
-                    observed_cached_tokens: row
-                        .try_get::<Option<i64>, _>("observed_cached_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native cached tokens"))
-                        .transpose()?,
-                    observed_write_tokens: row
-                        .try_get::<Option<i64>, _>("observed_write_tokens")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native write tokens"))
-                        .transpose()?,
-                    retention_secs: row
-                        .try_get::<Option<i64>, _>("retention_secs")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native retention"))
-                        .transpose()?,
-                    expires_at_unix_secs: row
-                        .try_get::<Option<i64>, _>("expires_at")
-                        .map_err(map_sqlx_error)?
-                        .map(|value| i64_to_u64(value, "native expiry"))
-                        .transpose()?,
-                    last_observed_at_unix_secs: i64_to_u64(
-                        row.try_get("last_observed_at").map_err(map_sqlx_error)?,
-                        "native observed_at",
-                    )?,
-                })
-            })
-            .collect()
+        rows.into_iter().map(row_to_provider_record).collect()
+    }
+
+    fn subscribe_gemini_hints(&self) -> Option<tokio::sync::broadcast::Receiver<GeminiCacheHint>> {
+        Some(self.gemini_hint_tx.subscribe())
+    }
+
+    async fn publish_gemini_hints(&self, hints: &[GeminiCacheHint]) -> StorageResult<()> {
+        let payload = encode_gemini_hints(hints)?;
+        sqlx::query("SELECT pg_notify($1, $2)")
+            .bind(GEMINI_HINT_CHANNEL)
+            .bind(payload)
+            .execute(&self.pool)
+            .await
+            .map_err(map_sqlx_error)?;
+        Ok(())
     }
 
     async fn list_active_for_candidates(
@@ -301,6 +326,42 @@ impl PromptCacheObservationStore for PostgresStorage {
     }
 }
 
+fn row_to_provider_record(row: PgRow) -> StorageResult<ProviderPromptCacheObservationRecord> {
+    Ok(ProviderPromptCacheObservationRecord {
+        upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
+        provider: row.try_get("provider").map_err(map_sqlx_error)?,
+        canonical_model_id: row.try_get("canonical_model_id").map_err(map_sqlx_error)?,
+        mode: row.try_get("mode").map_err(map_sqlx_error)?,
+        isolation_scope: row.try_get("isolation_scope").map_err(map_sqlx_error)?,
+        identity_hash: row.try_get("identity_hash").map_err(map_sqlx_error)?,
+        boundary: row.try_get("boundary").map_err(map_sqlx_error)?,
+        evidence_source: row.try_get("evidence_source").map_err(map_sqlx_error)?,
+        observed_cached_tokens: row
+            .try_get::<Option<i64>, _>("observed_cached_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native cached tokens"))
+            .transpose()?,
+        observed_write_tokens: row
+            .try_get::<Option<i64>, _>("observed_write_tokens")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native write tokens"))
+            .transpose()?,
+        retention_secs: row
+            .try_get::<Option<i64>, _>("retention_secs")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native retention"))
+            .transpose()?,
+        expires_at_unix_secs: row
+            .try_get::<Option<i64>, _>("expires_at")
+            .map_err(map_sqlx_error)?
+            .map(|value| i64_to_u64(value, "native expiry"))
+            .transpose()?,
+        last_observed_at_unix_secs: i64_to_u64(
+            row.try_get("last_observed_at").map_err(map_sqlx_error)?,
+            "native observed_at",
+        )?,
+    })
+}
 fn row_to_record(row: PgRow) -> StorageResult<PromptCacheObservationRecord> {
     Ok(PromptCacheObservationRecord {
         upstream_id: row.try_get("upstream_id").map_err(map_sqlx_error)?,
@@ -357,4 +418,78 @@ fn hash_schema_version_from_db(value: i16) -> StorageResult<u8> {
     u8::try_from(value).map_err(|_| StorageError::Corrupted {
         message: format!("invalid prompt cache hash_schema_version {value}"),
     })
+}
+
+#[cfg(test)]
+mod gemini_hint_tests {
+    use super::*;
+
+    fn hint() -> GeminiCacheHint {
+        GeminiCacheHint {
+            upstream_id: uuid::Uuid::from_u128(1),
+            scope: format!("sha256:{}", "a".repeat(64)),
+            prefix: format!("sha256:{}", "0".repeat(64)),
+            prompt_tokens: u64::MAX,
+            read_tokens: Some(u64::MAX),
+            observed_at_ms: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn maximum_width_batch_fits_one_notification() {
+        let hints = vec![hint(); 16];
+        let payload = encode_gemini_hints(&hints).unwrap();
+        assert!(payload.len() < 8_000);
+        assert_eq!(decode_gemini_hints(&payload).unwrap(), hints);
+        assert!(decode_gemini_hints(&format!("{payload:8000}")).is_none());
+    }
+
+    #[test]
+    fn invalid_hints_reject_the_entire_batch_in_both_directions() {
+        let reject = |bad| {
+            let batch = [hint(), bad];
+            assert!(matches!(
+                encode_gemini_hints(&batch),
+                Err(StorageError::InvalidInput { .. })
+            ));
+            assert!(decode_gemini_hints(&serde_json::to_string(&batch).unwrap()).is_none());
+        };
+        for value in [
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "a".repeat(65)),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "g".repeat(64)),
+            format!("sha512:{}", "a".repeat(64)),
+        ] {
+            reject(GeminiCacheHint {
+                scope: value.clone(),
+                ..hint()
+            });
+            reject(GeminiCacheHint {
+                prefix: value,
+                ..hint()
+            });
+        }
+        reject(GeminiCacheHint {
+            upstream_id: uuid::Uuid::nil(),
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            prompt_tokens: 0,
+            read_tokens: None,
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            prompt_tokens: 1,
+            read_tokens: Some(2),
+            ..hint()
+        });
+        reject(GeminiCacheHint {
+            observed_at_ms: 0,
+            ..hint()
+        });
+        let mut unknown = serde_json::json!([hint()]);
+        unknown[0]["project"] = serde_json::json!("raw-project");
+        assert!(decode_gemini_hints(&unknown.to_string()).is_none());
+    }
 }
