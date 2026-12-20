@@ -247,6 +247,7 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     ) as HTMLInputElement;
     expect(saInput).toBeTruthy();
     expect(saInput.placeholder).toBe('user-... or sa_...');
+    fireEvent.click(screen.getByRole('button', { name: /Advanced options/i }));
     expect(screen.getByLabelText('Subject token type')).toBeTruthy();
   });
 

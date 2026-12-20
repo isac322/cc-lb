@@ -107,25 +107,29 @@ export function useVertexConnect({
     canEditTarget &&
     region !== (storedTarget?.location ?? 'global');
   const targetChanged = projectChanged || locationChanged;
-  const saveLabel = targetChanged
-    ? hasSecret
-      ? 'Save changes'
-      : 'Save settings'
-    : isCredential
-      ? 'Save credential'
-      : 'Save key';
-  const rail = [
-    { title: 'Google Cloud', hint: 'Choose a connection' },
-    opened && canEditTarget
-      ? { title: 'Connection', hint: 'Project and location' }
+  const saveLabel = revertingFromWif
+    ? 'Switch to Google credential'
+    : targetChanged
+      ? hasSecret
+        ? 'Save changes'
+        : 'Save settings'
       : isCredential
-        ? { title: 'Credential', hint: 'Add access' }
-        : { title: 'API key', hint: 'Add access' },
-    {
-      title: opened ? saveLabel : 'Name & save',
-      hint: 'Confirm the upstream',
-    },
-  ];
+        ? 'Save credential'
+        : 'Save key';
+  const rail = revertingFromWif
+    ? [{ title: 'Google credential', hint: 'Upload JSON & switch' }]
+    : [
+        { title: 'Google Cloud', hint: 'Choose a connection' },
+        opened && canEditTarget
+          ? { title: 'Connection', hint: 'Project and location' }
+          : isCredential
+            ? { title: 'Credential', hint: 'Add access' }
+            : { title: 'API key', hint: 'Add access' },
+        {
+          title: opened ? saveLabel : 'Name & save',
+          hint: 'Confirm the upstream',
+        },
+      ];
   const target = isExpress
     ? { express: true }
     : { project_id: projectId, location: region };
@@ -507,7 +511,28 @@ export function useVertexConnect({
             />
           </Field>
         )}
-        {!isExpress ? (
+        {revertingFromWif ? (
+          <div className="well p-3">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
+              {opened?.wif_config?.identity_id ? (
+                <>
+                  <dt className="text-text-muted">Current WIF</dt>
+                  <dd className="break-all font-mono text-data text-text">
+                    {opened.wif_config.identity_id}
+                  </dd>
+                </>
+              ) : null}
+              <dt className="text-text-muted">Project ID</dt>
+              <dd className="break-all font-mono text-data text-text">
+                {projectId || '—'}
+              </dd>
+              <dt className="text-text-muted">Location</dt>
+              <dd className="break-all font-mono text-data text-text">
+                {region}
+              </dd>
+            </dl>
+          </div>
+        ) : !isExpress ? (
           <>
             <Field label="Project ID">
               <input
@@ -534,11 +559,17 @@ export function useVertexConnect({
 
   return {
     rail,
-    activeIndex: step === 'mode' ? 0 : step === 'input' ? 1 : 2,
+    activeIndex: revertingFromWif
+      ? 0
+      : step === 'mode'
+        ? 0
+        : step === 'input'
+          ? 1
+          : 2,
     body,
     footer: (
       <>
-        {step === 'finish' ? (
+        {!revertingFromWif && step === 'finish' ? (
           <Button
             className="mr-auto"
             disabled={busy}
@@ -549,7 +580,7 @@ export function useVertexConnect({
           >
             Back
           </Button>
-        ) : step === 'input' && !lockedSpec ? (
+        ) : !revertingFromWif && step === 'input' && !lockedSpec ? (
           <Button
             className="mr-auto"
             disabled={busy}
@@ -560,7 +591,7 @@ export function useVertexConnect({
           >
             Back
           </Button>
-        ) : step === 'mode' && !opened && onBackToKind ? (
+        ) : !revertingFromWif && step === 'mode' && !opened && onBackToKind ? (
           <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
             Back
           </Button>
@@ -572,16 +603,20 @@ export function useVertexConnect({
           <Button
             variant="primary"
             loading={busy}
+            disabled={revertingFromWif && !credential}
             onClick={() => {
-              if (step === 'input') void check();
+              if (revertingFromWif) void save();
+              else if (step === 'input') void check();
               else void save();
             }}
           >
-            {step === 'finish'
-              ? opened
-                ? saveLabel
-                : 'Add upstream'
-              : 'Continue'}
+            {revertingFromWif
+              ? saveLabel
+              : step === 'finish'
+                ? opened
+                  ? saveLabel
+                  : 'Add upstream'
+                : 'Continue'}
           </Button>
         ) : null}
       </>

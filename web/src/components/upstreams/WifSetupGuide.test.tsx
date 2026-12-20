@@ -291,17 +291,17 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(screen.getByText('Stage 1 · Workload proof').className).toContain(
-      'text-ok',
+    expect(screen.getByText('Workload token').className).toContain(
+      'text-traffic-success-text',
     );
-    expect(
-      screen.getByText('Stage 2 · Federation exchange').className,
-    ).toContain('text-danger-text');
-    expect(
-      screen.getByText('Stage 3 · Provider API probe').className,
-    ).toContain('text-text-faint');
+    expect(screen.getByText('Provider exchange').className).toContain(
+      'text-danger-text',
+    );
+    expect(screen.getByText('API probe').className).toContain(
+      'text-text-faint',
+    );
     expect(screen.getAllByText(/invalid_grant from Stage 2/)).toHaveLength(1);
-    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByRole('alert')).toBeTruthy();
   });
 
   test('renders skipped Stage 3 pill cleanly when verdict is ok without Vertex target', () => {
@@ -329,12 +329,12 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(screen.getByText('Stage 1 · Workload proof').className).toContain(
-      'text-ok',
+    expect(screen.getByText('Workload token').className).toContain(
+      'text-traffic-success-text',
     );
-    expect(
-      screen.getByText('Stage 3 · Provider API probe').className,
-    ).toContain('text-text-faint');
+    expect(screen.getByText('API probe').className).toContain(
+      'text-text-faint',
+    );
   });
 
   test('renders unverified Stage 3 pill with warn-text styling and honors targetProvider override', async () => {
@@ -361,7 +361,7 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    const stage3Pill = screen.getByText('Stage 3 · Provider API probe');
+    const stage3Pill = screen.getByText('API probe');
     expect(stage3Pill.className).toContain('text-warn-text');
     expect(screen.getByText(/Stage 3 probe returned 404/)).toBeTruthy();
 

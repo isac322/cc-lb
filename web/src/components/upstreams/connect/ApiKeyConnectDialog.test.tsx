@@ -12,6 +12,24 @@ vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn() },
 }));
 
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    to,
+    hash,
+    children,
+    ...rest
+  }: {
+    to: string;
+    hash?: string;
+    children: import('react').ReactNode;
+    [key: string]: unknown;
+  }) => (
+    <a href={`${to}${hash ? `#${hash}` : ''}`} {...rest}>
+      {children}
+    </a>
+  ),
+}));
+
 import { toast } from 'sonner';
 import type {
   AnthropicWorkspace,
@@ -2366,19 +2384,10 @@ test('Manual 2-step WIF connect flow submits single POST with identity_id and ve
   });
   await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByRole('heading', {
-    name: 'Register trust in Anthropic',
+    name: 'Connect Anthropic WIF',
   });
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
-
-  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
-  await vi.waitFor(() => {
-    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
-  });
-  await user.click(nextToBind);
-
-  await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs & save',
-  });
+  expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
   await fillField(
@@ -2536,7 +2545,7 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   const dialog = await screen.findByRole('dialog');
   await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByRole('heading', {
-    name: 'Register trust in Gemini',
+    name: 'Connect Vertex AI WIF',
   });
 
   // Wait for initial `aws-ec2` identity to finish settling before switching.
@@ -2565,14 +2574,6 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
       within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
     ).toBeNull();
   });
-
-  await vi.waitFor(() => {
-    expect(
-      (within(dialog).getByTestId('wif-wizard-next') as HTMLButtonElement)
-        .disabled,
-    ).toBe(false);
-  });
-  await user.click(within(dialog).getByTestId('wif-wizard-next'));
 
   await within(dialog).findByLabelText('Project ID');
   await fillField(within(dialog).getByLabelText('Project ID'), 'demo-proj-1');
@@ -2717,15 +2718,7 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   const dialog = await screen.findByRole('dialog');
   await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
-  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
-  await vi.waitFor(() => {
-    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
-  });
-  await user.click(nextToBind);
-
-  await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs & save',
-  });
+  expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
   expect(
     within(dialog).getByText(/Live 3-stage verification is unavailable/),
@@ -2875,7 +2868,9 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   );
 
   const dialog = await screen.findByRole('dialog');
-  await user.click(await within(dialog).findByTestId('wif-enter-manually'));
+  await user.click(
+    await within(dialog).findByRole('radio', { name: 'Manual' }),
+  );
   // Catalog hydration switches from STS to direct metadata, replacing the quota input.
   await vi.waitFor(() => {
     expect(
@@ -3232,11 +3227,11 @@ test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unv
   );
   await within(dialog).findByTestId('wif-parsed-bar');
 
-  // 1) 409 name conflict focuses Name input
+  // 1) 409 name conflict focuses Name input and shows inline error
   const submitBtn = within(dialog).getByTestId('wif-connect-submit');
   await user.click(submitBtn);
-  const conflictAlert = await within(dialog).findByRole('alert');
-  expect(conflictAlert.textContent).toContain('already exists');
+  const conflictMsg = await within(dialog).findByText(/already exists/);
+  expect(conflictMsg).toBeTruthy();
   const nameInput = within(dialog).getByTestId('wif-name-input');
   expect(document.activeElement).toBe(nameInput);
   expect(nameInput.getAttribute('aria-invalid')).toBe('true');
@@ -3248,25 +3243,27 @@ test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unv
   const stagesEl = await within(dialog).findByTestId('wif-preflight-stages');
   expect(stagesEl.textContent).toContain('Audience mismatch');
 
-  // 3) 422 unverified pauses once and arms allow_unverified
+  // 3) 422 unverified keeps primary as Re-verify & save, puts Save unverified inside warning notice
   responseMode = 'unverified';
   await user.click(submitBtn);
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
+    expect(submitBtn.textContent).toContain('Re-verify & save');
+    expect(within(dialog).getByTestId('wif-save-unverified')).toBeTruthy();
   });
 
-  // Editing any field clears armed allow_unverified back to Add WIF upstream
+  // Editing any field clears unverified warning back to Add WIF
   await fillField(nameInput, 'Unique WIF 2');
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toBe('Add WIF upstream');
+    expect(submitBtn.textContent).toBe('Add WIF');
+    expect(within(dialog).queryByTestId('wif-save-unverified')).toBeNull();
   });
 
-  // Re-submit hits 422 again -> arm -> second click sends allow_unverified: true
+  // Re-submit hits 422 again -> click explicit Save unverified button -> sends allow_unverified: true
   await user.click(submitBtn);
-  await vi.waitFor(() => {
-    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
-  });
-  await user.click(submitBtn);
+  const saveUnverifiedBtn = await within(dialog).findByTestId(
+    'wif-save-unverified',
+  );
+  await user.click(saveUnverifiedBtn);
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
@@ -3360,7 +3357,7 @@ test('Edit WIF hides single-step wizard rail, shows bound identity summary, and 
   ).toBeTruthy();
   expect(
     within(revertDialog).getByText(
-      /removes this upstream's workload identity \(WIF\) configuration/,
+      /Saving removes the WIF configuration and stores the API key\./,
     ),
   ).toBeTruthy();
   cleanup();
