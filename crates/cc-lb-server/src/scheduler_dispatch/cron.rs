@@ -177,10 +177,20 @@ impl SchedulerDispatch {
             }
             CronJob::WarmupWatchdog(job) => self.handle_warmup_watchdog(job).await,
             CronJob::OAuthRefreshWatchdog(job) => self.handle_oauth_refresh_watchdog(job).await,
-            CronJob::OAuthUsagePoll(job) => self.handle_oauth_usage_poll(job).await,
+            CronJob::OAuthUsagePoll(job) => {
+                if job.upstream_id.is_none() {
+                    self.model_support_ticks.oauth.notify_one();
+                }
+                self.handle_oauth_usage_poll(job).await
+            }
             CronJob::AnthropicCompatRefresh(_) => self.dispatch_anthropic_compat().await,
             CronJob::PoolQuotaSnapshot(job) => self.handle_pool_quota_snapshot(job).await,
-            CronJob::ApiKeyUsagePoll(job) => self.handle_api_key_usage_poll(job).await,
+            CronJob::ApiKeyUsagePoll(job) => {
+                if job.upstream_id.is_none() {
+                    self.model_support_ticks.api_key.notify_one();
+                }
+                self.handle_api_key_usage_poll(job).await
+            }
         }
     }
 

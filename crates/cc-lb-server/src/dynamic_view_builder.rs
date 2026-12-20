@@ -6,6 +6,7 @@ use cc_lb_control::api_keys::principal_view::{
     DialectCache, PrincipalRoutingArtifacts, PrincipalView, ProviderFilterChains,
     RouterPipelineCache,
 };
+use cc_lb_control::model_support::{self, ModelSupport};
 use cc_lb_control::{
     ApplyStatus, DynamicView, DynamicViewBuilder, UpstreamRateLimitCache, UpstreamStatusEntry,
     UpstreamStatusSnapshot,
@@ -31,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use crate::vertex_status::{
-    ReportingCredentialSource, VertexStatusSink, wif_requires_reconfiguration,
+    ReportingCredentialSource, ReportingWifMinter, VertexStatusSink, wif_requires_reconfiguration,
 };
 use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 
@@ -120,6 +121,7 @@ pub struct CredentialRuntime {
     pub(crate) wif_stage2_transport: Arc<dyn cc_lb_wif::Stage2Transport>,
     pub(crate) status_sink: Arc<VertexStatusSink>,
     pub(crate) shared_signer_state: Arc<SharedSignerState>,
+    model_support: Arc<ModelSupport>,
 }
 
 pub type VertexState = CredentialRuntime;
@@ -142,6 +144,7 @@ impl CredentialRuntime {
             wif_stage2_transport: wif_stage2_transport(),
             status_sink: Arc::new(VertexStatusSink::new(store)),
             shared_signer_state: Arc::new(SharedSignerState::new()),
+            model_support: Arc::default(),
         }
     }
 }
@@ -175,6 +178,7 @@ impl FederationStores {
 
 pub struct Stores {
     pub upstreams: Arc<dyn UpstreamStore>,
+    pub meta: Arc<dyn cc_lb_storage_api::MetaStore>,
     pub vertex_state: Arc<VertexState>,
     pub principals: Arc<dyn PrincipalStore>,
     pub plugin_registry: Arc<dyn PluginRegistryStore>,
@@ -649,6 +653,9 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let principal_view = Arc::new(principal_view);
     let now = unix_secs(clock.now());
     let statuses = apply_upstreams(stores, &upstreams, &aead, now).await?;
+    // Rebuilt views may keep the same live cached WIF source and reporting minter.
+    let model_support = Arc::clone(&stores.vertex_state.model_support);
+    model_support::restore(stores.meta.as_ref(), &upstreams, &model_support).await;
     let vertex_sources = Arc::new(build_vertex_sources(
         &upstreams,
         &aead,
@@ -721,6 +728,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
         .readiness_summary(readiness_summary)
         .upstream_rate_limit_cache(upstream_rate_limit_cache)
         .api_key_stops(api_key_stops)
+        .model_support(model_support)
         .codex_model_catalog_cache(codex_model_catalog_cache)
         .subscription_quota_cache(subscription_quota_cache)
         .subscription_quota_routing_max_staleness_secs(
@@ -1920,7 +1928,10 @@ fn build_vertex_sources(
                 .ok()?;
                 let reporting_revision = Arc::new(AtomicU64::new(record.revision));
                 let source = CachedCredentialSource::new_with_terminal_observer(
-                    Arc::new(minter),
+                    Arc::new(ReportingWifMinter::new(
+                        minter,
+                        runtime.model_support.register_grant_source(record),
+                    )),
                     clock.clone(),
                     runtime
                         .status_sink
@@ -4933,7 +4944,7 @@ mod tests {
                 status: 200,
                 headers: vec![],
                 body: format!(
-                    r#"{{"access_token":"synthetic-wif","token_type":"Bearer","expires_in":{},"scope":"workspace:developer"}}"#,
+                    r#"{{"access_token":"synthetic-wif","token_type":"Bearer","expires_in":{},"scope":"org:admin"}}"#,
                     1200 + call,
                 )
                 .into_bytes(),
@@ -4997,6 +5008,17 @@ mod tests {
         };
         let original = build_sources(&upstream);
         let original_token = original[&upstream.id].bearer().await.unwrap();
+        let support = &stores.vertex_state.model_support;
+        let assess =
+            |record: &UpstreamRecord, now| support.assess(record, "", "/v1/messages", None, now);
+        assert_eq!(
+            assess(&upstream, 1_700_000_000),
+            Some(model_support::Support::Unsupported)
+        );
+        assert_ne!(
+            assess(&upstream, original_token.expires_at_unix()),
+            Some(model_support::Support::Unsupported)
+        );
         let upstream = stores
             .upstreams
             .update(
@@ -5153,6 +5175,10 @@ mod tests {
             peer_token.expires_at_unix()
         );
         let restored = build_sources(&recovered);
+        assert_ne!(
+            assess(&recovered, 1_700_000_000),
+            Some(model_support::Support::Unsupported)
+        );
         let new_token = restored[&upstream.id].bearer().await.unwrap();
         assert_ne!(
             new_token.expires_at_unix(),
@@ -5161,6 +5187,10 @@ mod tests {
         assert_eq!(original[&upstream.id].bearer().await.unwrap_err(), terminal);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 5);
 
+        assert_eq!(
+            assess(&recovered, 1_700_000_000),
+            Some(model_support::Support::Unsupported)
+        );
         let mut replacement = recovered.wif_config.unwrap();
         let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             service_account_id, ..
@@ -5189,6 +5219,10 @@ mod tests {
             peer_token.expires_at_unix()
         );
         assert_eq!(transport.calls.load(Ordering::SeqCst), 6);
+        assert_ne!(
+            assess(&updated, 1_700_000_000),
+            Some(model_support::Support::Unsupported)
+        );
     }
 
     #[tokio::test]
@@ -5478,6 +5512,7 @@ mod tests {
     ) -> Stores {
         Stores {
             upstreams: storage.clone(),
+            meta: storage.clone(),
             vertex_state: Arc::new(VertexState::new(storage.clone())),
             principals: storage.clone(),
             plugin_registry: storage.clone(),

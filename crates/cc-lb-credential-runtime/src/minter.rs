@@ -1,6 +1,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
+use cc_lb_domain::UpstreamKind;
 use cc_lb_upstream::CoarseMintError;
 use zeroize::Zeroizing;
 
@@ -144,6 +145,14 @@ impl RefreshPolicy {
 pub struct AnthropicGrant {
     pub scopes: Vec<String>,
     pub workspace_id: Option<String>,
+    /// False when parsing discarded any scope or the response omitted its lifetime.
+    pub scopes_complete: bool,
+}
+
+/// Explicit scope restrictions returned by the OpenAI WIF token exchange.
+pub struct OpenaiGrant {
+    pub scopes: Vec<String>,
+    pub expires_at_unix: u64,
 }
 
 #[derive(Clone)]
@@ -152,6 +161,25 @@ pub struct MintedCredential {
     pub expires_at_unix: u64,
     pub quota_project: Option<String>,
     pub anthropic_grant: Option<std::sync::Arc<AnthropicGrant>>,
+    pub openai_grant: Option<std::sync::Arc<OpenaiGrant>>,
+}
+
+impl MintedCredential {
+    pub(crate) fn routing_scopes(&self) -> Option<(UpstreamKind, &[String], u64)> {
+        if let Some(grant) = &self.openai_grant {
+            return Some((
+                UpstreamKind::OpenaiApiKey,
+                &grant.scopes,
+                grant.expires_at_unix,
+            ));
+        }
+        let grant = self.anthropic_grant.as_ref()?;
+        grant.scopes_complete.then_some((
+            UpstreamKind::AnthropicApiKey,
+            &grant.scopes,
+            self.expires_at_unix,
+        ))
+    }
 }
 
 impl fmt::Debug for MintedCredential {
@@ -274,6 +302,9 @@ impl std::error::Error for MintError {}
 #[async_trait]
 pub trait CredentialMinter: Send + Sync + fmt::Debug {
     async fn mint(&self) -> Result<MintedCredential, MintError>;
+    /// Publishes authoritative scope evidence for the cached bearer. Empty means
+    /// unknown. Called under the cache lock; implementations must not block on I/O.
+    fn cached_scopes_changed(&self, _scopes: &[String], _expires_at_unix: u64) {}
     fn metric_provider(&self) -> &'static str;
     fn metric_auth_kind(&self) -> &'static str;
     fn legacy_vertex_credential_type(&self) -> Option<&'static str> {

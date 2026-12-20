@@ -700,6 +700,7 @@ mod tests {
                 expires_at_unix: u64::MAX,
                 quota_project: self.quota_project.map(str::to_owned),
                 anthropic_grant: None,
+                openai_grant: None,
             })
         }
 

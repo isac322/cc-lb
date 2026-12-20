@@ -16,6 +16,7 @@ pub mod codex_model_catalog;
 pub mod dynamic_view;
 pub mod event_bus;
 pub mod gemini_period_unknown_quota;
+pub mod model_support;
 pub mod openai_limit_resets;
 pub mod openai_org_api;
 pub mod post_commit;

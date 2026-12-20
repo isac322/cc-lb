@@ -6,15 +6,16 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cc_lb_clock::{Clock, ClockHandle, TestClock, unix_secs};
 use cc_lb_credential_runtime::{
-    CachedCredentialSource, CredentialMinter, FailurePolicy, MintError, MintedCredential,
-    RefreshPolicy,
+    AnthropicGrant, CachedCredentialSource, CredentialMinter, FailurePolicy, MintError,
+    MintedCredential, OpenaiGrant, RefreshPolicy,
 };
 use cc_lb_domain::{ANTHROPIC_WORKSPACE_ID_HEADER, Upstream};
 use cc_lb_oauth_protocol::{GeminiOAuthOperation, GeminiOAuthProfile, resolve_gemini_oauth_target};
 use cc_lb_upstream::{
-    DialectError, DialectShapeContext, GeminiEnvelopeRequest, RetryDecision, ShapedRequest,
-    ShapedRequestBuilder, SignedRequest, Signer, SignerError, SignerFactory, UpstreamDialect,
-    UpstreamError, shape_request, sign_request,
+    CoarseMintError, DialectError, DialectShapeContext, DynamicCredentialSource,
+    GeminiEnvelopeRequest, MintedBearer, RetryDecision, ShapedRequest, ShapedRequestBuilder,
+    SignedRequest, Signer, SignerError, SignerFactory, UpstreamDialect, UpstreamError,
+    shape_request, sign_request,
 };
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
@@ -161,12 +162,14 @@ async fn anthropic_dynamic_bearer_signer_injects_sensitive_bearer_refreshes_on_4
                 expires_at_unix: 1_700_003_600,
                 quota_project: None,
                 anthropic_grant: None,
+                openai_grant: None,
             },
             MintedCredential {
                 secret: Zeroizing::new("sk-ant-oat01-refreshed-secret-val".to_owned()),
                 expires_at_unix: 1_700_007_200,
                 quota_project: None,
                 anthropic_grant: None,
+                openai_grant: None,
             },
         ])),
     });
@@ -220,6 +223,44 @@ async fn anthropic_dynamic_bearer_signer_injects_sensitive_bearer_refreshes_on_4
 }
 
 #[tokio::test]
+async fn anthropic_wif_messages_signing_denies_only_a_complete_restricted_grant() {
+    for scopes_complete in [false, true] {
+        let source = CachedCredentialSource::new(
+            Arc::new(QueueMinter {
+                provider: "anthropic",
+                quota_project: None,
+                tokens: Mutex::new(VecDeque::from([MintedCredential {
+                    secret: Zeroizing::new("anthropic-wif-token".to_owned()),
+                    expires_at_unix: 1_300,
+                    quota_project: None,
+                    anthropic_grant: Some(Arc::new(AnthropicGrant {
+                        scopes: vec!["org:admin".to_owned()],
+                        workspace_id: None,
+                        scopes_complete,
+                    })),
+                    openai_grant: None,
+                }])),
+            }),
+            Arc::new(TestClock::new_at_secs(1_000)),
+        );
+        let signer = AnthropicKeySigner::new_dynamic(source, None, None).unwrap();
+        let result = sign_request(&signer, hostile_shaped_request()).await;
+        if scopes_complete {
+            assert!(matches!(
+                result,
+                Err(SignerError::MissingCredentials { reason })
+                    if reason == "credential scope excludes this operation"
+            ));
+        } else {
+            assert_eq!(
+                result.unwrap().headers()[AUTHORIZATION],
+                "Bearer anthropic-wif-token"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_dynamic_bearer_signers_handle_openai_and_gemini_paths_and_quota_project() {
     let clock: ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
     let gemini_minter = Arc::new(QueueMinter {
@@ -230,6 +271,7 @@ async fn provider_dynamic_bearer_signers_handle_openai_and_gemini_paths_and_quot
             expires_at_unix: 1_700_003_600,
             quota_project: Some("gcp-quota-proj".to_owned()),
             anthropic_grant: None,
+            openai_grant: None,
         }])),
     });
     let gemini_signer = ProviderKeySigner::new_dynamic(
@@ -261,6 +303,133 @@ async fn provider_dynamic_bearer_signers_handle_openai_and_gemini_paths_and_quot
             Some(&HeaderValue::from_static("gcp-quota-proj"))
         );
     }
+}
+
+fn openai_wif_token(secret: &str, expires_at_unix: u64, scope: Option<&str>) -> MintedCredential {
+    MintedCredential {
+        secret: Zeroizing::new(secret.to_owned()),
+        expires_at_unix,
+        quota_project: None,
+        anthropic_grant: None,
+        openai_grant: scope.map(|scope| {
+            Arc::new(OpenaiGrant {
+                scopes: vec![scope.to_owned()],
+                expires_at_unix,
+            })
+        }),
+    }
+}
+
+fn openai_responses_handshake() -> ShapedRequest {
+    let mut shaped = shaped_request();
+    shaped.set_url(
+        "https://api.openai.com/v1/responses?test=1"
+            .parse()
+            .unwrap(),
+    );
+    shaped.set_method(Method::GET);
+    shaped
+}
+
+struct FinishSoftRefreshBeforeSigning {
+    source: Arc<CachedCredentialSource>,
+    clock: Arc<TestClock>,
+}
+
+#[async_trait]
+impl DynamicCredentialSource for FinishSoftRefreshBeforeSigning {
+    async fn credential(&self) -> Result<MintedBearer, CoarseMintError> {
+        let selected = self.source.credential().await?;
+        self.clock.advance_secs(40);
+        let refreshed = self.source.credential().await?;
+        assert_ne!(selected.id(), refreshed.id(), "soft refresh completed");
+        Ok(selected)
+    }
+
+    fn invalidate_if_current(&self, token_id: u64) -> bool {
+        self.source.invalidate_if_current(token_id)
+    }
+}
+
+#[tokio::test]
+async fn wif_signing_uses_selected_bearer_scope_when_soft_refresh_replaces_it() {
+    for (old_scope, new_scope, denied) in [
+        ("api.model.read", "api.model.request", true),
+        ("api.model.request", "api.model.read", false),
+    ] {
+        let clock = Arc::new(TestClock::new_at_secs(1_000));
+        let source = CachedCredentialSource::new(
+            Arc::new(QueueMinter {
+                provider: "openai",
+                quota_project: None,
+                tokens: Mutex::new(VecDeque::from([
+                    openai_wif_token("selected-token", 1_300, Some(old_scope)),
+                    openai_wif_token("soft-refreshed-token", 1_600, Some(new_scope)),
+                ])),
+            }),
+            clock.clone(),
+        );
+        source.bearer().await.unwrap();
+        clock.advance_secs(210);
+        let signer = ProviderKeySigner::new_dynamic(
+            ProviderKeyKind::Openai,
+            Arc::new(FinishSoftRefreshBeforeSigning { source, clock }),
+        )
+        .unwrap();
+        let signed = sign_request(&signer, openai_responses_handshake()).await;
+        if denied {
+            assert!(matches!(
+                signed,
+                Err(SignerError::MissingCredentials { reason })
+                    if reason == "credential scope excludes this operation"
+            ));
+        } else {
+            assert_eq!(
+                signed.unwrap().headers()[AUTHORIZATION],
+                "Bearer selected-token"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn wif_responses_handshake_resign_checks_the_new_bearers_scope() {
+    let clock = Arc::new(TestClock::new_at_secs(1_000));
+    let source = CachedCredentialSource::new(
+        Arc::new(QueueMinter {
+            provider: "openai",
+            quota_project: None,
+            tokens: Mutex::new(VecDeque::from([
+                openai_wif_token("unscoped-token", 1_300, None),
+                openai_wif_token("models-only-token", 1_600, Some("api.model.read")),
+            ])),
+        }),
+        clock,
+    );
+    let signer = ProviderKeySigner::new_dynamic(ProviderKeyKind::Openai, source).unwrap();
+    let shaped = openai_responses_handshake();
+    let signed = sign_request(&signer, shaped.clone()).await.unwrap();
+    assert_eq!(signed.headers()[AUTHORIZATION], "Bearer unscoped-token");
+
+    let RetryDecision::Refresh { new_signer } = signer
+        .on_unauthorized(&UpstreamError::Unauthorized {
+            status: StatusCode::UNAUTHORIZED,
+            body: None,
+        })
+        .await
+    else {
+        panic!("expected one fresh bearer");
+    };
+    assert!(matches!(
+        sign_request(new_signer.as_ref(), shaped).await,
+        Err(SignerError::MissingCredentials { reason })
+            if reason == "credential scope excludes this operation"
+    ));
+
+    let mut models = openai_responses_handshake();
+    models.set_url("https://api.openai.com/v1/models".parse().unwrap());
+    let signed = sign_request(new_signer.as_ref(), models).await.unwrap();
+    assert_eq!(signed.headers()[AUTHORIZATION], "Bearer models-only-token");
 }
 
 #[tokio::test]

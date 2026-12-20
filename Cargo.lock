@@ -889,6 +889,7 @@ version = "2.2.1"
 dependencies = [
  "async-trait",
  "cc-lb-clock",
+ "cc-lb-domain",
  "cc-lb-upstream",
  "cc-lb-workspace-hack",
  "chrono",

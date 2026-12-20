@@ -167,7 +167,7 @@ impl<P: ProviderHeaderPolicy, R: RequestRewriter> ComposableSigner<P, R> {
         &self.policy
     }
 
-    async fn resolve_credential(&self) -> Result<ResolvedCredential, SignerError> {
+    async fn resolve_credential(&self, path: &str) -> Result<ResolvedCredential, SignerError> {
         match &self.auth {
             AuthMaterial::StaticSecret { header_value, .. } => Ok(ResolvedCredential {
                 header_value: header_value.clone(),
@@ -183,6 +183,11 @@ impl<P: ProviderHeaderPolicy, R: RequestRewriter> ComposableSigner<P, R> {
                         reason: format!("could not mint upstream access token ({other})"),
                     },
                 })?;
+                if bearer.scope_denies(path) {
+                    return Err(SignerError::MissingCredentials {
+                        reason: "credential scope excludes this operation".to_owned(),
+                    });
+                }
                 self.attempted_token_id
                     .store(bearer.id(), Ordering::Relaxed);
                 Ok(ResolvedCredential {
@@ -210,7 +215,7 @@ where
         scrub_url_query_api_key(&mut url);
         shaped.set_url(url);
         let derived_headers = self.rewriter.rewrite(&mut shaped)?;
-        let credential = self.resolve_credential().await?;
+        let credential = self.resolve_credential(shaped.url().path()).await?;
         let headers = shaped.headers_mut();
         strip_provider_credential_headers(headers);
         for extra in self.policy.extra_strip_headers() {

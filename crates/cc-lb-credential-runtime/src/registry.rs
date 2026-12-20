@@ -152,6 +152,7 @@ mod tests {
                 expires_at_unix: 1_700_003_600,
                 quota_project: None,
                 anthropic_grant: None,
+                openai_grant: None,
             })
         }
 

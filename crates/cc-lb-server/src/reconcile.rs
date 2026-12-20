@@ -233,7 +233,7 @@ impl Reconciler {
             && (!is_fast_retry || self.transient_retry_attempts_for(hash).is_some());
         if !hash_changed && !retry_transient {
             self.hydrate_upstream_rate_limit_cache().await;
-            self.hydrate_codex_model_catalog_cache().await;
+            self.hydrate_model_catalogs().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -257,7 +257,7 @@ impl Reconciler {
             drop(current);
             drop(_rebuild_guard);
             self.hydrate_upstream_rate_limit_cache().await;
-            self.hydrate_codex_model_catalog_cache().await;
+            self.hydrate_model_catalogs().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -372,7 +372,14 @@ impl Reconciler {
         }
     }
 
-    async fn hydrate_codex_model_catalog_cache(&self) {
+    async fn hydrate_model_catalogs(&self) {
+        let current = self.holder.load();
+        cc_lb_control::model_support::restore(
+            self.stores.meta.as_ref(),
+            current.upstreams_snapshot(),
+            &current.model_support,
+        )
+        .await;
         if !self
             .holder
             .load()

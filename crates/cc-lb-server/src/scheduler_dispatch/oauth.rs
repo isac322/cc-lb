@@ -2524,6 +2524,7 @@ mod xai_unit_tests {
                 organization_metadata: storage.clone(),
                 plan_tiers: storage.clone(),
                 prompt_cache_observations: storage.clone(),
+                meta: storage.clone(),
                 anthropic_compatibility_kv: storage.clone(),
                 audit: Some(storage_dyn.clone()),
                 federation: None,

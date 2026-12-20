@@ -16,8 +16,8 @@ use base64::Engine as _;
 pub use cc_lb_credential_runtime::MintedCredential;
 use cc_lb_credential_runtime::{
     AnthropicGrant, CLOUD_PLATFORM_SCOPE, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES,
-    MintError, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
-    TransportError, generate_iam_access_token, parse_google_sts_token_response,
+    MintError, OpenaiGrant, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse,
+    TokenTransport, TransportError, generate_iam_access_token, parse_google_sts_token_response,
 };
 use cc_lb_domain::{
     OpenaiSubjectTokenType, UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource,
@@ -374,15 +374,24 @@ struct OAuthTokenResponseBody {
     #[serde(default)]
     expires_in: Option<i64>,
     #[serde(default)]
+    expires_at: serde_json::Value,
+    #[serde(default)]
     scope: serde_json::Value,
     #[serde(default)]
     workspace_id: serde_json::Value,
 }
 
+#[derive(Clone, Copy)]
+enum GrantProvider {
+    Anthropic,
+    Openai,
+}
+
 fn parse_standard_oauth_exchange_response(
     response: Stage2Response,
     now: u64,
-    capture_anthropic_grant: bool,
+    provider: GrantProvider,
+    assertion: &str,
 ) -> Result<MintedCredential, WifError> {
     if response.body.len() > MAX_WIF_TOKEN_BYTES {
         return Err(WifError::Stage2(MintError::ResponseTooLarge));
@@ -433,27 +442,30 @@ fn parse_standard_oauth_exchange_response(
         None => 3600,
     };
 
-    let anthropic_grant = capture_anthropic_grant.then(|| {
+    let expires_at_unix = now.saturating_add(ttl);
+    let anthropic_grant = matches!(provider, GrantProvider::Anthropic).then(|| {
         let safe = |value: &str| {
             value.len() <= 128
                 && value
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
                 && matches!(
-                    cc_lb_upstream::scrub_secret(&parsed.access_token, value),
+                    cc_lb_upstream::scrub_secrets_all(&[&parsed.access_token, assertion], value),
                     std::borrow::Cow::Borrowed(_)
                 )
         };
+        let raw_scope = parsed.scope.as_str().unwrap_or_default();
+        let scopes: Vec<String> = raw_scope
+            .split_ascii_whitespace()
+            .filter(|value| value.contains(':') && safe(value))
+            .take(32)
+            .map(str::to_owned)
+            .collect();
         Arc::new(AnthropicGrant {
-            scopes: parsed
-                .scope
-                .as_str()
-                .unwrap_or_default()
-                .split_ascii_whitespace()
-                .filter(|value| value.contains(':') && safe(value))
-                .map(str::to_owned)
-                .take(32)
-                .collect(),
+            scopes_complete: parsed.expires_in.is_some()
+                && !scopes.is_empty()
+                && raw_scope.split(' ').eq(scopes.iter().map(String::as_str)),
+            scopes,
             workspace_id: parsed
                 .workspace_id
                 .as_str()
@@ -461,12 +473,61 @@ fn parse_standard_oauth_exchange_response(
                 .map(str::to_owned),
         })
     });
+    let openai_grant = match provider {
+        GrantProvider::Anthropic => None,
+        GrantProvider::Openai => {
+            let scope_expiry = if parsed.expires_at.is_null() {
+                parsed.expires_in.map(|_| expires_at_unix)
+            } else {
+                parsed.expires_at.as_u64().map(|at| at.min(expires_at_unix))
+            };
+            scope_expiry
+                .filter(|&at| at > now)
+                .zip(parsed.scope.as_str())
+                .and_then(|(at, scope)| {
+                    parse_openai_scopes(scope, &parsed.access_token, assertion).map(|scopes| {
+                        Arc::new(OpenaiGrant {
+                            scopes,
+                            expires_at_unix: at,
+                        })
+                    })
+                })
+        }
+    };
     Ok(MintedCredential {
         secret: Zeroizing::new(parsed.access_token),
-        expires_at_unix: now.saturating_add(ttl),
+        expires_at_unix,
         quota_project: None,
         anthropic_grant,
+        openai_grant,
     })
+}
+
+fn parse_openai_scopes(scope: &str, access_token: &str, assertion: &str) -> Option<Vec<String>> {
+    const MAX_SCOPES: usize = 32;
+    const MAX_SCOPE_LEN: usize = 128;
+    if scope.len() > MAX_SCOPES * (MAX_SCOPE_LEN + 1) - 1 {
+        return None;
+    }
+    // RFC 6749 §3.3: case-sensitive scope tokens separated by ASCII spaces.
+    // Never turn a partially parsed or redacted list into a denial.
+    let scopes = scope.split(' ');
+    if scopes.clone().count() > MAX_SCOPES
+        || !scopes.clone().all(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_SCOPE_LEN
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+        })
+        || !matches!(
+            cc_lb_upstream::scrub_secrets_all(&[access_token, assertion], scope),
+            std::borrow::Cow::Borrowed(_)
+        )
+    {
+        return None;
+    }
+    Some(scopes.map(str::to_owned).collect())
 }
 
 fn require_jwt_subject<'a>(
@@ -570,7 +631,7 @@ pub async fn exchange_anthropic_rfc7523(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, true)
+    parse_standard_oauth_exchange_response(response, now, GrantProvider::Anthropic, assertion)
 }
 
 /// Executes OpenAI RFC 8693 `token-exchange` Stage 2 exchange.
@@ -602,7 +663,7 @@ pub async fn exchange_openai_rfc8693(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, false)
+    parse_standard_oauth_exchange_response(response, now, GrantProvider::Openai, token)
 }
 
 /// Executes Google Cloud STS RFC 8693 exchange (plus optional IAM Service Account impersonation).
@@ -726,6 +787,7 @@ pub fn package_google_direct_metadata(
         expires_at_unix,
         quota_project: quota_project_id.map(str::to_owned),
         anthropic_grant: None,
+        openai_grant: None,
     })
 }
 
@@ -1114,6 +1176,10 @@ mod tests {
         assert_eq!(minted.secret.as_str(), "sk-ant-oat01-minted");
         let grant = minted.anthropic_grant.expect("Anthropic exchange grant");
         assert_eq!(grant.scopes, ["org:admin", "workspace:developer"]);
+        assert!(
+            !grant.scopes_complete,
+            "redacted grants cannot prove denial"
+        );
         assert_eq!(grant.workspace_id.as_deref(), Some("wrkspc_Test"));
         assert_eq!(minted.expires_at_unix, 1_700_000_900);
         assert_eq!(minter.failure_policy(), FailurePolicy::Wif);
@@ -1141,7 +1207,7 @@ mod tests {
         let transport = RecordingStage2Transport::new(vec![Ok(Stage2Response {
             status: 200,
             headers: vec![],
-            body: br#"{"access_token":"oa-wif-token","token_type":"Bearer","expires_in":1800}"#
+            body: br#"{"access_token":"oa-wif-token","token_type":"Bearer","expires_in":1800,"expires_at":1700001792,"scope":"api.model.read api.model.request"}"#
                 .to_vec(),
         })]);
         let cfg = WifConfig::inline(
@@ -1168,6 +1234,9 @@ mod tests {
         .expect("valid");
         let minted = minter.mint().await.expect("mint succeeds");
         assert_eq!(minted.secret.as_str(), "oa-wif-token");
+        let grant = minted.openai_grant.expect("OpenAI exchange grant");
+        assert_eq!(grant.scopes, ["api.model.read", "api.model.request"]);
+        assert_eq!(grant.expires_at_unix, 1_700_001_792);
         let reqs = transport.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reqs[0].0, OPENAI_WIF_TOKEN_ENDPOINT);
         let parsed: serde_json::Value = serde_json::from_slice(&reqs[0].2).expect("json body");
@@ -1175,6 +1244,47 @@ mod tests {
         assert_eq!(parsed["subject_token_type"], TOKEN_TYPE_JWT);
         assert_eq!(parsed["identity_provider_id"], "idp_abc");
         assert_eq!(parsed["service_account_id"], "sa_xyz");
+    }
+
+    #[test]
+    fn openai_scope_omission_or_bad_metadata_does_not_invalidate_the_bearer() {
+        let valid = json!({
+            "access_token": "synthetic-openai-bearer",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        });
+        let parse = |body: serde_json::Value| {
+            parse_standard_oauth_exchange_response(
+                Stage2Response {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+                1_700_000_000,
+                GrantProvider::Openai,
+                "synthetic-stage-one-assertion",
+            )
+            .expect("usable bearer")
+        };
+        assert!(parse(valid.clone()).openai_grant.is_none());
+        for scope in [
+            json!(null),
+            json!(["api.model.read"]),
+            json!(""),
+            json!("api.model.read  api.model.request"),
+            json!("api.model.read\tapi.model.request"),
+            json!("api.model.read synthetic-openai-bearer"),
+            json!("api.model.read synthetic-stage-one-assertion"),
+            json!(vec!["api.model.read"; 33].join(" ")),
+        ] {
+            let mut body = valid.clone();
+            body["scope"] = scope;
+            assert!(parse(body).openai_grant.is_none());
+        }
+        let mut expired = valid;
+        expired["scope"] = json!("api.model.read");
+        expired["expires_at"] = json!(1_700_000_000);
+        assert!(parse(expired).openai_grant.is_none());
     }
 
     #[test]
@@ -1216,7 +1326,8 @@ mod tests {
                         body: body.to_vec(),
                     },
                     1_700_000_000,
-                    false,
+                    GrantProvider::Openai,
+                    "",
                 )
                 .expect_err("Anthropic/OpenAI token rejection");
                 let google = parse_google_sts_token_response(
@@ -1251,7 +1362,8 @@ mod tests {
                     body: body.to_vec(),
                 },
                 1_700_000_000,
-                false,
+                GrantProvider::Openai,
+                "",
             )
             .expect_err("non-OAuth rejection");
             let google = parse_google_sts_token_response(

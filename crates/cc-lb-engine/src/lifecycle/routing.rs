@@ -821,6 +821,7 @@ pub(super) fn vertex_scope(record: &UpstreamRecord) -> Option<(String, String)> 
 /// already tried, so one routing convention covers the first pick and each
 /// fallback.
 pub(super) struct FailoverRouter<'v, 'a> {
+    pub(super) eligibility: model_support::Eligibility,
     pub(super) view: &'v DynamicView,
     pub(super) cached: &'a PrincipalSpecCached,
     pub(super) router_pipeline: &'a RouterPipelineCache,
@@ -878,6 +879,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             );
         candidates.retain(|candidate| {
             !self.excluded.contains(&candidate.upstream_id)
+                && !self.eligibility.excluded.contains(&candidate.upstream_id)
                 && reasoning_pool.contains(candidate.kind == CandidateUpstreamKind::OpenaiOauth)
         });
         if ctx.codex_backend {
@@ -963,12 +965,20 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let filters = self
             .router_pipeline
             .filters_for(self.request_kind.provider());
-        let mut soft_prefer_fallback = prefer_gemini_service_tier(
+        let now_ms = unix_now_ms(&*lifecycle.clock);
+        let fallback = self.eligibility.prefer(&mut candidates, |candidate| {
+            !lifecycle.is_upstream_degraded_or_rate_limited(
+                candidate.upstream_id,
+                now_ms / 1000,
+                now_ms,
+            ) && !subscription_hard_blocked(&ctx.canonical_model_id, candidate, now_ms)
+        });
+        let mut soft_prefer_fallback = fallback.or(prefer_gemini_service_tier(
             self.request_kind,
             &ctx.canonical_model_id,
             ctx.requested_service_tier.as_deref(),
             &mut candidates,
-        );
+        ));
         if self.request_kind.provider() == cc_lb_domain::Provider::Openai {
             let has_sub_pref = filters
                 .iter()
@@ -994,7 +1004,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 },
             );
             if candidates.len() < before_len {
-                soft_prefer_fallback = Some(pre_narrow);
+                soft_prefer_fallback.get_or_insert(pre_narrow);
             }
         }
         let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
@@ -1183,6 +1193,60 @@ mod codex_soft_prefer_tests {
             .upstream_status_snapshot(Arc::new(UpstreamStatusSnapshot::default()))
             .codex_model_catalog_cache(Arc::new(RwLock::new(cache)))
             .build()
+    }
+
+    #[test]
+    fn platform_listing_cannot_displace_a_subscription_alias() {
+        let oauth = Uuid::from_u128(1);
+        let api = Uuid::from_u128(2);
+        let records = [
+            (oauth, StorageUpstreamKind::OpenaiOauth),
+            (api, StorageUpstreamKind::OpenaiApiKey),
+        ]
+        .map(|(id, kind)| UpstreamRecord {
+            id,
+            kind,
+            enabled: true,
+            ..Default::default()
+        });
+        let mut cache = CodexModelCatalogCache::default();
+        cache.upsert_snapshot(
+            cc_lb_control::parse_codex_models_snapshot(
+                oauth,
+                None,
+                "https://chatgpt.com/backend-api/codex".into(),
+                1000,
+                &json!({"models":[{"slug":"canonical"}]}),
+            )
+            .unwrap(),
+        );
+        let view = DynamicViewBuilder::from_view(&view_with_cache(cache))
+            .upstream_records(records.to_vec())
+            .build();
+        view.model_support
+            .observe_catalog(&records[1], &json!({"data":[{"id":"alias"}]}), 1000);
+        for path in [
+            "/v1/responses",
+            "/v1/chat/completions",
+            "/v1/responses/compact",
+        ] {
+            let ctx = RequestContext::builder()
+                .path(path.to_owned())
+                .canonical_model_id("alias".to_owned())
+                .build();
+            let mut pool = vec![
+                candidate(oauth, "subscription", CandidateUpstreamKind::OpenaiOauth),
+                candidate(api, "platform", CandidateUpstreamKind::OpenaiApiKey),
+            ];
+            let eligibility =
+                model_support::Eligibility::filter(&view, &ctx, None, &mut pool, 1000);
+            let _ = eligibility.prefer(&mut pool, |_| true);
+            assert_eq!(
+                pool.iter().map(|c| c.upstream_id).collect::<Vec<_>>(),
+                [oauth, api],
+                "{path}"
+            );
+        }
     }
 
     #[test]

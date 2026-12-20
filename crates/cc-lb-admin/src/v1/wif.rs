@@ -1490,6 +1490,7 @@ mod tests {
             expires_at_unix: 1_900_000_000,
             quota_project: Some("project-9860b797-ff6a-42bc-bcc".to_owned()),
             anthropic_grant: None,
+            openai_grant: None,
         };
 
         let ok_outcome = probe_wif_minted_outcome(
