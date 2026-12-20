@@ -433,6 +433,15 @@ pub struct UpstreamCreditGrantWrite {
     pub updated_at_unix_secs: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpstreamOutcomeOrder {
+    /// Indexed request-list order for recurring admin reads.
+    RequestStart,
+    /// One-time upgrade scan. IDs are allocated at request start, so an
+    /// overlapping success only proves recovery if it completed later.
+    Completion,
+}
+
 /// Latest finalized proxied-request outcome for an upstream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamRequestOutcome {
@@ -690,6 +699,7 @@ pub trait UpstreamApiKeyStore: Send + Sync {
         &self,
         upstream_id: Uuid,
         since_unix_ms: u64,
+        order: UpstreamOutcomeOrder,
     ) -> StorageResult<Option<UpstreamRequestOutcome>>;
 
     async fn get_upstream_credit_grant(

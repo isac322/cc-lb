@@ -427,11 +427,12 @@ where
         let moved = create_wif_upstream(store, "backfill-moved").await?;
         let unproven = create_wif_upstream(store, "backfill-unproven").await?;
         let order_cases = [
-            (create_wif_upstream(store, "backfill-earlier-tie").await?, 100, "a", 200, true),
-            (create_wif_upstream(store, "backfill-later-tie").await?, 100, "z", 200, false),
-            (create_wif_upstream(store, "backfill-earlier-ms").await?, 50, "z", 200, true),
-            (create_wif_upstream(store, "backfill-later-ms").await?, 150, "a", 200, false),
-            (create_wif_upstream(store, "backfill-later-second").await?, 1_000, "a", 429, false),
+            // Candidate refusal starts at +100ms and finishes at +300ms.
+            (create_wif_upstream(store, "backfill-earlier-tie").await?, 100, 200, "a", 200, true),
+            (create_wif_upstream(store, "backfill-later-tie").await?, 100, 200, "z", 200, true),
+            (create_wif_upstream(store, "backfill-fast-success").await?, 150, 50, "z", 200, true),
+            (create_wif_upstream(store, "backfill-slow-success").await?, 50, 350, "a", 200, false),
+            (create_wif_upstream(store, "backfill-later-second").await?, 1_000, 10, "a", 429, false),
         ];
         ensure!(
             store.pending_wif_billing_backfills().await?.is_empty(),
@@ -529,8 +530,8 @@ where
             .await?;
         ensure!(store.wif_billing_state(unproven.id, unproven.revision).await?.is_none());
 
-        for (target, competing_offset_ms, competing_key, status, should_stop) in order_cases {
-            let event = |offset_ms, key: &str, status| {
+        for (target, competing_offset_ms, duration, competing_key, status, should_stop) in order_cases {
+            let event = |offset_ms, duration_ms, key: &str, status| {
                 let ts_ms = observed * 1_000 + offset_ms;
                 let request_id = format!("{key}-{}", target.id);
                 RequestEvent {
@@ -538,6 +539,7 @@ where
                     ts_ms: Some(ts_ms),
                     request_id: request_id.clone(),
                     event_id: Some(request_id),
+                    duration_ms,
                     upstream_id: Some(target.id),
                     upstream_name: Some(target.name.clone()),
                     model: Some("model-a".into()),
@@ -545,11 +547,13 @@ where
                     ..Default::default()
                 }
             };
-            store.append_request_event(&event(100, "m", 400)).await?;
-            let latest = store.latest_upstream_request_outcome(target.id, 0).await?.unwrap();
-            // This independently committed event can arrive during the read/settle gap, but
-            // only a newer outcome in the indexed event order can supersede the candidate.
-            store.append_request_event(&event(competing_offset_ms, competing_key, status)).await?;
+            store.append_request_event(&event(100, 200, "m", 400)).await?;
+            let latest = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::Completion).await?.unwrap();
+            // A success with the same completion millisecond cannot prove
+            // recovery, even when its request ID happens to sort later.
+            store.append_request_event(&event(competing_offset_ms, duration, competing_key, status)).await?;
+            let winner = store.latest_upstream_request_outcome(target.id, 0, cc_lb_storage_api::UpstreamOutcomeOrder::Completion).await?.unwrap();
+            ensure!((winner.status == 400) == should_stop);
             let historical = stop(&target, ApiKeyStopReason::Billing);
             let candidate = WifBillingBackfill {
                 stop: &historical,

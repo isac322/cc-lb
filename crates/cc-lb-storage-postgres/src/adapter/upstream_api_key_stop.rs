@@ -261,8 +261,8 @@ pub(crate) async fn finish_wif_billing_backfill(
           WHERE $4::UUID IS NOT NULL AND $6::BIGINT / 1000 > ignore_through_unix_secs
             AND NOT EXISTS (
                 SELECT 1 FROM request_events_v1
-                 WHERE upstream_id = $1 AND (list_ts_ms, list_event_key) > ($6, $8)
-                   AND list_status IS NOT NULL
+                 WHERE upstream_id = $1 AND list_status IS NOT NULL
+                   AND (list_ts_ms + duration_ms, list_status >= 400, list_event_key) > ($6, TRUE, $8)
             )
          ON CONFLICT(upstream_id) DO NOTHING",
     )

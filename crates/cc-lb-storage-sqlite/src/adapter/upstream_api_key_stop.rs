@@ -289,8 +289,8 @@ pub(crate) async fn finish_wif_billing_backfill(
              SELECT ?1, 'billing', ?2, ?3, 0, ?4, ?5, ?6, ?7
               WHERE NOT EXISTS (
                   SELECT 1 FROM request_events_v1
-                   WHERE upstream_id = ?1 AND (list_ts_ms, list_event_key) > (?5, ?8)
-                     AND list_status IS NOT NULL
+                   WHERE upstream_id = ?1 AND list_status IS NOT NULL
+                     AND (list_ts_ms + COALESCE(list_duration_ms, 0), list_status >= 400, list_event_key) > (?5, 1, ?8)
               )
              ON CONFLICT(upstream_id) DO NOTHING",
         )

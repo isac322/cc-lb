@@ -10,7 +10,7 @@ use cc_lb_storage_api::{
     ProviderReportState, RemediationCode, StorageError, StorageResult, UpstreamApiKeyDetailsRecord,
     UpstreamApiKeyStore, UpstreamApiUsageBucketQuery, UpstreamApiUsageBucketRecord,
     UpstreamApiUsageBucketWrite, UpstreamCreditGrantRecord, UpstreamCreditGrantWrite,
-    UpstreamRequestOutcome,
+    UpstreamOutcomeOrder, UpstreamRequestOutcome,
 };
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
@@ -672,14 +672,21 @@ impl UpstreamApiKeyStore for SqliteStorage {
         &self,
         upstream_id: Uuid,
         since_unix_ms: u64,
+        order: UpstreamOutcomeOrder,
     ) -> StorageResult<Option<UpstreamRequestOutcome>> {
-        let row = sqlx::query(
-            "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms, list_event_key \
-             FROM request_events_v1 \
-             WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL \
-             ORDER BY list_ts_ms DESC, list_event_key DESC \
-             LIMIT 1",
-        )
+        let row = sqlx::query(match order {
+            UpstreamOutcomeOrder::RequestStart =>
+                "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms AS observed_ms, list_event_key
+                 FROM request_events_v1
+                 WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL
+                 ORDER BY list_ts_ms DESC, list_event_key DESC LIMIT 1",
+            UpstreamOutcomeOrder::Completion =>
+                "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code,
+                        list_ts_ms + COALESCE(list_duration_ms, 0) AS observed_ms, list_event_key
+                 FROM request_events_v1
+                 WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL
+                 ORDER BY observed_ms DESC, (list_status >= 400) DESC, list_event_key DESC LIMIT 1",
+        })
         .bind(upstream_id.to_string())
         .bind(u64_to_i64(since_unix_ms, "request outcome since")?)
         .fetch_optional(self.pool())
@@ -702,8 +709,8 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 .map_err(map_sqlx_error)?,
             upstream_error_code: row.try_get("upstream_error_code").map_err(map_sqlx_error)?,
             observed_at_unix_ms: i64_to_u64(
-                row.try_get("list_ts_ms").map_err(map_sqlx_error)?,
-                "request event list_ts_ms",
+                row.try_get("observed_ms").map_err(map_sqlx_error)?,
+                "request outcome timestamp",
             )?,
             list_event_key: row.try_get("list_event_key").map_err(map_sqlx_error)?,
         }))

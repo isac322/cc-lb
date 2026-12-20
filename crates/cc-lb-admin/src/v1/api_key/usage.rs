@@ -369,7 +369,11 @@ pub(crate) async fn get_upstream_usage(
             month_start_unix_secs
         };
         let last = storage
-            .latest_upstream_request_outcome(record.id, since.saturating_mul(1_000))
+            .latest_upstream_request_outcome(
+                record.id,
+                since.saturating_mul(1_000),
+                cc_lb_storage_api::UpstreamOutcomeOrder::RequestStart,
+            )
             .await?
             .and_then(|outcome| {
                 let kind = if wif {

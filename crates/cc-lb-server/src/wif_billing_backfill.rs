@@ -15,7 +15,11 @@ pub(crate) async fn restore(storage: &dyn Storage) -> StorageResult<()> {
             continue;
         };
         let evidence = storage
-            .latest_upstream_request_outcome(id, 0)
+            .latest_upstream_request_outcome(
+                id,
+                0,
+                cc_lb_storage_api::UpstreamOutcomeOrder::Completion,
+            )
             .await?
             .and_then(|event| historical_stop(&record, event));
         let candidate = evidence
@@ -113,6 +117,7 @@ mod tests {
                 ts_ms: Some(ts * 1_000),
                 request_id: id.to_string(),
                 event_id: Some(format!("rejection-{id}")),
+                duration_ms: 700,
                 upstream_id: Some(id),
                 model: Some("claude-test".into()),
                 status: 400,
@@ -156,13 +161,13 @@ mod tests {
                     .unwrap();
                 }
                 "credit" => {
-                    // The success and refusal share a millisecond. The earlier event key must
-                    // not mask the latest (refused) outcome during upgrade.
+                    // This success started later, but finished before the refusal.
                     db.append_request_event(&RequestEvent {
                         ts,
-                        ts_ms: Some(ts * 1_000),
-                        request_id: format!("earlier-success-{id}"),
-                        event_id: Some(format!("earlier-success-{id}")),
+                        ts_ms: Some(ts * 1_000 + 100),
+                        duration_ms: 50,
+                        request_id: format!("overlapping-success-{id}"),
+                        event_id: Some(format!("overlapping-success-{id}")),
                         upstream_id: Some(id),
                         status: 200,
                         ..Default::default()
