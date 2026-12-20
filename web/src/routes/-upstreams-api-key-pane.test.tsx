@@ -491,7 +491,7 @@ describe('UI-U-11 Stopped and recovery', () => {
       el.textContent?.includes('Usage reports stopped'),
     );
     expect(banner?.textContent).toContain(
-      "Raise the linked account's org role → get reported usage.",
+      'Set the linked account’s org role to Admin',
     );
     const card = screen.getByTestId('api-usage-card');
     expect(within(card).getByText('Last report')).toBeDefined();
@@ -572,7 +572,7 @@ describe('UI-U-15 first poll pending', () => {
 });
 
 describe('UI-U-03 Get reported usage pointer', () => {
-  test('scrolls Access → Usage data into view and focuses it', () => {
+  test('opens contextual org role guide inline from Get reported usage', () => {
     renderPane(
       keyUpstream({ ...ORG_OK, usage_report: 'denied' }),
       successQuery(
@@ -583,12 +583,11 @@ describe('UI-U-03 Get reported usage pointer', () => {
     fireEvent.click(
       within(card).getByRole('button', { name: 'Get reported usage' }),
     );
-    const row = screen.getByTestId('api-key-usage-mode');
-    expect(document.activeElement).toBe(row);
-    expect(row.scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
-    // The fix sentence appears once: in Access, never in the card.
-    expect(card.textContent).not.toContain('org role');
-    expect(row.textContent).toContain("Raise the linked account's org role");
+    expect(within(card).getByRole('link', { name: /Members/i })).toBeDefined();
+    expect(
+      within(card).getByRole('button', { name: 'Re-check' }),
+    ).toBeDefined();
+    expect(card.textContent).toContain('Admin');
   });
 });
 
@@ -851,9 +850,7 @@ describe('Vertex admin web QA', () => {
         },
       }),
     );
-    const link = screen.getByRole('link', {
-      name: /Google Cloud credits and billing/,
-    });
+    const link = screen.getByRole('link', { name: 'Billing' });
     expect(link.getAttribute('href')).toBe(
       'https://console.cloud.google.com/billing/credits?project=project-123',
     );

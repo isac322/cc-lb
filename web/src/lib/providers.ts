@@ -138,8 +138,14 @@ export function upstreamTypeLabel(
   | 'Subscription'
   | 'API key'
   | 'Google credential'
-  | 'Workload identity (WIF)' {
-  if (credentialMode === 'wif') return 'Workload identity (WIF)';
+  | 'Workload identity (WIF)'
+  | 'Vertex WIF'
+  | 'Gemini Direct WIF' {
+  if (credentialMode === 'wif') {
+    if (kind === 'vertex_credential') return 'Vertex WIF';
+    if (kind === 'gemini_api_key') return 'Gemini Direct WIF';
+    return 'Workload identity (WIF)';
+  }
   switch (upstreamAuthMode(kind)) {
     case 'subscription':
       return 'Subscription';
@@ -156,6 +162,9 @@ export function upstreamKindLabel(
 ): string {
   if (kind === 'vertex_credential' && credentialMode === 'wif') {
     return 'Vertex Workload identity (WIF)';
+  }
+  if (kind === 'gemini_api_key' && credentialMode === 'wif') {
+    return 'Gemini Direct Workload identity (WIF)';
   }
   if (kind === 'vertex_api_key') return 'Vertex API key';
   if (kind === 'vertex_credential') return 'Vertex credential';

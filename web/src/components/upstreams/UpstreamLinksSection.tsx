@@ -11,7 +11,8 @@ import {
   useCreateUpstreamLink,
   useDeleteUpstreamLink,
 } from '../../lib/queries';
-import { DetailSection } from '../ui/DetailPane';
+import { undoToast } from '../../lib/undoToast';
+import { DetailRow, DetailRows, DetailSection } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import { ProviderLogo } from '../ui/ProviderLogo';
 import { Button, Notice } from '../ui/primitives';
@@ -81,24 +82,30 @@ export function UpstreamLinksSection({
   );
 
   const candidateOptions = useMemo(() => {
-    if (!isSubscription) return [];
     return allUpstreams
-      .filter(
-        (item) =>
-          item.id !== upstream.id &&
-          !linkedPeerIds.has(item.id) &&
-          upstreamAuthMode(item.kind) !== 'subscription' &&
-          providerOf(item.kind) === provider,
-      )
+      .filter((item) => {
+        if (item.id === upstream.id || linkedPeerIds.has(item.id)) return false;
+        if (providerOf(item.kind) !== provider) return false;
+        return isSubscription
+          ? upstreamAuthMode(item.kind) !== 'subscription'
+          : upstreamAuthMode(item.kind) === 'subscription';
+      })
       .map((item) => ({
         value: item.id,
-        label:
-          item.credential_mode === 'wif' ? `${item.name} · WIF` : item.name,
+        label: item.name,
       }));
   }, [allUpstreams, isSubscription, linkedPeerIds, provider, upstream.id]);
 
-  // Exception-first: hide when unlinked (subscriptions surface a quiet header CTA instead).
-  if (relevantLinks.length === 0 && !(isSubscription && pickerOpen)) {
+  // Subscriptions always show a quiet 1-line Linked API credits section when editable (CRD-1 A).
+  // Non-subscriptions show when linked or when editable subscriptions exist to link to (CRD-2 A).
+  const canLinkReverse =
+    !isSubscription && canUpdate && candidateOptions.length > 0;
+  if (
+    relevantLinks.length === 0 &&
+    !pickerOpen &&
+    !(isSubscription && canUpdate) &&
+    !canLinkReverse
+  ) {
     return null;
   }
 
@@ -112,10 +119,12 @@ export function UpstreamLinksSection({
     if (!effectiveTargetId || createLink.isPending) return;
     setLinkError(null);
     try {
+      const sourceId = isSubscription ? upstream.id : effectiveTargetId;
+      const targetId = isSubscription ? effectiveTargetId : upstream.id;
       const created = await createLink.mutateAsync({
-        sourceId: upstream.id,
+        sourceId,
         body: {
-          target_upstream_id: effectiveTargetId,
+          target_upstream_id: targetId,
           relation: 'subscription_credits',
         },
       });
@@ -138,7 +147,28 @@ export function UpstreamLinksSection({
         peerId: link.peer_id,
         relation: link.relation,
       });
-      toast.success(`Unlinked ${link.peer_name}`);
+      undoToast({
+        message: `Unlinked ${link.peer_name}`,
+        onUndo: () => {
+          const sourceId = isSubscription ? upstream.id : link.peer_id;
+          const targetId = isSubscription ? link.peer_id : upstream.id;
+          void createLink
+            .mutateAsync({
+              sourceId,
+              body: {
+                target_upstream_id: targetId,
+                relation: link.relation,
+              },
+            })
+            .catch((err) => {
+              toast.error(
+                err instanceof Error
+                  ? err.message
+                  : 'Could not restore upstream link.',
+              );
+            });
+        },
+      });
     } catch (err) {
       setLinkError(
         err instanceof Error ? err.message : 'Could not unlink upstream.',
@@ -167,11 +197,11 @@ export function UpstreamLinksSection({
         ) : undefined
       }
       action={
-        isSubscription && canUpdate ? (
+        canUpdate && (isSubscription || candidateOptions.length > 0) ? (
           <Button
             size="sm"
-            variant="secondary"
-            iconLeft={<Link2 />}
+            variant={pickerOpen ? 'ghost' : 'secondary'}
+            iconLeft={pickerOpen ? undefined : <Link2 />}
             data-testid="link-api-credits-btn"
             disabled={busy}
             onClick={() => {
@@ -179,7 +209,11 @@ export function UpstreamLinksSection({
               setPickerOpen((prev) => !prev);
             }}
           >
-            Link API credits
+            {pickerOpen
+              ? 'Cancel'
+              : isSubscription
+                ? 'Link API credits'
+                : 'Link to subscription'}
           </Button>
         ) : undefined
       }
@@ -191,16 +225,20 @@ export function UpstreamLinksSection({
           </Notice>
         ) : null}
 
-        {isSubscription && pickerOpen ? (
+        {pickerOpen ? (
           <div
-            className="flex flex-col gap-2.5 rounded-sm border border-subtle bg-bg-sub p-3"
+            className="well flex flex-col gap-2.5 p-3"
             data-testid="link-api-credits-panel"
           >
             {candidateOptions.length > 0 ? (
               <div className="flex flex-wrap items-center gap-2">
                 <div className="min-w-48 flex-1">
                   <Select
-                    aria-label="Credit upstream to link"
+                    aria-label={
+                      isSubscription
+                        ? 'Credit upstream to link'
+                        : 'Subscription upstream to link'
+                    }
                     value={effectiveTargetId}
                     options={candidateOptions}
                     disabled={busy}
@@ -211,6 +249,7 @@ export function UpstreamLinksSection({
                 <Button
                   size="sm"
                   variant="primary"
+                  className="h-9"
                   loading={createLink.isPending}
                   disabled={!effectiveTargetId || busy}
                   data-testid="confirm-link-upstream-btn"
@@ -221,12 +260,15 @@ export function UpstreamLinksSection({
               </div>
             ) : (
               <div className="text-caption text-text-muted">
-                No unlinked {PROVIDER_LABELS[provider]} API key, Vertex, or WIF
-                upstreams exist yet.
+                No unlinked {PROVIDER_LABELS[provider]}{' '}
+                {isSubscription
+                  ? 'API key, Vertex, or WIF upstreams'
+                  : 'subscriptions'}{' '}
+                exist yet.
               </div>
             )}
 
-            {canCreate ? (
+            {isSubscription && canCreate ? (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-subtle pt-2.5">
                 <span className="text-caption text-text-muted">
                   {canCreateWif
@@ -271,21 +313,39 @@ export function UpstreamLinksSection({
         ) : null}
 
         {relevantLinks.length === 0 ? (
-          <div className="well px-3 py-2 text-caption text-text-muted">
-            No API credit upstreams linked yet.
-          </div>
+          pickerOpen ? null : (
+            <p className="text-caption text-text-faint">
+              {isSubscription
+                ? 'No API credit upstreams linked yet.'
+                : 'Not linked to a subscription.'}
+            </p>
+          )
         ) : (
-          <div className="flex flex-col gap-1.5">
+          <DetailRows>
             {relevantLinks.map((link) => (
-              <div
+              <DetailRow
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
-                className="flex min-w-0 items-center justify-between gap-2 rounded-sm border border-subtle bg-bg-sub px-3 py-2"
+                label={peerModeLabel(link)}
+                action={
+                  canUpdate ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      iconLeft={<Unlink />}
+                      disabled={busy}
+                      data-testid={`upstream-unlink-${link.peer_id}`}
+                      onClick={() => void handleUnlink(link)}
+                    >
+                      Unlink
+                    </Button>
+                  ) : undefined
+                }
               >
                 <button
                   type="button"
                   data-testid={`upstream-link-jump-${link.peer_id}`}
                   onClick={() => onSelectUpstream(link.peer_id)}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                  className="inline-flex min-w-0 items-center gap-2 text-left transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                 >
                   <ProviderLogo
                     provider={providerOf(link.peer_kind)}
@@ -293,9 +353,6 @@ export function UpstreamLinksSection({
                   />
                   <span className="truncate text-body-sm font-medium text-text">
                     {link.peer_name}
-                  </span>
-                  <span className="shrink-0 text-caption text-text-faint">
-                    {peerModeLabel(link)}
                   </span>
                   {!link.peer_enabled ? (
                     <span className="shrink-0 text-caption text-text-faint">
@@ -307,21 +364,9 @@ export function UpstreamLinksSection({
                     aria-hidden="true"
                   />
                 </button>
-                {canUpdate ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    iconLeft={<Unlink />}
-                    disabled={busy}
-                    data-testid={`upstream-unlink-${link.peer_id}`}
-                    onClick={() => void handleUnlink(link)}
-                  >
-                    Unlink
-                  </Button>
-                ) : null}
-              </div>
+              </DetailRow>
             ))}
-          </div>
+          </DetailRows>
         )}
       </div>
     </DetailSection>

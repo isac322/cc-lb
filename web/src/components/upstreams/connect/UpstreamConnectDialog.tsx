@@ -352,9 +352,21 @@ function ConnectDialogBody({
     initialProvider &&
       (initialWifIdentityId || initialCredentialMode === 'wif'),
   );
+  const directApiKeyStart = Boolean(
+    initialProvider && initialCredentialMode === 'api_key',
+  );
+  const lockKindForLink = Boolean(linkFromUpstream);
   const queryClient = useQueryClient();
   const [step, setStep] = useState<StepId>(
-    directWifStart ? 'wif' : isCreate ? 'provider' : 'signin',
+    directWifStart
+      ? 'wif'
+      : directApiKeyStart
+        ? 'apikey'
+        : lockKindForLink && initialProvider
+          ? 'kind'
+          : isCreate
+            ? 'provider'
+            : 'signin',
   );
   const catalogQ = useUpstreamCatalog(
     isCreate && Boolean(initialWifIdentityId),
@@ -382,7 +394,9 @@ function ConnectDialogBody({
       ? upstream.kind
       : (directWifStart || initialWifIdentityId) && initialProvider
         ? (wifUpstreamKindForProvider(initialProvider) ?? 'anthropic_api_key')
-        : 'anthropic_oauth',
+        : directApiKeyStart && initialProvider
+          ? (`${initialProvider}_api_key` as UpstreamKind)
+          : 'anthropic_oauth',
   );
   const [credentialMode, setCredentialMode] = useState<CredentialMode>(() =>
     upstream
@@ -392,7 +406,9 @@ function ConnectDialogBody({
           : 'stored_secret'))
       : directWifStart || initialWifIdentityId
         ? 'wif'
-        : 'oauth',
+        : directApiKeyStart
+          ? 'stored_secret'
+          : 'oauth',
   );
   const [sessionWanted, setSessionWanted] = useState(!isCreate);
 
@@ -418,13 +434,15 @@ function ConnectDialogBody({
     replace: null,
     provider,
     onCancel: () => requestClose(),
-    onBackToKind: () => setStep('kind'),
-    onSignInInstead: () => {
-      setProvider('anthropic');
-      setKind('anthropic_oauth');
-      setSessionWanted(true);
-      setStep('signin');
-    },
+    onBackToKind: directApiKeyStart ? undefined : () => setStep('kind'),
+    onSignInInstead: lockKindForLink
+      ? undefined
+      : () => {
+          setProvider('anthropic');
+          setKind('anthropic_oauth');
+          setSessionWanted(true);
+          setStep('signin');
+        },
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -433,7 +451,7 @@ function ConnectDialogBody({
   const vertex = useVertexConnect({
     replace: null,
     onCancel: () => requestClose(),
-    onBackToKind: () => setStep('kind'),
+    onBackToKind: lockKindForLink ? undefined : () => setStep('kind'),
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -445,10 +463,9 @@ function ConnectDialogBody({
     initialIdentityId: initialWifIdentityId,
     enabled: step === 'wif',
     onCancel: () => requestClose(),
-    onBackToKind:
-      directWifStart && !linkFromUpstream
-        ? undefined
-        : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
+    onBackToKind: directWifStart
+      ? undefined
+      : () => setStep(initialWifIdentityId ? 'provider' : 'kind'),
     onDone: async (created) => {
       await onCreated(created);
       onClose();
@@ -662,7 +679,7 @@ function ConnectDialogBody({
   } else if (step === 'kind') {
     footer = (
       <>
-        {backButton('provider')}
+        {lockKindForLink ? null : backButton('provider')}
         {cancelButton}
       </>
     );
@@ -778,6 +795,7 @@ function ConnectDialogBody({
               provider={provider}
               kind={kind}
               credentialMode={credentialMode}
+              hideSubscription={lockKindForLink}
               wifConfigured={
                 cachedCatalog?.wif_runtime
                   ? cachedCatalog.wif_runtime.identities.length > 0
@@ -1128,12 +1146,14 @@ function KindStep({
   provider,
   kind,
   credentialMode,
+  hideSubscription = false,
   wifConfigured,
   onSelectAndContinue,
 }: {
   provider: ProviderFamily;
   kind: UpstreamKind;
   credentialMode: CredentialMode;
+  hideSubscription?: boolean;
   wifConfigured?: boolean;
   onSelectAndContinue: (kind: UpstreamKind, mode: CredentialMode) => void;
 }) {
@@ -1177,18 +1197,20 @@ function KindStep({
     <div className="flex flex-col gap-4">
       <StepHeading title="How to connect" />
       <div className="flex flex-col gap-2">
-        <ChoiceCard
-          selected={
-            credentialMode !== 'wif' &&
-            upstreamAuthMode(kind) === 'subscription'
-          }
-          icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
-          title="Subscription"
-          description={descriptions[provider].subscription}
-          onClick={() =>
-            onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
-          }
-        />
+        {hideSubscription ? null : (
+          <ChoiceCard
+            selected={
+              credentialMode !== 'wif' &&
+              upstreamAuthMode(kind) === 'subscription'
+            }
+            icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
+            title="Subscription"
+            description={descriptions[provider].subscription}
+            onClick={() =>
+              onSelectAndContinue(`${provider}_oauth` as UpstreamKind, 'oauth')
+            }
+          />
+        )}
         <ChoiceCard
           selected={
             credentialMode !== 'wif' &&

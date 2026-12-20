@@ -169,7 +169,7 @@ import {
   creditMiniData,
   formatCreditInteger,
 } from '../lib/creditHistory';
-import { fmtChartTooltipTs, fmtUsdCents, formatCount } from '../lib/format';
+import { fmtChartTooltipTs, formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
   isTerminalOAuthReconnectReason,
@@ -1317,6 +1317,7 @@ function UpstreamsPage() {
               setConnectTarget({
                 mode: 'create',
                 initialProvider: providerOf(source.kind),
+                initialCredentialMode: 'api_key',
                 linkFromUpstream: { id: source.id, name: source.name },
               })
             }
@@ -1662,19 +1663,21 @@ export function DetailView({
   const isSubscription = authMode === 'subscription';
   const isApiKey = authMode === 'api_key' && !isWif;
   const isVertexCredential = authMode === 'google_credential' && !isWif;
-  const catalogQ = useUpstreamCatalog(isSubscription);
+  const catalogQ = useUpstreamCatalog(true);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const [openaiDrawerOpen, setOpenaiDrawerOpen] = useState(false);
   const linkPickerUpstreamRef = useRef(upstream.id);
   useEffect(() => {
     if (linkPickerUpstreamRef.current !== upstream.id) {
       linkPickerUpstreamRef.current = upstream.id;
       setLinkPickerOpen(false);
+      setOpenaiDrawerOpen(false);
     }
   }, [upstream.id]);
-  const wifRuntimeEnabled = catalogQ?.data?.wif_runtime.enabled === true;
+  const wifRuntimeEnabled = catalogQ?.data?.wif_runtime?.enabled === true;
   const currentProvider = providerOf(upstream.kind);
   const hasCompatibleWifIdentity = useMemo(() => {
-    const ids = catalogQ?.data?.wif_runtime.identities ?? [];
+    const ids = catalogQ?.data?.wif_runtime?.identities ?? [];
     if (ids.length === 0) return false;
     return ids.some((item) => {
       if (!item.available) return false;
@@ -1686,13 +1689,17 @@ export function DetailView({
             currentProvider as 'anthropic' | 'openai',
           );
     });
-  }, [catalogQ?.data?.wif_runtime.identities, currentProvider]);
-  const outgoingCreditLinks = (upstream.links ?? []).filter(
-    (l) => l.direction === 'outgoing',
-  );
-  const incomingSubLink = (upstream.links ?? []).find(
+  }, [catalogQ?.data?.wif_runtime?.identities, currentProvider]);
+  const wifSwitchDisabledHint =
+    catalogQ?.data?.wif_runtime && !wifRuntimeEnabled
+      ? 'Workload identity federation is disabled in server configuration.'
+      : catalogQ?.data?.wif_runtime && !hasCompatibleWifIdentity
+        ? 'No deployment workload identity is configured for this provider. Add one in Settings → Workload identities.'
+        : undefined;
+  const incomingSubLinks = (upstream.links ?? []).filter(
     (l) => l.direction === 'incoming',
   );
+  const incomingSubLink = incomingSubLinks[0];
   const navigate = useNavigate({ from: Route.fullPath });
   const toggle = useUpdateUpstreamWarmupSettings();
   const del = useDeleteUpstream();
@@ -1908,13 +1915,14 @@ export function DetailView({
   );
   // One inline editor at a time in the pane, so one primary Save.
   const [activeEditor, setActiveEditor] = useState<
-    'workspace' | 'endpoint' | null
+    'workspace' | 'endpoint' | 'budget' | null
   >(null);
   /** Opening an editor closes the other; closing only clears its own. */
-  const editorToggle = (id: 'workspace' | 'endpoint') => (editing: boolean) =>
-    setActiveEditor((current) =>
-      editing ? id : current === id ? null : current,
-    );
+  const editorToggle =
+    (id: 'workspace' | 'endpoint' | 'budget') => (editing: boolean) =>
+      setActiveEditor((current) =>
+        editing ? id : current === id ? null : current,
+      );
 
   const chartData = useMemo(() => {
     return buildQuotaChartData(
@@ -2160,41 +2168,55 @@ export function DetailView({
       ].filter((value): value is string => Boolean(value)),
     ),
   );
-  const creditGrantMeta = apiUsageQ.data?.credit_grant ?? null;
+  const wifHeaderSummary = isWif
+    ? [
+        upstream.wif_config?.identity_id ?? null,
+        upstream.vertex?.project_id ?? null,
+        upstream.wif_principal?.workspace?.name ??
+          (upstream.wif_config?.exchange.kind === 'anthropic_rfc7523'
+            ? (upstream.wif_config.exchange.workspace_id ?? null)
+            : null),
+        upstream.openai_project_id ??
+          upstream.api_key_access?.project_id ??
+          null,
+      ].filter((value): value is string => Boolean(value))
+    : [];
   const headerMeta: React.ReactNode[] = !isSubscription
-    ? incomingSubLink
-      ? [
-          <button
-            key="from-sub"
-            type="button"
-            className="inline-flex items-center gap-1 text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-            data-testid="header-credits-from-link"
-            onClick={() =>
-              onSelectUpstream
-                ? onSelectUpstream(incomingSubLink.peer_id)
-                : void navigate({
-                    search: (prev) => ({
-                      ...prev,
-                      selectedId: incomingSubLink.peer_id,
-                    }),
-                  })
-            }
+    ? [
+        ...wifHeaderSummary.map((value) => (
+          <span
+            key={`wif:${value}`}
+            className="font-mono text-caption text-text-muted"
           >
-            Credits from {incomingSubLink.peer_name}
-          </button>,
-          ...(creditGrantMeta && !creditGrantMeta.superseded_by_billing_stop
-            ? [
-                <span
-                  key="est-rem"
-                  className="text-caption tabular-nums text-text-muted"
-                >
-                  {fmtUsdCents(creditGrantMeta.estimated_remaining_usd_micros)}{' '}
-                  est. remaining
-                </span>,
-              ]
-            : []),
-        ]
-      : []
+            {value}
+          </span>
+        )),
+        ...(incomingSubLink
+          ? [
+              <button
+                key="from-sub"
+                type="button"
+                className="inline-flex items-center gap-1 text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                data-testid="header-credits-from-link"
+                onClick={() =>
+                  onSelectUpstream
+                    ? onSelectUpstream(incomingSubLink.peer_id)
+                    : void navigate({
+                        search: (prev) => ({
+                          ...prev,
+                          selectedId: incomingSubLink.peer_id,
+                        }),
+                      })
+                }
+              >
+                Credits from {incomingSubLink.peer_name}
+                {incomingSubLinks.length > 1
+                  ? ` +${incomingSubLinks.length - 1}`
+                  : ''}
+              </button>,
+            ]
+          : []),
+      ]
     : metadataPending
       ? [<Skeleton key="meta" as="span" className="inline-block h-4 w-48" />]
       : headerValues.map((value) => (
@@ -3022,13 +3044,50 @@ export function DetailView({
                 </Notice>
               ) : null}
               {credentialMissing ? (
-                <Notice tone="warning" title="No credential yet">
+                <Notice
+                  tone="warning"
+                  title="No credential yet"
+                  action={
+                    isWif && canReplace ? (
+                      <Button size="sm" onClick={() => setReplaceOpen(true)}>
+                        Edit WIF
+                      </Button>
+                    ) : undefined
+                  }
+                >
                   Connect a credential to start routing requests to this
                   upstream.
                 </Notice>
               ) : null}
               {applyError ? (
-                <Notice tone="danger" title="Last apply failed">
+                <Notice
+                  tone="danger"
+                  title="Last apply failed"
+                  action={
+                    isWif && (canReplace || canRecheck) ? (
+                      <div className="flex items-center gap-1.5">
+                        {canRecheck ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            loading={recheckKey.isPending}
+                            onClick={() => recheckKey.mutate(upstream.id)}
+                          >
+                            Re-check
+                          </Button>
+                        ) : null}
+                        {canReplace ? (
+                          <Button
+                            size="sm"
+                            onClick={() => setReplaceOpen(true)}
+                          >
+                            Edit WIF
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : undefined
+                  }
+                >
                   <span className="break-words">{applyError}</span>
                 </Notice>
               ) : null}
@@ -3084,6 +3143,8 @@ export function DetailView({
                 usageModeShown={
                   !isWif &&
                   !isVertexCredential &&
+                  upstream.kind !== 'gemini_api_key' &&
+                  upstream.kind !== 'vertex_api_key' &&
                   providerOf(upstream.kind) !== 'xai' &&
                   apiKeyUsable(keyAccess)
                 }
@@ -3094,13 +3155,49 @@ export function DetailView({
                     : undefined
                 }
                 isVertexWif={isWif && upstream.kind === 'vertex_credential'}
+                vertexProjectId={upstream.vertex?.project_id ?? null}
+                vertexServiceAccountEmail={
+                  upstream.wif_config?.exchange.kind === 'google_sts'
+                    ? (upstream.wif_config.exchange.service_account_email ??
+                      null)
+                    : upstream.wif_config?.exchange.kind ===
+                        'google_direct_metadata'
+                      ? (upstream.wif_config.exchange.service_account ?? null)
+                      : null
+                }
                 openaiOrgId={
                   upstream.openai_org_id ?? keyAccess?.openai_org_id ?? null
+                }
+                openaiProjectId={
+                  upstream.openai_project_id ?? keyAccess?.project_id ?? null
+                }
+                openaiDrawerOpen={openaiDrawerOpen}
+                onOpenaiDrawerOpenChange={setOpenaiDrawerOpen}
+                onReplaceKey={
+                  canReplace ? () => setReplaceOpen(true) : undefined
+                }
+                onSwitchToWif={
+                  !isWif &&
+                  canReplace &&
+                  !wifSwitchDisabledHint &&
+                  (upstream.kind === 'anthropic_api_key' ||
+                    upstream.kind === 'openai_api_key' ||
+                    upstream.kind === 'gemini_api_key')
+                    ? () => setWifSwitchOpen(true)
+                    : undefined
+                }
+                onEditEndpoint={
+                  canEdit ? () => setActiveEditor('endpoint') : undefined
+                }
+                onRecheckKey={
+                  canRecheck ? () => recheckKey.mutate(upstream.id) : undefined
                 }
                 creditGrant={apiUsageQ.data?.credit_grant ?? null}
                 upstreamId={upstream.id}
                 upstreamSpecRevision={upstream.spec_revision}
                 canEditBudget={canEdit}
+                budgetEditorOpen={activeEditor === 'budget'}
+                onBudgetEditorOpenChange={editorToggle('budget')}
                 setupProgress={
                   usageScopeMissing ? (
                     <UsageReportSetupProgress upstream={upstream} />
@@ -3147,38 +3244,40 @@ export function DetailView({
             </DetailSection>
           )}
 
-          <DetailSection
-            span="full"
-            data-testid="recent-requests-card"
-            title={
-              <span className="inline-flex flex-wrap items-center gap-2">
-                <span>Recent requests</span>
-                <FeedLiveStatus feed={feed} />
-              </span>
-            }
-            action={
-              <Link
-                to="/logs"
-                search={{ upstream_id: upstream.id }}
-                className={cx(
-                  buttonClassName('ghost', 'sm'),
-                  'text-accent-text hover:text-accent-text',
-                )}
-              >
-                <span>Open in Logs</span>
-                <ArrowUpRight className="size-3.5" aria-hidden="true" />
-              </Link>
-            }
-          >
-            <RequestEventsFeed
-              feed={feed}
-              principalNameMap={principalNameMap}
-              providerScope={upstreamProvider}
-              columns={{ upstream: false }}
-              tableContainerClassName="glass min-h-48 h-96 max-h-[60vh] overflow-auto rounded-md"
-              emptyTitle="No recent requests for this upstream"
-            />
-          </DetailSection>
+          {isSubscription ? (
+            <DetailSection
+              span="full"
+              data-testid="recent-requests-card"
+              title={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  <span>Recent requests</span>
+                  <FeedLiveStatus feed={feed} />
+                </span>
+              }
+              action={
+                <Link
+                  to="/logs"
+                  search={{ upstream_id: upstream.id }}
+                  className={cx(
+                    buttonClassName('ghost', 'sm'),
+                    'text-accent-text hover:text-accent-text',
+                  )}
+                >
+                  <span>Open in Logs</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              }
+            >
+              <RequestEventsFeed
+                feed={feed}
+                principalNameMap={principalNameMap}
+                providerScope={upstreamProvider}
+                columns={{ upstream: false }}
+                tableContainerClassName="glass min-h-48 h-96 max-h-[60vh] overflow-auto rounded-md"
+                emptyTitle="No recent requests for this upstream"
+              />
+            </DetailSection>
+          ) : null}
 
           {isSubscription ? (
             <>
@@ -3203,16 +3302,6 @@ export function DetailView({
                         <Skeleton className="h-7 w-24" />
                       ) : (
                         <div className="flex flex-wrap items-center gap-2">
-                          {outgoingCreditLinks.length === 0 && canEdit ? (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              data-testid="connection-link-api-credits-btn"
-                              onClick={() => setLinkPickerOpen(true)}
-                            >
-                              Link API credits
-                            </Button>
-                          ) : null}
                           <Button
                             size="sm"
                             iconLeft={<KeyRound />}
@@ -3446,16 +3535,6 @@ export function DetailView({
                         <Skeleton className="h-7 w-24" />
                       ) : (
                         <div className="flex flex-wrap items-center gap-2">
-                          {outgoingCreditLinks.length === 0 && canEdit ? (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              data-testid="connection-link-api-credits-btn"
-                              onClick={() => setLinkPickerOpen(true)}
-                            >
-                              Link API credits
-                            </Button>
-                          ) : null}
                           <Button
                             size="sm"
                             iconLeft={<KeyRound />}
@@ -3531,6 +3610,7 @@ export function DetailView({
             <WifDetailSection
               upstream={upstream}
               canEdit={canReplace}
+              canUpdateTarget={canEditVertexTarget}
               canRecheck={canRecheck}
               canSwitchToStoredSecret={canReplace}
               applyErrorOverride={
@@ -3543,6 +3623,11 @@ export function DetailView({
               onSwitchToStoredSecret={() => setWifRevertOpen(true)}
               onLinkUsageReports={
                 usageScopeMissing ? () => setUsageLinkOpen(true) : undefined
+              }
+              onOpenOpenaiReporting={
+                upstream.kind === 'openai_api_key'
+                  ? () => setOpenaiDrawerOpen(true)
+                  : undefined
               }
             />
           ) : isVertexCredential ? (
@@ -3593,6 +3678,8 @@ export function DetailView({
                     <Button
                       size="sm"
                       variant="ghost"
+                      disabled={Boolean(wifSwitchDisabledHint)}
+                      title={wifSwitchDisabledHint}
                       onClick={() => setWifSwitchOpen(true)}
                     >
                       Switch to WIF
@@ -3649,25 +3736,65 @@ export function DetailView({
                   ? () => setWifSwitchOpen(true)
                   : undefined
               }
+              wifSwitchDisabledHint={wifSwitchDisabledHint}
+              onOpenOpenaiReporting={
+                upstream.kind === 'openai_api_key'
+                  ? () => setOpenaiDrawerOpen(true)
+                  : undefined
+              }
               usageReportsStopped={usageReportsStopped}
               usageAttribution={keyUsage?.attribution}
             />
           )}
           {isSubscription ? null : (
-            <UpstreamLinksSection
-              upstream={upstream}
-              allUpstreams={allUpstreams.data?.upstreams ?? []}
-              canUpdate={canEdit}
-              canCreate={canCreate}
-              onSelectUpstream={(id) =>
-                onSelectUpstream
-                  ? onSelectUpstream(id)
-                  : void navigate({
-                      search: (prev) => ({ ...prev, selectedId: id }),
-                    })
-              }
-              onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
-            />
+            <>
+              <UpstreamLinksSection
+                upstream={upstream}
+                allUpstreams={allUpstreams.data?.upstreams ?? []}
+                canUpdate={canEdit}
+                canCreate={canCreate}
+                onSelectUpstream={(id) =>
+                  onSelectUpstream
+                    ? onSelectUpstream(id)
+                    : void navigate({
+                        search: (prev) => ({ ...prev, selectedId: id }),
+                      })
+                }
+                onCreateAndLinkWif={(source) => onCreateAndLinkWif?.(source)}
+              />
+              <DetailSection
+                span="full"
+                data-testid="recent-requests-card"
+                title={
+                  <span className="inline-flex flex-wrap items-center gap-2">
+                    <span>Recent requests</span>
+                    <FeedLiveStatus feed={feed} />
+                  </span>
+                }
+                action={
+                  <Link
+                    to="/logs"
+                    search={{ upstream_id: upstream.id }}
+                    className={cx(
+                      buttonClassName('ghost', 'sm'),
+                      'text-accent-text hover:text-accent-text',
+                    )}
+                  >
+                    <span>Open in Logs</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
+                }
+              >
+                <RequestEventsFeed
+                  feed={feed}
+                  principalNameMap={principalNameMap}
+                  providerScope={upstreamProvider}
+                  columns={{ upstream: false }}
+                  tableContainerClassName="glass min-h-48 h-96 max-h-[60vh] overflow-auto rounded-md"
+                  emptyTitle="No recent requests for this upstream"
+                />
+              </DetailSection>
+            </>
           )}
         </DetailSectionGrid>
       </DetailPane>

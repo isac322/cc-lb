@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Check, Copy, KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import type { Upstream, WifConfig, WifDeploymentIdentity } from '../../lib/api';
@@ -9,6 +9,7 @@ import {
   useUpdateUpstream,
   useUpstreamCatalog,
 } from '../../lib/queries';
+import { useCopyButton } from '../../lib/useCopyButton';
 import {
   DetailFact,
   DetailFacts,
@@ -18,8 +19,24 @@ import {
 } from '../ui/DetailPane';
 import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Button, INPUT_SM_CLASS, StatusBadge } from '../ui/primitives';
+import { shortWorkspaceId } from './connect/apiKeyCopy';
 import { EndpointRow } from './EndpointRow';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
+
+function CopyIdButton({ value, label }: { value: string; label: string }) {
+  const { copied, copy } = useCopyButton();
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label={`Copy ${label}`}
+      iconLeft={copied ? <Check className="text-ok" /> : <Copy />}
+      onClick={() => void copy(value)}
+    >
+      {copied ? 'Copied' : 'Copy'}
+    </Button>
+  );
+}
 
 function legacySubjectSummary(wif: WifConfig): {
   id: string;
@@ -53,48 +70,65 @@ function legacySubjectSummary(wif: WifConfig): {
 }
 
 function exchangeSummary(wif: WifConfig): {
-  protocol: string;
-  target: string;
+  method: string;
   audience: string;
+  ids: Array<{ label: string; value: string }>;
 } {
   const ex = wif.exchange;
   const override = wif.audience_override;
   switch (ex.kind) {
-    case 'anthropic_rfc7523':
+    case 'anthropic_rfc7523': {
+      const ids: Array<{ label: string; value: string }> = [
+        { label: 'Federation rule ID', value: ex.federation_rule_id },
+        { label: 'Organization ID', value: ex.organization_id },
+        { label: 'Service account ID', value: ex.service_account_id },
+      ];
       return {
-        protocol: 'Anthropic RFC 7523 JWT-bearer',
-        target: `${ex.federation_rule_id} → ${ex.service_account_id}`,
-        audience: override
-          ? `Override · ${override}`
-          : `Auto · ${ex.expected_audience ?? 'https://api.anthropic.com'}`,
+        method: 'Anthropic JWT-bearer',
+        audience:
+          override ?? ex.expected_audience ?? 'https://api.anthropic.com',
+        ids,
       };
+    }
     case 'openai_rfc8693':
       return {
-        protocol: 'OpenAI RFC 8693 token exchange',
-        target: `${ex.identity_provider_id} → ${ex.service_account_id}`,
-        audience: override
-          ? `Override · ${override}`
-          : `Auto · ${ex.expected_audience ?? 'https://api.openai.com/v1'}`,
+        method: 'OpenAI token exchange',
+        audience:
+          override ?? ex.expected_audience ?? 'https://api.openai.com/v1',
+        ids: [
+          { label: 'Identity provider ID', value: ex.identity_provider_id },
+          { label: 'Service account ID', value: ex.service_account_id },
+        ],
       };
-    case 'google_sts':
+    case 'google_sts': {
+      const ids: Array<{ label: string; value: string }> = [
+        {
+          label: 'Workload Identity Provider',
+          value: ex.workload_identity_provider,
+        },
+      ];
+      if (ex.service_account_email) {
+        ids.push({
+          label: 'Service account email',
+          value: ex.service_account_email,
+        });
+      }
       return {
-        protocol: 'Google Cloud STS',
-        target: ex.service_account_email
-          ? `${ex.workload_identity_provider} → ${ex.service_account_email}`
-          : ex.workload_identity_provider,
-        audience: override
-          ? `Override · ${override}`
-          : ex.expected_audience
-            ? `Custom · ${ex.expected_audience}`
-            : 'Auto · Workload Identity Provider',
+        method: 'Google Cloud STS',
+        audience:
+          override ??
+          ex.expected_audience ??
+          'Auto (Workload Identity Provider)',
+        ids,
       };
+    }
     case 'google_direct_metadata':
       return {
-        protocol: 'GCP metadata access token',
-        target: ex.quota_project_id
-          ? `quota ${ex.quota_project_id}`
-          : (ex.service_account ?? 'default metadata SA'),
-        audience: 'Direct access token (no JWT exchange)',
+        method: 'GCP metadata access token',
+        audience: 'Not used (direct access token)',
+        ids: ex.service_account
+          ? [{ label: 'Service account', value: ex.service_account }]
+          : [],
       };
   }
 }
@@ -102,6 +136,7 @@ function exchangeSummary(wif: WifConfig): {
 export function WifDetailSection({
   upstream,
   canEdit,
+  canUpdateTarget = false,
   canRecheck = false,
   canSwitchToStoredSecret = false,
   applyErrorOverride,
@@ -110,9 +145,11 @@ export function WifDetailSection({
   onEditWif,
   onSwitchToStoredSecret,
   onLinkUsageReports,
+  onOpenOpenaiReporting,
 }: {
   upstream: Upstream;
   canEdit: boolean;
+  canUpdateTarget?: boolean;
   canRecheck?: boolean;
   canSwitchToStoredSecret?: boolean;
   applyErrorOverride?: string | null;
@@ -122,10 +159,12 @@ export function WifDetailSection({
   onSwitchToStoredSecret?: () => void;
   /** Anthropic WIF without `org:admin`: opens the report-link guide. */
   onLinkUsageReports?: () => void;
+  /** Opens the unified OpenAI reporting drawer (RPT-3 A). */
+  onOpenOpenaiReporting?: () => void;
 }) {
   const catalogQ = useUpstreamCatalog(true);
   const identities: readonly WifDeploymentIdentity[] =
-    catalogQ?.data?.wif_runtime.identities ?? [];
+    catalogQ?.data?.wif_runtime?.identities ?? [];
 
   const can = useOrdinaryPermission();
   const canEditScope = can('upstreams:update');
@@ -134,6 +173,7 @@ export function WifDetailSection({
   const [orgDraft, setOrgDraft] = useState('');
   const [projDraft, setProjDraft] = useState('');
   const [scopeError, setScopeError] = useState<string | null>(null);
+  const [recheckError, setRecheckError] = useState<string | null>(null);
 
   const wif = upstream.wif_config;
   const rawApplyError =
@@ -146,9 +186,26 @@ export function WifDetailSection({
     ? (identities.find((item) => item.id === wif.identity_id) ?? null)
     : null;
   const legacyStage1 = wif ? legacySubjectSummary(wif) : null;
-  const stage2 = wif ? exchangeSummary(wif) : null;
+  const exchange = wif ? exchangeSummary(wif) : null;
   const principal = upstream.wif_principal;
   const recheck = useRecheckApiKey();
+
+  const isVerified =
+    Boolean(principal) || upstream.api_key_access?.verified === true;
+  const statusTone = missingCred
+    ? 'warn'
+    : applyError
+      ? 'danger'
+      : isVerified
+        ? 'ok'
+        : 'warn';
+  const statusLabel = missingCred
+    ? 'Missing'
+    : applyError
+      ? 'Apply failed'
+      : isVerified
+        ? 'Verified'
+        : 'Unverified';
 
   const effectiveOpenaiOrg =
     upstream.openai_org_id ?? upstream.api_key_access?.openai_org_id ?? null;
@@ -202,17 +259,21 @@ export function WifDetailSection({
   };
 
   const handleRecheck = async () => {
+    setRecheckError(null);
     try {
       const res = await recheck.mutateAsync(upstream.id);
       if (res.verdict === 'ok') {
         toast.success(`WIF verification succeeded for ${upstream.name}`);
       } else {
-        toast.error(res.detail ?? `WIF verification reported ${res.verdict}`);
+        const msg = res.detail ?? `WIF verification reported ${res.verdict}`;
+        setRecheckError(msg);
+        toast.error(msg);
       }
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : 'WIF verification failed',
-      );
+      const msg =
+        err instanceof Error ? err.message : 'WIF verification failed';
+      setRecheckError(msg);
+      toast.error(msg);
     }
   };
 
@@ -224,6 +285,11 @@ export function WifDetailSection({
         null)
       : (upstream.vertex?.quota_project_id ?? null);
 
+  const allowEditAction =
+    canEdit || (upstream.kind === 'vertex_credential' && canUpdateTarget);
+  const workspaceIdValue =
+    principal?.workspace?.id ?? configuredAnthropicWorkspace;
+
   return (
     <DetailSection
       span="full"
@@ -233,38 +299,30 @@ export function WifDetailSection({
           <HelpIcon
             tone="help"
             label="Two-stage Workload Identity Federation"
-            text="The upstream binds a deployment-level Stage 1 identity (configured in cc-lb.toml / Helm) to this Stage 2 provider exchange. Stage 1 tokens are minted dynamically with this upstream's required audience."
+            text="Binds a deployment-level workload identity (configured in cc-lb.toml or Helm) to this provider exchange. Short-lived tokens are minted dynamically with the audience this upstream needs."
           />
           <span role="status">
-            <StatusBadge
-              tone={missingCred ? 'warn' : applyError ? 'danger' : 'ok'}
-              label={
-                missingCred
-                  ? 'Missing'
-                  : applyError
-                    ? 'Apply failed'
-                    : 'Configured'
-              }
-            />
+            <StatusBadge tone={statusTone} label={statusLabel} />
           </span>
         </>
       }
       action={
-        canEdit ||
+        allowEditAction ||
         canRecheck ||
         (canSwitchToStoredSecret && onSwitchToStoredSecret) ? (
           <div className="flex flex-wrap items-center gap-2">
             {canRecheck && !missingCred ? (
               <Button
                 size="sm"
+                variant="ghost"
                 iconLeft={<RefreshCw />}
                 loading={recheck.isPending}
-                onClick={handleRecheck}
+                onClick={() => void handleRecheck()}
               >
-                Re-check
+                {recheck.isPending ? 'Checking…' : 'Re-check'}
               </Button>
             ) : null}
-            {canEdit ? (
+            {allowEditAction ? (
               <Button size="sm" iconLeft={<ShieldCheck />} onClick={onEditWif}>
                 Edit WIF
               </Button>
@@ -277,7 +335,7 @@ export function WifDetailSection({
                 onClick={onSwitchToStoredSecret}
               >
                 {upstream.kind === 'vertex_credential'
-                  ? 'Switch to credential'
+                  ? 'Switch to Google credential'
                   : 'Switch to API key'}
               </Button>
             ) : null}
@@ -285,107 +343,50 @@ export function WifDetailSection({
         ) : undefined
       }
     >
-      <DetailFacts>
-        <DetailFact label="Workload identity">
+      {recheckError ? (
+        <p role="alert" className="mb-3 text-caption text-danger-text">
+          {recheckError}
+        </p>
+      ) : null}
+
+      <DetailFacts className="grid-cols-1 @sm:grid-cols-2">
+        <DetailFact label="Identity">
           {wif?.identity_id ? (
-            <span className="font-mono text-data">
-              {wif.identity_id}
+            <span className="break-words">
+              <span className="font-mono text-data">{wif.identity_id}</span>
               {matchedIdentity ? (
-                <span className="font-sans text-text-muted">
+                <span className="text-text-muted">
                   {' '}
-                  · {matchedIdentity.label} ({matchedIdentity.target_summary})
+                  · {matchedIdentity.label}
                 </span>
               ) : (
-                <span className="font-sans text-warn-text">
-                  {' '}
-                  (not declared in current server config)
-                </span>
+                <span className="text-warn-text"> (missing from server)</span>
               )}
             </span>
           ) : legacyStage1 ? (
-            <span className="font-mono text-data">{legacyStage1.detail}</span>
+            <span>{legacyStage1.detail}</span>
           ) : (
             '—'
           )}
         </DetailFact>
-        <DetailFact label="Stage 2 exchange">
-          {stage2 ? stage2.protocol : '—'}
+        <DetailFact label="Exchange">
+          {exchange ? exchange.method : '—'}
         </DetailFact>
-        <DetailFact label="Federated target">
-          {stage2 ? (
-            <span className="font-mono text-data break-all">
-              {stage2.target}
-            </span>
-          ) : (
-            '—'
-          )}
-        </DetailFact>
-        {principal ? (
-          <>
-            <DetailFact label="Granted scope">
-              <span className="flex flex-wrap items-center gap-1">
-                {principal.scopes.length
-                  ? principal.scopes.map((scope) => (
-                      <Badge key={scope} tone="mono">
-                        {scope}
-                      </Badge>
-                    ))
-                  : 'None'}
-                {onLinkUsageReports ? (
-                  // Same flow as the usage card's chip: one path to link reports.
-                  <button
-                    type="button"
-                    onClick={onLinkUsageReports}
-                    className="text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-10"
-                  >
-                    Add org:admin for usage reports
-                  </button>
-                ) : null}
-              </span>
-            </DetailFact>
-            {principal.service_account ? (
-              <DetailFact label="Service account">
-                <span className="break-words">
-                  {principal.service_account.name}
-                  {principal.service_account.organization_role
-                    ? ` · ${principal.service_account.organization_role}`
-                    : null}
-                </span>
-              </DetailFact>
-            ) : null}
-            {principal.organization ? (
-              <DetailFact label="Organization">
-                <span className="break-words">
-                  {principal.organization.name}
-                </span>
-              </DetailFact>
-            ) : null}
-            {principal.workspace ? (
-              <DetailFact label="Workspace">
-                <span className="break-words">{principal.workspace.name}</span>{' '}
-                <span className="font-mono text-data break-all">
-                  {principal.workspace.id}
-                </span>
-              </DetailFact>
-            ) : null}
-          </>
+        {principal?.organization ? (
+          <DetailFact label="Organization">
+            <span className="break-words">{principal.organization.name}</span>
+          </DetailFact>
         ) : null}
-        {!principal?.workspace && configuredAnthropicWorkspace ? (
-          <DetailFact label="Workspace">
-            <span className="font-mono text-data break-all">
-              {configuredAnthropicWorkspace}
+        {principal?.service_account ? (
+          <DetailFact label="Service account">
+            <span className="break-words">
+              {principal.service_account.name}
+              {principal.service_account.organization_role
+                ? ` · ${principal.service_account.organization_role}`
+                : null}
             </span>
           </DetailFact>
         ) : null}
-        <DetailFact label="Token audience">
-          {stage2 ? (
-            <span className="font-mono text-data break-all">
-              {stage2.audience}
-            </span>
-          ) : (
-            '—'
-          )}
-        </DetailFact>
         {upstream.kind === 'vertex_credential' && upstream.vertex ? (
           <>
             <DetailFact label="GCP project">
@@ -393,27 +394,103 @@ export function WifDetailSection({
                 {upstream.vertex.project_id ?? '—'}
               </span>
             </DetailFact>
-            <DetailFact label="Vertex location">
+            <DetailFact label="Location">
               <span className="font-mono text-data">
                 {upstream.vertex.location ?? '—'}
               </span>
             </DetailFact>
-            <DetailFact label="Quota project">
-              {quotaProject ? (
-                <span className="font-mono text-data">{quotaProject}</span>
-              ) : (
-                '—'
-              )}
-            </DetailFact>
           </>
-        ) : quotaProject ? (
-          <DetailFact label="Quota project">
-            <span className="font-mono text-data">{quotaProject}</span>
+        ) : null}
+        {applyError ? (
+          <DetailFact label="Last error">
+            <span className="text-danger-text break-words">{applyError}</span>
           </DetailFact>
         ) : null}
-        <DetailFact label="Last error">{applyError ?? '—'}</DetailFact>
       </DetailFacts>
+
+      {!principal && !missingCred ? (
+        <p className="mt-2 text-caption text-text-faint">
+          Not yet verified — run Re-check to inspect granted scopes and account
+          details.
+        </p>
+      ) : null}
+
       <DetailRows className="mt-3">
+        {principal ? (
+          <DetailRow
+            label="Granted scope"
+            action={
+              onLinkUsageReports ? (
+                <Button size="sm" variant="ghost" onClick={onLinkUsageReports}>
+                  Finish report setup
+                </Button>
+              ) : undefined
+            }
+          >
+            <span className="flex flex-wrap items-center gap-1">
+              {principal.scopes.length
+                ? principal.scopes.map((scope) => (
+                    <Badge key={scope} tone="mono">
+                      {scope}
+                    </Badge>
+                  ))
+                : 'None'}
+            </span>
+          </DetailRow>
+        ) : null}
+
+        {workspaceIdValue ? (
+          <DetailRow
+            label="Workspace"
+            action={
+              <CopyIdButton value={workspaceIdValue} label="Workspace ID" />
+            }
+          >
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              {principal?.workspace?.name ? (
+                <span>{principal.workspace.name}</span>
+              ) : null}
+              <span
+                className="font-mono text-data text-text-muted"
+                title={workspaceIdValue}
+              >
+                {shortWorkspaceId(workspaceIdValue)}
+              </span>
+            </span>
+          </DetailRow>
+        ) : null}
+
+        {exchange?.ids.map((item) => (
+          <DetailRow
+            key={item.label}
+            label={item.label}
+            action={<CopyIdButton value={item.value} label={item.label} />}
+          >
+            <span className="font-mono text-data break-all">{item.value}</span>
+          </DetailRow>
+        ))}
+
+        {quotaProject &&
+        (upstream.kind !== 'vertex_credential' ||
+          quotaProject !== upstream.vertex?.project_id) ? (
+          <DetailRow
+            label="Quota project"
+            action={<CopyIdButton value={quotaProject} label="Quota project" />}
+          >
+            <span className="font-mono text-data break-all">
+              {quotaProject}
+            </span>
+          </DetailRow>
+        ) : null}
+
+        {exchange ? (
+          <DetailRow label="Token audience">
+            <span className="font-mono text-data break-all">
+              {exchange.audience}
+            </span>
+          </DetailRow>
+        ) : null}
+
         {upstream.kind === 'openai_api_key' ? (
           scopeEditing && canEditScope ? (
             <DetailRow label="OpenAI reporting scope">
@@ -468,18 +545,29 @@ export function WifDetailSection({
             <DetailRow
               label="OpenAI reporting scope"
               action={
-                canEditScope ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    data-testid="wif-openai-scope-edit"
-                    onClick={openScopeEditor}
-                  >
-                    {effectiveOpenaiOrg || effectiveOpenaiProject
-                      ? 'Edit'
-                      : 'Set'}
-                  </Button>
-                ) : undefined
+                <div className="flex items-center gap-1.5">
+                  {onOpenOpenaiReporting ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={onOpenOpenaiReporting}
+                    >
+                      Admin key
+                    </Button>
+                  ) : null}
+                  {canEditScope ? (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      data-testid="wif-openai-scope-edit"
+                      onClick={openScopeEditor}
+                    >
+                      {effectiveOpenaiOrg || effectiveOpenaiProject
+                        ? 'Edit'
+                        : 'Set'}
+                    </Button>
+                  ) : null}
+                </div>
               }
             >
               {effectiveOpenaiOrg || effectiveOpenaiProject ? (
