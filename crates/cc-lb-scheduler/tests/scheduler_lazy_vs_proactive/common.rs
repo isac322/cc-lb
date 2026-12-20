@@ -35,6 +35,7 @@ pub fn stores_from_storage<Storage>(storage: Arc<Storage>) -> Arc<Stores>
 where
     Storage: AnthropicCompatibilityKvStore
         + AuditStore
+        + cc_lb_storage_api::MetaStore
         + OrganizationMetadataStore
         + PlanTierStore
         + PluginRegistryStore
@@ -72,6 +73,7 @@ where
         organization_metadata,
         plan_tiers,
         prompt_cache_observations,
+        meta: storage,
         anthropic_compatibility_kv,
         audit: Some(audit),
         federation: None,
