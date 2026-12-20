@@ -188,7 +188,8 @@ impl DynamicCredentialSource for RequestOnlyWif {
     async fn credential(&self) -> Result<MintedBearer, CoarseMintError> {
         self.signings.fetch_add(1, Ordering::Relaxed);
         self.support
-            .observe_scopes(&self.upstream, &["api.model.request".to_owned()], 1000);
+            .register_grant_source(&self.upstream)
+            .observe(&["api.model.request".to_owned()], 1000);
         MintedBearer::from_token(1, "fixture-wif-token", 1000)
     }
 

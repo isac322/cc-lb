@@ -1930,8 +1930,7 @@ fn build_vertex_sources(
                 let source = CachedCredentialSource::new_with_terminal_observer(
                     Arc::new(ReportingWifMinter::new(
                         minter,
-                        record.clone(),
-                        Arc::clone(&runtime.model_support),
+                        runtime.model_support.register_grant_source(record),
                     )),
                     clock.clone(),
                     runtime

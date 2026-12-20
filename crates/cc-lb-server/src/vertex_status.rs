@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use cc_lb_control::model_support::ModelSupport;
+use cc_lb_control::model_support::GrantSource;
 use cc_lb_credential_runtime::{
     CredentialMinter, FailurePolicy, MintError, MintedCredential, RefreshPolicy,
 };
@@ -178,21 +178,12 @@ impl VertexStatusSink {
 /// Publish the grant when the cache installs or invalidates its current bearer.
 pub(crate) struct ReportingWifMinter<M> {
     minter: M,
-    upstream: UpstreamRecord,
-    model_support: Arc<ModelSupport>,
+    grants: GrantSource,
 }
 
 impl<M> ReportingWifMinter<M> {
-    pub(crate) fn new(
-        minter: M,
-        upstream: UpstreamRecord,
-        model_support: Arc<ModelSupport>,
-    ) -> Self {
-        Self {
-            minter,
-            upstream,
-            model_support,
-        }
+    pub(crate) fn new(minter: M, grants: GrantSource) -> Self {
+        Self { minter, grants }
     }
 }
 
@@ -209,8 +200,7 @@ impl<M: CredentialMinter> CredentialMinter for ReportingWifMinter<M> {
     }
 
     fn cached_scopes_changed(&self, scopes: &[String], expires_at_unix: u64) {
-        self.model_support
-            .observe_scopes(&self.upstream, scopes, expires_at_unix);
+        self.grants.observe(scopes, expires_at_unix);
     }
 
     fn metric_provider(&self) -> &'static str {

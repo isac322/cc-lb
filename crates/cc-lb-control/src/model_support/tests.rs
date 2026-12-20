@@ -10,22 +10,25 @@ fn scope_rotation_expiry_and_delayed_clear_are_fenced() {
         ..Default::default()
     };
     let path = "/v1/images/generations";
-    support.observe_scopes(&key, &["api.model.read".into()], 20);
+    let original = support.register_grant_source(&key);
+    original.observe(&["api.model.read".into()], 20);
     assert!(support.scope_denies(&key, path, 19));
     assert!(!support.scope_denies(&key, "/v1/models", 19));
     assert!(!support.scope_denies(&key, path, 20));
-    let old = key.clone();
     key.revision += 1;
     assert!(support.scope_denies(&key, path, 19));
     key.wif_auth_revision += 1;
     assert!(!support.scope_denies(&key, path, 19));
-    support.observe_scopes(&key, &["api.model.read".into()], 30);
-    support.observe_scopes(&old, &[], 0);
+    let retired = support.register_grant_source(&key);
+    let current = support.register_grant_source(&key);
+    current.observe(&["api.model.read".into()], 30);
+    original.observe(&[], 0);
+    retired.observe(&["api.model.request".into()], 40);
     assert!(support.scope_denies(&key, path, 25));
-    support.observe_scopes(&key, &["api.model.request".into()], 30);
+    current.observe(&["api.model.request".into()], 30);
     assert!(!support.scope_denies(&key, path, 25));
     assert!(support.scope_denies(&key, "/v1/models", 25));
-    support.observe_scopes(&key, &[], 0);
+    current.observe(&[], 0);
     assert!(!support.scope_denies(&key, "/v1/models", 25));
 }
 

@@ -3,6 +3,7 @@
 mod catalog;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cc_lb_storage_api::{
     CredentialMode, MetaStore, StorageError, StorageResult, UpstreamKind, UpstreamRecord,
@@ -65,18 +66,34 @@ fn binding(record: &UpstreamRecord) -> (u64, u64, u64) {
     )
 }
 
-#[derive(Default)]
 struct Grant {
-    auth_revision: u64,
     expires: u64,
-    scope: Option<cc_lb_domain::InferenceScope>,
+    scope: cc_lb_domain::InferenceScope,
+}
+
+/// A mint updates only the source that requested it. The next source gets
+/// a different slot even if it was rebuilt at the same credential revision.
+#[derive(Clone)]
+pub struct GrantSource {
+    auth_revision: u64,
+    kind: UpstreamKind,
+    current: Arc<arc_swap::ArcSwapOption<Grant>>,
+}
+
+impl GrantSource {
+    pub fn observe(&self, scopes: &[String], expires: u64) {
+        self.current.store(
+            cc_lb_domain::InferenceScope::from_grant(self.kind, scopes)
+                .map(|scope| Arc::new(Grant { expires, scope })),
+        );
+    }
 }
 
 #[derive(Default)]
 pub struct ModelSupport {
     entries: DashMap<Uuid, Snapshot>,
     // The bearer cache survives a rename but is replaced on reauthorization.
-    grants: DashMap<Uuid, Grant>,
+    grants: DashMap<Uuid, GrantSource>,
 }
 
 impl ModelSupport {
@@ -109,26 +126,31 @@ impl ModelSupport {
     /// Signing can mint a new WIF token after routing has already completed.
     pub fn scope_denies(&self, record: &UpstreamRecord, path: &str, now: u64) -> bool {
         record.credential_mode == CredentialMode::Wif
-            && self.grants.get(&record.id).is_some_and(|grant| {
-                grant.auth_revision == record.wif_auth_revision
-                    && grant.expires > now
-                    && grant.scope.is_some_and(|scope| scope.denies(path))
+            && self.grants.get(&record.id).is_some_and(|source| {
+                source.auth_revision == record.wif_auth_revision
+                    && source
+                        .current
+                        .load()
+                        .as_ref()
+                        .is_some_and(|grant| grant.expires > now && grant.scope.denies(path))
             })
     }
 
-    pub fn observe_scopes(&self, record: &UpstreamRecord, scopes: &[String], expires: u64) {
-        if record.credential_mode != CredentialMode::Wif {
-            return;
-        }
-        let scope = cc_lb_domain::InferenceScope::from_grant(record.kind, scopes);
-        let mut current = self.grants.entry(record.id).or_default();
-        if current.auth_revision <= record.wif_auth_revision {
-            *current = Grant {
-                auth_revision: record.wif_auth_revision,
-                expires,
-                scope,
-            };
-        }
+    pub fn register_grant_source(&self, record: &UpstreamRecord) -> GrantSource {
+        let source = GrantSource {
+            auth_revision: record.wif_auth_revision,
+            kind: record.kind,
+            current: Arc::default(),
+        };
+        self.grants
+            .entry(record.id)
+            .and_modify(|current| {
+                if current.auth_revision <= source.auth_revision {
+                    *current = source.clone();
+                }
+            })
+            .or_insert_with(|| source.clone());
+        source
     }
 
     pub fn observe_xai_acl(&self, record: &UpstreamRecord, body: &Value, now: u64) {
