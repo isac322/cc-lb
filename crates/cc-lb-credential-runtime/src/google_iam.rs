@@ -23,13 +23,46 @@ pub fn parse_google_token_response(
     now: u64,
     impersonation: bool,
 ) -> Result<MintedCredential, MintError> {
+    let kind = if impersonation {
+        GoogleTokenResponseKind::Iam
+    } else {
+        GoogleTokenResponseKind::OAuth
+    };
+    parse_google_token_response_inner(response, now, kind)
+}
+
+/// Parses an STS token exchange, retaining exact OAuth errors on 400, 401, and 403.
+pub fn parse_google_sts_token_response(
+    response: TokenResponse,
+    now: u64,
+) -> Result<MintedCredential, MintError> {
+    parse_google_token_response_inner(response, now, GoogleTokenResponseKind::Sts)
+}
+
+enum GoogleTokenResponseKind {
+    OAuth,
+    Iam,
+    Sts,
+}
+
+fn parse_google_token_response_inner(
+    response: TokenResponse,
+    now: u64,
+    kind: GoogleTokenResponseKind,
+) -> Result<MintedCredential, MintError> {
+    let impersonation = matches!(kind, GoogleTokenResponseKind::Iam);
+    let sts = matches!(kind, GoogleTokenResponseKind::Sts);
     if response.body.len() > MAX_RESPONSE_BYTES {
         return Err(MintError::ResponseTooLarge);
     }
-    let value: Value =
-        serde_json::from_slice(&response.body).map_err(|_| MintError::MalformedResponse)?;
-    if response.status == 400 {
-        return Err(match value.get("error").and_then(Value::as_str) {
+    let value = serde_json::from_slice::<Value>(&response.body);
+    if response.status == 400 || (sts && matches!(response.status, 401 | 403)) {
+        let code = value
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("error"))
+            .and_then(Value::as_str);
+        let error = match code {
             Some("invalid_grant") => {
                 let response_time = response
                     .headers
@@ -47,10 +80,18 @@ pub fn parse_google_token_response(
             }
             Some("invalid_client") => MintError::InvalidClient,
             Some("unauthorized_client") => MintError::UnauthorizedClient,
+            Some("unsupported_grant_type") if sts => MintError::UnsupportedGrantType,
             Some("invalid_scope") => MintError::InvalidScope,
-            _ => MintError::Transport,
-        });
+            _ => match response.status {
+                401 => MintError::Unauthorized,
+                403 => MintError::PermissionDenied,
+                _ if value.is_err() => MintError::MalformedResponse,
+                _ => MintError::Transport,
+            },
+        };
+        return Err(error);
     }
+    let value = value.map_err(|_| MintError::MalformedResponse)?;
     if response.status == 401 {
         return Err(if impersonation {
             MintError::IamUnauthorized
@@ -116,12 +157,14 @@ pub fn parse_google_token_response(
         expires_at_unix,
         quota_project: None,
         anthropic_grant: None,
+        openai_grant: None,
     })
 }
 
 /// Calls IAM Credentials `:generateAccessToken` using `mint_source` to obtain the
 /// caller bearer credential, retrying once on HTTP 401 with a freshly minted source token.
-pub async fn generate_iam_access_token<F, Fut>(
+/// `E` can distinguish IAM errors (converted from `MintError`) from source errors.
+pub async fn generate_iam_access_token<F, Fut, E>(
     transport: &Arc<dyn TokenTransport>,
     target_email: &str,
     delegates: &[String],
@@ -129,10 +172,11 @@ pub async fn generate_iam_access_token<F, Fut>(
     quota_project: Option<&str>,
     now: u64,
     mut mint_source: F,
-) -> Result<MintedCredential, MintError>
+) -> Result<MintedCredential, E>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<MintedCredential, MintError>>,
+    Fut: Future<Output = Result<MintedCredential, E>>,
+    E: From<MintError>,
 {
     let mut source_token = mint_source().await?;
     let body = serde_json::to_vec(&json!({
@@ -184,9 +228,9 @@ where
         first
     };
     if response.status == 401 {
-        return Err(MintError::IamUnauthorized);
+        return Err(MintError::IamUnauthorized.into());
     }
-    parse_google_token_response(response, now, true)
+    parse_google_token_response(response, now, true).map_err(E::from)
 }
 
 #[cfg(test)]
@@ -251,11 +295,12 @@ mod tests {
                 mint_calls += 1;
                 let secret = format!("src-{mint_calls}");
                 async move {
-                    Ok(MintedCredential {
+                    Ok::<_, MintError>(MintedCredential {
                         secret: Zeroizing::new(secret),
                         expires_at_unix: 1_700_003_600,
                         quota_project: None,
                         anthropic_grant: None,
+                        openai_grant: None,
                     })
                 }
             },

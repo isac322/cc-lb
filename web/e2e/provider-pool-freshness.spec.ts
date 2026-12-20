@@ -1,7 +1,7 @@
-import { expect, type Locator, type Page, test } from '@playwright/test';
 import type { PoolHistoryResponse } from '../src/lib/api';
 import { TIME_PRESET_SECONDS, type TimePreset } from '../src/lib/timePresets';
 import { installFixtures, NOW } from './codexCreditsFixture';
+import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 const providers = ['anthropic', 'openai', 'gemini'] as const;
 const windows = {
@@ -354,6 +354,12 @@ for (const width of [390, 768, 1440]) {
             );
             await firstWarning.dispatchEvent('click');
             await expect(page.getByText(/reading (is|are) stale/).first()).toBeVisible();
+            const warningLabel = (await firstWarning.getAttribute('aria-label')) ?? '';
+            await expect.poll(() => uiSdkFor(page).read({
+              component: 'tooltip',
+              label: warningLabel,
+              state: { open: true },
+            })).toHaveLength(1);
           } else {
             await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
           }
@@ -425,6 +431,14 @@ test(`7d pool tooltip follows exact minutes through changes and outages at ${wid
   const card = page.getByTestId('pool-quota-card');
   const control = card.getByRole('slider', { name: 'Pool quota history minute' });
   const tooltip = card.getByTestId('pool-quota-tooltip');
+  const sdk = uiSdkFor(page);
+  const selectedRange = (preset: TimePreset) =>
+    sdk.read({
+      component: 'radio',
+      label: 'Usage range',
+      selectedLabel: preset,
+    });
+  await expect.poll(() => selectedRange('7d')).toHaveLength(1);
   await control.hover();
   await expect(tooltip).toContainText('—');
   await control.press('Home');
@@ -447,12 +461,30 @@ test(`7d pool tooltip follows exact minutes through changes and outages at ${wid
 
   await page.getByRole('radio', { name: '1h' }).click();
   await expect(control).toHaveAttribute('aria-valuemin', String((NOW - 3600) / 60));
+  await expect.poll(() => selectedRange('1h')).toHaveLength(1);
   await control.press('Home');
   await expect(tooltip).toContainText('—');
   await control.press('End');
   await control.press('ArrowLeft');
   await expect(tooltip).toContainText('44% used');
   await expect(card.locator('[data-slot="pool-quota-legend-used"]')).toHaveText('64%');
+
+  const ranges = await selectedRange('1h');
+  expect(ranges).toHaveLength(1);
+  const ref = ranges[0]!.ref;
+  expect(await sdk.act({
+    target: { component: 'radio', label: 'Usage range', ref },
+    action: 'setValue',
+    args: ['7d'],
+  })).toEqual({ ok: true });
+  await expect.poll(() => selectedRange('7d')).toHaveLength(1);
+  await expect(control).toHaveAttribute('aria-valuemin', String(start / 60));
+  await control.press('Home');
+  await control.press('ArrowRight');
+  await expect(tooltip).toContainText('20% used');
+  expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+    ref, component: 'radio', key: 'value', source: 'agent',
+  }));
   expect(aggregateRequests).toEqual([]);
   expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 });

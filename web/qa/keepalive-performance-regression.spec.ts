@@ -20,6 +20,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import * as z from 'zod';
+import { uiSdkFor } from './ui-sdk-browser';
 
 const PHASE = requiredChoice('KEEPALIVE_PHASE', [
   'baseline',
@@ -176,6 +177,11 @@ const KeepaliveListBodySchema = z
         z
           .object({
             id: z.string(),
+            state: z.string(),
+            error: z.string().nullable(),
+            attempts: z.number().nullable(),
+            retained_renewals: z.number().optional(),
+            net_pnl: z.number().nullable(),
             group_key: z.string(),
             group_label: z.string(),
             group_kind: z.enum(['tool', 'state']),
@@ -185,19 +191,11 @@ const KeepaliveListBodySchema = z
     next_cursor: z.string().nullable(),
   })
   .passthrough();
-const PrincipalListBodySchema = z
-  .object({
-    principals: z.array(
-      z
-        .object({
-          id: z.string(),
-          revision: z.number(),
-          cache_keepalive: z.unknown(),
-        })
-        .passthrough(),
-    ),
-  })
-  .passthrough();
+const PrincipalDetailBodySchema = z.object({
+  id: z.string(),
+  revision: z.number(),
+  cache_keepalive: z.object({ enabled: z.boolean() }).passthrough(),
+});
 const DetailTransitionBodySchema = z
   .object({ generation: z.number(), attempts: z.number().nullable() })
   .passthrough();
@@ -684,7 +682,7 @@ function listResponseMatches(
   response: Response,
   principalId: string,
   horizon: string,
-  filter: string,
+  filter = 'visible',
 ): boolean {
   const url = new URL(response.url());
   if (response.request().method() !== 'GET') return false;
@@ -723,46 +721,56 @@ async function openDrawer(
   await openPrincipal(page, key);
   const principal = manifest.principals[key];
   const response = page.waitForResponse((item) =>
-    listResponseMatches(item, principal, '24h', 'all'),
+    listResponseMatches(item, principal, '24h'),
   );
   await page
     .getByTestId('cache-keepalive-card')
     .getByRole('button', { name: 'Sessions' })
     .click();
   const received = await response;
-  await expect(
-    page.getByTestId('cache-keepalive-sessions-drawer'),
-  ).toBeVisible();
+  expect(received.status()).toBe(200);
+  await expect(drawer(page)).toBeVisible();
   return received;
 }
 
 function drawer(page: Page) {
-  return page.getByTestId('cache-keepalive-sessions-drawer');
+  return page.getByRole('dialog', { name: 'Cache keepalive sessions' });
 }
 
-function horizonButton(page: Page, label: '24h' | '7d' | 'All') {
+function horizonRadio(page: Page, label: '24h' | '7d' | 'All time') {
   return drawer(page)
-    .locator('header')
-    .getByRole('button', { name: label, exact: true });
+    .getByRole('radiogroup', { name: 'Time range' })
+    .getByRole('radio', { name: label, exact: true });
 }
 
-function filterButton(page: Page, label: string) {
-  return drawer(page)
-    .locator('button[aria-pressed]')
-    .filter({ hasText: new RegExp(`^${label}$`) });
+function sessionRow(page: Page, id: string) {
+  return drawer(page).locator(`button[data-session-id=${JSON.stringify(id)}]`);
 }
 
 async function visibleIds(page: Page): Promise<string[]> {
   return drawer(page)
-    .locator('li[data-key]')
+    .locator('button[data-session-id]')
     .evaluateAll((nodes) =>
-      nodes.map((node) => node.getAttribute('data-key') ?? ''),
+      nodes.map((node) => node.getAttribute('data-session-id') ?? ''),
     );
+}
+
+function groupedIds(
+  groups: z.infer<typeof KeepaliveListBodySchema>['groups'],
+  rows: z.infer<typeof KeepaliveListBodySchema>['rows'],
+): string[] {
+  const byGroup = new Map<string, string[]>();
+  for (const row of rows) {
+    const ids = byGroup.get(row.group_key);
+    if (ids) ids.push(row.id);
+    else byGroup.set(row.group_key, [row.id]);
+  }
+  return (groups ?? []).flatMap((group) => byGroup.get(group.key) ?? []);
 }
 
 async function directRequest(
   caseId: string,
-  method: 'GET' | 'PATCH',
+  method: 'GET' | 'PUT',
   apiPath: string,
   options: { body?: unknown; ifMatch?: number } = {},
 ): Promise<{ status: number; body: unknown; bytes: Buffer; headers: Headers }> {
@@ -918,35 +926,13 @@ function applyMutation(
 
 async function selectHorizon(
   page: Page,
-  value: '24h' | '7d' | 'all',
-  filter = 'all',
+  value: CursorHorizon,
 ): Promise<Response> {
-  const label = value === 'all' ? 'All' : value;
+  const label = value === 'all' ? 'All time' : value;
   const response = page.waitForResponse((item) =>
-    listResponseMatches(item, manifest.principals.high_ui, value, filter),
+    listResponseMatches(item, manifest.principals.high_ui, value),
   );
-  await horizonButton(page, label).click();
-  return response;
-}
-
-async function selectFilter(
-  page: Page,
-  filter: string,
-  horizon = '24h',
-): Promise<Response> {
-  const labels: Record<string, string> = {
-    all: 'All',
-    renewed: 'Renewed',
-    scheduled: 'Scheduled',
-    capped: 'Capped',
-    expired: 'Expired',
-    not_tracked: 'Not tracked',
-    error: 'Error',
-  };
-  const response = page.waitForResponse((item) =>
-    listResponseMatches(item, manifest.principals.high_ui, horizon, filter),
-  );
-  await filterButton(page, labels[filter]).click();
+  await horizonRadio(page, label).click();
   return response;
 }
 
@@ -969,10 +955,7 @@ async function clickRow(
       url.searchParams.get('id') === expectedUrl.searchParams.get('id')
     );
   });
-  await drawer(page)
-    .locator(`li[data-key=${JSON.stringify(id)}]`)
-    .getByRole('button')
-    .click();
+  await sessionRow(page, id).click();
   const received = await response;
   expect(new URL(received.request().url()).searchParams.get('id')).toBe(id);
   return received;
@@ -1017,6 +1000,7 @@ async function fullDirectPagination(
   caseId: string,
   principalId: string,
   horizon: CursorHorizon,
+  filter: 'all' | 'visible',
 ): Promise<{ ids: string[]; pageCount: number }> {
   let cursor: string | null = null;
   let pageCount = 0;
@@ -1024,7 +1008,7 @@ async function fullDirectPagination(
   const ids: string[] = [];
   let frozenHorizonStart: number | null | undefined;
   while (true) {
-    const params = new URLSearchParams({ horizon });
+    const params = new URLSearchParams({ horizon, status: filter });
     if (cursor) params.set('cursor', cursor);
     const response = await directRequest(
       caseId,
@@ -1070,12 +1054,11 @@ test('CUR-01 keeps 24h and 7d UI page chains valid after the request clock advan
           response,
           manifest.principals.high_ui,
           horizon,
-          'all',
         ) && url.searchParams.get('cursor') === firstCursor
       );
     });
     await drawer(page)
-      .getByRole('button', { name: 'Loading older sessions...' })
+      .getByRole('button', { name: 'Load more sessions', exact: true })
       .click();
     const secondResponse = await responsePromise;
     const secondBody = await secondResponse.json();
@@ -1263,6 +1246,7 @@ test('UI-01 renders four metrics and flashes only a changed value from the actua
     'GET',
     `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?limit=0`,
   );
+  const flashStartedAt = Date.now();
   applyMutation('UI-01', 'bump-summary');
   const changedResponse = await pollResponse(page, (response) =>
     summaryResponseMatches(response, manifest.principals.high_ui),
@@ -1329,7 +1313,7 @@ test('UI-01 renders four metrics and flashes only a changed value from the actua
     changedSummary.renewing_now.toLocaleString('en-US'),
     changedSummary.sessions_last_5m.toLocaleString('en-US'),
     changedSummary.retained_successful_hits.toLocaleString('en-US'),
-    `$${changedSummary.cost_saved.toFixed(2)}`,
+    `${changedSummary.cost_saved < 0 ? '−' : ''}$${Math.abs(changedSummary.cost_saved).toFixed(2)}`,
   ]);
   expect(
     after
@@ -1409,12 +1393,38 @@ test('UI-01 renders four metrics and flashes only a changed value from the actua
     run_id: randomUUID(),
     phase: PHASE,
     engine: ENGINE,
-    record_type: 'metric_flash_observation',
-    changed_summary: changedSummary,
-    repeated_summary: repeatedSummary,
-    observed_at: iso(repeatedObservation.observed_at_ms),
-    changed_events: changedEvents,
-    repeated_same_value: repeatedObservation,
+    sample: null,
+    cache_state: 'browser_ui',
+    runtime_profile: dataset.runtime_profile,
+    started_at_utc: iso(flashStartedAt),
+    ended_at_utc: iso(repeatedObservation.observed_at_ms),
+    request: {
+      method: 'DOM_OBSERVATION',
+      exact_url_or_redacted_sha256: evidenceUrl(page.url()).display,
+      cursor_in_sha256: null,
+    },
+    response: {
+      http_status: null,
+      canonical_body_sha256: null,
+      body_bytes: null,
+      cursor_out_sha256: null,
+      ttfb_ms: null,
+      wall_ms: null,
+    },
+    ui: {
+      record_type: 'metric_flash_observation',
+      changed_summary: changedSummary,
+      repeated_summary: repeatedSummary,
+      observed_at_utc: iso(repeatedObservation.observed_at_ms),
+      changed_events: changedEvents,
+      repeated_same_value: repeatedObservation,
+    },
+    backend: {
+      sql_calls: null,
+      sql_time_ms: null,
+      pool_wait_ms: null,
+      plan_artifact: null,
+    },
   });
   await uiObservation(
     page,
@@ -1430,46 +1440,82 @@ test('UI-02 preserves the real stale-revision 409 toggle behavior', async ({
   page,
 }) => {
   await openPrincipal(page, 'low');
-  const principals = await directRequest(
-    'UI-02',
-    'GET',
-    '/admin/v1/principals',
-  );
-  const parsedPrincipals = PrincipalListBodySchema.parse(principals.body);
-  const current = parsedPrincipals.principals.find(
-    (item) => item.id === manifest.principals.low,
-  );
-  expect(current).toBeTruthy();
-  if (!current)
-    throw new Error('low principal is missing from the prepared fixture');
-  const revision = current.revision;
-  const currentConfig = current.cache_keepalive;
-  const bump = await directRequest(
-    'UI-02',
-    'PATCH',
-    `/admin/v1/principals/${manifest.principals.low}`,
-    {
-      body: { cache_keepalive: currentConfig },
-      ifMatch: revision,
-    },
-  );
+  const toggle = page.getByRole('switch', { name: 'Toggle cache keepalive' });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toBeChecked();
+  const principalPath = `/admin/v1/principals/${manifest.principals.low}`;
+  const settingsPath = `${principalPath}/cache-keepalive`;
+  const initial = await directRequest('UI-02', 'GET', principalPath);
+  expect(initial.status).toBe(200);
+  const current = PrincipalDetailBodySchema.parse(initial.body);
+  expect(current.id).toBe(manifest.principals.low);
+  expect(current.cache_keepalive.enabled).toBe(true);
+  const bump = await directRequest('UI-02', 'PUT', settingsPath, {
+    body: { cache_keepalive: current.cache_keepalive },
+    ifMatch: current.revision,
+  });
   expect(bump.status).toBe(200);
-  const patch = page.waitForResponse(
+  const updated = PrincipalDetailBodySchema.parse(bump.body);
+  expect(updated.revision).toBeGreaterThan(current.revision);
+  expect(updated.cache_keepalive).toEqual(current.cache_keepalive);
+  const pending = page.waitForResponse(
     (response) =>
-      response.request().method() === 'PATCH' &&
-      new URL(response.url()).pathname ===
-        `/admin/v1/principals/${manifest.principals.low}`,
+      response.request().method() === 'PUT' &&
+      new URL(response.url()).pathname === settingsPath,
   );
-  await page.getByTestId('cache-keepalive-switch').click();
-  const conflict = await patch;
+  await expect(toggle).toBeEnabled();
+  await toggle.focus();
+  await expect(toggle).toBeFocused();
+  await toggle.press('Space');
+  const conflict = await pending;
+  expect(await conflict.request().headerValue('if-match')).toBe(
+    `W/"${current.revision}"`,
+  );
   expect(conflict.status()).toBe(409);
   expect(await conflict.json()).toMatchObject({
     error: 'stale_revision',
+    current_revision: updated.revision,
   });
   await expect(
     page.locator('[data-sonner-toast][data-type="error"][data-front="true"]'),
   ).toBeVisible();
-  await expect(page.getByTestId('cache-keepalive-switch')).toBeChecked();
+  await expect(toggle).toBeChecked();
+  const sdk = uiSdkFor(page);
+  if (await sdk.available()) {
+    await expect
+      .poll(() =>
+        sdk.read({ component: 'switch', label: 'Toggle cache keepalive' }),
+      )
+      .toMatchObject([{ component: 'switch', checked: true }]);
+
+    if (PHASE === 'candidate') {
+      // Unlike the card switch, this switch edits only a local draft.
+      await page.getByTestId('cache-keepalive-card').getByRole('button', {
+        name: 'Settings',
+        exact: true,
+      }).click();
+      const settings = page.getByRole('dialog', { name: 'Cache keepalive settings' });
+      const draft = settings.getByRole('switch', { name: 'Cache keepalive enabled' });
+      await expect(draft).toBeChecked();
+      const target = { component: 'switch', label: 'Cache keepalive enabled' };
+      await expect.poll(() => sdk.read(target)).toMatchObject([{ checked: true }]);
+      const [{ ref }] = await sdk.read(target);
+      expect(await sdk.act({
+        target: { ...target, ref, state: { checked: true } },
+        action: 'setChecked',
+        args: [false],
+      })).toEqual({ ok: true });
+      await expect(draft).not.toBeChecked();
+      await expect.poll(() => sdk.read({ ...target, ref })).toMatchObject([{ checked: false }]);
+      expect(await sdk.changes()).toContainEqual({
+        ref, component: 'switch', key: 'checked', source: 'agent', reason: 'imperative',
+      });
+      await page.keyboard.press('Escape');
+      await expect(settings).toBeHidden();
+      await expect(toggle).toBeChecked();
+      await toggle.focus();
+    }
+  }
 });
 
 test('UI-03 distinguishes the horizon All control and sends exact horizon URLs', async ({
@@ -1482,13 +1528,13 @@ test('UI-03 distinguishes the horizon All control and sends exact horizon URLs',
   for (const horizon of ['7d', 'all', '24h'] as const) {
     const response = await selectHorizon(page, horizon);
     expect(response.status()).toBe(200);
+    const body = KeepaliveListBodySchema.parse(await response.json());
+    expect(body.summary).not.toBeNull();
     await expect(
-      horizonButton(page, horizon === 'all' ? 'All' : horizon),
-    ).toBeVisible();
-    const overviewLabel = horizon === 'all' ? 'All time:' : `Last ${horizon}:`;
-    await expect(
-      drawer(page).getByText(overviewLabel, { exact: true }),
-    ).toBeVisible();
+      horizonRadio(page, horizon === 'all' ? 'All time' : horizon),
+    ).toBeChecked();
+    await expect(drawer(page).getByText('Net', { exact: true })).toBeVisible();
+    await expect.poll(() => visibleIds(page)).toEqual(groupedIds(body.groups, body.rows));
   }
   await uiObservation(
     page,
@@ -1500,50 +1546,59 @@ test('UI-03 distinguishes the horizon All control and sends exact horizon URLs',
   );
 });
 
-test('UI-04 verifies all 21 actual horizon/filter requests and selected chips', async ({
+test('UI-04 verifies 21 wire horizon/filter combinations and all three UI horizons', async ({
   page,
 }) => {
-  const filters = [
-    'all',
-    'renewed',
-    'scheduled',
-    'capped',
-    'expired',
-    'not_tracked',
-    'error',
-  ] as const;
-  const labels: Record<(typeof filters)[number], string> = {
-    all: 'All',
-    renewed: 'Renewed',
-    scheduled: 'Scheduled',
-    capped: 'Capped',
-    expired: 'Expired',
-    not_tracked: 'Not tracked',
-    error: 'Error',
-  };
-  for (const horizon of ['24h', '7d', 'all'] as const) {
+  const filters = ['all', 'renewed', 'scheduled', 'capped', 'expired', 'not_tracked', 'error'] as const;
+  const first = await openDrawer(page);
+  const sdk = uiSdkFor(page);
+  const inspectSdk = PHASE === 'candidate' && await sdk.available();
+  for (const horizon of CURSOR_HORIZONS) {
+    const browser = horizon === '24h' ? first : await selectHorizon(page, horizon);
+    expect(browser.status()).toBe(200);
+    const visible = await directRequest(
+      'UI-04',
+      'GET',
+      `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=${horizon}&status=visible`,
+    );
+    expect(visible.status).toBe(200);
+    const body = KeepaliveListBodySchema.parse(visible.body);
+    const browserRows = KeepaliveListBodySchema.parse(await browser.json()).rows;
+    expect(browserRows.map(({ id, state }) => ({ id, state }))).toEqual(
+      body.rows.map(({ id, state }) => ({ id, state })),
+    );
+    await expect.poll(() => visibleIds(page)).toEqual(groupedIds(body.groups, body.rows));
+    const horizonLabel = horizon === 'all' ? 'All time' : horizon;
+    await expect(horizonRadio(page, horizonLabel)).toBeChecked();
+    if (inspectSdk) {
+      const selected = { component: 'radio', label: 'Time range', selectedLabel: horizonLabel };
+      await expect.poll(() => sdk.read(selected)).toMatchObject([{ component: 'radio' }]);
+      if (horizon !== '24h') {
+        const [{ ref }] = await sdk.read(selected);
+        const selections = (await sdk.changes()).filter((change) =>
+          change.ref === ref && change.component === 'radio' && change.key === 'value' &&
+          change.source === 'mouse' && change.reason === 'item-press');
+        expect(selections).toHaveLength(horizon === '7d' ? 1 : 2);
+      }
+    }
+    // The drawer shows visible sessions; the server still supports the original filter matrix.
     for (const filter of filters) {
-      await openDrawer(page);
-      if (horizon !== '24h') await selectHorizon(page, horizon);
-      if (filter !== 'all') await selectFilter(page, filter, horizon);
-      const selected = filterButton(page, labels[filter]);
-      await expect(selected).toHaveAttribute('aria-pressed', 'true');
+      const params = new URLSearchParams({ horizon });
+      if (filter === 'error') params.set('error', 'true');
+      else if (filter !== 'all') params.set('status', filter);
       const direct = await directRequest(
         'UI-04',
         'GET',
-        (() => {
-          const params = new URLSearchParams({ horizon });
-          if (filter === 'error') params.set('error', 'true');
-          else if (filter !== 'all') params.set('status', filter);
-          return `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?${params}`;
-        })(),
+        `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?${params}`,
       );
-      const uiIds = await visibleIds(page);
-      const apiIds = KeepaliveListBodySchema.parse(direct.body).rows.map(
-        (row) => row.id,
-      );
-      expect(uiIds).toEqual(apiIds);
-      await page.getByRole('button', { name: 'Close history' }).click();
+      expect(direct.status).toBe(200);
+      const { rows } = KeepaliveListBodySchema.parse(direct.body);
+      expect(rows.length).toBeGreaterThan(0);
+      if (filter === 'error') {
+        for (const row of rows) expect(row.error).not.toBeNull();
+      } else if (filter !== 'all') {
+        for (const row of rows) expect(row.state).toBe(filter);
+      }
     }
   }
 });
@@ -1552,312 +1607,117 @@ test('UI-05 preserves row ID, state, error, P&L, and attempt semantics', async (
   page,
 }) => {
   await openDrawer(page);
-  for (const label of [
-    'Renewed',
-    'Scheduled',
-    'Capped',
-    'Expired',
-    'Not tracked',
-    'Error',
-  ]) {
-    await expect(
-      drawer(page).getByText(label, { exact: true }).first(),
-    ).toBeVisible();
-  }
-  const errorRow = drawer(page).locator('li[data-key="ui-000005"]');
-  await expect(errorRow).toContainText('renewal dispatch unavailable');
-  await expect(errorRow).toContainText('Error');
-  await expect(errorRow).toContainText('/12');
-  await expect(errorRow).toContainText('$');
   const direct = await directRequest(
     'UI-05',
     'GET',
-    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h`,
+    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h&status=visible`,
   );
-  expect(await visibleIds(page)).toEqual(
-    KeepaliveListBodySchema.parse(direct.body).rows.map((row) => row.id),
+  expect(direct.status).toBe(200);
+  const { groups, rows } = KeepaliveListBodySchema.parse(direct.body);
+  const labels: Record<string, string> = {
+    renewed: 'Warm',
+    scheduled: 'Warm',
+    in_request: 'In use',
+    capped: 'At limit',
+    expired: 'Expired',
+    cancelled: 'Returned',
+    failed: 'Failed',
+    not_tracked: 'Not tracked',
+  };
+  await expect.poll(() => visibleIds(page)).toEqual(groupedIds(groups, rows));
+  for (const row of rows) {
+    const item = sessionRow(page, row.id);
+    const renewals = row.retained_renewals ?? row.attempts ?? 0;
+    await expect(item.getByRole('status', { name: `Session state: ${labels[row.state]}` })).toBeVisible();
+    await expect(item).toContainText(`${renewals} ${renewals === 1 ? 'renewal' : 'renewals'}`);
+    const amount = row.net_pnl;
+    const magnitude = Math.abs(amount ?? 0);
+    const decimal = magnitude.toFixed(4);
+    const net = amount === null
+      ? '—'
+      : magnitude < 0.00005
+        ? '$0'
+        : `${amount < 0 ? '−' : '+'}$${Number(decimal) >= 0.1 ? magnitude.toFixed(2) : decimal.replace(/0+$/, '').replace(/\.$/, '')}`;
+    await expect(item.locator('[data-decimal-scope="item"]')).toHaveText(net);
+  }
+  // The error filter and selected detail agree on the retained dispatch error.
+  const errors = await directRequest(
+    'UI-05', 'GET',
+    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h&error=true`,
   );
+  expect(errors.status).toBe(200);
+  const error = 'renewal dispatch unavailable';
+  const errorId = 'ui-000005';
+  expect(KeepaliveListBodySchema.parse(errors.body).rows).toEqual(
+    expect.arrayContaining([expect.objectContaining({ id: errorId, error })]),
+  );
+  const detail = await clickRow(page, errorId, manifest.principals.high_ui);
+  expect(detail.status()).toBe(200);
+  expect(await detail.json()).toMatchObject({ id: errorId, error });
+  await expect(page.getByTestId('session-detail-content')).toContainText(error);
 });
 
-test('UI-06 records FLIP geometry-before-style behavior and PAUSE_ANIMATIONS', async ({
+test('UI-06 records live row reorder without losing the selected session', async ({
   page,
 }) => {
-  await openDrawer(page);
-  const animatedOrderBefore = await visibleIds(page);
-  const movedKeys = animatedOrderBefore.slice(0, 2);
-  expect(movedKeys).toHaveLength(2);
-  await page.evaluate((keys) => {
-    const root = document.querySelector(
-      '[data-testid="cache-keepalive-sessions-drawer"]',
-    );
-    if (!root)
-      throw new Error('cache keepalive sessions drawer is not mounted');
-    const targetKeys = new Set(keys);
-    const original = Element.prototype.getBoundingClientRect;
-    const geometryKeys = new Set<string>();
-    let iteration = 0;
-    let lastStyles = new Map<string, string | null>();
-    const events: Array<{
-      kind: 'read' | 'write';
-      phase: 'geometry' | 'flip-write' | 'animation-release' | 'cleanup';
-      iteration: number;
-      observed_at_ms: number;
-      observed_at_performance_ms: number;
-      key: string;
-      rect?: { top: number; bottom: number; height: number };
-      style?: string | null;
-    }> = [];
-    Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
-      const rect = original.call(this);
-      const key = this.getAttribute('data-key');
-      if (key && targetKeys.has(key)) {
-        if (iteration === 0 || geometryKeys.size === targetKeys.size) {
-          iteration += 1;
-          geometryKeys.clear();
-        }
-        geometryKeys.add(key);
-        events.push({
-          kind: 'read',
-          phase: 'geometry',
-          iteration,
-          observed_at_ms: Date.now(),
-          observed_at_performance_ms: performance.now(),
-          key,
-          rect: { top: rect.top, bottom: rect.bottom, height: rect.height },
-        });
-      }
-      return rect;
-    };
-    const observer = new MutationObserver((mutations) => {
-      if (iteration === 0) return;
-      for (const mutation of mutations) {
-        const element = mutation.target as HTMLElement;
-        const key = element.getAttribute('data-key');
-        if (!key || !targetKeys.has(key)) continue;
-        const style = element.getAttribute('style');
-        if (lastStyles.get(key) === style) continue;
-        lastStyles.set(key, style);
-        const transform = element.style.transform;
-        const transition = element.style.transition;
-        const hasLiftStyle =
-          element.style.position !== '' ||
-          element.style.zIndex !== '' ||
-          element.style.backgroundColor !== '' ||
-          element.style.boxShadow !== '';
-        const phase = transform.startsWith('translateY(')
-          ? 'flip-write'
-          : transition !== '' && hasLiftStyle
-            ? 'animation-release'
-            : 'cleanup';
-        events.push({
-          kind: 'write',
-          phase,
-          iteration,
-          observed_at_ms: Date.now(),
-          observed_at_performance_ms: performance.now(),
-          key,
-          style,
-        });
-      }
-    });
-    observer.observe(root, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['style'],
-      attributeOldValue: true,
-    });
-    Object.assign(window, {
-      __keepaliveFlipProbe: {
-        events,
-        installed_at_ms: Date.now(),
-        reset() {
-          events.length = 0;
-          iteration = 0;
-          geometryKeys.clear();
-          lastStyles = new Map(
-            Array.from(root.querySelectorAll<HTMLElement>('[data-key]'))
-              .filter((element) => {
-                const key = element.getAttribute('data-key');
-                return key !== null && targetKeys.has(key);
-              })
-              .map((element) => [
-                element.getAttribute('data-key')!,
-                element.getAttribute('style'),
-              ]),
-          );
-        },
-      },
-    });
-  }, movedKeys);
+  const initial = await openDrawer(page);
+  const first = KeepaliveListBodySchema.parse(await initial.json());
+  const reordered = ['ui-000000', 'ui-000001'];
+  expect(first.rows.filter(({ id }) => reordered.includes(id)).map(({ id }) => id)).toEqual(reordered);
+  const selectedId = reordered[0];
+  await sessionRow(page, selectedId).click();
+  await expect(sessionRow(page, selectedId)).toHaveAttribute('aria-current', 'true');
+  const before = await visibleIds(page);
+  const startedAt = Date.now();
   applyMutation('UI-06', 'reorder');
-  await pollResponse(page, (response) =>
-    listResponseMatches(response, manifest.principals.high_ui, '24h', 'all'),
+  const response = await pollResponse(page, (item) =>
+    listResponseMatches(item, manifest.principals.high_ui, '24h'),
   );
-  await expect
-    .poll(() => visibleIds(page).then((ids) => ids.slice(0, 2)))
-    .toEqual([...movedKeys].reverse());
-  await expect
-    .poll(() =>
-      page.evaluate(() => {
-        const instrumentedWindow = window as typeof window & {
-          __keepaliveFlipProbe: {
-            events: Array<{ phase: string }>;
-          };
-        };
-        return instrumentedWindow.__keepaliveFlipProbe.events.filter(
-          (event) => event.phase === 'flip-write',
-        ).length;
-      }),
-    )
-    .toBeGreaterThanOrEqual(2);
-  const events = await page.evaluate(() => {
-    const instrumentedWindow = window as typeof window & {
-      __keepaliveFlipProbe: {
-        events: Array<{
-          kind: 'read' | 'write';
-          phase: 'geometry' | 'flip-write' | 'animation-release' | 'cleanup';
-          iteration: number;
-          observed_at_ms: number;
-          observed_at_performance_ms: number;
-          key: string;
-          rect?: { top: number; bottom: number; height: number };
-          style?: string | null;
-        }>;
-      };
-    };
-    return instrumentedWindow.__keepaliveFlipProbe.events;
-  });
-  const firstFlipWrite = events.findIndex(
-    (event) => event.phase === 'flip-write',
-  );
-  expect(firstFlipWrite).toBeGreaterThan(0);
-  const geometryEvents = events.slice(0, firstFlipWrite);
-  expect(geometryEvents.every((event) => event.phase === 'geometry')).toBe(
-    true,
-  );
-  expect([...new Set(geometryEvents.map((event) => event.key))].sort()).toEqual(
-    [...movedKeys].sort(),
-  );
-  const animatedIteration = geometryEvents[0]?.iteration;
-  expect(animatedIteration).toBeGreaterThan(0);
-  expect(
-    geometryEvents.every((event) => event.iteration === animatedIteration),
-  ).toBe(true);
-  const flipWrites = events.filter((event) => event.phase === 'flip-write');
-  expect(
-    flipWrites.every((event) => event.iteration === animatedIteration),
-  ).toBe(true);
-  expect([...new Set(flipWrites.map((event) => event.key))].sort()).toEqual(
-    [...movedKeys].sort(),
-  );
-  const rectTopByKey = Object.fromEntries(
-    geometryEvents
-      .filter((event) => event.rect !== undefined)
-      .map((event) => [event.key, event.rect!.top]),
-  );
-  expect(rectTopByKey[movedKeys[0]]).not.toBe(rectTopByKey[movedKeys[1]]);
-  const deltaByKey = Object.fromEntries(
-    flipWrites.map((event) => {
-      expect(event.style).toMatch(
-        /transform:\s*translateY\((-?\d+(?:\.\d+)?)px\)/,
-      );
-      return [
-        event.key,
-        Number(event.style!.match(/translateY\((-?\d+(?:\.\d+)?)px\)/)![1]),
-      ];
-    }),
-  );
-  expect(deltaByKey[movedKeys[0]]).toBeLessThan(0);
-  expect(deltaByKey[movedKeys[1]]).toBeGreaterThan(0);
-  await expect
-    .poll(() =>
-      drawer(page)
-        .locator('li[data-key]')
-        .evaluateAll(
-          (items, keys) =>
-            items.filter((item) => {
-              const htmlItem = item as HTMLElement;
-              return (
-                keys.includes(htmlItem.dataset.key ?? '') &&
-                (htmlItem.style.transform !== '' ||
-                  htmlItem
-                    .getAnimations()
-                    .some(
-                      (animation) =>
-                        animation.playState === 'running' || animation.pending,
-                    ))
-              );
-            }).length,
-          movedKeys,
-        ),
-    )
-    .toBe(0);
-  const animationEvents = await page.evaluate(() => {
-    const instrumentedWindow = window as typeof window & {
-      __keepaliveFlipProbe: {
-        events: Array<{
-          kind: string;
-          phase: string;
-          observed_at_ms: number;
-          observed_at_performance_ms: number;
-          key: string;
-          style?: string | null;
-        }>;
-      };
-    };
-    return instrumentedWindow.__keepaliveFlipProbe.events;
-  });
-  expect(
-    animationEvents.some((event) => event.phase === 'animation-release'),
-  ).toBe(true);
-  expect(animationEvents.some((event) => event.phase === 'cleanup')).toBe(true);
-  const pausedOrderBefore = await visibleIds(page);
-  await page.evaluate(() => {
-    const instrumentedWindow = window as typeof window & {
-      PAUSE_ANIMATIONS: boolean;
-      __keepaliveFlipProbe: { reset(): void };
-    };
-    instrumentedWindow.PAUSE_ANIMATIONS = true;
-    instrumentedWindow.__keepaliveFlipProbe.reset();
-  });
-  applyMutation('UI-06', 'reorder');
-  await pollResponse(page, (response) =>
-    listResponseMatches(response, manifest.principals.high_ui, '24h', 'all'),
-  );
-  await expect
-    .poll(() => visibleIds(page).then((ids) => ids.slice(0, 2)))
-    .toEqual([...pausedOrderBefore.slice(0, 2)].reverse());
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) => {
-        requestAnimationFrame(() => resolve());
-      }),
-  );
-  const pausedEvents = await page.evaluate(() => {
-    const instrumentedWindow = window as typeof window & {
-      __keepaliveFlipProbe: {
-        events: Array<{
-          kind: string;
-          phase: string;
-          observed_at_ms: number;
-          observed_at_performance_ms: number;
-          key: string;
-        }>;
-      };
-    };
-    return instrumentedWindow.__keepaliveFlipProbe.events;
-  });
-  expect(pausedEvents).toEqual([]);
+  expect(response.status()).toBe(200);
+  const updated = KeepaliveListBodySchema.parse(await response.json());
+  expect(updated.rows.filter(({ id }) => reordered.includes(id)).map(({ id }) => id)).toEqual([...reordered].reverse());
+  await expect.poll(() => visibleIds(page)).toEqual(groupedIds(updated.groups, updated.rows));
+  await expect(sessionRow(page, selectedId)).toHaveAttribute('aria-current', 'true');
+  await expect(page.getByTestId('session-detail-content').getByTitle(selectedId, { exact: true })).toBeVisible();
+  const after = await visibleIds(page);
+  const observedAt = iso();
+  expect(new Set(after)).toEqual(new Set(before));
   appendImmutableJsonl(RAW_JSONL, {
     case_id: 'UI-06',
     run_id: randomUUID(),
     phase: PHASE,
     engine: ENGINE,
-    record_type: 'flip_observation',
-    observed_at: iso(),
-    moved_keys: movedKeys,
-    animated_events: animationEvents,
-    paused_events: pausedEvents,
+    sample: null,
+    cache_state: 'browser_ui',
+    runtime_profile: dataset.runtime_profile,
+    started_at_utc: iso(startedAt),
+    ended_at_utc: observedAt,
+    request: {
+      method: 'DOM_OBSERVATION',
+      exact_url_or_redacted_sha256: evidenceUrl(page.url()).display,
+      cursor_in_sha256: null,
+    },
+    response: {
+      http_status: null,
+      canonical_body_sha256: null,
+      body_bytes: null,
+      cursor_out_sha256: null,
+      ttfb_ms: null,
+      wall_ms: null,
+    },
+    ui: {
+      record_type: 'row_reorder_observation',
+      observed_at_utc: observedAt,
+      reordered_ids_sha256: sha256Json(reordered),
+      before_order_sha256: sha256Json(before),
+      after_order_sha256: sha256Json(after),
+    },
+    backend: {
+      sql_calls: null,
+      sql_time_ms: null,
+      pool_wait_ms: null,
+      plan_artifact: null,
+    },
   });
 });
 
@@ -1867,7 +1727,8 @@ test('UI-07 reaches wire terminal pagination beyond 20 pages without a hard cap'
   await openDrawer(page);
   const initial = await selectHorizon(page, 'all');
   let body = KeepaliveListBodySchema.parse(await initial.json());
-  const uiIds = [...body.rows.map((row) => row.id)];
+  const groups = body.groups;
+  const uiRows = [...body.rows];
   let pageCount = 1;
   const seenCursors = new Set<string>();
   while (body.next_cursor !== null) {
@@ -1879,7 +1740,6 @@ test('UI-07 reaches wire terminal pagination beyond 20 pages without a hard cap'
           response,
           manifest.principals.high_ui,
           'all',
-          'all',
         ) && url.searchParams.get('cursor') === expectedCursor
       );
     });
@@ -1890,31 +1750,30 @@ test('UI-07 reaches wire terminal pagination beyond 20 pages without a hard cap'
     }
     seenCursors.add(body.next_cursor);
     await drawer(page)
-      .getByRole('button', { name: 'Loading older sessions...' })
+      .getByRole('button', { name: 'Load more sessions', exact: true })
       .click();
     const response = await responsePromise;
+    expect(response.status()).toBe(200);
     body = KeepaliveListBodySchema.parse(await response.json());
     expect(
       sha256Nullable(new URL(response.url()).searchParams.get('cursor')),
     ).toBe(sha256(expectedCursor));
-    uiIds.push(...body.rows.map((row) => row.id));
+    uiRows.push(...body.rows);
     await expect
       .poll(() => visibleIds(page).then((ids) => ids.length))
-      .toBe(uiIds.length);
+      .toBe(uiRows.length);
     pageCount += 1;
   }
   expect(pageCount).toBeGreaterThan(20);
+  const uiIds = uiRows.map(({ id }) => id);
   expect(new Set(uiIds).size).toBe(uiIds.length);
-  await expect(drawer(page).getByText('· No more sessions ·')).toBeVisible();
-  expect(await visibleIds(page)).toEqual(uiIds);
-  const direct = await fullDirectPagination(
-    'UI-07',
-    manifest.principals.high_ui,
-    'all',
-  );
+  await expect(drawer(page).getByRole('button', { name: 'Load more sessions', exact: true })).toHaveCount(0);
+  await expect.poll(() => visibleIds(page)).toEqual(groupedIds(groups, uiRows));
+  const direct = await fullDirectPagination('UI-07', manifest.principals.high_ui, 'all', 'visible');
   expect(direct.pageCount).toBe(pageCount);
   expect(direct.ids).toEqual(uiIds);
-  expect(direct.ids).toHaveLength(dataset.expected_list_counts.high_ui.all);
+  const unfiltered = await fullDirectPagination('UI-07', manifest.principals.high_ui, 'all', 'all');
+  expect(unfiltered.ids).toHaveLength(dataset.expected_list_counts.high_ui.all);
 });
 
 test('UI-08 preserves desktop split and mobile detail navigation', async ({
@@ -1925,10 +1784,8 @@ test('UI-08 preserves desktop split and mobile detail navigation', async ({
   await page.setViewportSize({ width: 1024, height: 900 });
   await openDrawer(page, 'low');
   await clickRow(page, manifest.low_ids.active);
-  const listRegion = page
-    .getByTestId('cache-keepalive-session-list-region')
-    .locator('..');
-  await expect(listRegion).toHaveCSS('width', '440px');
+  const listRegion = sessionRow(page, manifest.low_ids.active).locator('xpath=ancestor::div[@data-trigger-group]/parent::div');
+  await expect(listRegion).toHaveCSS('width', '272px');
   await expect(page.getByTestId('session-detail-content')).toBeVisible();
   await page.screenshot({
     path: path.join(
@@ -1936,7 +1793,7 @@ test('UI-08 preserves desktop split and mobile detail navigation', async ({
       `${ENGINE}-${PHASE}-desktop-${randomUUID()}.png`,
     ),
   });
-  await page.setViewportSize({ width: 800, height: 900 });
+  await page.setViewportSize({ width: 390, height: 844 });
   await expect(listRegion).toBeHidden();
   await expect(
     page.getByRole('button', { name: 'Back to sessions' }),
@@ -1960,66 +1817,59 @@ test('UI-09 renders pending and final turn timelines from actual detail JSON', a
         z
           .object({
             pending: z.boolean(),
-            followed_up: z.boolean(),
+            followed_up: z.boolean().nullable(),
           })
           .passthrough(),
       ),
     })
     .passthrough();
+  await page.setViewportSize({ width: 390, height: 844 });
   await openDrawer(page, 'low');
   const active = await clickRow(page, manifest.low_ids.active);
+  expect(active.status()).toBe(200);
   const activeBody = detailTimelineSchema.parse(await active.json());
-  expect(activeBody.turns[0]?.pending).toBe(true);
-  const currentTurnCard = page
-    .getByText('Current turn · Live', { exact: true })
-    .locator('..');
-  await expect(currentTurnCard).toBeVisible();
-  await expect(
-    currentTurnCard.getByText('waiting for follow-up', { exact: true }),
-  ).toBeVisible();
-  await expect(
-    currentTurnCard.getByText('waiting for follow-up', { exact: true }),
-  ).toHaveCount(1);
+  const pendingTurns = activeBody.turns.filter((turn) => turn.pending);
+  expect(pendingTurns.length).toBeGreaterThan(0);
+  const rail = page.getByTestId('session-detail-time-rail');
+  await expect(rail).toBeVisible();
+  await expect(rail.getByRole('button', { name: /Follow-up Pending$/ })).toHaveCount(pendingTurns.length);
   await page.getByRole('button', { name: 'Back to sessions' }).click();
   const terminal = await clickRow(page, manifest.low_ids.terminal);
+  expect(terminal.status()).toBe(200);
   const terminalBody = detailTimelineSchema.parse(await terminal.json());
-  const finalTurn = terminalBody.turns[0];
-  expect(finalTurn).toBeDefined();
-  expect(finalTurn!.pending).toBe(false);
-  const expectedFinalStatus = finalTurn!.followed_up
-    ? 'cache used by follow-up'
-    : 'no follow-up (loss)';
-  const finalTurnCard = page
-    .getByText('Final turn', { exact: true })
-    .locator('..');
-  await expect(finalTurnCard).toBeVisible();
-  await expect(
-    finalTurnCard.getByText(expectedFinalStatus, { exact: true }),
-  ).toBeVisible();
-  await expect(
-    finalTurnCard.getByText(expectedFinalStatus, { exact: true }),
-  ).toHaveCount(1);
+  expect(terminalBody.turns).toHaveLength(1);
+  const finalTurn = terminalBody.turns[0]!;
+  expect(finalTurn.pending).toBe(false);
+  const label = finalTurn.followed_up === null ? 'Unknown' : finalTurn.followed_up ? 'Observed' : 'None';
+  await expect(rail.getByRole('button', { name: new RegExp(`Follow-up ${label}$`) })).toHaveCount(1);
+  await expect(rail.getByRole('button', { name: /Follow-up Pending$/ })).toHaveCount(0);
   expect(sha256Json(activeBody)).not.toBe(sha256Json(terminalBody));
 });
 
-test('UI-10 expands config snapshot and raw record for session and encoded bare decision IDs', async ({
+test('UI-10 preserves selected session and encoded bare decision detail evidence', async ({
   page,
 }) => {
   await openDrawer(page, 'low');
-  await clickRow(page, manifest.low_ids.active);
-  await page
-    .getByRole('button', { name: /Config in effect at schedule time/ })
-    .click();
-  await expect(page.getByText('snapshot')).toBeVisible();
-  await page.getByRole('button', { name: /Raw session record/ }).click();
-  await expect(page.locator('pre')).toContainText('session_key_hash');
-  await page.getByRole('button', { name: 'Back to sessions' }).click();
-  const decision = await clickRow(page, manifest.low_ids.decision);
-  expect(decision.request().url()).toContain(
-    encodeURIComponent(manifest.low_ids.decision),
-  );
-  await page.getByRole('button', { name: /Raw session record/ }).click();
-  await expect(page.locator('pre')).toContainText('not_tracked');
+  const active = await clickRow(page, manifest.low_ids.active);
+  expect(active.status()).toBe(200);
+  const detail = page.getByTestId('session-detail-content');
+  await expect(detail.getByTitle(manifest.low_ids.active, { exact: true })).toBeVisible();
+  expect(await active.json()).toMatchObject({
+    id: manifest.low_ids.active,
+    config_snapshot: { max_renewals: expect.any(Number), snapshot_bytes: expect.any(Number) },
+    raw_record: { session_key_hash: manifest.low_ids.active, principal_id: manifest.principals.low },
+  });
+  // Non-error bare decisions are omitted by the visible-session filter.
+  await expect(sessionRow(page, manifest.low_ids.decision)).toHaveCount(0);
+  const decisionId = manifest.low_ids.decision;
+  const decisionPath = `/admin/v1/principals/${manifest.principals.low}/cache-keepalive/detail?id=${encodeURIComponent(decisionId)}`;
+  const decision = await directRequest('UI-10', 'GET', decisionPath);
+  expect(decision.status).toBe(200);
+  expect(decision.body).toMatchObject({
+    id: decisionId,
+    state: 'not_tracked',
+    raw_record: { status: 'not_tracked', principal_id: manifest.principals.low },
+  });
 });
 
 test('UI-11 pauses hidden polls and preserves independent resume behavior', async ({
@@ -2044,7 +1894,7 @@ test('UI-11 pauses hidden polls and preserves independent resume behavior', asyn
   page.on('response', listener);
   await setDocumentVisibility(page, 'visible');
   await expect
-    .poll(() => resumed.filter((kind) => kind === 'summary').length, {
+    .poll(() => resumed.filter((kind) => kind === 'list').length, {
       timeout: POLL_TIMEOUT_MS,
     })
     .toBeGreaterThan(0);
@@ -2053,6 +1903,15 @@ test('UI-11 pauses hidden polls and preserves independent resume behavior', asyn
       timeout: POLL_TIMEOUT_MS,
     })
     .toBeGreaterThan(0);
+  // The drawer owns the active list/detail polls; its overview replaces card polls until close.
+  expect(resumed).not.toContain('summary');
+  const rowIdsSha = sha256Json(await visibleIds(page));
+  const summary = pollResponse(page, (response) =>
+    summaryResponseMatches(response, manifest.principals.low),
+  );
+  await drawer(page).getByRole('button', { name: 'Close', exact: true }).click();
+  expect((await summary).status()).toBe(200);
+  expect(resumed).toContain('summary');
   page.off('response', listener);
   appendImmutableJsonl(RAW_JSONL, {
     case_id: 'UI-11',
@@ -2082,7 +1941,7 @@ test('UI-11 pauses hidden polls and preserves independent resume behavior', asyn
       in_flight_after_hide: inFlightAfterHide,
       hidden_request_count: hidden,
       resumed_query_kinds: resumed,
-      visible_row_ids_sha256: sha256Json(await visibleIds(page)),
+      visible_row_ids_sha256: rowIdsSha,
       screenshot_path: null,
     },
     backend: {
@@ -2097,27 +1956,28 @@ test('UI-11 pauses hidden polls and preserves independent resume behavior', asyn
 test('UI-12 isolates card, list, and detail state across two principals', async ({
   page,
 }) => {
-  await openDrawer(page, 'high_ui');
-  const p1Ids = await visibleIds(page);
-  await page.getByRole('button', { name: 'Close history' }).click();
-  await openDrawer(page, 'low');
-  const p2Ids = await visibleIds(page);
+  const high = KeepaliveListBodySchema.parse(await (await openDrawer(page, 'high_ui')).json());
+  const p1Ids = groupedIds(high.groups, high.rows);
+  expect(p1Ids.length).toBeGreaterThan(0);
+  await expect.poll(() => visibleIds(page)).toEqual(p1Ids);
+  await drawer(page).getByRole('button', { name: 'Close', exact: true }).click();
+  const low = KeepaliveListBodySchema.parse(await (await openDrawer(page, 'low')).json());
+  const p2Ids = groupedIds(low.groups, low.rows);
+  expect(p2Ids.length).toBeGreaterThan(0);
+  await expect.poll(() => visibleIds(page)).toEqual(p2Ids);
   expect(p2Ids.some((id) => p1Ids.includes(id))).toBe(false);
   await clickRow(page, manifest.low_ids.active);
-  await expect(page.getByTestId('session-detail-content')).toContainText(
-    manifest.low_ids.active,
-  );
+  const p2Detail = page.getByTestId('session-detail-content');
+  await expect(p2Detail.getByTitle(manifest.low_ids.active, { exact: true })).toBeVisible();
   for (const id of p1Ids.slice(0, 10))
-    await expect(page.getByTestId('session-detail-content')).not.toContainText(
-      id,
-    );
+    await expect(p2Detail.getByTitle(id, { exact: true })).toHaveCount(0);
   const p2IdsBeforePolling = await visibleIds(page);
   const p2PollRequests = await networkCount(page, 2 * POLL_MS + 1_000);
   expect(p2PollRequests).toBeGreaterThanOrEqual(3);
   expect(await visibleIds(page)).toEqual(p2IdsBeforePolling);
 });
 
-test('PERF-04 rapid filter switching keeps actual responses and final query-key state', async ({
+test('PERF-04 rapid horizon switching keeps actual responses and final query-key state', async ({
   page,
   context,
 }) => {
@@ -2130,7 +1990,6 @@ test('PERF-04 rapid filter switching keeps actual responses and final query-key 
     uploadThroughput: -1,
     connectionType: 'wifi',
   });
-  await openDrawer(page);
   const lifecycle: Array<{ url: string; status: number; at: string }> = [];
   const listener = (response: Response) => {
     if (keepaliveKind(new URL(response.url())) === 'list')
@@ -2141,40 +2000,43 @@ test('PERF-04 rapid filter switching keeps actual responses and final query-key 
       });
   };
   page.on('response', listener);
+  await openDrawer(page);
   const finalResponse = page.waitForResponse((response) =>
-    listResponseMatches(response, manifest.principals.high_ui, '24h', 'error'),
+    listResponseMatches(response, manifest.principals.high_ui, 'all'),
   );
-  const elapsed = await page.evaluate(async () => {
-    const labels = ['Renewed', 'Scheduled', 'Capped', 'Expired', 'Error'];
-    const buttons = [
-      ...document.querySelectorAll<HTMLButtonElement>('button[aria-pressed]'),
-    ];
+  const burst = await page.evaluate(async () => {
+    const labels = ['7d', '24h', '7d', '24h', 'All time'];
+    const radios = Array.from(document.querySelectorAll<HTMLElement>(
+      '[role="radiogroup"][aria-label="Time range"] [role="radio"]',
+    ));
+    const selected: string[] = [];
     const started = performance.now();
-    for (const [index, label] of labels.entries()) {
-      buttons.find((button) => button.textContent?.trim() === label)?.click();
-      if (index + 1 < labels.length) {
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
+    for (const label of labels) {
+      const radio = radios.find((item) => item.textContent?.trim() === label);
+      if (!radio) throw new Error(`Missing horizon ${label}`);
+      radio.click();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 0);
+      await promise;
+      if (radio.getAttribute('aria-checked') === 'true') selected.push(label);
     }
-    return performance.now() - started;
+    return { elapsed: performance.now() - started, selected };
   });
-  expect(elapsed).toBeLessThan(100);
-  await expect(filterButton(page, 'Error')).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await finalResponse;
+  expect(burst.elapsed).toBeLessThan(100);
+  expect(burst.selected).toEqual(['7d', '24h', '7d', '24h', 'All time']);
+  await expect(horizonRadio(page, 'All time')).toBeChecked();
+  expect((await finalResponse).status()).toBe(200);
   await expect
     .poll(() => new Set(lifecycle.map((entry) => entry.url)).size)
-    .toBeGreaterThanOrEqual(5);
+    .toBe(CURSOR_HORIZONS.length);
   const direct = await directRequest(
     'PERF-04',
     'GET',
-    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h&error=true`,
+    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=all&status=visible`,
   );
-  expect(await visibleIds(page)).toEqual(
-    KeepaliveListBodySchema.parse(direct.body).rows.map((row) => row.id),
-  );
+  expect(direct.status).toBe(200);
+  const body = KeepaliveListBodySchema.parse(direct.body);
+  await expect.poll(() => visibleIds(page)).toEqual(groupedIds(body.groups, body.rows));
   page.off('response', listener);
   await cdp.send('Network.emulateNetworkConditions', {
     offline: false,
@@ -2204,13 +2066,14 @@ test('PERF-04 rapid filter switching keeps actual responses and final query-key 
       body_bytes: null,
       cursor_out_sha256: null,
       ttfb_ms: null,
-      wall_ms: elapsed,
+      wall_ms: burst.elapsed,
     },
     ui: {
       observed_at_utc: iso(),
       visible_row_ids_sha256: sha256Json(await visibleIds(page)),
       screenshot_path: null,
-      final_filter: 'error',
+      final_horizon: 'all',
+      selected_horizons: burst.selected,
     },
     backend: {
       sql_calls: null,
@@ -2247,12 +2110,11 @@ test('PERF-05 records frontend render work separately from actual API timing', a
         response,
         manifest.principals.high_ui,
         'all',
-        'all',
       ) && url.searchParams.has('cursor')
     );
   });
   await drawer(page)
-    .getByRole('button', { name: 'Loading older sessions...' })
+    .getByRole('button', { name: 'Load more sessions', exact: true })
     .click();
   await secondPage;
   await expect.poll(() => visibleIds(page).then((ids) => ids.length)).toBe(100);
@@ -2264,7 +2126,7 @@ test('PERF-05 records frontend render work separately from actual API timing', a
   const paintStarted = performance.now();
   applyMutation('PERF-05', 'reorder');
   const response = await pollResponse(page, (item) =>
-    listResponseMatches(item, manifest.principals.high_ui, 'all', 'all'),
+    listResponseMatches(item, manifest.principals.high_ui, 'all'),
   );
   const after = {
     ids: await visibleIds(page),
@@ -2448,11 +2310,8 @@ test('FLOW-02 late turn removes the decision and converges to one session repres
   page,
 }) => {
   await openDrawer(page, 'low');
-  await expect(
-    drawer(page).locator(
-      `li[data-key=${JSON.stringify(manifest.low_ids.transition_decision)}]`,
-    ),
-  ).toBeVisible();
+  await expect(sessionRow(page, manifest.low_ids.transition_decision)).toHaveCount(0);
+  await expect(sessionRow(page, manifest.low_ids.transition_session)).toHaveCount(0);
   const before = await directRequest(
     'FLOW-02',
     'GET',
@@ -2464,18 +2323,10 @@ test('FLOW-02 late turn removes the decision and converges to one session repres
   expect(before.status).toBe(200);
   applyMutation('FLOW-02', 'late-turn');
   await pollResponse(page, (response) =>
-    listResponseMatches(response, manifest.principals.low, '24h', 'all'),
+    listResponseMatches(response, manifest.principals.low, '24h'),
   );
-  await expect(
-    drawer(page).locator(
-      `li[data-key=${JSON.stringify(manifest.low_ids.transition_decision)}]`,
-    ),
-  ).toHaveCount(0);
-  await expect(
-    drawer(page).locator(
-      `li[data-key=${JSON.stringify(manifest.low_ids.transition_session)}]`,
-    ),
-  ).toHaveCount(1);
+  await expect(sessionRow(page, manifest.low_ids.transition_decision)).toHaveCount(0);
+  await expect(sessionRow(page, manifest.low_ids.transition_session)).toHaveCount(1);
   const hidden = await directRequest(
     'FLOW-02',
     'GET',
@@ -2491,20 +2342,12 @@ test('FLOW-03 isolated cleanup removes the retained session from summary, list, 
   page,
 }) => {
   await openDrawer(page, 'low');
-  await expect(
-    drawer(page).locator(
-      `li[data-key=${JSON.stringify(manifest.low_ids.cleanup)}]`,
-    ),
-  ).toBeVisible();
+  await expect(sessionRow(page, manifest.low_ids.cleanup)).toBeVisible();
   applyMutation('FLOW-03', 'cleanup');
   await pollResponse(page, (response) =>
-    listResponseMatches(response, manifest.principals.low, '24h', 'all'),
+    listResponseMatches(response, manifest.principals.low, '24h'),
   );
-  await expect(
-    drawer(page).locator(
-      `li[data-key=${JSON.stringify(manifest.low_ids.cleanup)}]`,
-    ),
-  ).toHaveCount(0);
+  await expect(sessionRow(page, manifest.low_ids.cleanup)).toHaveCount(0);
   const detail = await directRequest(
     'FLOW-03',
     'GET',
@@ -2526,7 +2369,7 @@ test('FLOW-07 delayed P1 completion never paints into the P2 route', async ({
     uploadThroughput: -1,
     connectionType: 'wifi',
   });
-  await openPrincipal(page, 'high_ui');
+  await openPrincipal(page, 'low');
   const p1Request = page.waitForRequest((request) => {
     const url = new URL(request.url());
     return (
@@ -2539,13 +2382,14 @@ test('FLOW-07 delayed P1 completion never paints into the P2 route', async ({
   const p1Response = page.waitForResponse((response) =>
     summaryResponseMatches(response, manifest.principals.high_ui),
   );
+  await page.getByRole('button', { name: new RegExp(manifest.principal_names.high_ui) }).click();
   await p1Request;
   await page
     .getByRole('button', {
       name: new RegExp(manifest.principal_names.low),
     })
     .click();
-  await p1Response;
+  expect((await p1Response).status()).toBe(200);
   await expect(
     page.getByRole('heading', { name: manifest.principal_names.low }),
   ).toBeVisible();
@@ -2568,12 +2412,25 @@ test('FLOW-08 records the actual-stack manifest and browser/API evidence boundar
   const direct = await directRequest(
     'FLOW-08',
     'GET',
-    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h`,
+    `/admin/v1/principals/${manifest.principals.high_ui}/cache-keepalive?horizon=24h&status=visible`,
   );
   expect(direct.status).toBe(200);
-  expect(await visibleIds(page)).toEqual(
-    KeepaliveListBodySchema.parse(direct.body).rows.map((row) => row.id),
-  );
+  const body = KeepaliveListBodySchema.parse(direct.body);
+  await expect.poll(() => visibleIds(page)).toEqual(groupedIds(body.groups, body.rows));
+  // Functional evidence only: the render, network, and heap cases do not probe the SDK.
+  const sdk = uiSdkFor(page);
+  const sdkCounts = (await sdk.available()) ? await sdk.observe() : null;
+  if (sdkCounts) {
+    expect(sdkCounts.dialog).toBeGreaterThanOrEqual(1);
+    await expect.poll(() => sdk.read({ component: 'dialog', label: 'Cache keepalive sessions' })).toMatchObject([
+      { component: 'dialog', open: true },
+    ]);
+    await expect.poll(() => sdk.read({
+      component: 'radio',
+      label: 'Time range',
+      selectedLabel: '24h',
+    })).toMatchObject([{ actions: expect.arrayContaining(['setValue']) }]);
+  }
   const record = {
     recorded_at_utc: iso(),
     phase: PHASE,
@@ -2584,6 +2441,7 @@ test('FLOW-08 records the actual-stack manifest and browser/API evidence boundar
     fixture_counts: dataset.fixture_counts,
     clock: dataset.clock,
     expected_list_counts: dataset.expected_list_counts,
+    sdk_counts: sdkCounts,
     raw_jsonl_sha256_at_record_time: sha256(readFileSync(RAW_JSONL)),
     note: 'Browser used the Vite application and actual cc-lb API; no page.route or synthetic API response is installed.',
   };

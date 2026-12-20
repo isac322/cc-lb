@@ -1,5 +1,12 @@
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { ChevronDown, Download, Plus } from 'lucide-react';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { Input } from '@ui-sdk/react/input';
+import {
+  ChevronDown,
+  ChevronRight,
+  Download,
+  Plus,
+  Trash2,
+} from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
@@ -11,10 +18,14 @@ import {
   Button,
   Card,
   CardBody,
+  ConfirmDialog,
   cx,
   Field,
+  INPUT_CLASS,
+  Notice,
   Section,
   Skeleton,
+  StatusBadge,
 } from '../components/ui/primitives';
 import { RelativeTime } from '../components/ui/RelativeTime';
 import { Select } from '../components/ui/Select';
@@ -34,6 +45,9 @@ import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
 import {
   useConfigHistory,
+  useDeleteOpenAiOrgReportingCredential,
+  useOpenAiOrgReportingCredentials,
+  useUpsertOpenAiOrgReportingCredential,
   useUpstreamCatalog,
   useUpstreams,
 } from '../lib/queries';
@@ -284,6 +298,8 @@ function SettingsPage() {
       />
 
       <WorkloadIdentitiesSection />
+
+      <OpenAiOrgReportingSection />
 
       {isPermissionDenied(configHistory.error) ? null : (
         <ConfigHistorySection history={configHistory} collapsible />
@@ -538,6 +554,7 @@ function WorkloadIdentitiesSection() {
   const canCreate = can('upstreams:create');
   const catalogQ = useUpstreamCatalog(true);
   const upstreamsQ = useUpstreams();
+  const [exampleOpen, setExampleOpen] = useState(false);
   const runtime = catalogQ?.data?.wif_runtime;
   const identities = runtime?.identities ?? [];
   const boundCounts = useMemo(() => {
@@ -572,118 +589,444 @@ function WorkloadIdentitiesSection() {
     });
   };
 
+  const exampleSnippet = `[upstream_wif]
+enabled = true
+allow_k8s_token_request = true
+
+[[upstream_wif.identities]]
+id = "k8s-prod"
+kind = "k8s_token_request"
+namespace = "llm-proxy"
+service_account = "cc-lb"`;
+
   return (
-    <Section
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          Workload identities
+    <div id="workload-identities" className="scroll-mt-6">
+      <Section
+        title="Workload identities"
+        titleAddon={
           <HelpIcon
             label="Deployment workload identities"
-            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values. Leave allowed_providers empty to reuse one identity across all compatible providers."
+            text="Declared at deployment time in cc-lb.toml ([[upstream_wif.identities]]) or Helm values and applied on restart. Leave allowed_providers empty to reuse one identity across all compatible providers."
           />
-        </span>
-      }
-    >
-      {isPermissionDenied(catalogQ?.error) ? (
-        <PermissionState headingLevel={3} />
-      ) : catalogQ?.isLoading ? (
-        <Skeleton className="h-24 w-full max-w-3xl" />
-      ) : !runtime?.enabled ? (
-        <p className="text-body text-text-muted">
-          Upstream WIF is disabled in this deployment (
-          <span className="font-mono">[upstream_wif].enabled = false</span>).
-        </p>
-      ) : identities.length === 0 ? (
-        <p className="text-body text-text-muted">
-          No workload identities declared in{' '}
-          <span className="font-mono">[[upstream_wif.identities]]</span>.
-        </p>
-      ) : (
-        <Card className="overflow-hidden">
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHead sticky={false}>
-                <tr>
-                  <TableHeadCell>ID</TableHeadCell>
-                  <TableHeadCell>Source</TableHeadCell>
-                  <TableHeadCell>Target</TableHeadCell>
-                  <TableHeadCell>Restrictions</TableHeadCell>
-                  <TableHeadCell className="text-right">
-                    Upstreams
-                  </TableHeadCell>
-                  <TableHeadCell className="text-right">
-                    <span className="sr-only">Action</span>
-                  </TableHeadCell>
-                </tr>
-              </TableHead>
-              <tbody>
-                {identities.map((item) => {
-                  const restrictedProviders =
-                    item.allowed_providers && item.allowed_providers.length > 0
-                      ? item.allowed_providers
-                      : item.compatible_providers.length > 0 &&
-                          item.compatible_providers.length < 4
+        }
+      >
+        {isPermissionDenied(catalogQ?.error) ? (
+          <PermissionState headingLevel={3} />
+        ) : catalogQ?.isError ? (
+          <Notice
+            tone="danger"
+            role="alert"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void catalogQ.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            Could not load deployment workload identities.
+          </Notice>
+        ) : catalogQ?.isLoading ? (
+          <Skeleton className="h-24 w-full" />
+        ) : !runtime?.enabled || identities.length === 0 ? (
+          <div className="flex flex-col gap-2">
+            <p className="text-body text-text-muted">
+              {!runtime?.enabled
+                ? 'Upstream WIF is disabled in this deployment. Enable [upstream_wif] in cc-lb.toml or Helm and restart.'
+                : 'No workload identities configured. Declare [[upstream_wif.identities]] in cc-lb.toml or Helm and restart.'}
+            </p>
+            <div>
+              <button
+                type="button"
+                aria-expanded={exampleOpen}
+                className="inline-flex max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                onClick={() => setExampleOpen((prev) => !prev)}
+              >
+                {exampleOpen ? (
+                  <ChevronDown className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="size-3.5" aria-hidden="true" />
+                )}
+                <span>Example configuration</span>
+              </button>
+              {exampleOpen ? (
+                <pre className="well mt-1.5 overflow-x-auto p-3 font-mono text-caption text-text">
+                  {exampleSnippet}
+                </pre>
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <Card className="overflow-hidden">
+            <div className="overflow-x-auto">
+              <Table>
+                <TableHead sticky={false}>
+                  <tr>
+                    <TableHeadCell>Identity</TableHeadCell>
+                    <TableHeadCell>Source</TableHeadCell>
+                    <TableHeadCell>Providers</TableHeadCell>
+                    <TableHeadCell className="text-right">
+                      Upstreams
+                    </TableHeadCell>
+                    <TableHeadCell className="text-right">
+                      <span className="sr-only">Action</span>
+                    </TableHeadCell>
+                  </tr>
+                </TableHead>
+                <tbody>
+                  {identities.map((item) => {
+                    const targetPool =
+                      item.compatible_providers.length > 0
                         ? item.compatible_providers
-                        : [];
-                  const targetPool =
-                    item.compatible_providers.length > 0
-                      ? item.compatible_providers
-                      : restrictedProviders;
-                  const hasRestriction =
-                    restrictedProviders.length > 0 ||
-                    Boolean(item.restriction_reason);
+                        : item.allowed_providers &&
+                            item.allowed_providers.length > 0
+                          ? item.allowed_providers
+                          : [];
+                    const providerSummary =
+                      targetPool.length > 0
+                        ? targetPool.join(', ')
+                        : 'All compatible';
+                    const count =
+                      boundCounts.get(item.id) ?? item.upstream_count ?? 0;
 
-                  return (
-                    <TableRow key={item.id} dense>
-                      <TableCell className="font-mono text-data font-medium whitespace-nowrap">
-                        {item.id}
-                      </TableCell>
-                      <TableCell className="whitespace-nowrap">
-                        {item.label}
-                      </TableCell>
-                      <TableCell className="font-mono text-data text-text-muted">
-                        {item.target_summary}
-                      </TableCell>
-                      <TableCell>
-                        {hasRestriction ? (
+                    return (
+                      <TableRow key={item.id} dense>
+                        <TableCell className="font-mono text-data font-medium whitespace-nowrap">
+                          {item.id}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-body-sm text-text whitespace-nowrap">
+                              {item.label}
+                            </span>
+                            <span className="break-all font-mono text-caption text-text-muted">
+                              {item.target_summary}
+                            </span>
+                          </div>
+                        </TableCell>
+                        <TableCell>
                           <div className="flex flex-wrap items-center gap-1.5">
-                            {item.restriction_reason ? (
-                              <Badge>{item.restriction_reason}</Badge>
+                            <span className="text-caption text-text-muted">
+                              {providerSummary}
+                            </span>
+                            {!item.available ? (
+                              <Badge tone="warn">Unavailable</Badge>
                             ) : null}
-                            {restrictedProviders.length > 0 ? (
-                              <span className="font-mono text-caption text-text-muted">
-                                {restrictedProviders.join(', ')} only
-                              </span>
+                            {item.restriction_reason ? (
+                              <HelpIcon
+                                tone="warn"
+                                label={`${item.id} restriction`}
+                                text={item.restriction_reason}
+                              />
                             ) : null}
                           </div>
-                        ) : (
-                          <span className="text-text-faint">—</span>
-                        )}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {boundCounts.get(item.id) ?? item.upstream_count ?? 0}
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <Button
-                          size="sm"
-                          iconLeft={<Plus className="size-3.5" />}
-                          disabled={!canCreate}
-                          data-testid={`wif-add-upstream-${item.id}`}
-                          onClick={() =>
-                            openAddUpstreamForIdentity(item.id, targetPool)
-                          }
-                        >
-                          Add upstream
-                        </Button>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </tbody>
-            </Table>
-          </div>
-        </Card>
+                        </TableCell>
+                        <TableCell className="text-right tabular-nums">
+                          {count > 0 ? (
+                            <Link
+                              to="/upstreams"
+                              search={{ auth: 'wif', q: item.id }}
+                              className="text-accent-text underline underline-offset-2 hover:text-text"
+                            >
+                              {count}
+                            </Link>
+                          ) : (
+                            <span className="text-text-faint">0</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Button
+                            size="sm"
+                            className="max-md:min-h-10"
+                            iconLeft={<Plus className="size-3.5" />}
+                            disabled={!canCreate || !item.available}
+                            data-testid={`wif-add-upstream-${item.id}`}
+                            onClick={() =>
+                              openAddUpstreamForIdentity(item.id, targetPool)
+                            }
+                          >
+                            Add upstream
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </tbody>
+              </Table>
+            </div>
+          </Card>
+        )}
+      </Section>
+    </div>
+  );
+}
+
+function OpenAiOrgReportingSection() {
+  const can = useOrdinaryPermission();
+  const canRead = can('openai_org_credential:read');
+  const canUpdate = can('openai_org_credential:update');
+  const credsQ = useOpenAiOrgReportingCredentials(canRead);
+  const upsert = useUpsertOpenAiOrgReportingCredential();
+  const remove = useDeleteOpenAiOrgReportingCredential();
+
+  const [formOpen, setFormOpen] = useState(false);
+  const [orgId, setOrgId] = useState('');
+  const [label, setLabel] = useState('');
+  const [adminKey, setAdminKey] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+
+  if (!canRead) return null;
+
+  const entries = credsQ?.data?.credentials ?? [];
+
+  const openEditor = (existingOrgId = '', existingLabel = '') => {
+    setOrgId(existingOrgId);
+    setLabel(existingLabel);
+    setAdminKey('');
+    setFormError(null);
+    setFormOpen(true);
+  };
+
+  const submit = async () => {
+    const trimmedOrg = orgId.trim();
+    const trimmedKey = adminKey.trim();
+    if (!trimmedOrg) {
+      setFormError('Enter an OpenAI organization ID (org-...).');
+      return;
+    }
+    if (!trimmedKey) {
+      setFormError('Enter an OpenAI organization admin key (sk-admin-...).');
+      return;
+    }
+    setFormError(null);
+    try {
+      await upsert.mutateAsync({
+        orgId: trimmedOrg,
+        administrator_key: trimmedKey,
+        ...(label.trim() ? { label: label.trim() } : {}),
+      });
+      toast.success(`Saved reporting key for ${trimmedOrg}`);
+      setFormOpen(false);
+      setAdminKey('');
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save OpenAI reporting credential.',
+      );
+    }
+  };
+
+  const statusBadge = (status: string) => {
+    switch (status) {
+      case 'configured':
+        return <StatusBadge tone="ok" label="Configured" />;
+      case 'denied':
+        return <StatusBadge tone="danger" label="Denied" />;
+      case 'unavailable':
+        return <StatusBadge tone="warn" label="Unavailable" />;
+      default:
+        return <StatusBadge tone="danger" label="Failed" />;
+    }
+  };
+
+  return (
+    <Section
+      title="OpenAI organization reporting"
+      titleAddon={
+        <HelpIcon
+          label="About OpenAI organization reporting"
+          text="Per-organization OpenAI admin keys (sk-admin-...) used to poll reported usage and costs. Stored encrypted and scoped strictly to upstreams configured with the matching organization ID."
+        />
+      }
+      action={
+        canUpdate && !formOpen ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            iconLeft={<Plus className="size-3.5" />}
+            data-testid="openai-org-cred-add"
+            onClick={() => openEditor()}
+          >
+            Add org key
+          </Button>
+        ) : undefined
+      }
+    >
+      {isPermissionDenied(credsQ?.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : credsQ?.isLoading ? (
+        <Skeleton className="h-20 w-full max-w-3xl" />
+      ) : (
+        <div className="flex flex-col gap-3">
+          {formOpen && canUpdate ? (
+            <Card>
+              <CardBody className="flex flex-col gap-3">
+                {formError ? (
+                  <Notice tone="danger" role="alert">
+                    {formError}
+                  </Notice>
+                ) : null}
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <Field label="Organization ID">
+                    <Input
+                      aria-label="OpenAI organization ID"
+                      className={INPUT_CLASS}
+                      placeholder="org-..."
+                      spellCheck={false}
+                      value={orgId}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setOrgId(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Label (optional)">
+                    <Input
+                      aria-label="OpenAI organization label"
+                      className={INPUT_CLASS}
+                      placeholder="Personal"
+                      value={label}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setLabel(e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Admin API key">
+                    <Input
+                      aria-label="OpenAI organization admin key"
+                      type="password"
+                      className={INPUT_CLASS}
+                      placeholder="sk-admin-..."
+                      autoComplete="off"
+                      value={adminKey}
+                      disabled={upsert.isPending}
+                      onChange={(e) => setAdminKey(e.target.value)}
+                    />
+                  </Field>
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    size="sm"
+                    disabled={upsert.isPending}
+                    onClick={() => setFormOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={upsert.isPending}
+                    data-testid="openai-org-cred-save"
+                    onClick={() => void submit()}
+                  >
+                    Save key
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
+          ) : null}
+
+          {entries.length === 0 ? (
+            <p className="text-body text-text-muted">
+              No per-organization OpenAI reporting keys configured.
+            </p>
+          ) : (
+            <Card className="overflow-hidden">
+              <div className="overflow-x-auto">
+                <Table>
+                  <TableHead sticky={false}>
+                    <tr>
+                      <TableHeadCell>Organization</TableHeadCell>
+                      <TableHeadCell>Label</TableHeadCell>
+                      <TableHeadCell>Key</TableHeadCell>
+                      <TableHeadCell>Status</TableHeadCell>
+                      <TableHeadCell className="text-right">
+                        <span className="sr-only">Actions</span>
+                      </TableHeadCell>
+                    </tr>
+                  </TableHead>
+                  <tbody>
+                    {entries.map((entry) => (
+                      <TableRow key={entry.organization_id} dense>
+                        <TableCell className="font-mono text-data whitespace-nowrap">
+                          {entry.organization_id}
+                        </TableCell>
+                        <TableCell>{entry.label || '—'}</TableCell>
+                        <TableCell className="font-mono text-data text-text-muted whitespace-nowrap">
+                          {entry.redacted_hint}
+                        </TableCell>
+                        <TableCell>{statusBadge(entry.status)}</TableCell>
+                        <TableCell className="text-right whitespace-nowrap">
+                          {canUpdate ? (
+                            <div className="inline-flex items-center gap-1.5">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() =>
+                                  openEditor(
+                                    entry.organization_id,
+                                    entry.label ?? '',
+                                  )
+                                }
+                              >
+                                Replace
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                iconLeft={<Trash2 className="size-3.5" />}
+                                aria-label={`Remove ${entry.organization_id}`}
+                                onClick={() =>
+                                  setDeleteTarget(entry.organization_id)
+                                }
+                              >
+                                Remove
+                              </Button>
+                            </div>
+                          ) : null}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </tbody>
+                </Table>
+              </div>
+            </Card>
+          )}
+        </div>
       )}
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Remove OpenAI reporting key?"
+        description={
+          deleteTarget
+            ? `Upstreams scoped to ${deleteTarget} will stop polling reported OpenAI usage until a new key is saved.`
+            : undefined
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={() => {
+          const target = deleteTarget;
+          if (!target) return;
+          void remove
+            .mutateAsync(target)
+            .then(() => {
+              toast.success(`Removed reporting key for ${target}`);
+              setDeleteTarget(null);
+            })
+            .catch((err) => {
+              toast.error(
+                err instanceof Error
+                  ? err.message
+                  : 'Could not remove OpenAI reporting key.',
+              );
+            });
+        }}
+      />
     </Section>
   );
 }

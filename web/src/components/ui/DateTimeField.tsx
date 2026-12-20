@@ -1,4 +1,4 @@
-import { Input as BaseInput } from '@base-ui/react/input';
+import { Input } from '@ui-sdk/react/input';
 import { useId } from 'react';
 import { parseDatePart } from '../../lib/calendarDate';
 import { parseInTimezone } from '../../lib/timezone';
@@ -65,7 +65,7 @@ export function DateTimeField({
   return (
     <Field label={label} error={error} errorId={errorId}>
       <div className="relative">
-        <BaseInput
+        <Input
           aria-label={ariaLabel}
           type="text"
           placeholder={placeholder}

@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { CircleAlert, CircleCheck, Unplug } from 'lucide-react';
 import type React from 'react';
 import { memo, useState } from 'react';
@@ -550,7 +551,7 @@ const RequestEventRow = memo(function RequestEventRow({
         {onAnchorRange != null && at != null && (
           <span className="absolute inset-y-0 left-0 z-1 flex items-center gap-0.5 whitespace-nowrap bg-bg-sub pl-[inherit] pr-1 opacity-0 transition-opacity group-hover/ts:opacity-100 group-focus-within/ts:opacity-100 @max-[43.25rem]/events:right-0 @max-[43.25rem]/events:left-auto">
             {ANCHOR_RADII_SECS.map(([label, radius]) => (
-              <button
+              <SdkButton
                 key={label}
                 type="button"
                 className="rounded-sm px-1 text-caption text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
@@ -562,7 +563,7 @@ const RequestEventRow = memo(function RequestEventRow({
                 }}
               >
                 {label}
-              </button>
+              </SdkButton>
             ))}
           </span>
         )}

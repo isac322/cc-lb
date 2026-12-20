@@ -1,5 +1,6 @@
 use super::*;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 #[test]
 fn jitter_is_deterministic() {

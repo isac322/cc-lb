@@ -1,8 +1,11 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { ArrowRight, Check, ChevronRight, Copy } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { FederationMappingMode } from '../../lib/api';
 import { resolveDefaultProxyOrigin } from '../../lib/proxyOrigin';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { CheckboxInput } from '../ui/NativeControls';
 import {
   Button,
   cx,
@@ -85,7 +88,10 @@ function CodePanel({
           {isCurrentCopied ? 'Copied' : primaryCopy ? 'Copy prompt' : 'Copy'}
         </Button>
       </div>
-      <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words bg-input-bg p-3 font-mono text-data text-text">
+      <pre
+        data-agent-secret=""
+        className="max-h-96 overflow-auto whitespace-pre-wrap break-words bg-input-bg p-3 font-mono text-data text-text"
+      >
         <code>{code}</code>
       </pre>
     </div>
@@ -250,7 +256,7 @@ export function FederationSetupPanel({
             </Field>
 
             <Field label="Admin URL">
-              <input
+              <Input
                 type="url"
                 value={adminUrl}
                 onChange={(e) => setAdminUrl(e.target.value)}
@@ -263,7 +269,7 @@ export function FederationSetupPanel({
               label="Proxy URL"
               labelHelp="Proxy listener URL for token exchange verification (may differ from Admin URL)."
             >
-              <input
+              <Input
                 type="url"
                 value={proxyUrl}
                 onChange={(e) => {
@@ -314,7 +320,7 @@ export function FederationSetupPanel({
                   label="Issuer URL override (optional)"
                   labelHelp="Leave blank to use preset default."
                 >
-                  <input
+                  <Input
                     type="url"
                     value={customIssuerUrl}
                     onChange={(e) => setCustomIssuerUrl(e.target.value)}
@@ -327,7 +333,7 @@ export function FederationSetupPanel({
                   label="Audiences (optional)"
                   labelHelp="Comma-separated audience IDs."
                 >
-                  <input
+                  <Input
                     type="text"
                     value={customAudiences}
                     onChange={(e) => setCustomAudiences(e.target.value)}
@@ -340,7 +346,7 @@ export function FederationSetupPanel({
                   label="Proxy header (optional)"
                   labelHelp="IAP header carrying the signed JWT (e.g. cf-access-jwt-assertion) for direct proxy auth. For Google IAP, configure issuer https://cloud.google.com/iap and jwks_uri https://www.gstatic.com/iap/verify/public_key-jwk in Configuration -> Add issuer."
                 >
-                  <input
+                  <Input
                     type="text"
                     value={proxyHeader}
                     onChange={(e) => setProxyHeader(e.target.value)}
@@ -357,8 +363,9 @@ export function FederationSetupPanel({
                   label="Claim match JSON (optional)"
                   labelHelp='JSON object, e.g. {"audiences_any":["cc-lb"]}. Each audience must be listed on the issuer.'
                 >
-                  <input
+                  <Input
                     type="text"
+                    data-agent-secret=""
                     value={matchHint}
                     onChange={(e) => setMatchHint(e.target.value)}
                     placeholder={
@@ -374,7 +381,7 @@ export function FederationSetupPanel({
                   label="Fallback subject claim (optional)"
                   labelHelp="Claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Requires explicit_principal with sub_exact and allow_fallback_subject enabled."
                 >
-                  <input
+                  <Input
                     type="text"
                     value={fallbackSubjectClaim}
                     onChange={(e) => setFallbackSubjectClaim(e.target.value)}
@@ -389,8 +396,7 @@ export function FederationSetupPanel({
               </div>
 
               <label className="flex items-start gap-2.5 max-md:py-2 text-body-sm text-text-muted select-none">
-                <input
-                  type="checkbox"
+                <CheckboxInput
                   checked={allowUnrestricted}
                   onChange={(e) => setAllowUnrestricted(e.target.checked)}
                   className="mt-0.5 h-4 w-4 shrink-0 rounded-xs border border-subtle-strong accent-accent"
@@ -465,14 +471,14 @@ export function FederationSetupPanel({
                       ? 'No issuers registered yet (could not load rules). After your agent runs this setup, inspect Configuration.'
                       : 'No issuers registered yet. After your agent runs this setup, verify the created records in Configuration.'}
             </span>
-            <button
+            <SdkButton
               type="button"
               onClick={onOpenConfiguration}
               className="inline-flex items-center gap-1 font-medium text-accent-text hover:underline"
             >
               <span>Open Configuration</span>
               <ArrowRight className="size-3.5" aria-hidden="true" />
-            </button>
+            </SdkButton>
           </div>
         ) : null}
       </div>

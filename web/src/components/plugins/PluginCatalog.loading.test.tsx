@@ -7,6 +7,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { PluginEntry } from '../../lib/queries';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { PluginCatalog } from './PluginCatalog';
 import { PluginsPage } from './PluginsPage';
 
@@ -171,7 +172,8 @@ describe('plugin loading geometry', () => {
     );
   });
 
-  test('asks for confirmation before deleting orphaned uploads', () => {
+  test('asks for confirmation before deleting orphaned uploads', async () => {
+    const sdk = createSdkTestAgent();
     registryState = {
       data: { entries: [pluginEntry('used-plugin', 'Used plugin')] },
       isLoading: false,
@@ -185,6 +187,20 @@ describe('plugin loading geometry', () => {
     expect(gcMutate).not.toHaveBeenCalled();
     expect(screen.getByRole('alertdialog')).toBeDefined();
 
+    const [cleanupReview] = await sdk.query({
+      kind: 'dialog',
+      text: 'Clean orphaned uploads?',
+    });
+    expect(cleanupReview).toMatchObject({ open: true });
+    await sdk.act([
+      { ref: cleanupReview!.ref, action: 'press', args: ['Cancel'] },
+    ]);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(gcMutate).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Clean orphaned uploads' }),
+    );
     fireEvent.click(
       screen.getByRole('button', { name: 'Delete orphaned uploads' }),
     );

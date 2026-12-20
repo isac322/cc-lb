@@ -16,8 +16,8 @@ use base64::Engine as _;
 pub use cc_lb_credential_runtime::MintedCredential;
 use cc_lb_credential_runtime::{
     AnthropicGrant, CLOUD_PLATFORM_SCOPE, CredentialMinter, FailurePolicy, MAX_RESPONSE_BYTES,
-    MintError, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
-    TransportError, generate_iam_access_token, parse_google_token_response,
+    MintError, OpenaiGrant, RefreshPolicy, TokenEndpoint, TokenRequest, TokenResponse,
+    TokenTransport, TransportError, generate_iam_access_token, parse_google_sts_token_response,
 };
 use cc_lb_domain::{
     OpenaiSubjectTokenType, UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource,
@@ -106,16 +106,32 @@ pub enum WifError {
     /// Stage 2 endpoint rejected the exchange request or returned an invalid payload.
     #[error("stage 2 token exchange failed ({0})")]
     Stage2(MintError),
+    /// Google IAM impersonation failed after exchanging the federated subject.
+    #[error("stage 2 IAM impersonation failed ({0})")]
+    Iam(#[from] MintError),
     /// Invalid provider / WIF configuration prevented minting.
     #[error("invalid WIF configuration: {0}")]
     Config(String),
 }
 
 impl WifError {
-    /// Maps any WIF failure into a coarse, non-terminal [`MintError`] (replicas back off locally).
+    /// Returns the reason to stop minting until the WIF configuration is rechecked.
+    pub const fn terminal_reason(&self) -> Option<&'static str> {
+        self.to_mint_error()
+            .terminal_reason_with(FailurePolicy::Wif)
+    }
+
+    /// Converts a WIF failure to the credential runtime's error type.
     pub const fn to_mint_error(&self) -> MintError {
         match self {
             Self::Stage2(mint) => *mint,
+            // OAuth codes from the IAM API are not rejections of the WIF exchange.
+            Self::Iam(
+                MintError::UnauthorizedClient
+                | MintError::UnsupportedGrantType
+                | MintError::InvalidScope,
+            ) => MintError::Transport,
+            Self::Iam(mint) => *mint,
             Self::Transport(
                 TransportError::Timeout
                 | TransportError::Network
@@ -358,35 +374,46 @@ struct OAuthTokenResponseBody {
     #[serde(default)]
     expires_in: Option<i64>,
     #[serde(default)]
+    expires_at: serde_json::Value,
+    #[serde(default)]
     scope: serde_json::Value,
     #[serde(default)]
     workspace_id: serde_json::Value,
 }
 
+#[derive(Clone, Copy)]
+enum GrantProvider {
+    Anthropic,
+    Openai,
+}
+
 fn parse_standard_oauth_exchange_response(
     response: Stage2Response,
     now: u64,
-    capture_anthropic_grant: bool,
+    provider: GrantProvider,
+    assertion: &str,
 ) -> Result<MintedCredential, WifError> {
     if response.body.len() > MAX_WIF_TOKEN_BYTES {
         return Err(WifError::Stage2(MintError::ResponseTooLarge));
     }
-    if response.status == 401 {
-        return Err(WifError::Stage2(MintError::Unauthorized));
-    }
-    if response.status == 403 {
-        return Err(WifError::Stage2(MintError::PermissionDenied));
-    }
-    if response.status == 400 {
-        let error_code = serde_json::from_slice::<serde_json::Value>(&response.body)
+    if matches!(response.status, 400 | 401 | 403) {
+        let error = serde_json::from_slice::<serde_json::Value>(&response.body);
+        let code = error
+            .as_ref()
             .ok()
-            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned));
-        let mapped = match error_code.as_deref() {
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str);
+        let mapped = match code {
             Some("invalid_grant") => MintError::InvalidGrant,
             Some("invalid_client") => MintError::InvalidClient,
             Some("unauthorized_client") => MintError::UnauthorizedClient,
+            Some("unsupported_grant_type") => MintError::UnsupportedGrantType,
             Some("invalid_scope") => MintError::InvalidScope,
-            _ => MintError::Transport,
+            _ => match response.status {
+                401 => MintError::Unauthorized,
+                403 => MintError::PermissionDenied,
+                _ => MintError::Transport,
+            },
         };
         return Err(WifError::Stage2(mapped));
     }
@@ -415,27 +442,30 @@ fn parse_standard_oauth_exchange_response(
         None => 3600,
     };
 
-    let anthropic_grant = capture_anthropic_grant.then(|| {
+    let expires_at_unix = now.saturating_add(ttl);
+    let anthropic_grant = matches!(provider, GrantProvider::Anthropic).then(|| {
         let safe = |value: &str| {
             value.len() <= 128
                 && value
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b":_-".contains(&byte))
                 && matches!(
-                    cc_lb_upstream::scrub_secret(&parsed.access_token, value),
+                    cc_lb_upstream::scrub_secrets_all(&[&parsed.access_token, assertion], value),
                     std::borrow::Cow::Borrowed(_)
                 )
         };
+        let raw_scope = parsed.scope.as_str().unwrap_or_default();
+        let scopes: Vec<String> = raw_scope
+            .split_ascii_whitespace()
+            .filter(|value| value.contains(':') && safe(value))
+            .take(32)
+            .map(str::to_owned)
+            .collect();
         Arc::new(AnthropicGrant {
-            scopes: parsed
-                .scope
-                .as_str()
-                .unwrap_or_default()
-                .split_ascii_whitespace()
-                .filter(|value| value.contains(':') && safe(value))
-                .map(str::to_owned)
-                .take(32)
-                .collect(),
+            scopes_complete: parsed.expires_in.is_some()
+                && !scopes.is_empty()
+                && raw_scope.split(' ').eq(scopes.iter().map(String::as_str)),
+            scopes,
             workspace_id: parsed
                 .workspace_id
                 .as_str()
@@ -443,12 +473,61 @@ fn parse_standard_oauth_exchange_response(
                 .map(str::to_owned),
         })
     });
+    let openai_grant = match provider {
+        GrantProvider::Anthropic => None,
+        GrantProvider::Openai => {
+            let scope_expiry = if parsed.expires_at.is_null() {
+                parsed.expires_in.map(|_| expires_at_unix)
+            } else {
+                parsed.expires_at.as_u64().map(|at| at.min(expires_at_unix))
+            };
+            scope_expiry
+                .filter(|&at| at > now)
+                .zip(parsed.scope.as_str())
+                .and_then(|(at, scope)| {
+                    parse_openai_scopes(scope, &parsed.access_token, assertion).map(|scopes| {
+                        Arc::new(OpenaiGrant {
+                            scopes,
+                            expires_at_unix: at,
+                        })
+                    })
+                })
+        }
+    };
     Ok(MintedCredential {
         secret: Zeroizing::new(parsed.access_token),
-        expires_at_unix: now.saturating_add(ttl),
+        expires_at_unix,
         quota_project: None,
         anthropic_grant,
+        openai_grant,
     })
+}
+
+fn parse_openai_scopes(scope: &str, access_token: &str, assertion: &str) -> Option<Vec<String>> {
+    const MAX_SCOPES: usize = 32;
+    const MAX_SCOPE_LEN: usize = 128;
+    if scope.len() > MAX_SCOPES * (MAX_SCOPE_LEN + 1) - 1 {
+        return None;
+    }
+    // RFC 6749 §3.3: case-sensitive scope tokens separated by ASCII spaces.
+    // Never turn a partially parsed or redacted list into a denial.
+    let scopes = scope.split(' ');
+    if scopes.clone().count() > MAX_SCOPES
+        || !scopes.clone().all(|value| {
+            !value.is_empty()
+                && value.len() <= MAX_SCOPE_LEN
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'!' | b'#'..=b'[' | b']'..=b'~'))
+        })
+        || !matches!(
+            cc_lb_upstream::scrub_secrets_all(&[access_token, assertion], scope),
+            std::borrow::Cow::Borrowed(_)
+        )
+    {
+        return None;
+    }
+    Some(scopes.map(str::to_owned).collect())
 }
 
 fn require_jwt_subject<'a>(
@@ -552,7 +631,7 @@ pub async fn exchange_anthropic_rfc7523(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, true)
+    parse_standard_oauth_exchange_response(response, now, GrantProvider::Anthropic, assertion)
 }
 
 /// Executes OpenAI RFC 8693 `token-exchange` Stage 2 exchange.
@@ -584,7 +663,7 @@ pub async fn exchange_openai_rfc8693(
             body: body.to_vec(),
         })
         .await?;
-    parse_standard_oauth_exchange_response(response, now, false)
+    parse_standard_oauth_exchange_response(response, now, GrantProvider::Openai, token)
 }
 
 /// Executes Google Cloud STS RFC 8693 exchange (plus optional IAM Service Account impersonation).
@@ -650,14 +729,13 @@ pub async fn exchange_google_sts(
                 body: body.to_vec(),
             })
             .await?;
-        parse_google_token_response(
+        parse_google_sts_token_response(
             TokenResponse {
                 status: response.status,
                 headers: response.headers,
                 body: response.body,
             },
             clock(),
-            false,
         )
         .map_err(WifError::Stage2)
     };
@@ -675,10 +753,9 @@ pub async fn exchange_google_sts(
                 &scope_list,
                 quota_project_id,
                 clock(),
-                || async { exchange_sts().await.map_err(|e| e.to_mint_error()) },
+                exchange_sts,
             )
-            .await
-            .map_err(WifError::Stage2)?
+            .await?
         }
     };
     credential.quota_project = quota_project_id.map(str::to_owned);
@@ -710,6 +787,7 @@ pub fn package_google_direct_metadata(
         expires_at_unix,
         quota_project: quota_project_id.map(str::to_owned),
         anthropic_grant: None,
+        openai_grant: None,
     })
 }
 
@@ -943,7 +1021,7 @@ impl CredentialMinter for TwoStageWifMinter {
     }
 
     fn failure_policy(&self) -> FailurePolicy {
-        FailurePolicy::ReplicaLocalBackoffOnly
+        FailurePolicy::Wif
     }
 
     fn refresh_policy(&self) -> RefreshPolicy {
@@ -1098,12 +1176,13 @@ mod tests {
         assert_eq!(minted.secret.as_str(), "sk-ant-oat01-minted");
         let grant = minted.anthropic_grant.expect("Anthropic exchange grant");
         assert_eq!(grant.scopes, ["org:admin", "workspace:developer"]);
+        assert!(
+            !grant.scopes_complete,
+            "redacted grants cannot prove denial"
+        );
         assert_eq!(grant.workspace_id.as_deref(), Some("wrkspc_Test"));
         assert_eq!(minted.expires_at_unix, 1_700_000_900);
-        assert_eq!(
-            minter.failure_policy(),
-            FailurePolicy::ReplicaLocalBackoffOnly
-        );
+        assert_eq!(minter.failure_policy(), FailurePolicy::Wif);
         assert_eq!(minter.refresh_policy(), RefreshPolicy::PROPORTIONAL_DEFAULT);
         let reqs = transport.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reqs.len(), 1);
@@ -1128,7 +1207,7 @@ mod tests {
         let transport = RecordingStage2Transport::new(vec![Ok(Stage2Response {
             status: 200,
             headers: vec![],
-            body: br#"{"access_token":"oa-wif-token","token_type":"Bearer","expires_in":1800}"#
+            body: br#"{"access_token":"oa-wif-token","token_type":"Bearer","expires_in":1800,"expires_at":1700001792,"scope":"api.model.read api.model.request"}"#
                 .to_vec(),
         })]);
         let cfg = WifConfig::inline(
@@ -1155,6 +1234,9 @@ mod tests {
         .expect("valid");
         let minted = minter.mint().await.expect("mint succeeds");
         assert_eq!(minted.secret.as_str(), "oa-wif-token");
+        let grant = minted.openai_grant.expect("OpenAI exchange grant");
+        assert_eq!(grant.scopes, ["api.model.read", "api.model.request"]);
+        assert_eq!(grant.expires_at_unix, 1_700_001_792);
         let reqs = transport.requests.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(reqs[0].0, OPENAI_WIF_TOKEN_ENDPOINT);
         let parsed: serde_json::Value = serde_json::from_slice(&reqs[0].2).expect("json body");
@@ -1162,6 +1244,195 @@ mod tests {
         assert_eq!(parsed["subject_token_type"], TOKEN_TYPE_JWT);
         assert_eq!(parsed["identity_provider_id"], "idp_abc");
         assert_eq!(parsed["service_account_id"], "sa_xyz");
+    }
+
+    #[test]
+    fn openai_scope_omission_or_bad_metadata_does_not_invalidate_the_bearer() {
+        let valid = json!({
+            "access_token": "synthetic-openai-bearer",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        });
+        let parse = |body: serde_json::Value| {
+            parse_standard_oauth_exchange_response(
+                Stage2Response {
+                    status: 200,
+                    headers: vec![],
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+                1_700_000_000,
+                GrantProvider::Openai,
+                "synthetic-stage-one-assertion",
+            )
+            .expect("usable bearer")
+        };
+        assert!(parse(valid.clone()).openai_grant.is_none());
+        for scope in [
+            json!(null),
+            json!(["api.model.read"]),
+            json!(""),
+            json!("api.model.read  api.model.request"),
+            json!("api.model.read\tapi.model.request"),
+            json!("api.model.read synthetic-openai-bearer"),
+            json!("api.model.read synthetic-stage-one-assertion"),
+            json!(vec!["api.model.read"; 33].join(" ")),
+        ] {
+            let mut body = valid.clone();
+            body["scope"] = scope;
+            assert!(parse(body).openai_grant.is_none());
+        }
+        let mut expired = valid;
+        expired["scope"] = json!("api.model.read");
+        expired["expires_at"] = json!(1_700_000_000);
+        assert!(parse(expired).openai_grant.is_none());
+    }
+
+    #[test]
+    fn token_exchange_preserves_explicit_oauth_errors_without_latching_ambiguous_codes() {
+        let cases: [(&[u8], MintError, Option<&str>); 5] = [
+            (
+                br#"{"error":"unauthorized_client"}"#,
+                MintError::UnauthorizedClient,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"unsupported_grant_type"}"#,
+                MintError::UnsupportedGrantType,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"invalid_scope"}"#,
+                MintError::InvalidScope,
+                Some("wif_reconfiguration_required"),
+            ),
+            (
+                br#"{"error":"invalid_client"}"#,
+                MintError::InvalidClient,
+                None,
+            ),
+            (
+                br#"{"error":"invalid_grant"}"#,
+                MintError::InvalidGrant,
+                None,
+            ),
+        ];
+
+        for status in [400, 401, 403] {
+            for (body, expected, reason) in cases {
+                let standard = parse_standard_oauth_exchange_response(
+                    Stage2Response {
+                        status,
+                        headers: vec![],
+                        body: body.to_vec(),
+                    },
+                    1_700_000_000,
+                    GrantProvider::Openai,
+                    "",
+                )
+                .expect_err("Anthropic/OpenAI token rejection");
+                let google = parse_google_sts_token_response(
+                    TokenResponse {
+                        status,
+                        headers: vec![],
+                        body: body.to_vec(),
+                    },
+                    1_700_000_000,
+                )
+                .map_err(WifError::Stage2)
+                .expect_err("Google STS token rejection");
+                for error in [standard, google] {
+                    assert_eq!(error.to_mint_error(), expected, "HTTP {status}");
+                    assert_eq!(error.terminal_reason(), reason, "HTTP {status}");
+                }
+            }
+        }
+
+        let nested_code = br#"{"error":{"code":"unauthorized_client"}}"#.as_slice();
+        let exact_code = br#"{"error":"unauthorized_client"}"#.as_slice();
+        for (status, body, expected) in [
+            (401, nested_code, MintError::Unauthorized),
+            (403, nested_code, MintError::PermissionDenied),
+            (429, exact_code, MintError::Transport),
+            (500, exact_code, MintError::Transport),
+        ] {
+            let standard = parse_standard_oauth_exchange_response(
+                Stage2Response {
+                    status,
+                    headers: vec![],
+                    body: body.to_vec(),
+                },
+                1_700_000_000,
+                GrantProvider::Openai,
+                "",
+            )
+            .expect_err("non-OAuth rejection");
+            let google = parse_google_sts_token_response(
+                TokenResponse {
+                    status,
+                    headers: vec![],
+                    body: body.to_vec(),
+                },
+                1_700_000_000,
+            )
+            .map_err(WifError::Stage2)
+            .expect_err("non-OAuth rejection");
+            for error in [standard, google] {
+                assert_eq!(error.to_mint_error(), expected, "HTTP {status}");
+                assert_eq!(error.terminal_reason(), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn iam_impersonation_errors_do_not_latch_but_sts_errors_do() {
+        let audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s";
+        let subject_provider = StaticSubjectProvider {
+            token: SubjectToken {
+                token: Zeroizing::new(fake_jwt_with_aud(&format!(r#""{audience}""#))),
+                kind: SubjectTokenKind::Jwt,
+                expires_at_unix_secs: None,
+            },
+        };
+        let reply = |status, body: &[u8]| {
+            Ok(Stage2Response {
+                status,
+                headers: vec![],
+                body: body.to_vec(),
+            })
+        };
+        let clock: UnixClockFn = Arc::new(|| 1_700_000_000);
+        let exchange = |transport: Arc<dyn Stage2Transport>| {
+            exchange_google_sts(
+                transport,
+                &subject_provider,
+                audience,
+                None,
+                Some("runner@proj.iam.gserviceaccount.com"),
+                None,
+                &[],
+                &clock,
+            )
+        };
+
+        let transport = RecordingStage2Transport::new(vec![
+            reply(
+                200,
+                br#"{"access_token":"sts-token","token_type":"Bearer","expires_in":3600}"#,
+            ),
+            reply(400, br#"{"error":"invalid_scope"}"#),
+        ]);
+        let error = exchange(transport).await.expect_err("IAM error");
+        assert!(matches!(error, WifError::Iam(MintError::InvalidScope)));
+        assert_eq!(error.terminal_reason(), None);
+
+        let transport =
+            RecordingStage2Transport::new(vec![reply(403, br#"{"error":"invalid_scope"}"#)]);
+        let error = exchange(transport).await.expect_err("STS error");
+        assert!(matches!(error, WifError::Stage2(MintError::InvalidScope)));
+        assert_eq!(
+            error.terminal_reason(),
+            Some("wif_reconfiguration_required")
+        );
     }
 
     #[tokio::test]

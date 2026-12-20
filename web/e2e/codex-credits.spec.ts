@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ID, installFixtures, scenarios } from './codexCreditsFixture';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 async function expectNoOverflow(page: Page, testId: string) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -93,6 +93,11 @@ for (const theme of ['dark', 'light'] as const) {
           const history = page.getByRole('region', { name: 'Quota history', exact: true });
           await expect(history).toBeVisible();
           await expect(history).not.toContainText('→');
+          await expect.poll(() => uiSdkFor(page).read({
+            component: 'radio',
+            label: 'Quota history range',
+            selectedLabel: '7d',
+          })).toMatchObject([{ actions: expect.arrayContaining(['setValue']) }]);
           // The fixture's first balance sits alone before a null gap: it keeps
           // its own marker, and the later step line starts after the gap.
           const credits = page.getByTestId('quota-history-credits');
@@ -114,6 +119,25 @@ for (const theme of ['dark', 'light'] as const) {
             path: testInfo.outputPath('detail.png'),
             fullPage: true,
           });
+
+          if (theme === 'dark' && width === 1440 && scenario.name === 'available') {
+            const sdk = uiSdkFor(page);
+            const range = { component: 'radio', label: 'Quota history range' };
+            const creditHistory = page.waitForResponse((response) => {
+              const url = new URL(response.url());
+              return url.pathname === '/admin/v1/subscription-quotas/credit-history' &&
+                url.searchParams.get('upstream_ids') === ID &&
+                url.searchParams.get('relative_range_secs') === '21600';
+            });
+            expect(await sdk.act({
+              target: range,
+              action: 'setValue',
+              args: ['6h'],
+            })).toEqual({ ok: true });
+            expect((await creditHistory).status()).toBe(200);
+            await expect(history.getByRole('radio', { name: '6h', exact: true })).toBeChecked();
+            await expect(facts).toHaveText(scenario.reading);
+          }
 
           await page.goto('/upstreams');
           const row = page.getByRole('list', { name: 'Upstreams', exact: true })

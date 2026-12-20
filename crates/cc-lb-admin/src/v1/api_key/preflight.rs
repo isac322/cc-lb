@@ -203,10 +203,10 @@ async fn preflight(
             base_url.as_ref(),
             workspace_id,
             vertex.as_ref(),
-            false,
+            None,
         )
         .await?;
-        return finish_preflight_audit_with_detail(state, identity, outcome, true).await;
+        return finish_preflight_audit_with_detail(state, identity, outcome.provider, true).await;
     }
     if body
         .credential_mode
@@ -329,9 +329,25 @@ pub(super) fn preflight_wire_response(
     )
 }
 
-pub(super) fn preflight_wire_response_with_detail(
+fn preflight_wire_response_with_detail(
     wire: PreflightWireResponse,
     detail: Option<&str>,
+) -> Response {
+    preflight_wire_body(wire, detail, None)
+}
+
+pub(super) fn stored_wif_wire_response(
+    wire: PreflightWireResponse,
+    detail: Option<&str>,
+    exchange_verified: bool,
+) -> Response {
+    preflight_wire_body(wire, detail, Some(exchange_verified))
+}
+
+fn preflight_wire_body(
+    wire: PreflightWireResponse,
+    detail: Option<&str>,
+    wif_exchange_verified: Option<bool>,
 ) -> Response {
     #[derive(Serialize)]
     struct WireWithDetail<'a> {
@@ -339,10 +355,13 @@ pub(super) fn preflight_wire_response_with_detail(
         result: PreflightWireResponse,
         #[serde(skip_serializing_if = "Option::is_none")]
         detail: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wif_exchange_verified: Option<bool>,
     }
     Json(WireWithDetail {
         result: wire,
         detail,
+        wif_exchange_verified,
     })
     .into_response()
 }
@@ -649,15 +668,37 @@ pub(crate) fn validate_wif_workspace_id(
     Ok(trimmed)
 }
 
-pub(crate) async fn wif_provider_preflight(
+pub(super) struct WifPreflight {
+    pub(super) provider: PreflightOutcome,
+    pub(super) exchanged: bool,
+}
+
+impl WifPreflight {
+    pub(super) async fn resume_after_recheck(
+        &self,
+        store: &dyn cc_lb_storage_api::Storage,
+        record: &UpstreamRecord,
+    ) -> Result<u64, UpstreamError> {
+        // A valid exchange can resume billing recovery, but only metered
+        // inference in the leased worker may lift the billing stop.
+        if self.exchanged
+            && store
+                .clear_wif_credential_failure(record.id, record.revision)
+                .await?
+        {
+            return Ok(record.revision + 1);
+        }
+        Ok(record.revision)
+    }
+}
+
+pub(super) fn validate_wif_provider_preflight<'a>(
     state: &AdminState,
     kind: UpstreamKind,
     wif_config: &WifConfig,
     base_url: Option<&Url>,
-    workspace_id: Option<&str>,
-    vertex: Option<&VertexUpstreamConfig>,
-    collect_principal: bool,
-) -> Result<PreflightOutcome, UpstreamError> {
+    workspace_id: Option<&'a str>,
+) -> Result<Option<&'a str>, UpstreamError> {
     if !kind.supports_wif() {
         return Err(UpstreamError::InvalidInput {
             field: "kind".to_owned(),
@@ -681,9 +722,23 @@ pub(crate) async fn wif_provider_preflight(
         };
     }
     crate::v1::wif::validate_wif_base_url_for_state(state, kind, base_url)?;
-    let workspace_id = validate_wif_workspace_id(kind, workspace_id)?;
+    validate_wif_workspace_id(kind, workspace_id)
+}
+
+pub(super) async fn wif_provider_preflight(
+    state: &AdminState,
+    kind: UpstreamKind,
+    wif_config: &WifConfig,
+    base_url: Option<&Url>,
+    workspace_id: Option<&str>,
+    vertex: Option<&VertexUpstreamConfig>,
+    stored: Option<&UpstreamRecord>,
+) -> Result<WifPreflight, UpstreamError> {
+    let workspace_id =
+        validate_wif_provider_preflight(state, kind, wif_config, base_url, workspace_id)?;
     let now = now_unix_secs(state);
-    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config).await {
+    let minted = match crate::v1::wif::mint_wif_for_preflight(state, kind, wif_config, stored).await
+    {
         Ok(minted) => minted,
         Err(UpstreamError::BadRequest {
             error: "wif_preflight_failed",
@@ -699,7 +754,10 @@ pub(crate) async fn wif_provider_preflight(
                 },
             );
             outcome.access.last_error = Some(detail);
-            return Ok(outcome);
+            return Ok(WifPreflight {
+                provider: outcome,
+                exchanged: false,
+            });
         }
         Err(other) => return Err(other),
     };
@@ -713,7 +771,7 @@ pub(crate) async fn wif_provider_preflight(
         vertex,
     )
     .await?;
-    if collect_principal
+    if stored.is_some()
         && let Some(grant) = minted.anthropic_grant.as_ref()
         && let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
             service_account_id,
@@ -760,7 +818,10 @@ pub(crate) async fn wif_provider_preflight(
         outcome.access.provider_report_state = Some(report_state);
         outcome.access.wif_principal = Some(principal);
     }
-    Ok(outcome)
+    Ok(WifPreflight {
+        provider: outcome,
+        exchanged: true,
+    })
 }
 
 pub(crate) async fn probe_wif_minted_outcome(
@@ -800,11 +861,15 @@ pub(crate) async fn probe_wif_minted_outcome(
         }
         UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
             let origin = effective_base_url(base_url, kind)?;
+            let extra_quota_project = (kind == UpstreamKind::GeminiApiKey)
+                .then_some(quota_project)
+                .flatten();
             return Ok(provider_native_preflight_inner(
                 state,
                 None,
                 bearer_token,
                 true,
+                extra_quota_project,
                 &origin,
                 kind,
                 None,
@@ -930,6 +995,7 @@ pub(crate) async fn provider_native_preflight(
         key_hint(key.as_str()),
         key.as_str(),
         false,
+        None,
         base_url,
         kind,
         project_id,
@@ -944,11 +1010,18 @@ async fn provider_native_preflight_inner(
     hint: Option<String>,
     header_secret: &str,
     force_bearer: bool,
+    quota_project: Option<&str>,
     base_url: &Url,
     kind: UpstreamKind,
     project_id: Option<&str>,
     now_unix_secs: u64,
 ) -> PreflightOutcome {
+    let extra_header = (kind == UpstreamKind::GeminiApiKey && force_bearer)
+        .then_some(quota_project)
+        .flatten()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| ("x-goog-user-project", value));
     let (header_name, header_value) = match kind {
         UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
             ("authorization", format!("Bearer {header_secret}"))
@@ -986,12 +1059,13 @@ async fn provider_native_preflight_inner(
     // rejection is a useful provider-native authentication result and must not
     // be hidden by a follow-up inference request.
     let models_url = provider_probe_url(base_url, kind);
-    let (status, zero_rpm, body) = match provider_request(
+    let (status, zero_rpm, body) = match provider_request_with_headers(
         state,
         Method::GET,
         models_url,
         header_name,
         header_value.clone(),
+        extra_header,
         None,
     )
     .await
@@ -1065,12 +1139,13 @@ async fn provider_native_preflight_inner(
                 }
             }
             UpstreamKind::GeminiApiKey => {
-                let generate = provider_request(
+                let generate = provider_request_with_headers(
                     state,
                     Method::POST,
                     provider_inference_url(base_url, kind, &model, Some("generateContent")),
                     header_name,
                     header_value.clone(),
+                    extra_header,
                     Some(provider_inference_payload(
                         UpstreamKind::GeminiApiKey,
                         &model,
@@ -1082,12 +1157,13 @@ async fn provider_native_preflight_inner(
                     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
                 })
                 .unwrap_or_else(|result| result);
-                let count_tokens = provider_request(
+                let count_tokens = provider_request_with_headers(
                     state,
                     Method::POST,
                     provider_inference_url(base_url, kind, &model, Some("countTokens")),
                     header_name,
                     header_value.clone(),
+                    extra_header,
                     Some(provider_inference_payload(
                         UpstreamKind::GeminiApiKey,
                         &model,
@@ -2375,6 +2451,156 @@ pub(crate) const fn verdict_label(verdict: PreflightVerdict) -> &'static str {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn wif_exchange_repair_resumes_billing_checks_even_when_inference_is_denied() {
+        use cc_lb_storage_api::{
+            ApiKeyStop, ApiKeyStopReason, MetaStore, UpstreamHealthStateStore,
+            UpstreamStatusUpdate, UpstreamStore, UpstreamWifCreate, WIF_RECONFIGURATION_REQUIRED,
+        };
+        use uuid::Uuid;
+
+        for status in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
+            let clock = std::sync::Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+            let db = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock)
+                .await
+                .unwrap();
+            db.initialize().await.unwrap();
+            let id = Uuid::new_v4();
+            let kind = UpstreamKind::AnthropicApiKey;
+            let record = db
+                .create_wif(UpstreamWifCreate {
+                    id,
+                    name: id.to_string(),
+                    kind,
+                    base_url: None,
+                    warmup_enabled: false,
+                    warmup_dialect_plugin: None,
+                    workspace_id: None,
+                    vertex: None,
+                    vertex_quota_project_id: None,
+                    wif_config: WifConfig::for_identity(
+                        "qa",
+                        cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+                            federation_rule_id: "fdrl_test".into(),
+                            organization_id: "org_test".into(),
+                            service_account_id: "svac_test".into(),
+                            workspace_id: None,
+                            expected_audience: "https://api.anthropic.com".into(),
+                        },
+                    ),
+                })
+                .await
+                .unwrap();
+            let generation = Uuid::new_v4();
+            assert!(
+                db.record_api_key_stop(&ApiKeyStop {
+                    upstream_id: id,
+                    revision: record.revision,
+                    billing_identity_revision: record.billing_identity_revision,
+                    reason: ApiKeyStopReason::Billing,
+                    billing_kind: None,
+                    model: "claude-test".into(),
+                    generation,
+                    failures: 0,
+                })
+                .await
+                .unwrap()
+            );
+            db.set_status(
+                id,
+                UpstreamStatusUpdate {
+                    expected_spec_revision: Some(record.revision),
+                    last_apply_error: Some(Some(WIF_RECONFIGURATION_REQUIRED.into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let blocked = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            let mut check = WifPreflight {
+                exchanged: false,
+                provider: provider_outcome_with_hint(
+                    None,
+                    1_800_000_000,
+                    kind,
+                    None,
+                    provider_status_result(status).unwrap(),
+                ),
+            };
+            check.resume_after_recheck(&db, &blocked).await.unwrap();
+            assert!(
+                db.claim_api_key_probe(Uuid::new_v4())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                UpstreamStore::get_by_id(&db, id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .last_apply_error
+                    .as_deref(),
+                Some(WIF_RECONFIGURATION_REQUIRED)
+            );
+            check.exchanged = true;
+            check.resume_after_recheck(&db, &blocked).await.unwrap();
+            let restored = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            assert!(restored.last_apply_error.is_none(), "{status}");
+            let due = db
+                .claim_api_key_probe(Uuid::new_v4())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(due.generation, generation);
+            assert_eq!(due.revision, restored.revision);
+
+            // A background mint can still be in flight when the operator
+            // verifies an apparently healthy credential a second time.
+            let verified = check.resume_after_recheck(&db, &restored).await.unwrap();
+            assert_eq!(verified, restored.revision + 1);
+            assert!(matches!(
+                db.set_status(
+                    id,
+                    UpstreamStatusUpdate {
+                        last_apply_error: Some(Some(WIF_RECONFIGURATION_REQUIRED.into())),
+                        expected_spec_revision: Some(restored.revision),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                Err(cc_lb_storage_api::StorageError::Conflict { .. })
+            ));
+            let current = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            assert!(current.last_apply_error.is_none());
+            assert_eq!(current.owner_epoch, restored.owner_epoch);
+            assert_eq!(
+                current.billing_identity_revision,
+                restored.billing_identity_revision
+            );
+            assert!(current.wif_auth_revision > restored.wif_auth_revision);
+
+            let response = stored_wif_wire_response(
+                check.provider.wire,
+                check.provider.access.last_error.as_deref(),
+                check.exchanged,
+            );
+            let body = axum::body::to_bytes(response.into_body(), 8192)
+                .await
+                .unwrap();
+            let wire: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(wire["wif_exchange_verified"], true);
+            let (verdict, inference) = if status == StatusCode::TOO_MANY_REQUESTS {
+                ("ok", "ok_limited")
+            } else {
+                ("rejected", "denied")
+            };
+            assert_eq!(wire["verdict"], verdict);
+            assert_eq!(wire["capabilities"]["inference"], inference);
+        }
+    }
+
     struct FixtureTokenTransport;
 
     #[async_trait::async_trait]
@@ -2802,5 +3028,76 @@ mod tests {
             StatusCode::BAD_REQUEST,
             br#"{"code":"invalid-argument","error":"Model not found"}"#
         ));
+    }
+
+    #[tokio::test]
+    async fn gemini_bearer_preflight_forwards_quota_project_header() {
+        use axum::extract::State as AxumState;
+        use axum::routing::any;
+        use std::sync::{Arc, Mutex};
+
+        type ProbeLog = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+        let seen: ProbeLog = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_handler = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new()
+                    .route(
+                        "/{*path}",
+                        any(
+                            |AxumState(log): AxumState<ProbeLog>,
+                             uri: axum::http::Uri,
+                             headers: axum::http::HeaderMap| async move {
+                                let auth = headers
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                let quota = headers
+                                    .get("x-goog-user-project")
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned);
+                                log.lock().unwrap().push((uri.path().to_owned(), auth, quota));
+                                (
+                                    StatusCode::OK,
+                                    r#"{"models":[{"name":"models/gemini-2.5-flash","supportedGenerationMethods":["generateContent","countTokens"]}]}"#,
+                                )
+                            },
+                        ),
+                    )
+                    .with_state(seen_handler),
+            )
+            .await
+            .unwrap();
+        });
+
+        let state = crate::routes::tests::test_state_without_storage();
+        let base_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let _outcome = provider_native_preflight_inner(
+            &state,
+            None,
+            "ya29.test-bearer",
+            true,
+            Some("quota-proj-123"),
+            &base_url,
+            UpstreamKind::GeminiApiKey,
+            None,
+            42,
+        )
+        .await;
+
+        let calls = seen.lock().unwrap().clone();
+        assert!(!calls.is_empty(), "expected Gemini probe requests");
+        assert!(
+            calls.iter().all(|(_, auth, quota)| {
+                auth.as_deref() == Some("Bearer ya29.test-bearer")
+                    && quota.as_deref() == Some("quota-proj-123")
+            }),
+            "every Gemini bearer probe must send Authorization Bearer and x-goog-user-project: {calls:?}"
+        );
+        server.abort();
     }
 }

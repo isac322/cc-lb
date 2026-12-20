@@ -1,11 +1,15 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
   ExternalLink,
+  Minus,
+  X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
 import {
   inspectWifStage1,
   type WifPreflightStageResult,
@@ -21,6 +25,24 @@ import {
   Notice,
   Skeleton,
 } from '../ui/primitives';
+
+/** Render inline backtick spans from backend guide copy as styled <code> tags. */
+function renderInlineCode(text: string): ReactNode {
+  if (!text.includes('`')) return text;
+  const parts = text.split(/(`[^`]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith('`') && part.endsWith('`') && part.length >= 2 ? (
+      <code
+        key={`${idx}-${part}`}
+        className="rounded-xs bg-overlay-3 px-1 py-0.5 font-mono text-data text-text"
+      >
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
 
 function FieldCopyRow({
   label,
@@ -38,9 +60,7 @@ function FieldCopyRow({
     <div className="flex min-w-0 items-center justify-between gap-2 rounded-sm border border-subtle bg-bg px-2.5 py-1.5">
       <div className="min-w-0">
         <div className="text-caption font-medium text-text-faint">{label}</div>
-        <div className="truncate font-mono text-data text-text" title={value}>
-          {value}
-        </div>
+        <div className="break-all font-mono text-data text-text">{value}</div>
         {hint ? (
           <div className="text-caption text-text-muted">{hint}</div>
         ) : null}
@@ -78,9 +98,9 @@ function StepCliBlock({
 
   return (
     <div className="pt-1">
-      <button
+      <SdkButton
         type="button"
-        className="inline-flex items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+        className="inline-flex min-h-7 max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
       >
@@ -90,7 +110,7 @@ function StepCliBlock({
           <ChevronRight className="size-3.5" aria-hidden="true" />
         )}
         {label}
-      </button>
+      </SdkButton>
       {open ? (
         <div className="mt-1.5 overflow-hidden rounded-sm border border-subtle bg-bg">
           <div className="flex items-center justify-between border-b border-subtle px-2.5 py-1 text-caption text-text-muted">
@@ -117,12 +137,15 @@ function StepCliBlock({
 export function WifSetupGuide({
   identityId,
   provider,
+  displayLabel,
   targetProvider,
   exchangeKind,
   onInspectChange,
 }: {
   identityId: string;
   provider: ProviderFamily;
+  /** Target-aware label (e.g. "Vertex AI" vs "Gemini Direct API"). */
+  displayLabel?: string;
   targetProvider?: WifTargetProvider;
   exchangeKind?: string;
   onInspectChange?: (response: WifStage1InspectResponse | null) => void;
@@ -199,7 +222,7 @@ export function WifSetupGuide({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="text-label text-text">
-            {PROVIDER_LABELS[provider]} console steps
+            {displayLabel ?? PROVIDER_LABELS[provider]} console steps
           </div>
           <div className="text-caption text-text-faint">
             Using{' '}
@@ -268,11 +291,11 @@ export function WifSetupGuide({
                   </span>
                   <div className="min-w-0 flex-1 flex flex-col gap-1.5">
                     <div className="text-body-sm font-medium text-text leading-5">
-                      {step.title}
+                      {renderInlineCode(step.title)}
                     </div>
                     {step.action ? (
                       <div className="text-caption text-text-muted">
-                        {step.action}
+                        {renderInlineCode(step.action)}
                       </div>
                     ) : null}
                     {step.fields.length > 0 ? (
@@ -290,7 +313,7 @@ export function WifSetupGuide({
                     ) : null}
                     {step.note ? (
                       <div className="text-caption text-text-faint">
-                        {step.note}
+                        {renderInlineCode(step.note)}
                       </div>
                     ) : null}
                     {step.cli_command ? (
@@ -316,9 +339,9 @@ const STAGE_META: ReadonlyArray<{
   key: 'stage1' | 'stage2' | 'stage3';
   label: string;
 }> = [
-  { key: 'stage1', label: 'Stage 1 · Workload proof' },
-  { key: 'stage2', label: 'Stage 2 · Federation exchange' },
-  { key: 'stage3', label: 'Stage 3 · Provider API probe' },
+  { key: 'stage1', label: 'Workload token' },
+  { key: 'stage2', label: 'Provider exchange' },
+  { key: 'stage3', label: 'API probe' },
 ];
 
 export function WifPreflightStages({
@@ -334,64 +357,88 @@ export function WifPreflightStages({
   verdict: 'ok' | 'failed';
   detail?: string | null;
 }) {
+  const failingDetail =
+    verdict !== 'ok'
+      ? STAGE_META.map(({ key }) => stages[key]).find(
+          (item) => item.status === 'failed',
+        )?.detail
+      : null;
+  const showTrailingDetail =
+    verdict !== 'ok' && Boolean(detail) && detail !== failingDetail;
+
   return (
     <div
-      className="flex flex-col gap-2 rounded-sm border border-subtle bg-bg-sub p-3"
+      className="well flex flex-col gap-2 p-2.5"
       data-testid="wif-preflight-stages"
+      role={verdict === 'failed' ? 'alert' : 'status'}
+      aria-live={verdict === 'failed' ? 'assertive' : 'polite'}
     >
-      <div className="text-caption font-medium text-text">
-        {verdict === 'ok'
-          ? stages.stage3.status === 'skipped'
-            ? 'Stage 1 & Stage 2 verified (Stage 3 skipped)'
-            : stages.stage3.status === 'unverified'
-              ? 'Stage 1 & Stage 2 verified (Stage 3 unverified)'
-              : 'All 3 verification checks passed'
-          : 'Verification blocked — resolve failing stage'}
-      </div>
-      <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {STAGE_META.map(({ key, label }) => {
           const item = stages[key];
-          const badgeClass =
+          const pillClass =
             item.status === 'passed'
-              ? 'text-ok'
+              ? 'border-traffic-success/40 bg-traffic-success/10 text-traffic-success-text'
               : item.status === 'failed'
-                ? 'text-danger-text'
+                ? 'border-danger/40 bg-danger/10 text-danger-text'
                 : item.status === 'unverified'
-                  ? 'text-warn-text'
-                  : 'text-text-faint';
-          const badgeLabel =
+                  ? 'border-warn/40 bg-warn/10 text-warn-text'
+                  : 'border-subtle bg-panel text-text-faint';
+          const Icon =
             item.status === 'passed'
-              ? 'PASS'
+              ? Check
               : item.status === 'failed'
-                ? 'FAIL'
+                ? X
                 : item.status === 'unverified'
-                  ? 'UNVERIFIED'
-                  : 'SKIP';
+                  ? AlertTriangle
+                  : Minus;
+          const srStatus =
+            item.status === 'passed'
+              ? 'passed'
+              : item.status === 'failed'
+                ? 'failed'
+                : item.status === 'unverified'
+                  ? 'unverified'
+                  : 'skipped';
           return (
-            <div
+            <span
               key={key}
-              className="flex items-start justify-between gap-2 text-body-sm"
+              className={cx(
+                'inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-caption font-medium tabular-nums',
+                pillClass,
+              )}
+              title={`${item.detail}${item.summary ? ` (${item.summary})` : ''}`}
             >
-              <div className="min-w-0">
-                <div className="font-medium text-text">{label}</div>
-                <div className="text-caption text-text-muted">
-                  {item.detail}
-                  {item.summary ? ` (${item.summary})` : ''}
-                </div>
-              </div>
-              <span
-                className={cx(
-                  'shrink-0 text-caption font-medium tabular-nums',
-                  badgeClass,
-                )}
-              >
-                {badgeLabel}
-              </span>
-            </div>
+              <Icon
+                className="size-3 shrink-0"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span className="sr-only">{srStatus}: </span>
+              {label}
+            </span>
           );
         })}
       </div>
-      {verdict !== 'ok' && detail ? (
+      {STAGE_META.map(({ key, label }) => {
+        const item = stages[key];
+        if (item.status !== 'failed' && item.status !== 'unverified') {
+          return null;
+        }
+        return (
+          <div
+            key={`${key}-detail`}
+            className={cx(
+              'text-caption',
+              item.status === 'failed' ? 'text-danger-text' : 'text-warn-text',
+            )}
+          >
+            <span className="font-medium">{label}:</span> {item.detail}
+            {item.summary ? ` (${item.summary})` : ''}
+          </div>
+        );
+      })}
+      {showTrailingDetail ? (
         <Notice tone="danger" role="alert">
           {detail}
         </Notice>

@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Ticket } from 'lucide-react';
 import type { QuotaSnapshot } from '../../lib/api';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -84,7 +85,7 @@ export function UpstreamCouponTrigger({
     activeNudge?.label ? `, ${activeNudge.label}` : ''
   }`;
   return (
-    <button
+    <SdkButton
       aria-label={ariaLabel}
       aria-haspopup="dialog"
       className={cx(
@@ -98,7 +99,7 @@ export function UpstreamCouponTrigger({
       }
       data-testid="upstream-coupons"
       disabled={disabled}
-      onClick={(event) => onClick(event.currentTarget)}
+      render={<button onClick={(event) => onClick(event.currentTarget)} />}
       title={tooltip}
       type="button"
     >
@@ -112,6 +113,6 @@ export function UpstreamCouponTrigger({
       ) : (
         <span aria-hidden="true">{count === null ? '—' : `×${count}`}</span>
       )}
-    </button>
+    </SdkButton>
   );
 }

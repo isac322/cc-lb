@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CacheKeepaliveRow } from '../../../../lib/cacheKeepaliveApi';
 import * as queries from '../../../../lib/queries';
 import { apiRowFromFixture } from '../../../../lib/test-utils/cacheKeepalive-fixtures';
+import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
 import * as visibilityManager from '../../../../lib/visibilityManager';
 import { Drawer } from '../../../ui/primitives';
 import { cacheKeepaliveRows } from '../__fixtures__/cacheKeepaliveFixtures';
@@ -252,6 +253,31 @@ describe('CacheKeepaliveSessionsDrawer (D3 Split Time-Rail)', () => {
 
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it('applies the SDK-selected time range to the visible sessions query', async () => {
+    const sdk = createSdkTestAgent();
+    const principal = { ...mockPrincipal, id: 'range-test-principal' };
+    renderWithProviders(
+      <CacheKeepaliveSessionsDrawer
+        open
+        onOpenChange={() => {}}
+        principal={principal}
+      />,
+    );
+
+    const [range] = await sdk.query({ kind: 'radio', text: 'Time range' });
+    expect(range).toMatchObject({ value: '24h' });
+    await sdk.act([{ ref: range!.ref, action: 'setValue', args: ['7d'] }]);
+
+    expect(
+      screen.getByRole('radio', { name: '7d', checked: true }),
+    ).toBeDefined();
+    expect(queries.useCacheKeepaliveSessions).toHaveBeenLastCalledWith(
+      principal.id,
+      { horizon: '7d', status: 'visible' },
+      true,
+    );
   });
 
   it('omits complete-list filler and gives the two desktop panes their own scroll containers', () => {

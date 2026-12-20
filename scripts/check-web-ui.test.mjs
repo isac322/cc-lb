@@ -6,6 +6,29 @@ import { runWebUiChecks } from './check-web-ui.mjs';
 
 const tempDirs = [];
 
+const dialogImports = 'import { Dialog, DialogViewport, DialogContent } from "@ui-sdk/react/dialog";';
+
+function sharedDialogFixture(name) {
+  return `
+export function ${name}() {
+  return (
+    <Dialog>
+      <DialogViewport data-slot="dialog-viewport" className="fixed inset-0 flex items-center justify-center">
+        <DialogContent className="grid grid-rows-[auto_minmax(0,1fr)_auto]">
+          <div data-slot="dialog-header" />
+          <div data-slot="dialog-body" />
+          <div data-slot="dialog-footer" />
+        </DialogContent>
+      </DialogViewport>
+    </Dialog>
+  );
+}
+`;
+}
+
+const validDialogs =
+  dialogImports + sharedDialogFixture('Modal') + sharedDialogFixture('ConfirmDialog');
+
 function createValidRepoFixture() {
   const root = mkdtempSync(path.join(tmpdir(), 'cc-lb-web-ui-test-'));
   tempDirs.push(root);
@@ -210,26 +233,10 @@ describe('check-web-ui', () => {
 
   test('catches hex literals and raw white/black classes while allowing danger-solid text-white in primitives.tsx', () => {
     const { root, write } = createValidRepoFixture();
-    const dialogFixtureLines = [
-      'export function Modal() {',
-      '  return (',
-      '    <BaseDialog.Viewport>',
-      '      <BaseDialog.Popup className="grid-rows-[auto_minmax(0,1fr)_auto]">',
-      '        <div data-slot="dialog-header" />',
-      '        <div data-slot="dialog-body" />',
-      '        <div data-slot="dialog-footer" />',
-      '      </BaseDialog.Popup>',
-      '    </BaseDialog.Viewport>',
-      '  );',
-      '}',
-      'export function ConfirmDialog() {',
-      '  return <BaseAlertDialog.Viewport />;',
-      '}',
-    ];
     write(
       'web/src/components/ui/primitives.tsx',
       [
-        ...dialogFixtureLines,
+        validDialogs,
         'export function DangerButton() {',
         '  return <button className="bg-danger-solid border border-danger-solid text-white">Delete</button>;',
         '}',
@@ -262,7 +269,7 @@ describe('check-web-ui', () => {
     write(
       'web/src/components/ui/primitives.tsx',
       [
-        ...dialogFixtureLines,
+        validDialogs,
         'export function DangerButton() {',
         '  return <button className="bg-danger-solid text-white bg-white">Bad</button>;',
         '}',
@@ -275,11 +282,33 @@ describe('check-web-ui', () => {
     ).toBe(true);
   });
 
-  test('enforces dialog geometry invariants D1, D2, D4, and D5', () => {
+  test('rejects direct SDK dialog content outside its owners and preserves wizard sizing and animation rules', () => {
     const { root, write } = createValidRepoFixture();
     write(
       'web/src/components/CustomDialog.tsx',
-      'export function CustomDialog() { return <BaseDialog.Popup className="-translate-y-1/2 transition-[height] interpolate-size" />; }\n',
+      `${dialogImports}
+export function CustomDialog() {
+  return <DialogContent className="transition-[height] interpolate-size" />;
+}
+`,
+    );
+    write(
+      'web/src/components/CustomAlert.tsx',
+      `import { AlertDialogContent } from "@ui-sdk/react/alert-dialog";
+export function CustomAlert() { return <AlertDialogContent />; }
+`,
+    );
+    write(
+      'web/src/components/CustomDrawer.tsx',
+      `import { DrawerContent } from "@ui-sdk/react/drawer";
+export function CustomDrawer() { return <DrawerContent />; }
+`,
+    );
+    write(
+      'web/src/components/layout/AppShell.tsx',
+      `${dialogImports}
+export function AppShell() { return <DialogContent />; }
+`,
     );
     write(
       'web/src/components/upstreams/connect/BadWizard.tsx',
@@ -288,18 +317,70 @@ describe('check-web-ui', () => {
 
     const res = runWebUiChecks(root);
     expect(res.ok).toBe(false);
-    expect(res.errors.some((e) => e.includes('[dialog-primitive-owner]'))).toBe(true);
+    const ownershipErrors = res.errors.filter((e) => e.includes('[dialog-primitive-owner]'));
+    expect(ownershipErrors).toHaveLength(3);
+    expect(ownershipErrors.some((e) => e.includes('CustomDialog.tsx'))).toBe(true);
+    expect(ownershipErrors.some((e) => e.includes('CustomAlert.tsx'))).toBe(true);
+    expect(ownershipErrors.some((e) => e.includes('CustomDrawer.tsx'))).toBe(true);
     expect(res.errors.some((e) => e.includes('[banned-interpolate-size]'))).toBe(true);
     expect(res.errors.some((e) => e.includes('[banned-layout-transition]'))).toBe(true);
     expect(res.errors.some((e) => e.includes('[wizard-no-adhoc-min-height]'))).toBe(true);
+  });
 
+  test('requires each shared dialog to center SDK content inside its viewport', () => {
+    const { root, write } = createValidRepoFixture();
     write(
       'web/src/components/ui/primitives.tsx',
-      'export function Modal() { return <BaseDialog.Popup className="-translate-y-1/2" />; }\n',
+      dialogImports +
+        sharedDialogFixture('Modal') +
+        `
+export function ConfirmDialog() {
+  return (
+    <Dialog>
+      <DialogViewport data-slot="dialog-viewport" className="fixed inset-0 flex items-center justify-center" />
+      <DialogContent className="-translate-y-1/2" />
+    </Dialog>
+  );
+}
+`,
     );
-    const resPrimitives = runWebUiChecks(root);
-    expect(resPrimitives.ok).toBe(false);
-    expect(resPrimitives.errors.some((e) => e.includes('[dialog-no-center-translate]'))).toBe(true);
-    expect(resPrimitives.errors.some((e) => e.includes('[dialog-slots-required]'))).toBe(true);
+
+    const { errors } = runWebUiChecks(root);
+    expect(errors.filter((e) => e.includes('[dialog-viewport-required]'))).toEqual([
+      expect.stringContaining('ConfirmDialog'),
+    ]);
+    expect(errors.some((e) => e.includes('[dialog-no-center-translate]'))).toBe(true);
+  });
+
+  test('rejects a shared dialog viewport that loses flex centering', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/ui/primitives.tsx',
+      validDialogs.replace('items-center justify-center', 'items-center'),
+    );
+
+    const { errors } = runWebUiChecks(root);
+    expect(errors.filter((e) => e.includes('[dialog-viewport-required]'))).toEqual([
+      expect.stringContaining('Modal'),
+    ]);
+  });
+
+  test('requires pinned grid slots within each shared dialog content', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/ui/primitives.tsx',
+      dialogImports +
+        sharedDialogFixture('Modal').replace(
+          '<div data-slot="dialog-footer" />',
+          '{/* <div data-slot="dialog-footer" /> */}',
+        ) +
+        sharedDialogFixture('ConfirmDialog'),
+    );
+
+    const { errors } = runWebUiChecks(root);
+    expect(errors.filter((e) => e.includes('[dialog-slots-required]'))).toEqual([
+      expect.stringContaining('Modal'),
+    ]);
+    expect(errors.some((e) => e.includes('[dialog-viewport-required]'))).toBe(false);
   });
 });

@@ -1,22 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import {
-  expect,
-  test,
-  type APIRequestContext,
-  type Page,
-} from '@playwright/test';
 import type { Upstream } from '../../src/lib/api';
 import type {
   PluginChainEntry,
   PluginEntry,
   Principal,
 } from '../../src/lib/queries';
+import { type APIRequestContext, expect, type Page, test, uiSdkFor } from '../ui-sdk';
 import { e2eState } from './harness';
 
 const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const WIDTHS = [390, 768, 1440] as const;
 const SWITCH_NAME = 'Prefer subscription upstreams';
+const PREFERENCE_SWITCH = { component: 'switch', label: SWITCH_NAME };
 const PRINCIPAL_WIDE_COPY =
   "Provider scope only changes which controls are shown. Changing this setting affects this principal's router chain across all providers.";
 
@@ -188,6 +184,24 @@ function undoFor(page: Page, message: string) {
     .getByRole('button', { name: 'Undo', exact: true });
 }
 
+async function setPreference(page: Page, checked: boolean): Promise<void> {
+  await expect(page.getByRole('switch', { name: SWITCH_NAME, exact: true })).toBeEnabled();
+  const sdk = uiSdkFor(page);
+  const switches = await sdk.read(PREFERENCE_SWITCH);
+  expect(switches).toMatchObject([{ checked: !checked }]);
+  const ref = switches[0]!.ref;
+  const agentChecks = async () => (await sdk.changes()).filter(
+    (change) => change.ref === ref && change.key === 'checked' && change.source === 'agent',
+  ).length;
+  const before = await agentChecks();
+  expect(await sdk.act({
+    target: { ...PREFERENCE_SWITCH, ref },
+    action: 'setChecked',
+    args: [checked],
+  })).toMatchObject({ ok: true });
+  await expect.poll(agentChecks).toBeGreaterThan(before);
+}
+
 async function expectPersisted(
   page: Page,
   scenario: Scenario,
@@ -196,6 +210,9 @@ async function expectPersisted(
   await expect(
     page.getByRole('switch', { name: SWITCH_NAME, exact: true }),
   ).toBeChecked({ checked: enabled });
+  await expect.poll(() => uiSdkFor(page).read(PREFERENCE_SWITCH)).toEqual([
+    expect.objectContaining({ checked: enabled }),
+  ]);
   const entries = await scenario.chain();
   if (enabled) {
     expect(entries).toHaveLength(1);
@@ -256,11 +273,9 @@ for (const provider of PROVIDERS) {
         await undoFor(page, 'Subscription preference turned on').click();
         await expectPersisted(page, scenario, false);
 
-        await expect(control).toBeEnabled();
-        await control.press('Space');
+        await setPreference(page, true);
         await expectPersisted(page, scenario, true);
-        await expect(control).toBeEnabled();
-        await control.press('Space');
+        await setPreference(page, false);
         await expectPersisted(page, scenario, false);
         await undoFor(page, 'Subscription preference turned off').click();
         await expectPersisted(page, scenario, true);
@@ -312,6 +327,9 @@ test('a pending DELETE keeps the real chain checked and disables the switch unti
       await control.press('Space');
       await pending;
       await expect(control).toBeDisabled();
+      await expect.poll(() => uiSdkFor(page).read(PREFERENCE_SWITCH)).toEqual([
+        expect.objectContaining({ checked: true, disabled: true }),
+      ]);
       await expect(control).toHaveAttribute('aria-busy', 'true');
       await expectPersisted(page, scenario, true);
       expect(await scenario.chain()).toEqual(original);
@@ -340,7 +358,9 @@ for (const failure of [
   {
     status: 500,
     code: 'storage_error',
-    message: 'Internal Server Error',
+    // The delete endpoint sends only the code, which the client prefers
+    // to the HTTP reason phrase (absent on HTTP/2).
+    message: 'storage_error',
   },
 ] as const) {
   test(`a ${failure.code} DELETE failure preserves the checked state and real chain without success Undo`, async ({

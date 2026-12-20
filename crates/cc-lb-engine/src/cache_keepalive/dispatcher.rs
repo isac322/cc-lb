@@ -178,6 +178,17 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
         if self.dynamic_view.load().api_key_stops.is_blocked(&upstream) {
             return DispatchOutcome::Error("upstream API key unavailable".to_owned());
         }
+        if upstream.credential_mode == cc_lb_domain::CredentialMode::Wif
+            && cc_lb_storage_api::credential_failure_is_terminal_for_mode(
+                upstream.kind,
+                upstream.credential_mode,
+                upstream.last_apply_error.as_deref(),
+            )
+        {
+            return DispatchOutcome::Error(
+                "upstream credential requires reconfiguration".to_owned(),
+            );
+        }
         if let Err(error) = keepalive_upstream_supported_for_snapshot(snapshot, &upstream) {
             return DispatchOutcome::UnsupportedProvider(error);
         }
@@ -303,16 +314,16 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
             Ok(Ok((status, headers, body, _))) => {
                 let decoded = decode_provider_error(&headers, &body);
                 let parsed = sonic_rs::from_slice::<Value>(&decoded).ok();
-                if let Some(reason) = parsed.as_ref().and_then(|error| {
-                    cc_lb_control::api_key_stop::classify_value(
-                        upstream.kind,
+                if let Some(stop) = parsed.as_ref().and_then(|error| {
+                    cc_lb_control::api_key_stop::classify_value_for_upstream(
+                        &upstream,
                         status.as_u16(),
                         error,
                     )
                 }) {
                     self.dynamic_view.load().api_key_stops.record(
                         &upstream,
-                        reason,
+                        stop,
                         snapshot.keepalive_model(),
                     );
                 }

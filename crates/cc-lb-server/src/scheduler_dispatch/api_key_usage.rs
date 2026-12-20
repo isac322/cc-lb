@@ -42,6 +42,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::vertex_status::wif_requires_reconfiguration;
+
 use super::SchedulerDispatch;
 use super::storage::storage_scheduler_error;
 
@@ -81,7 +83,7 @@ pub(super) struct WifUsageTokens {
 }
 
 struct WifUsageToken {
-    spec_revision: u64,
+    auth_revision: u64,
     access_revision: u64,
     credential: Arc<MintedCredential>,
 }
@@ -113,6 +115,7 @@ pub(super) enum PollLabel {
     NotConfigured,
     Unavailable,
     NotApplicable,
+    CredentialBlocked,
     NoSubject,
     Conflict,
     /// Another poller holds the upstream's claim; this cycle made no call.
@@ -135,6 +138,7 @@ impl PollLabel {
             Self::NotConfigured => "not_configured",
             Self::Unavailable => "unavailable",
             Self::NotApplicable => "not_applicable",
+            Self::CredentialBlocked => "credential_blocked",
             Self::NoSubject => "no_subject",
             Self::Conflict => "conflict",
             Self::ClaimLost => "claim_lost",
@@ -152,6 +156,7 @@ impl PollLabel {
             Self::DecryptFailed | Self::Unavailable => "unavailable",
             Self::NotConfigured => "not_configured",
             Self::NotApplicable => "not_applicable",
+            Self::CredentialBlocked => "credential_blocked",
             Self::NoSubject => "no_subject",
             Self::Conflict => "conflict",
             Self::ClaimLost => "claim_lost",
@@ -166,7 +171,12 @@ impl PollLabel {
     const fn is_failure(self) -> bool {
         !matches!(
             self,
-            Self::Success | Self::Probed | Self::NotApplicable | Self::ClaimLost | Self::Conflict
+            Self::Success
+                | Self::Probed
+                | Self::NotApplicable
+                | Self::CredentialBlocked
+                | Self::ClaimLost
+                | Self::Conflict
         )
     }
 }
@@ -331,6 +341,9 @@ impl SchedulerDispatch {
             mut upstream,
             details,
         } = candidate;
+        if wif_requires_reconfiguration(&upstream) {
+            return PollLabel::CredentialBlocked;
+        }
         let provider = upstream.kind.provider();
         let failures = details.as_ref().map_or(0, |row| row.usage_poll_failures);
         // Organization reporting never uses the serving credential for
@@ -521,7 +534,7 @@ impl SchedulerDispatch {
             .lock()
             .get(&upstream.id)
             .filter(|token| {
-                token.spec_revision == upstream.revision
+                token.auth_revision == upstream.wif_auth_revision
                     && token.access_revision == outcome.access_revision_seen
                     && token.credential.expires_at_unix
                         > unix_secs(self.clock.now()).saturating_add(CLAIM_EXCHANGE_BUDGET_SECS)
@@ -539,16 +552,24 @@ impl SchedulerDispatch {
             ) else {
                 return wif_mint_failed(outcome);
             };
-            let Ok(Ok(minted)) =
-                tokio::time::timeout_at(window.exchange_deadline, minter.mint()).await
-            else {
-                return wif_mint_failed(outcome);
-            };
+            let minted =
+                match tokio::time::timeout_at(window.exchange_deadline, minter.mint()).await {
+                    Ok(Ok(minted)) => minted,
+                    Ok(Err(error)) => {
+                        self.stores
+                            .vertex_state
+                            .status_sink
+                            .report_wif_mint_error(upstream, error)
+                            .await;
+                        return wif_mint_failed(outcome);
+                    }
+                    Err(_) => return wif_mint_failed(outcome),
+                };
             let minted = Arc::new(minted);
             self.wif_usage_tokens.entries.lock().insert(
                 upstream.id,
                 WifUsageToken {
-                    spec_revision: upstream.revision,
+                    auth_revision: upstream.wif_auth_revision,
                     access_revision: outcome.access_revision_seen,
                     credential: minted.clone(),
                 },
@@ -766,24 +787,126 @@ impl SchedulerDispatch {
         window: ClaimWindow,
         mut outcome: ApiKeyUsagePollOutcome,
     ) -> PollLabel {
-        let mut resolved_org_cred: Option<(Zeroizing<String>, Option<u64>)> = None;
-        if let Some(org_id) = details.and_then(|row| row.openai_org_id.as_deref())
-            && let Ok(Some(record)) = self
+        let scoped_org_id = details.and_then(|row| row.openai_org_id.as_deref());
+        let (credential, credential_revision, scoped_org_fence) = if let Some(org_id) =
+            scoped_org_id
+        {
+            match self
                 .storage
                 .get_openai_org_reporting_credential_ciphertext_for_org(org_id)
                 .await
-            && record.status == OpenAiOrganizationReportingCredentialStatus::Configured
-        {
-            let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
-            if let Ok(bytes) = self.aead.decrypt(&record.encrypted_secret_ciphertext, &aad)
-                && let Ok(secret) = String::from_utf8(bytes)
-                && !secret.is_empty()
             {
-                resolved_org_cred = Some((Zeroizing::new(secret), None));
+                Ok(Some(record)) => match record.status {
+                    OpenAiOrganizationReportingCredentialStatus::Configured => {
+                        let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
+                        match self.aead.decrypt(&record.encrypted_secret_ciphertext, &aad) {
+                            Ok(bytes) => match String::from_utf8(bytes) {
+                                Ok(secret) if !secret.is_empty() => (
+                                    Zeroizing::new(secret),
+                                    None,
+                                    Some((
+                                        org_id,
+                                        record.revision,
+                                        record.encrypted_secret_ciphertext,
+                                    )),
+                                ),
+                                _ => {
+                                    outcome.provider_report_state =
+                                        Some(ProviderReportState::Failed);
+                                    outcome.provider_report_status_metadata = Some(
+                                        "provider=openai;credential=decrypt_failed".to_owned(),
+                                    );
+                                    outcome.consecutive_failures =
+                                        outcome.consecutive_failures.saturating_add(1);
+                                    return self
+                                        .write_api_key_poll_outcome(
+                                            upstream,
+                                            outcome,
+                                            times,
+                                            PollLabel::DecryptFailed,
+                                        )
+                                        .await;
+                                }
+                            },
+                            Err(_) => {
+                                outcome.provider_report_state = Some(ProviderReportState::Failed);
+                                outcome.provider_report_status_metadata =
+                                    Some("provider=openai;credential=decrypt_failed".to_owned());
+                                outcome.consecutive_failures =
+                                    outcome.consecutive_failures.saturating_add(1);
+                                return self
+                                    .write_api_key_poll_outcome(
+                                        upstream,
+                                        outcome,
+                                        times,
+                                        PollLabel::DecryptFailed,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    OpenAiOrganizationReportingCredentialStatus::Denied => {
+                        outcome.provider_report_state = Some(ProviderReportState::Denied);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=denied".to_owned());
+                        outcome.next_poll_after_unix_secs = None;
+                        return self
+                            .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Denied)
+                            .await;
+                    }
+                    OpenAiOrganizationReportingCredentialStatus::Unavailable => {
+                        outcome.provider_report_state = Some(ProviderReportState::Unavailable);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=unavailable".to_owned());
+                        return self
+                            .write_api_key_poll_outcome(
+                                upstream,
+                                outcome,
+                                times,
+                                PollLabel::Unavailable,
+                            )
+                            .await;
+                    }
+                    OpenAiOrganizationReportingCredentialStatus::Failed => {
+                        outcome.provider_report_state = Some(ProviderReportState::Failed);
+                        outcome.provider_report_status_metadata =
+                            Some("provider=openai;credential=failed".to_owned());
+                        outcome.consecutive_failures =
+                            outcome.consecutive_failures.saturating_add(1);
+                        return self
+                            .write_api_key_poll_outcome(upstream, outcome, times, PollLabel::Failed)
+                            .await;
+                    }
+                },
+                Ok(None) => {
+                    outcome.provider_report_state = Some(ProviderReportState::NotConfigured);
+                    outcome.provider_report_status_metadata =
+                        Some("provider=openai;credential=not_configured".to_owned());
+                    outcome.next_poll_after_unix_secs = None;
+                    return self
+                        .write_api_key_poll_outcome(
+                            upstream,
+                            outcome,
+                            times,
+                            PollLabel::NotConfigured,
+                        )
+                        .await;
+                }
+                Err(_) => {
+                    outcome.provider_report_state = Some(ProviderReportState::Unavailable);
+                    outcome.provider_report_status_metadata =
+                        Some("provider=openai;credential=unavailable".to_owned());
+                    outcome.consecutive_failures = outcome.consecutive_failures.saturating_add(1);
+                    return self
+                        .write_api_key_poll_outcome(
+                            upstream,
+                            outcome,
+                            times,
+                            PollLabel::StorageError,
+                        )
+                        .await;
+                }
             }
-        }
-        let (credential, credential_revision) = if let Some(entry) = resolved_org_cred {
-            entry
         } else {
             match self
                 .storage
@@ -799,7 +922,7 @@ impl SchedulerDispatch {
                         ) {
                             Ok(bytes) => match String::from_utf8(bytes) {
                                 Ok(secret) if !secret.is_empty() => {
-                                    (Zeroizing::new(secret), Some(revision))
+                                    (Zeroizing::new(secret), Some(revision), None)
                                 }
                                 _ => {
                                     outcome.provider_report_state =
@@ -1010,16 +1133,24 @@ impl SchedulerDispatch {
                         break 'usage_windows;
                     }
                     Err(error) => {
-                        if matches!(error, OpenAiOrgApiError::Denied { .. })
-                            && let Some(revision) = credential_revision
-                        {
-                            let _ = self
-                                .storage
-                                .mark_openai_org_reporting_credential_denied(
-                                    revision,
-                                    unix_secs(self.clock.now()),
-                                )
-                                .await;
+                        if matches!(error, OpenAiOrgApiError::Denied { .. }) {
+                            let denied_at = unix_secs(self.clock.now());
+                            if let Some((org_id, revision, ciphertext)) = scoped_org_fence.as_ref()
+                            {
+                                let _ = self
+                                    .storage
+                                    .mark_openai_org_reporting_credential_denied_for_org(
+                                        org_id, *revision, ciphertext, denied_at,
+                                    )
+                                    .await;
+                            } else if let Some(revision) = credential_revision {
+                                let _ = self
+                                    .storage
+                                    .mark_openai_org_reporting_credential_denied(
+                                        revision, denied_at,
+                                    )
+                                    .await;
+                            }
                         }
                         apply_openai_error(error, times, unix_secs(self.clock.now()), &mut outcome);
                         return self
@@ -1097,16 +1228,24 @@ impl SchedulerDispatch {
                         break;
                     }
                     Err(error) => {
-                        if matches!(error, OpenAiOrgApiError::Denied { .. })
-                            && let Some(revision) = credential_revision
-                        {
-                            let _ = self
-                                .storage
-                                .mark_openai_org_reporting_credential_denied(
-                                    revision,
-                                    unix_secs(self.clock.now()),
-                                )
-                                .await;
+                        if matches!(error, OpenAiOrgApiError::Denied { .. }) {
+                            let denied_at = unix_secs(self.clock.now());
+                            if let Some((org_id, revision, ciphertext)) = scoped_org_fence.as_ref()
+                            {
+                                let _ = self
+                                    .storage
+                                    .mark_openai_org_reporting_credential_denied_for_org(
+                                        org_id, *revision, ciphertext, denied_at,
+                                    )
+                                    .await;
+                            } else if let Some(revision) = credential_revision {
+                                let _ = self
+                                    .storage
+                                    .mark_openai_org_reporting_credential_denied(
+                                        revision, denied_at,
+                                    )
+                                    .await;
+                            }
                         }
                         apply_openai_error(error, times, unix_secs(self.clock.now()), &mut outcome);
                         return self
@@ -1274,6 +1413,7 @@ impl SchedulerDispatch {
         if !(current.revision != polled.revision
             && current.deleted_at_unix_secs.is_none()
             && current.enabled
+            && !wif_requires_reconfiguration(&current)
             && current.owner_epoch == polled.owner_epoch
             && current.kind == polled.kind
             && current.credential_mode == polled.credential_mode

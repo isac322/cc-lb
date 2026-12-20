@@ -8,6 +8,7 @@ import {
   within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { checkPattern } from '@ui-sdk/core/testing';
 import {
   type ComponentProps,
   createContext,
@@ -1965,7 +1966,7 @@ describe('Overview pool quota usage', () => {
     }
   });
 
-  it('reads the exact selected minute and lists each window once in legend order', () => {
+  it('reads the exact selected minute and lists each window once in legend order', async () => {
     mockResolvedKpiQueries();
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 12);
     for (const entry of history.windows) {
@@ -2001,6 +2002,7 @@ describe('Overview pool quota usage', () => {
       '7d window22% used',
       '7d (Fable) window32% used',
     ]);
+    await checkPattern(control, 'slider');
   });
 
   it('links to the upstreams page from the upstreams table section', () => {
@@ -3376,7 +3378,11 @@ describe.each(['single-provider', 'multi-provider'] as const)(
       if (!selection) throw new Error('Missing text selection');
       const range = document.createRange();
       range.selectNodeContents(cell);
+      // Focusing a control can leave a collapsed range in jsdom. A second
+      // addRange would be ignored, so select this cell as the only range.
+      selection.removeAllRanges();
       selection.addRange(range);
+      expect(selection.isCollapsed).toBe(false);
       try {
         fireEvent.click(cell);
         expect(routerMock.navigate).not.toHaveBeenCalled();

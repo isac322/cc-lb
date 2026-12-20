@@ -6,6 +6,7 @@
 // then one line per window repeating its label.
 import { useMutationState } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   type CSSProperties,
   type ReactNode,
@@ -25,6 +26,7 @@ import type {
 import {
   isPermissionDenied,
   isXaiQuotaWindow,
+  WIF_RECONFIGURATION_REQUIRED,
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../../lib/api';
@@ -39,7 +41,7 @@ import {
 } from '../../lib/couponNudge';
 import { couponInventory } from '../../lib/couponPresentation';
 import { type CreditMiniData, creditMiniData } from '../../lib/creditHistory';
-import { sumTokens } from '../../lib/format';
+import { fmtUsd, sumTokens } from '../../lib/format';
 import {
   LIMIT_RESET_CLAIM_MUTATION_KEY,
   loadPendingLimitResetOp,
@@ -72,6 +74,7 @@ import {
   quotaSeverity,
 } from '../../lib/quotaSeverity';
 import { TIME_PRESET_SECONDS, useSharedTimeRange } from '../../lib/timePresets';
+import { CredentialIcon } from '../ui/ProviderLogo';
 import { cx, Skeleton } from '../ui/primitives';
 import { PaceLegend, UsageMeter } from '../ui/UsageMeter';
 import {
@@ -91,6 +94,7 @@ import {
   UpstreamCouponAction,
   UpstreamCouponTrigger,
 } from './UpstreamCouponAction';
+import { shortUpstreamAuthLabel } from './UpstreamPlanCaption';
 import { type UpstreamHealth, upstreamHealth } from './upstreamHealth';
 
 /** The windows shown in each provider's subscription row, in column order. */
@@ -708,11 +712,17 @@ const CAPTION_CELL_CLASS = 'truncate text-left @xl:order-last';
 const METER_CELL_CLASS = 'col-span-full';
 
 function NameCell({ row }: { row: UpstreamUsageRow }) {
-  const { health, nudge, upstream } = row;
+  const { health, nudge, upstream, usage7d } = row;
   // Healthy by omission: only a problem (or Disabled) earns a status line.
   const tone = nudge?.tone ?? health.tone;
   const text = nudge?.label ?? health.label;
   const showStatus = tone !== 'ok';
+  const isSubscription = upstreamAuthMode(upstream.kind) === 'subscription';
+  const credential = isSubscription
+    ? 'subscription'
+    : upstream.credential_mode === 'wif'
+      ? 'wif'
+      : 'api_key';
   return (
     <div className="flex min-w-0 flex-col gap-0.5">
       <span
@@ -724,6 +734,17 @@ function NameCell({ row }: { row: UpstreamUsageRow }) {
       >
         {upstream.name}
       </span>
+      {!isSubscription ? (
+        <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5 text-caption text-text-faint">
+          <CredentialIcon credential={credential} className="shrink-0" />
+          <span>{shortUpstreamAuthLabel(upstream)}</span>
+          {usage7d && usage7d.tokens > 0 ? (
+            <span className="tabular-nums">
+              · {fmtUsd(usage7d.cost_usd)} / 7d
+            </span>
+          ) : null}
+        </span>
+      ) : null}
       {showStatus ? (
         <span
           className={cx(
@@ -735,7 +756,11 @@ function NameCell({ row }: { row: UpstreamUsageRow }) {
                 : 'text-text-muted',
           )}
           data-testid="usage-row-status"
-          title={row.runtimeError ?? text}
+          title={
+            row.runtimeError === WIF_RECONFIGURATION_REQUIRED
+              ? text
+              : (row.runtimeError ?? text)
+          }
         >
           <span
             aria-hidden="true"
@@ -1209,7 +1234,7 @@ function UpstreamUsageRows({
           )}
         >
           {collapsible ? (
-            <button
+            <SdkButton
               aria-controls={listId}
               aria-expanded={expanded}
               className="inline-flex items-center rounded-sm text-body text-text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-text hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:min-h-11"
@@ -1218,7 +1243,7 @@ function UpstreamUsageRows({
               type="button"
             >
               {expanded ? 'Show fewer' : `Show all ${sorted.length}`}
-            </button>
+            </SdkButton>
           ) : null}
           {hasQuotaRows ? <PaceLegend /> : null}
         </div>

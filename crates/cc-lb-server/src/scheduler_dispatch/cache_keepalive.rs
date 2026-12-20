@@ -319,15 +319,23 @@ impl SchedulerDispatch {
         } else {
             0
         };
-        let Some(accounting_key_id) = record.accounting_key_id.as_deref() else {
-            return Ok(None);
-        };
         let upstream = cc_lb_storage_api::UpstreamStore::get_by_id(
             self.storage.as_ref(),
             snapshot.upstream_id,
         )
         .await
         .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?;
+        if upstream
+            .as_ref()
+            .is_some_and(crate::vertex_status::wif_requires_reconfiguration)
+        {
+            return Err(cc_lb_scheduler::error::SchedulerError::Job(
+                "WIF upstream requires reconfiguration".to_owned(),
+            ));
+        }
+        let Some(accounting_key_id) = record.accounting_key_id.as_deref() else {
+            return Ok(None);
+        };
         let key_record = if is_federated_subject_id(accounting_key_id) {
             synthetic_federated_key_record(
                 accounting_key_id,

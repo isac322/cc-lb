@@ -188,9 +188,12 @@ header = "${ACCESS_HEADER}"
     }, adminLog));
     const viteLog = path.join(dir, 'vite.log');
     const viteEntry = './node_modules/vite/bin/vite.js';
-    const bundle = path.join(dir, 'dist');
+    const bundle = path.join(dir, 'ui-sdk-qa');
     const webEnv = { ...cleanEnv, CC_LB_ADMIN_URL: admin };
-    execFileSync('bun', ['--bun', viteEntry, 'build', '--outDir', bundle], { cwd: webDir, env: webEnv });
+    execFileSync('bun', ['--bun', viteEntry, 'build', '--outDir', bundle], {
+      cwd: webDir,
+      env: { ...webEnv, VITE_UI_SDK_QA: '1' },
+    });
     const vite = await register(child('bun', ['--bun', viteEntry, 'preview', '--outDir', bundle, '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], webEnv, viteLog));
     await Promise.all([
       waitFor(`${admin}/admin/v1/auth/session`, adminLog, adminProcess, emergency),

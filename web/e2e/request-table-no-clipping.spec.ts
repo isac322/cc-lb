@@ -1,5 +1,6 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
+import { catalogWithoutWif } from './upstreamCatalog';
 
 const NOW_SEC = 1_794_683_225;
 
@@ -307,6 +308,9 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
         rows: [],
         next_cursor: null,
       });
+    }
+    if (path === '/admin/v1/upstreams/catalog') {
+      return json(catalogWithoutWif);
     }
     if (path === '/admin/v1/upstreams') {
       return json({ upstreams: UPSTREAMS });
@@ -771,5 +775,19 @@ for (const route of [
       result.chipClientWidth! + 1,
     );
     expect(result.tailRight).toBeLessThanOrEqual(result.innerRight! + 0.5);
+
+    await page
+      .getByRole('row', { name: 'View request evt-review', exact: true })
+      .press('Enter');
+    const detail = page.getByRole('dialog', { name: 'Request detail' });
+    await expect(detail).toBeVisible();
+    const sdk = uiSdkFor(page);
+    const dialog = { component: 'dialog', label: 'Request detail', state: { open: true } };
+    await expect.poll(() => sdk.read(dialog)).toHaveLength(1);
+    const url = page.url();
+    expect(await sdk.act({ target: dialog, action: 'setOpen', args: [false] })).toEqual({ ok: true });
+    await expect(detail).toBeHidden();
+    await expect.poll(() => sdk.read(dialog)).toHaveLength(0);
+    await expect(page).toHaveURL(url);
   });
 }

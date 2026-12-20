@@ -500,7 +500,9 @@ async fn recheck_uses_persisted_api_key_stops_without_a_proxy_cache() {
         let stop = ApiKeyStop {
             upstream_id: record.id,
             revision: record.revision,
+            billing_identity_revision: record.billing_identity_revision,
             reason,
+            billing_kind: None,
             generation: Uuid::new_v4(),
             model: "claude-3-5-sonnet-20241022".into(),
             failures: 0,

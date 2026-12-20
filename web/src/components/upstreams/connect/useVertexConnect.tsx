@@ -1,3 +1,6 @@
+import { Field as SdkField } from '@ui-sdk/react/field';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import { KeyRound, UserRound } from 'lucide-react';
 import { type ReactNode, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -14,6 +17,7 @@ import {
   usePreflightApiKey,
   useUpdateUpstream,
 } from '../../../lib/queries';
+import { FileInput } from '../../ui/NativeControls';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { ChoiceCard, StepHeading } from './parts';
@@ -53,7 +57,7 @@ export function useVertexConnect({
   const installKey = useInstallUpstreamApiKey();
   const installCredential = useInstallUpstreamGoogleCredential();
   const credentialRead = useRef(0);
-  const fileInput = useRef<HTMLInputElement>(null);
+  const [pickerRevision, setPickerRevision] = useState(0);
   const saveInFlight = useRef(false);
   const [opened] = useState(replace);
   const [savedUpstream, setSavedUpstream] = useState(replace);
@@ -83,9 +87,12 @@ export function useVertexConnect({
   const busy = preflight.isPending || saving || reading;
   const isExpress = mode === 'express';
   const isCredential = mode === 'credential';
+  const revertingFromWif = opened?.credential_mode === 'wif';
   const lockedSpec = savedUpstream !== null;
   const canEditTarget =
-    !isExpress && (opened ? can('upstreams:update') : !lockedSpec);
+    !isExpress &&
+    !revertingFromWif &&
+    (opened ? can('upstreams:update') : !lockedSpec);
   const canInstall = !opened || can('upstream_credentials:update');
   const parsedKey = key.trim();
   const hasSecret =
@@ -104,25 +111,29 @@ export function useVertexConnect({
     canEditTarget &&
     region !== (storedTarget?.location ?? 'global');
   const targetChanged = projectChanged || locationChanged;
-  const saveLabel = targetChanged
-    ? hasSecret
-      ? 'Save changes'
-      : 'Save settings'
-    : isCredential
-      ? 'Save credential'
-      : 'Save key';
-  const rail = [
-    { title: 'Google Cloud', hint: 'Choose a connection' },
-    opened && canEditTarget
-      ? { title: 'Connection', hint: 'Project and location' }
+  const saveLabel = revertingFromWif
+    ? 'Switch to Google credential'
+    : targetChanged
+      ? hasSecret
+        ? 'Save changes'
+        : 'Save settings'
       : isCredential
-        ? { title: 'Credential', hint: 'Add access' }
-        : { title: 'API key', hint: 'Add access' },
-    {
-      title: opened ? saveLabel : 'Name & save',
-      hint: 'Confirm the upstream',
-    },
-  ];
+        ? 'Save credential'
+        : 'Save key';
+  const rail = revertingFromWif
+    ? [{ title: 'Google credential', hint: 'Upload JSON & switch' }]
+    : [
+        { title: 'Google Cloud', hint: 'Choose a connection' },
+        opened && canEditTarget
+          ? { title: 'Connection', hint: 'Project and location' }
+          : isCredential
+            ? { title: 'Credential', hint: 'Add access' }
+            : { title: 'API key', hint: 'Add access' },
+        {
+          title: opened ? saveLabel : 'Name & save',
+          hint: 'Confirm the upstream',
+        },
+      ];
   const target = isExpress
     ? { express: true }
     : { project_id: projectId, location: region };
@@ -174,7 +185,11 @@ export function useVertexConnect({
       return;
     }
     if (!hasSecret && !targetChanged) {
-      if (opened && canEditTarget) {
+      if (revertingFromWif) {
+        setFieldError(
+          'Choose or paste the Google credential JSON to switch away from WIF.',
+        );
+      } else if (opened && canEditTarget) {
         setRequestError(
           'Change the project or location to save settings without a replacement.',
         );
@@ -372,7 +387,7 @@ export function useVertexConnect({
         ) : null}
         {!opened ? (
           <Field label="Upstream name">
-            <input
+            <Input
               className={INPUT_CLASS}
               value={name}
               readOnly={lockedSpec || busy}
@@ -417,15 +432,14 @@ export function useVertexConnect({
             }
             error={fieldError ?? undefined}
           >
-            <input
-              type="file"
+            <FileInput
               accept=".json,application/json"
               aria-label="Credential JSON file"
-              ref={fileInput}
+              data-agent-secret
+              key={pickerRevision}
               disabled={busy}
-              onChange={(event) => {
-                const file = event.target.files?.[0];
-                if (!file) return;
+              name="vertex-credential"
+              onFile={(file) => {
                 setCredential(null);
                 setFieldError(null);
                 setReading(true);
@@ -444,19 +458,23 @@ export function useVertexConnect({
                 reader.readAsText(file);
               }}
             />
-            <textarea
-              className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
-              aria-label="Paste credential JSON"
-              placeholder="Paste the JSON; its contents stay hidden"
-              readOnly
-              value=""
-              onPaste={(event) => {
-                event.preventDefault();
-                if (busy) return;
-                credentialRead.current += 1;
-                loadCredential(event.clipboardData.getData('text'));
-              }}
-            />
+            {/* Keep the outer label bound to the file picker. */}
+            <SdkField className="contents">
+              <Textarea
+                className={cx(INPUT_CLASS, 'mt-2 min-h-24 font-mono text-data')}
+                aria-label="Paste credential JSON"
+                data-agent-secret
+                placeholder="Paste the JSON; its contents stay hidden"
+                readOnly
+                value=""
+                onPaste={(event) => {
+                  event.preventDefault();
+                  if (busy) return;
+                  credentialRead.current += 1;
+                  loadCredential(event.clipboardData.getData('text'));
+                }}
+              />
+            </SdkField>
             {credential ? (
               <p className="mt-1 text-caption text-text-muted">
                 Credential loaded: {CREDENTIAL_LABEL[credential.type]}
@@ -468,7 +486,8 @@ export function useVertexConnect({
                 variant="ghost"
                 disabled={busy}
                 onClick={() => {
-                  if (fileInput.current) fileInput.current.value = '';
+                  // Reset the SDK selection and the native FileList together.
+                  setPickerRevision((previous) => previous + 1);
                   setCredential(null);
                   setFieldError(null);
                 }}
@@ -487,7 +506,7 @@ export function useVertexConnect({
             }
             error={fieldError ?? undefined}
           >
-            <input
+            <Input
               className={INPUT_CLASS}
               type="password"
               value={key}
@@ -500,10 +519,31 @@ export function useVertexConnect({
             />
           </Field>
         )}
-        {!isExpress ? (
+        {revertingFromWif ? (
+          <div className="well p-3">
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
+              {opened?.wif_config?.identity_id ? (
+                <>
+                  <dt className="text-text-muted">Current WIF</dt>
+                  <dd className="break-all font-mono text-data text-text">
+                    {opened.wif_config.identity_id}
+                  </dd>
+                </>
+              ) : null}
+              <dt className="text-text-muted">Project ID</dt>
+              <dd className="break-all font-mono text-data text-text">
+                {projectId || '—'}
+              </dd>
+              <dt className="text-text-muted">Location</dt>
+              <dd className="break-all font-mono text-data text-text">
+                {region}
+              </dd>
+            </dl>
+          </div>
+        ) : !isExpress ? (
           <>
             <Field label="Project ID">
-              <input
+              <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? project : projectId}
                 readOnly={!canEditTarget || busy}
@@ -511,7 +551,7 @@ export function useVertexConnect({
               />
             </Field>
             <Field label="Location" hint="Defaults to global.">
-              <input
+              <Input
                 className={INPUT_CLASS}
                 value={canEditTarget ? location : region}
                 readOnly={!canEditTarget || busy}
@@ -527,11 +567,17 @@ export function useVertexConnect({
 
   return {
     rail,
-    activeIndex: step === 'mode' ? 0 : step === 'input' ? 1 : 2,
+    activeIndex: revertingFromWif
+      ? 0
+      : step === 'mode'
+        ? 0
+        : step === 'input'
+          ? 1
+          : 2,
     body,
     footer: (
       <>
-        {step === 'finish' ? (
+        {!revertingFromWif && step === 'finish' ? (
           <Button
             className="mr-auto"
             disabled={busy}
@@ -542,7 +588,7 @@ export function useVertexConnect({
           >
             Back
           </Button>
-        ) : step === 'input' && !lockedSpec ? (
+        ) : !revertingFromWif && step === 'input' && !lockedSpec ? (
           <Button
             className="mr-auto"
             disabled={busy}
@@ -553,7 +599,7 @@ export function useVertexConnect({
           >
             Back
           </Button>
-        ) : step === 'mode' && !opened && onBackToKind ? (
+        ) : !revertingFromWif && step === 'mode' && !opened && onBackToKind ? (
           <Button className="mr-auto" disabled={busy} onClick={onBackToKind}>
             Back
           </Button>
@@ -565,16 +611,20 @@ export function useVertexConnect({
           <Button
             variant="primary"
             loading={busy}
+            disabled={revertingFromWif && !credential}
             onClick={() => {
-              if (step === 'input') void check();
+              if (revertingFromWif) void save();
+              else if (step === 'input') void check();
               else void save();
             }}
           >
-            {step === 'finish'
-              ? opened
-                ? saveLabel
-                : 'Add upstream'
-              : 'Continue'}
+            {revertingFromWif
+              ? saveLabel
+              : step === 'finish'
+                ? opened
+                  ? saveLabel
+                  : 'Add upstream'
+                : 'Continue'}
           </Button>
         ) : null}
       </>

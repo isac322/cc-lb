@@ -10,6 +10,7 @@ import {
   type ReviewedProposal,
   VIEWER,
 } from '../../lib/rbac';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { AccessMode } from './AccessMode';
 import {
   AccessActorRow,
@@ -227,6 +228,7 @@ test('keeps unbinding available without possession of unassigned roles', async (
 
 test('filters people by search and role and inspects role permissions', async () => {
   const user = userEvent.setup();
+  const sdk = createSdkTestAgent();
   const secondActor: ActorAssignment = {
     actor: {
       ...actor.actor,
@@ -266,8 +268,42 @@ test('filters people by search and role and inspects role permissions', async ()
   expect(screen.queryByText('Ada')).toBeNull();
   expect(screen.getByText('Grace')).toBeDefined();
 
-  // Developer is expanded by default in AccessRolesList and shows its permissions.
+  // The role disclosure starts expanded and supports both native button keys.
+  const disclosure = screen.getByRole('button', {
+    name: /^Developer/,
+    expanded: true,
+  });
   expect(screen.getByText('upstream_credentials')).toBeDefined();
+  disclosure.focus();
+  await user.keyboard('{Enter}');
+  expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('upstream_credentials')).toBeNull();
+  await user.keyboard(' ');
+  expect(disclosure.getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByText('upstream_credentials')).toBeDefined();
+
+  const [roleFilter] = await sdk.query({
+    kind: 'select',
+    text: 'Filter by role',
+  });
+  expect(roleFilter).toMatchObject({
+    items: expect.arrayContaining([
+      { value: VIEWER, label: 'Viewer' },
+      { value: developer.id, label: 'Developer' },
+    ]),
+  });
+  await sdk.act([{ ref: roleFilter!.ref, action: 'setValue', args: [VIEWER] }]);
+  expect(screen.getByText('No matching identities')).toBeDefined();
+  expect(screen.queryByText('Grace')).toBeNull();
+
+  await sdk.act([
+    { ref: roleFilter!.ref, action: 'setValue', args: [developer.id] },
+  ]);
+  expect(screen.getByText('Grace')).toBeDefined();
+  expect(screen.queryByText('Ada')).toBeNull();
+  expect(sdk.snapshot()).toContainEqual(
+    expect.objectContaining({ ref: roleFilter!.ref, value: developer.id }),
+  );
 });
 
 test('applies read-only default roles immediately and clears to None', async () => {
@@ -324,6 +360,7 @@ test('applies read-only default roles immediately and clears to None', async () 
 
 test('warns and requires confirmation before setting a risky custom or admin default role', async () => {
   const user = userEvent.setup();
+  const sdk = createSdkTestAgent();
   const onChange = vi.fn();
   render(
     <AccessDefaultRole
@@ -351,6 +388,23 @@ test('warns and requires confirmation before setting a risky custom or admin def
   expect(within(dialog).getByText(RBAC.escalate)).toBeDefined();
   await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   expect(onChange).not.toHaveBeenCalled();
+
+  const [role] = await sdk.query({ kind: 'select', text: 'Default role' });
+  expect(role).toMatchObject({ value: developer.id });
+  await user.click(screen.getByRole('combobox', { name: 'Default role' }));
+  await user.click(await screen.findByRole('option', { name: 'Admin' }));
+  const [review] = await sdk.query({
+    kind: 'dialog',
+    text: 'Set Admin as default role?',
+  });
+  expect(review).toMatchObject({ open: true });
+  expect(onChange).not.toHaveBeenCalled();
+  await sdk.act([{ ref: review!.ref, action: 'press', args: ['Cancel'] }]);
+  expect(screen.queryByRole('alertdialog')).toBeNull();
+  expect(onChange).not.toHaveBeenCalled();
+  expect(sdk.snapshot()).toContainEqual(
+    expect.objectContaining({ ref: role!.ref, value: developer.id }),
+  );
 
   // Confirming submits the default-role mutation.
   await user.click(screen.getByRole('combobox', { name: 'Default role' }));

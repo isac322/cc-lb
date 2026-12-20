@@ -8,6 +8,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as queries from '../../../../lib/queries';
+import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
 import { cacheKeepaliveAnimationContract } from '../__fixtures__/cacheKeepaliveContract';
 import { CacheKeepaliveCard } from '../CacheKeepaliveCard';
 
@@ -204,7 +205,8 @@ describe('CacheKeepaliveCard', () => {
     );
   });
 
-  it('locks the toggle during another write to the same principal', () => {
+  it('locks the toggle during another write to the same principal', async () => {
+    const sdk = createSdkTestAgent();
     const mutate = vi.fn();
     vi.mocked(queries.usePrincipalWritePending).mockReturnValue(1);
     vi.mocked(queries.useUpdatePrincipalCacheKeepalive).mockReturnValue({
@@ -220,6 +222,18 @@ describe('CacheKeepaliveCard', () => {
     expect(toggle.hasAttribute('disabled')).toBe(true);
     expect(toggle.getAttribute('aria-busy')).toBeNull();
     fireEvent.click(toggle);
+    const [locked] = await sdk.query({
+      kind: 'switch',
+      text: 'Toggle cache keepalive',
+    });
+    expect(locked).toMatchObject({
+      checked: true,
+      disabled: true,
+      actions: [],
+    });
+    await expect(
+      sdk.act([{ ref: locked!.ref, action: 'setChecked', args: [false] }]),
+    ).rejects.toThrow(/disabled|takes no setChecked/i);
     expect(mutate).not.toHaveBeenCalled();
   });
 

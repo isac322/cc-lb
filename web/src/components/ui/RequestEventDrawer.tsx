@@ -1,3 +1,5 @@
+import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
 import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
@@ -207,7 +209,18 @@ function RequestDetail({
     <>
       <div className="px-4 py-3 border-b border-row min-w-0">
         <div className="text-body text-text truncate">
-          {principalLabel} → {merged.upstream_name ?? DASH}
+          {principalLabel} →{' '}
+          {merged.upstream_id && merged.upstream_name ? (
+            <Link
+              to="/upstreams"
+              search={{ selectedId: merged.upstream_id }}
+              className="text-accent-text underline underline-offset-2 hover:text-text"
+            >
+              {merged.upstream_name}
+            </Link>
+          ) : (
+            (merged.upstream_name ?? DASH)
+          )}
         </div>
         <div className="mt-1 flex items-center gap-1.5 flex-wrap min-w-0">
           <span
@@ -216,14 +229,14 @@ function RequestDetail({
           >
             {merged.request_id}
           </span>
-          <button
+          <SdkButton
             type="button"
             aria-label="Copy request id"
             className={COPY_BUTTON_CLASS}
-            onClick={() => copy(merged.request_id, 'Request ID')}
+            onClick={() => void copy(merged.request_id, 'Request ID')}
           >
             <Copy className="w-3 h-3" />
-          </button>
+          </SdkButton>
           {isPartial && (
             <Badge tone="neutral" className="animate-pulse shrink-0">
               Live

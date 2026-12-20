@@ -1,6 +1,14 @@
-import { Select as BaseSelect } from '@base-ui/react/select';
+import {
+  SelectContent,
+  SelectItem,
+  SelectItemIndicator,
+  SelectList,
+  Select as SelectRoot,
+  SelectTrigger,
+  SelectValue,
+} from '@ui-sdk/react/select';
 import { Check, ChevronDown } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { isValidElement, type ReactNode, useMemo, useRef } from 'react';
 import { cx, INPUT_CLASS, INPUT_SM_CLASS } from './primitives';
 
 export type SelectOption = {
@@ -14,23 +22,72 @@ export type SelectOption = {
 const ITEM_CLASS =
   'flex items-center gap-2 px-2 min-h-8 max-md:min-h-10 py-1.5 text-body text-text rounded-sm cursor-pointer outline-none select-none data-[highlighted]:bg-overlay-5 data-[disabled]:cursor-not-allowed data-[disabled]:text-text-disabled data-[disabled]:data-[highlighted]:bg-transparent';
 
-/** Reserves the check column so labels never shift when selection changes. */
-function ItemIndicator() {
+function labelText(label: ReactNode): string {
+  if (typeof label === 'string' || typeof label === 'number')
+    return String(label);
+  if (Array.isArray(label)) return label.map(labelText).join('');
+  if (
+    isValidElement<{
+      children?: ReactNode;
+      'aria-hidden'?: boolean | string;
+    }>(label) &&
+    label.props['aria-hidden'] !== true &&
+    label.props['aria-hidden'] !== 'true'
+  ) {
+    return labelText(label.props.children);
+  }
+  return '';
+}
+
+type SelectItemData = {
+  value: string;
+  label: string;
+  disabled?: boolean;
+  content: ReactNode;
+  hint?: ReactNode;
+};
+
+function selectItem(option: SelectOption): SelectItemData {
+  return {
+    value: option.value,
+    label: (labelText(option.label).trim() || option.value).replace(
+      /\s+/g,
+      ' ',
+    ),
+    disabled: option.disabled,
+    content: option.label,
+    hint: option.hint,
+  };
+}
+
+function renderOption(option: SelectItemData) {
   return (
-    <span className="flex w-3.5 shrink-0">
-      <BaseSelect.ItemIndicator className="flex text-accent-text">
-        <Check className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
-      </BaseSelect.ItemIndicator>
-    </span>
+    <SelectItem
+      key={option.value}
+      value={option.value}
+      disabled={option.disabled}
+      label={option.label}
+      className={ITEM_CLASS}
+    >
+      <span className="flex w-3.5 shrink-0">
+        <SelectItemIndicator className="flex text-accent-text">
+          <Check className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+        </SelectItemIndicator>
+      </span>
+      <div className="min-w-0 flex-1 truncate">{option.content}</div>
+      {option.hint ? (
+        <span className="shrink-0 text-caption text-text-faint tabular-nums">
+          {option.hint}
+        </span>
+      ) : null}
+    </SelectItem>
   );
 }
 /**
- * The one select control (DESIGN.md §5 Forms). Base UI listbox with the
- * shared input chrome; never use a native `<select>`.
+ * The one select control (DESIGN.md §5 Forms), with the shared input chrome.
  *
  * - `allLabel` adds a leading "all" item whose value is `''` — the unfiltered
- *   default for filter bars. Without it, `placeholder` shows when `value`
- *   matches no option.
+ *   default for filter bars. Without it, `placeholder` shows for an empty value.
  * - Width comes from `className` (`w-44`, `w-full`); the popup is at least
  *   the trigger's width and grows to fit its longest option.
  * - Pass `aria-label` when no surrounding `Field`/`<label>` names it.
@@ -44,6 +101,7 @@ export function Select({
   size = 'md',
   className,
   disabled,
+  required,
   id,
   name,
   'aria-label': ariaLabel,
@@ -60,6 +118,7 @@ export function Select({
   size?: 'sm' | 'md';
   className?: string;
   disabled?: boolean;
+  required?: boolean;
   id?: string;
   name?: string;
   'aria-label'?: string;
@@ -67,21 +126,61 @@ export function Select({
   'aria-describedby'?: string;
   'aria-invalid'?: boolean;
 } & { [dataAttribute: `data-${string}`]: string | boolean | undefined }) {
-  const emptyLabel = allLabel ?? placeholder;
+  const changedByItem = useRef<Event | undefined>(undefined);
+  const items = useMemo(() => {
+    const items = options.map(selectItem);
+    if (allLabel !== undefined) {
+      items.unshift(selectItem({ value: '', label: allLabel }));
+    }
+    return items;
+  }, [allLabel, options]);
+  const selectedItem = items.find((item) => item.value === value);
+
   return (
-    <BaseSelect.Root
+    <SelectRoot<string>
       value={value}
-      onValueChange={(next) => onChange(typeof next === 'string' ? next : '')}
+      items={items}
+      onValueChange={(next, details) => {
+        if (details.reason === 'item-press') {
+          changedByItem.current = details.event;
+        }
+        onChange(next ?? '');
+      }}
+      onOpenChange={(open, details) => {
+        // The SDK skips onValueChange when the same option is picked again.
+        // A pick still counts (for example, re-applying a rejected draft).
+        if (
+          !open &&
+          details.reason === 'item-press' &&
+          details.event &&
+          details.event !== changedByItem.current &&
+          selectedItem &&
+          !selectedItem.disabled
+        ) {
+          onChange(value);
+        }
+        changedByItem.current = undefined;
+      }}
       disabled={disabled}
+      required={required}
       name={name}
+      modal
+      loop={false}
     >
-      <BaseSelect.Trigger
+      <SelectTrigger
         id={id}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         aria-describedby={ariaDescribedBy}
         aria-invalid={ariaInvalid || undefined}
         {...dataAttributes}
+        render={(props, state) => (
+          <button
+            {...props}
+            data-popup-open={state.open ? '' : undefined}
+            data-placeholder={value ? undefined : ''}
+          />
+        )}
         className={cx(
           size === 'sm' ? INPUT_SM_CLASS : INPUT_CLASS,
           'group/select flex items-center justify-between gap-2 cursor-pointer shrink-0 text-left',
@@ -89,75 +188,42 @@ export function Select({
           className,
         )}
       >
-        <BaseSelect.Value className="min-w-0 flex-1 overflow-hidden text-left">
-          {(selected: unknown) => {
-            const key = typeof selected === 'string' ? selected : '';
-            const option = key
-              ? options.find((candidate) => candidate.value === key)
-              : undefined;
-            if (!option && !key)
-              return (
-                <span className="block truncate whitespace-nowrap text-text-faint group-data-[disabled]/select:text-text-disabled">
-                  {emptyLabel}
-                </span>
-              );
-            return (
-              <span className="block truncate whitespace-nowrap">
-                {option?.label ?? key}
-              </span>
-            );
-          }}
-        </BaseSelect.Value>
-        <BaseSelect.Icon className="flex shrink-0 text-text-faint group-data-[disabled]/select:text-text-disabled">
+        <SelectValue
+          render={<span data-placeholder={value ? undefined : ''} />}
+          className="min-w-0 flex-1 overflow-hidden text-left"
+        >
+          {value ? (
+            <span className="block truncate whitespace-nowrap">
+              {selectedItem?.content ?? value}
+            </span>
+          ) : (
+            <span className="block truncate whitespace-nowrap text-text-faint group-data-[disabled]/select:text-text-disabled">
+              {allLabel ?? placeholder}
+            </span>
+          )}
+        </SelectValue>
+        <span
+          aria-hidden="true"
+          className="flex shrink-0 text-text-faint group-data-[disabled]/select:text-text-disabled"
+        >
           <ChevronDown
             className="size-3.5"
             strokeWidth={1.75}
             aria-hidden="true"
           />
-        </BaseSelect.Icon>
-      </BaseSelect.Trigger>
-      <BaseSelect.Portal>
-        <BaseSelect.Positioner
-          className="z-50"
-          sideOffset={4}
-          alignItemWithTrigger={false}
-        >
-          <BaseSelect.Popup
-            className="max-h-[320px] max-w-[calc(100vw-2rem)] overflow-auto glass-strong rounded-md p-1 outline-none"
-            data-testid="select-popup"
-            style={{ minWidth: 'var(--anchor-width)' }}
-          >
-            <BaseSelect.List>
-              {allLabel !== undefined ? (
-                <BaseSelect.Item value="" className={ITEM_CLASS}>
-                  <ItemIndicator />
-                  <BaseSelect.ItemText className="min-w-0 flex-1 truncate">
-                    {allLabel}
-                  </BaseSelect.ItemText>
-                </BaseSelect.Item>
-              ) : null}
-              {options.map((option) => (
-                <BaseSelect.Item
-                  key={option.value}
-                  value={option.value}
-                  disabled={option.disabled}
-                  className={ITEM_CLASS}
-                >
-                  <ItemIndicator />
-                  <BaseSelect.ItemText className="min-w-0 flex-1 truncate">
-                    {option.label}
-                  </BaseSelect.ItemText>
-                  {option.hint ? (
-                    <span className="shrink-0 text-caption text-text-faint tabular-nums">
-                      {option.hint}
-                    </span>
-                  ) : null}
-                </BaseSelect.Item>
-              ))}
-            </BaseSelect.List>
-          </BaseSelect.Popup>
-        </BaseSelect.Positioner>
-      </BaseSelect.Portal>
-    </BaseSelect.Root>
+        </span>
+      </SelectTrigger>
+      <SelectContent
+        container={typeof document === 'undefined' ? undefined : document.body}
+        align="center"
+        sideOffset={4}
+        collisionPadding={5}
+        className="z-50 w-max max-h-[320px] max-w-[calc(100vw-2rem)] overflow-auto glass-strong rounded-md p-1 outline-none"
+        data-testid="select-popup"
+        style={{ minWidth: 'var(--anchor-width)' }}
+      >
+        <SelectList>{items.map(renderOption)}</SelectList>
+      </SelectContent>
+    </SelectRoot>
   );
 }

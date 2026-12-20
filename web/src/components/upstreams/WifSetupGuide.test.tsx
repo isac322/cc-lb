@@ -267,7 +267,7 @@ describe('WifSetupGuide & WifPreflightStages', () => {
     expect(screen.getByText('api://<AZURE_APP_ID>')).toBeTruthy();
   });
 
-  test('renders 3-stage WifPreflightStages with pass, fail, and skip badges', () => {
+  test('renders 3-stage WifPreflightStages as compact pill strip without duplicating failing detail', () => {
     render(
       <WifPreflightStages
         verdict="failed"
@@ -291,13 +291,20 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(screen.getByText('PASS')).toBeTruthy();
-    expect(screen.getByText('FAIL')).toBeTruthy();
-    expect(screen.getByText('SKIP')).toBeTruthy();
-    expect(screen.getByRole('alert').textContent).toContain('invalid_grant');
+    expect(screen.getByText('Workload token').className).toContain(
+      'text-traffic-success-text',
+    );
+    expect(screen.getByText('Provider exchange').className).toContain(
+      'text-danger-text',
+    );
+    expect(screen.getByText('API probe').className).toContain(
+      'text-text-faint',
+    );
+    expect(screen.getAllByText(/invalid_grant from Stage 2/)).toHaveLength(1);
+    expect(screen.getByRole('alert')).toBeTruthy();
   });
 
-  test('renders skipped Stage 3 summary header when verdict is ok without Vertex target', () => {
+  test('renders skipped Stage 3 pill cleanly when verdict is ok without Vertex target', () => {
     render(
       <WifPreflightStages
         verdict="ok"
@@ -322,13 +329,15 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(
-      screen.getByText('Stage 1 & Stage 2 verified (Stage 3 skipped)'),
-    ).toBeTruthy();
-    expect(screen.getByText('SKIP')).toBeTruthy();
+    expect(screen.getByText('Workload token').className).toContain(
+      'text-traffic-success-text',
+    );
+    expect(screen.getByText('API probe').className).toContain(
+      'text-text-faint',
+    );
   });
 
-  test('renders unverified Stage 3 summary header with warn-text badge and honors targetProvider override', async () => {
+  test('renders unverified Stage 3 pill with warn-text styling and honors targetProvider override', async () => {
     render(
       <WifPreflightStages
         verdict="ok"
@@ -352,11 +361,9 @@ describe('WifSetupGuide & WifPreflightStages', () => {
         }}
       />,
     );
-    expect(
-      screen.getByText('Stage 1 & Stage 2 verified (Stage 3 unverified)'),
-    ).toBeTruthy();
-    const unverifiedBadge = screen.getByText('UNVERIFIED');
-    expect(unverifiedBadge.className).toContain('text-warn-text');
+    const stage3Pill = screen.getByText('API probe');
+    expect(stage3Pill.className).toContain('text-warn-text');
+    expect(screen.getByText(/Stage 3 probe returned 404/)).toBeTruthy();
 
     const inspectSpy = vi.spyOn(api, 'inspectWifStage1').mockResolvedValueOnce({
       identity_id: 'gke-main',

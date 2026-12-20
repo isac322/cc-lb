@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 cc-lb-clock = { path = "../cc-lb-clock" }
+cc-lb-domain.workspace = true
 cc-lb-upstream.workspace = true
 chrono.workspace = true
 http.workspace = true

@@ -28,6 +28,7 @@ vi.mock('sonner', () => ({
 import { toast } from 'sonner';
 import { ApiError } from '../../../../lib/api';
 import * as queries from '../../../../lib/queries';
+import { createSdkTestAgent } from '../../../../lib/test-utils/ui-sdk';
 import { CacheKeepaliveSettingsDrawer } from '../CacheKeepaliveSettingsDrawer';
 
 const mockPrincipal: queries.Principal = {
@@ -358,6 +359,47 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     );
   });
 
+  it('disables OpenAI Responses keepalive through the SDK without disabling other keepalive', async () => {
+    const sdk = createSdkTestAgent();
+    renderWithProviders(
+      <CacheKeepaliveSettingsDrawer
+        open
+        onOpenChange={() => {}}
+        principal={freshPrincipal()}
+      />,
+    );
+
+    const [openai] = await sdk.query({
+      kind: 'switch',
+      text: 'OpenAI Responses GPT-5.6+ keepalive',
+    });
+    expect(openai).toMatchObject({ checked: true });
+    await sdk.act([{ ref: openai!.ref, action: 'setChecked', args: [false] }]);
+    expect(
+      screen.getByRole('switch', {
+        name: 'OpenAI Responses GPT-5.6+ keepalive',
+        checked: false,
+      }),
+    ).toBeDefined();
+    expect(mutateMock).not.toHaveBeenCalled();
+
+    const [save] = await sdk.query({ kind: 'button', text: 'Save changes' });
+    await sdk.act([{ ref: save!.ref, action: 'press' }]);
+    expect(mutateMock).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        id: 'p-123',
+        expected_revision: 42,
+        cache_keepalive: expect.objectContaining({
+          enabled: true,
+          classifier: expect.objectContaining({
+            openai_responses_enabled: false,
+          }),
+        }),
+      }),
+      expect.any(Object),
+    );
+  });
+
   it('keeps a same-principal draft and its opening revision until the drawer is reopened', () => {
     const latestPrincipal: queries.Principal = {
       ...mockPrincipal,
@@ -540,6 +582,7 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     );
   });
   it('merges latest server config into preserved edits before retrying a conflict', async () => {
+    const sdk = createSdkTestAgent();
     const latestPrincipal: queries.Principal = {
       ...mockPrincipal,
       revision: 43,
@@ -587,8 +630,20 @@ describe('CacheKeepaliveSettingsDrawer', () => {
       });
       expect(useLatest.hasAttribute('disabled')).toBe(false);
     });
+    const [save] = await sdk.query({ kind: 'button', text: 'Save changes' });
+    expect(save).toMatchObject({ disabled: true, actions: [] });
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Your edits are preserved',
+    );
+    expect(inputs[0].value).toBe('77');
     fireEvent.click(
       screen.getByRole('button', { name: 'Use latest revision' }),
+    );
+    expect(sdk.snapshot()).toContainEqual(
+      expect.objectContaining({
+        ref: save!.ref,
+        actions: expect.arrayContaining(['press']),
+      }),
     );
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
 
@@ -669,8 +724,11 @@ describe('CacheKeepaliveSettingsDrawer', () => {
       />,
     );
 
-    const inputs = screen.getAllByRole('spinbutton') as HTMLInputElement[];
-    fireEvent.change(inputs[0], { target: { value: '-5' } });
+    const input = screen.getByRole('spinbutton', {
+      name: 'Renewal lead time · 5m / 30m',
+    }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: '-5' } });
+    expect(input.validity.rangeUnderflow).toBe(true);
 
     const saveButtons = screen.getAllByText('Save changes');
     fireEvent.click(saveButtons[saveButtons.length - 1]);

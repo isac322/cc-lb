@@ -1,6 +1,6 @@
-import { expect, type Locator, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { PricingCompleteness, UsageBucket } from '../src/lib/api';
+import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 const NOW = Date.parse('2026-11-14T12:00:00Z') / 1000;
 const PRINCIPAL = 'pricing-principal';
@@ -273,6 +273,11 @@ for (const width of [390, 768, 1440]) {
         await request.getByText('pricing-model', { exact: true }).click();
         const drawer = page.getByRole('dialog', { name: 'Request detail' });
         await expect(drawer).toBeVisible();
+        await expect.poll(() => uiSdkFor(page).read({
+          component: 'dialog',
+          label: 'Request detail',
+          state: { open: true },
+        })).toHaveLength(1);
         if (indeterminate || state === 'partial') {
           const unavailable = drawer.getByText('List price unavailable', { exact: true });
           await expect(unavailable).toBeVisible();

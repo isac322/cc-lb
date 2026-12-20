@@ -603,6 +603,35 @@ fn build_json_request(request: JsonRequest<'_>) -> SchedulerResult<Request<Full<
         .map_err(|error| SchedulerError::Job(error.to_string()))
 }
 
+/// Read-only model metadata is independent of the usage poll's deadline and retries.
+pub(super) async fn fetch_model_evidence(
+    http: &JsonHttpClient,
+    request: Request<Full<Bytes>>,
+    cancel: &CancellationToken,
+) -> Option<UsageFetchResponse> {
+    let exchange = async {
+        let response = http.request(request).await.ok()?;
+        let status = response.status();
+        let body = if status.is_success() {
+            read_bounded_response_body(
+                response.into_body(),
+                cancel,
+                "model metadata response body timed out",
+            )
+            .await
+            .ok()?
+        } else {
+            Bytes::new()
+        };
+        Some(UsageFetchResponse { status, body })
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        response = tokio::time::timeout(Duration::from_secs(5), exchange) => response.ok().flatten(),
+    }
+}
+
 pub(super) async fn fetch_codex_models(
     http: &JsonHttpClient,
     base_url: &Url,

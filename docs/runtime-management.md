@@ -106,6 +106,14 @@ Provider-owned state referenced inside a supported HTTP generation request is fo
 
 Admin preflight is separate from client proxy routing: `GET /v1/models` and `POST /v1/messages/count_tokens` (Anthropic), `GET /v1/models` (OpenAI), and `GET /v1beta/models` (Gemini) run as direct upstream probes during key verification.
 
+#### Model and credential selection
+
+For public API requests, cc-lb excludes upstreams with explicit model, feature, or permission restrictions before applying the existing routing policy. It compares catalog evidence within the subscription and API pools separately. Listing a model on the API does not displace a subscription whose catalog omits an alias. Missing or expired catalogs preserve the usual routing order. A rejected state owner cannot be replaced by an unrelated account.
+
+Model discovery runs alongside regular usage polling. It uses the configured upstream credentials to read provider model metadata and, for native xAI API keys, key access rules. Some providers expose only model names. A successful listing does not establish permission to run inference. A short-lived model rejection applies only to the credential, operation, and model that received it.
+
+On public OpenAI image generation and edit routes, a ChatGPT subscription can serve an explicit selection of the image model used by the pinned Codex client. For other explicit image models, including GPT Image 2.5 and 2.6, configure an OpenAI API key or WIF upstream. These requests can incur API charges. If no eligible upstream remains, cc-lb returns an error. Native Codex requests and built-in tools keep their existing behavior.
+
 #### Anthropic endpoint reference
 
 | Method | Client path | Credentials |
@@ -883,7 +891,11 @@ Codes with a status are failure responses on key installation, applicable connec
 
 Reported usage comes from the `api_key_usage_poll` scheduler job, which polls each eligible upstream every 300 seconds by default; see [docs/scheduler.md](./scheduler.md#api-key-usage-polling).
 
-`month` covers the current UTC calendar month. Its `billing_stop` is classified from the upstream's latest finished proxied request. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). xAI API-key upstreams use `xai_spending_limit` (`403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"`) and `xai_zero_rpm` (`429` with a zero-RPM error message; preflight also checks `x-ratelimit-limit-requests: 0`). Any other outcome, including a later success, clears it. The admin usage card links each stop to the provider's remediation guidance; Anthropic billing remains in Console Billing.
+`month` covers the current UTC calendar month. For stored keys, `billing_stop` describes the latest finished proxied request in that month. A later success or unrelated error clears this indicator. Anthropic uses `credits_exhausted` (400 credit balance), `spend_limit` (400 self-set usage limit), `tier_spend_cap` (429 tier monthly cap), or `billing_error` (402). OpenAI API-key upstreams use `openai_credit_balance_exhausted`, `openai_organization_spend_limit_exceeded`, `openai_project_spend_limit_exceeded`, or `openai_organization_usage_limit_exceeded` for documented 429 quota and spend-limit codes. Gemini API-key upstreams use `gemini_payment_required` for `payment_required` (402) and `gemini_failed_precondition` for `failed_precondition` (400). xAI API-key upstreams use `xai_spending_limit` (`403` with `code` `"spending-limit"` or `"personal-team-blocked:spending-limit"`) and `xai_zero_rpm` (`429` with a zero-RPM error message). Preflight also checks `x-ratelimit-limit-requests: 0`.
+
+For WIF, `month.billing_stop` reflects the saved routing exclusion, including while the upstream is disabled. It includes the provider reason when known, the observation time and optional `last_probe_at_unix_secs` and `next_probe_at_unix_secs`. Automatic checks pause while the upstream is disabled or needs credential repair. Additional reasons include `openai_api_key_spend_limit_exceeded`, `openai_insufficient_quota` and `gemini_billing_disabled`. An older stop without a recorded reason appears as `billing_error`.
+
+On upgrade, cc-lb checks retained outcomes for each existing WIF upstream without a saved stop. A metered success can establish recovery only if it started after the refusal finished. An overlapping stream may finish successfully after credit runs out. A definite billing refusal restores the stop if the original upstream configuration is still at its first revision. Legacy requests do not identify the credential used. If the configuration was edited before the upgrade, the usage response can show `month.last_billing_rejection` as history without excluding the upstream. Recovery or a new billing target retires older evidence.
 
 #### API-key routing after a provider rejection
 
@@ -891,7 +903,13 @@ Vertex AI can return `401 CREDENTIALS_MISSING` for both a missing header and a r
 
 cc-lb excludes a key as soon as the provider explicitly rejects the credential or reports a billing stop. If the operation can safely move, the proxy tries another eligible upstream within the request's attempt limit. A malformed request keeps its original error. When an Anthropic credit-balance `400` exhausts the available choices, the client receives `429` with `Retry-After`. Later requests with no eligible upstream fail locally. A continuation tied to one account cannot move to a different owner.
 
-Routing evaluates each attempt, including a failed attempt hidden by a successful fallback. The usage card describes the last finished request. For example, a generic Gemini `FAILED_PRECONDITION` can appear there without excluding a key. The proxy requires evidence specific to billing or credentials. A rate limit, a permission error, or a missing balance alone does not establish that the key has run out of credit.
+Routing evaluates each attempt, including a failed attempt hidden by a successful fallback. For stored keys, the usage card describes the last finished request. For example, a generic Gemini `FAILED_PRECONDITION` can appear there without excluding a key. A rate limit, a model permission error, or missing usage data alone does not establish that the key has run out of credit.
+
+Anthropic, OpenAI, Gemini and Vertex AI upstreams using workload identity federation (WIF) follow the same billing recovery schedule. Their usage cards show the active billing stop, including when a fallback succeeded. The worker obtains a short-lived credential for the affected upstream. Give the worker access to the same workload identity as the proxy.
+
+If the token issuer explicitly rejects the configured grant type, client authorization for that grant, or requested scope, cc-lb suspends routing and automatic requests for that upstream. Correct the provider policy and run **Re-check**, or replace the WIF configuration. A generic `401`, `403`, expired assertion or missing reporting permission cannot establish that the entire upstream needs reconfiguration.
+
+On a combined server, a stored WIF **Re-check** reports `wif_exchange_verified` separately from the provider preflight verdict. In a split deployment, `POST /admin/v1/upstreams/{id}/preflight` queues the saved credential for a worker. HTTP `202` returns `recheck_id` and `status: pending`. Read `wif_recheck` on `GET /admin/v1/upstreams/{id}?recheck_id={recheck_id}`. `ok` confirms the exchange. `rejected`, `unreachable` and `superseded` indicate a rejected check, an unavailable check or a changed configuration. A successful exchange lets the worker check billing again. Only a successful metered inference restores a billing-blocked upstream. Workers only receive checks for saved configurations.
 
 - **Invalid key.** Replace the credential or run **Re-check** after restoring access. A verified authentication check can lift this exclusion. Workers never send scheduled inference requests to invalid or disabled keys.
 - **Billing stop.** A worker checks the affected key after five minutes. If Anthropic reports a future reset time during the check, the worker waits for that reset. Otherwise, repeated billing rejections space checks about 30 minutes, two hours, then six hours apart, with jitter. A database lease lets one worker check each key. Run **Re-check** to bring the next check forward after a top-up. Deployments with separate proxy and worker processes need a running worker.
@@ -1169,6 +1187,11 @@ OpenAI OAuth Responses traffic uses
 `/responses`: HTTPS for HTTP requests and WSS for WebSocket connections. A custom
 base retains its path prefix before `/responses`. The downstream query is
 preserved on the signed request. Other provider URL construction is unchanged.
+
+For public `/v1/responses` requests on OpenAI OAuth upstreams, cc-lb omits
+`type: "message"` on `system` inputs. This also applies to WebSocket turns,
+compaction and input-token counting. Each instruction keeps its role, content
+and position, including after tool results.
 
 #### Gemini OAuth
 

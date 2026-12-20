@@ -1,6 +1,6 @@
-import { expect, test } from '@playwright/test';
-import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { RequestEvent } from '../src/lib/api';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, test, uiSdkFor } from './ui-sdk';
 
 test('All kinds includes history, streamed, and resumed renewals without changing Messages', async ({
   page,
@@ -111,9 +111,17 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request history-message')).toBeVisible();
   await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);
   await page.getByRole('button', { name: /^Filters/ }).click();
+  const sdk = uiSdkFor(page);
+  const kind = (value: string, open = false) => sdk.read({
+    component: 'select',
+    label: 'Kind',
+    state: { value, open },
+  });
   await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
+  await expect.poll(() => kind('generation', true)).toHaveLength(1);
   await page.getByRole('option', { name: 'All kinds', exact: true }).click();
   await expect(page).toHaveURL(/event_kind=all/);
+  await expect.poll(() => kind('')).toHaveLength(1);
   await expect(page.getByLabel('View request history-renewal')).toBeVisible();
   await expect(page.getByLabel('View request history-message')).toBeVisible();
   await expect(page.getByLabel('View request stream-renewal')).toBeVisible();
@@ -151,6 +159,7 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await page.getByRole('option', { name: 'Renewals', exact: true }).click();
   await expect(page.getByLabel('View request history-renewal')).toBeVisible();
   await expect(page.getByLabel('View request history-message')).toHaveCount(0);
+  await expect.poll(() => kind('renewal')).toHaveLength(1);
 
   await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
   await page.getByRole('option', { name: 'Messages', exact: true }).click();
@@ -159,6 +168,7 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request stream-renewal')).toHaveCount(0);
   await expect(page.getByLabel('View request delta-renewal')).toHaveCount(0);
   await expect(page).toHaveURL(/event_kind=messages/);
+  await expect.poll(() => kind('messages')).toHaveLength(1);
 
   await page.getByRole('combobox', { name: 'Kind', exact: true }).click();
   await page.getByRole('option', { name: 'All requests', exact: true }).click();
@@ -167,4 +177,16 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request stream-renewal')).toHaveCount(0);
   await expect(page.getByLabel('View request delta-renewal')).toHaveCount(0);
   await expect(page).not.toHaveURL(/event_kind=/);
+  await expect.poll(() => kind('generation')).toHaveLength(1);
+
+  const target = { component: 'select', label: 'Kind' };
+  const [control] = await kind('generation');
+  expect(await sdk.act({ target, action: 'setValue', args: ['messages'] })).toEqual({ ok: true });
+  await expect(page).toHaveURL(/event_kind=messages/);
+  await expect.poll(() => kind('messages')).toHaveLength(1);
+  await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ ref: control.ref, component: 'select', key: 'value', source: 'agent' }),
+  ]));
+  await expect(page.getByLabel('View request history-message')).toBeVisible();
+  await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);
 });

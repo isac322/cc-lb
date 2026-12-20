@@ -1,5 +1,12 @@
 import {
-  type KeyboardEvent,
+  type ChangeDetails,
+  createChange,
+  createRovingFocus,
+  definePrimitive,
+} from '@ui-sdk/core';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { createParts } from '@ui-sdk/react/primitive';
+import {
   type ReactNode,
   useCallback,
   useEffect,
@@ -26,6 +33,119 @@ export interface TabItem<T extends string> {
   disabled?: boolean;
 }
 
+type TabActivation = 'automatic' | 'manual';
+type TabChangeReason = 'imperative' | 'item-press' | 'list-navigation';
+
+interface TabListOptions {
+  value: string;
+  initialStop?: string;
+  activation: TabActivation;
+  onValueChange: (
+    value: string,
+    details: ChangeDetails<TabChangeReason>,
+  ) => void;
+}
+
+interface TabPartProps {
+  value: string;
+  disabled?: boolean;
+}
+
+// SDK Tabs roves through aria-disabled tabs and links only registered panels.
+// Here disabled buttons are skipped and routes own their panel IDs.
+const tabList = definePrimitive({
+  name: 'document-tabs',
+  options: {
+    value: 'string',
+    initialStop: 'string',
+    activation: 'string',
+    onValueChange: 'callback',
+  },
+  controlled: ['value'],
+  state: (options: TabListOptions) => ({
+    value: options.value,
+    initialStop: options.initialStop,
+    stop: null as string | null,
+  }),
+  sync: (options) => ({
+    value: options.value,
+    initialStop: options.initialStop,
+  }),
+  api: (context) => {
+    const change = createChange(context);
+    const roving = createRovingFocus(context, {
+      slot: 'tab',
+      key: 'stop',
+      orientation: () => 'horizontal',
+      loop: () => true,
+      remember: false,
+      disabled: (tab) => Boolean(tab.props.disabled),
+      focusable: (tab) => !tab.props.disabled,
+      preferred: (tab) => tab.key === context.store.get().value,
+      claims: (state, tab) => tab.key === state.initialStop,
+    });
+
+    function select(value: string, reason: TabChangeReason, event?: Event) {
+      const tab = context.props<TabPartProps>('tab', value);
+      return (
+        tab != null &&
+        !tab.disabled &&
+        change('value', value, { reason, event })
+      );
+    }
+
+    return {
+      roving,
+      select,
+      setValue: (value: string) => select(value, 'imperative'),
+      keydown(event: KeyboardEvent) {
+        if (!(event.target instanceof HTMLElement)) return;
+        const moved = roving.keydown(event, event.target);
+        if (
+          moved &&
+          moved.key !== moved.from &&
+          context.options().activation === 'automatic'
+        ) {
+          select(moved.key, 'list-navigation', event);
+        }
+      },
+    };
+  },
+  slots: (slot) => ({
+    list: slot({
+      role: 'tablist',
+      keys: ['ArrowLeft', 'ArrowRight', 'Home', 'End'],
+      attrs: () => ({ 'aria-orientation': 'horizontal' }),
+      on: { keydown: (event, { api }) => api.keydown(event) },
+    }),
+    tab: slot<TabPartProps>({
+      role: 'tab',
+      focus: 'roving',
+      props: { value: 'string', disabled: 'boolean' },
+      attrs: (state, part) => ({
+        type: 'button',
+        disabled: part.props.disabled ? '' : undefined,
+        tabindex: part.api.roving.tabIndex(state, part),
+        'aria-selected': String(state.value === part.key),
+      }),
+      press({ api, key }, event) {
+        api.select(key, 'item-press', event);
+      },
+      bind: (el, part) => part.api.roving.bind(el, part),
+    }),
+  }),
+  agent: { actions: ['setValue'] },
+});
+
+const {
+  Root: TabRoot,
+  List: TabList,
+  Tab,
+} = createParts(tabList, {
+  list: 'div',
+  tab: 'button',
+});
+
 /**
  * Underline tabs: 14/500 labels, 36px row (40px on phones, for touch), a
  * square 2px accent rule under the active item, one horizontally scrolling
@@ -43,6 +163,7 @@ export function Tabs<T extends string>({
   onChange,
   ariaLabel,
   mode = 'tabs',
+  activation = 'automatic',
   idPrefix,
   trailing,
   className,
@@ -53,6 +174,8 @@ export function Tabs<T extends string>({
   onChange: (value: T) => void;
   ariaLabel: string;
   mode?: 'tabs' | 'nav';
+  /** Whether arrow-key focus also selects the tab (tabs mode only). */
+  activation?: TabActivation;
   idPrefix?: string;
   /** Optional bar-level trailing control (kept outside tablist/nav, sharing the bottom rule). */
   trailing?: ReactNode;
@@ -60,7 +183,7 @@ export function Tabs<T extends string>({
   'data-testid'?: string;
 }) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const activeRef = useRef<HTMLButtonElement | null>(null);
   const [fade, setFade] = useState({ start: false, end: false });
 
   const updateFade = useCallback(() => {
@@ -88,154 +211,143 @@ export function Tabs<T extends string>({
 
   const activeIndex = items.findIndex((item) => item.value === value);
 
-  // Keep the active item in view horizontally when it changes (e.g. deep links).
-  // Only the tab scroller moves; the page scroll position is never touched.
+  const reveal = useCallback(
+    (node: HTMLButtonElement) => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      const left = node.offsetLeft;
+      const right = left + node.offsetWidth;
+      if (left < el.scrollLeft) {
+        el.scrollLeft = Math.max(0, left - 24);
+      } else if (right > el.scrollLeft + el.clientWidth) {
+        el.scrollLeft = right - el.clientWidth + 24;
+      }
+      updateFade();
+    },
+    [updateFade],
+  );
+
+  // Deep links and item reordering may move the selection without moving focus.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: value and activeIndex track the selected item's identity and position.
   useEffect(() => {
-    const el = scrollerRef.current;
-    const node = itemRefs.current[activeIndex];
-    if (!el || !node) return;
-    const left = node.offsetLeft;
-    const right = left + node.offsetWidth;
-    if (left < el.scrollLeft) {
-      el.scrollLeft = Math.max(0, left - 24);
-    } else if (right > el.scrollLeft + el.clientWidth) {
-      el.scrollLeft = right - el.clientWidth + 24;
-    }
-    updateFade();
-  }, [activeIndex, updateFade]);
+    if (activeRef.current) reveal(activeRef.current);
+  }, [value, activeIndex, reveal]);
 
   const isTabs = mode === 'tabs';
-  const tabbableIndex = activeIndex === -1 ? 0 : activeIndex;
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (!isTabs) return;
-    const enabled = items
-      .map((item, index) => (item.disabled ? -1 : index))
-      .filter((index) => index !== -1);
-    if (enabled.length === 0) return;
-    const position = enabled.indexOf(tabbableIndex);
-    let next: number | undefined;
-    switch (event.key) {
-      case 'ArrowRight':
-        next = enabled[(position + 1) % enabled.length];
-        break;
-      case 'ArrowLeft':
-        next = enabled[(position - 1 + enabled.length) % enabled.length];
-        break;
-      case 'Home':
-        next = enabled[0];
-        break;
-      case 'End':
-        next = enabled[enabled.length - 1];
-        break;
-      default:
-        return;
-    }
-    event.preventDefault();
-    if (next === undefined) return;
-    const item = items[next];
-    if (!item) return;
-    itemRefs.current[next]?.focus();
-    if (item.value !== value) onChange(item.value);
-  };
 
   const mask =
     fade.start || fade.end
       ? `linear-gradient(to right, ${fade.start ? 'transparent 0, black 24px' : 'black 0'}, ${fade.end ? 'black calc(100% - 24px), transparent 100%' : 'black 100%'})`
       : undefined;
 
-  const list = (
-    <div
-      ref={scrollerRef}
-      onScroll={updateFade}
-      role={isTabs ? 'tablist' : undefined}
-      aria-label={isTabs ? ariaLabel : undefined}
-      aria-orientation={isTabs ? 'horizontal' : undefined}
-      className="relative flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-      style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
+  const listProps = {
+    ref: scrollerRef,
+    onScroll: updateFade,
+    className:
+      'relative flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden',
+    style: mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined,
+  };
+  const buttons = items.map((item, index) => {
+    const active = index === activeIndex;
+    const buttonProps = {
+      ref: active ? activeRef : undefined,
+      disabled: item.disabled,
+      'data-value': item.value,
+      className: cx(
+        'group/tab relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium transition-colors',
+        'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
+        'disabled:control-disabled',
+        "after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:content-['']",
+        active
+          ? 'text-text after:bg-accent'
+          : 'text-text-muted hover:text-text after:bg-transparent',
+      ),
+      children: (
+        <>
+          <span>{item.label}</span>
+          {item.srDescription ? (
+            <span className="sr-only">{`, ${item.srDescription}`}</span>
+          ) : null}
+          {item.trailing != null ? (
+            <span className="inline-flex items-center gap-1 text-caption text-text-faint tabular-nums group-disabled/tab:text-text-disabled">
+              {item.trailing}
+            </span>
+          ) : null}
+        </>
+      ),
+    };
+
+    return isTabs ? (
+      <Tab
+        key={item.value}
+        {...buttonProps}
+        value={item.value}
+        id={idPrefix ? `${idPrefix}-tab-${item.value}` : undefined}
+        aria-controls={idPrefix ? `${idPrefix}-panel-${item.value}` : undefined}
+        onFocus={
+          activation === 'manual'
+            ? (event) => reveal(event.currentTarget)
+            : undefined
+        }
+      />
+    ) : (
+      <SdkButton
+        key={item.value}
+        {...buttonProps}
+        aria-current={active ? 'page' : undefined}
+        onClick={() => {
+          if (!active) onChange(item.value);
+        }}
+      />
+    );
+  });
+
+  const list = isTabs ? (
+    <TabRoot
+      value={value}
+      initialStop={
+        activeIndex >= 0 && !items[activeIndex]?.disabled
+          ? value
+          : items.find((item) => !item.disabled)?.value
+      }
+      activation={activation}
+      onValueChange={(next) => {
+        const item = items.find((item) => item.value === next);
+        if (item) onChange(item.value);
+      }}
     >
-      {items.map((item, index) => {
-        const active = index === activeIndex;
-        return (
-          <button
-            key={item.value}
-            ref={(node) => {
-              itemRefs.current[index] = node;
-            }}
-            type="button"
-            id={
-              isTabs && idPrefix ? `${idPrefix}-tab-${item.value}` : undefined
-            }
-            role={isTabs ? 'tab' : undefined}
-            aria-selected={isTabs ? active : undefined}
-            aria-controls={
-              isTabs && idPrefix ? `${idPrefix}-panel-${item.value}` : undefined
-            }
-            aria-current={!isTabs && active ? 'page' : undefined}
-            tabIndex={isTabs ? (index === tabbableIndex ? 0 : -1) : undefined}
-            disabled={item.disabled}
-            data-value={item.value}
-            onClick={() => {
-              if (!active) onChange(item.value);
-            }}
-            onKeyDown={handleKeyDown}
-            className={cx(
-              'group/tab relative inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-sm font-medium transition-colors',
-              'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent',
-              'disabled:control-disabled',
-              "after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:content-['']",
-              active
-                ? 'text-text after:bg-accent'
-                : 'text-text-muted hover:text-text after:bg-transparent',
-            )}
-          >
-            <span>{item.label}</span>
-            {item.srDescription ? (
-              <span className="sr-only">{`, ${item.srDescription}`}</span>
-            ) : null}
-            {item.trailing != null ? (
-              <span className="inline-flex items-center gap-1 text-caption text-text-faint tabular-nums group-disabled/tab:text-text-disabled">
-                {item.trailing}
-              </span>
-            ) : null}
-          </button>
-        );
-      })}
-    </div>
+      <TabList {...listProps} aria-label={ariaLabel}>
+        {buttons}
+      </TabList>
+    </TabRoot>
+  ) : (
+    <div {...listProps}>{buttons}</div>
   );
 
-  if (trailing != null) {
-    return (
-      <div
-        className={cx(
-          'flex flex-nowrap items-center justify-between gap-x-4 border-b border-subtle',
-          className,
-        )}
-        data-testid={testId}
-      >
-        <div className="min-w-0 flex-1">
-          {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
-        </div>
-        <div className="shrink-0">{trailing}</div>
-      </div>
-    );
-  }
+  const hasTrailing = trailing != null;
+  const Bar = !isTabs && !hasTrailing ? 'nav' : 'div';
 
-  return isTabs ? (
-    <div
-      className={cx('border-b border-subtle', className)}
+  return (
+    <Bar
+      aria-label={Bar === 'nav' ? ariaLabel : undefined}
+      className={cx(
+        hasTrailing && 'flex flex-nowrap items-center justify-between gap-x-4',
+        'border-b border-subtle',
+        className,
+      )}
       data-testid={testId}
     >
-      {list}
-    </div>
-  ) : (
-    <nav
-      aria-label={ariaLabel}
-      className={cx('border-b border-subtle', className)}
-      data-testid={testId}
-    >
-      {list}
-    </nav>
+      {hasTrailing ? (
+        <>
+          <div className="min-w-0 flex-1">
+            {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
+          </div>
+          <div className="shrink-0">{trailing}</div>
+        </>
+      ) : (
+        list
+      )}
+    </Bar>
   );
 }
 

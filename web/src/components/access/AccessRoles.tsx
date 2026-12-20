@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ChevronRight, Eye, Star } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import {
@@ -79,7 +80,7 @@ export function AccessRolesList({
         return (
           <Card key={role.id} className="overflow-hidden">
             <div className="flex items-center gap-2 pr-3">
-              <button
+              <SdkButton
                 type="button"
                 aria-expanded={expanded}
                 onClick={() => setExpandedId(expanded ? null : role.id)}
@@ -117,7 +118,7 @@ export function AccessRolesList({
                   {holders !== null ? <span>{holders} assigned</span> : null}
                   <span>{role.permissions.length} permissions</span>
                 </div>
-              </button>
+              </SdkButton>
               {viewingThis ? (
                 <Badge tone="warn">Viewing</Badge>
               ) : onViewAs ? (

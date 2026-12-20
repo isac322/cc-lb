@@ -1,4 +1,7 @@
-import { type ReactNode, useMemo, useState } from 'react';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Check, Copy, Fingerprint, KeyRound } from 'lucide-react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -16,6 +19,7 @@ import type {
   KeyUsageProvenance,
   ProviderReportState,
 } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { getWindowColor } from '../../lib/colors';
 import { fmtUsd, fmtUsdCents, splitNum, sumTokens } from '../../lib/format';
 import {
@@ -27,6 +31,8 @@ import {
 import type { ProviderFamily } from '../../lib/providers';
 import {
   useDeleteUpstreamCreditGrant,
+  useUpdateUpstream,
+  useUpsertOpenAiOrgReportingCredential,
   useUpsertUpstreamCreditGrant,
 } from '../../lib/queries';
 import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
@@ -43,15 +49,23 @@ import {
   Badge,
   Button,
   buttonClassName,
+  Drawer,
   EmptyState,
   Field,
-  INPUT_CLASS,
+  Hint,
+  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
 } from '../ui/primitives';
-import { CreditStrip, formatCreditGrantSub } from './CreditStrip';
-import { QUIET_LINK_CLASS } from './connect/parts';
+import {
+  CreditStrip,
+  formatCreditGrantSub,
+  LastBillingRejection,
+  type WifBillingRecovery,
+} from './CreditStrip';
+import { CONSOLE_MEMBERS_URL } from './connect/apiKeyCopy';
+import { ConsoleLink, copyText } from './connect/parts';
 
 // Model families reuse the quota series tokens so the same model reads in
 // the same hue everywhere; anything else cycles through the remaining ones.
@@ -125,6 +139,7 @@ type Props = {
    * the console link for the upstream's project.
    */
   vertexBillingHref?: string;
+  wifBillingRecovery?: WifBillingRecovery;
   /**
    * Anthropic WIF without `org:admin`: replaces the Estimated badge with the
    * setup progress (`UsageReportSetupProgress`).
@@ -135,23 +150,159 @@ type Props = {
   /** Optional operator-entered credit grant envelope. */
   creditGrant?: CreditGrantUsage | null;
   upstreamId?: string;
+  upstreamSpecRevision?: number;
   canEditBudget?: boolean;
+  /** OpenAI reporting organization ID when known on this upstream. */
+  openaiOrgId?: string | null;
+  /** OpenAI reporting project ID when known on this upstream. */
+  openaiProjectId?: string | null;
+  /** Vertex WIF upstreams show a roles/monitoring.viewer note near billing. */
+  isVertexWif?: boolean;
+  /** Vertex project ID for scoping IAM & gcloud command hints. */
+  vertexProjectId?: string | null;
+  /** Optional service account email for Vertex WIF IAM binding hints. */
+  vertexServiceAccountEmail?: string | null;
+  /** Direct action callbacks for `Get reported usage` (RPT-1 A). */
+  onReplaceKey?: () => void;
+  onSwitchToWif?: () => void;
+  onEditEndpoint?: () => void;
+  onRecheckKey?: () => void;
+  /** Optional external control for OpenAI reporting drawer (RPT-3 A). */
+  openaiDrawerOpen?: boolean;
+  onOpenaiDrawerOpenChange?: (open: boolean) => void;
+  /** Coordinate inline editors with the parent pane (CRD-5). */
+  budgetEditorOpen?: boolean;
+  onBudgetEditorOpenChange?: (open: boolean) => void;
 };
+
+function unixSecsToDateInput(unixSecs: number | null | undefined): string {
+  if (!unixSecs || !Number.isFinite(unixSecs)) return '';
+  return new Date(unixSecs * 1000).toISOString().slice(0, 10);
+}
+
+function dateInputToUtcMidnightSecs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Date.parse(`${trimmed}T00:00:00Z`);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.floor(parsed / 1000);
+}
+
+function CreditMeterBar({ grant }: { grant: CreditGrantUsage }) {
+  const total = grant.total_amount_usd_micros;
+  if (total <= 0) return null;
+  const spent = Math.max(0, total - grant.estimated_remaining_usd_micros);
+  const usedPct = Math.min(100, Math.max(0, (spent / total) * 100));
+  return (
+    <div
+      className="flex flex-col gap-1"
+      data-testid="credit-grant-meter"
+      aria-label={`Credit usage ${fmtUsdCents(spent)} of ${fmtUsdCents(total)}`}
+    >
+      <div className="h-1.5 w-full overflow-hidden bg-progress-track">
+        <div
+          className="h-full bg-text-muted"
+          style={{ width: `${usedPct}%` }}
+        />
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-text-faint tabular-nums">
+        <span>{fmtUsdCents(spent)} used</span>
+        <span>{fmtUsdCents(total)} total</span>
+      </div>
+    </div>
+  );
+}
+
+function isGrantExpired(grant: CreditGrantUsage): boolean {
+  return (
+    grant.expires_at_unix_secs != null &&
+    grant.expires_at_unix_secs * 1000 < Date.now()
+  );
+}
+
+function CreditGrantWell({
+  grant,
+  sourceLabel,
+  canEdit,
+  onEdit,
+}: {
+  grant: CreditGrantUsage;
+  sourceLabel: 'Reported' | 'Estimated';
+  canEdit: boolean;
+  onEdit: () => void;
+}) {
+  const expired = isGrantExpired(grant);
+  const depleted = grant.estimated_remaining_usd_micros <= 0;
+  return (
+    <div
+      className="flex flex-col gap-2 rounded-sm bg-overlay-3 p-3"
+      data-testid="credit-grant-well"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="text-label text-text">
+            {grant.label || 'Credit grant'}
+          </span>
+          <span className="text-caption text-text-muted">
+            {formatCreditGrantSub({ ...grant, label: null }, sourceLabel)}
+          </span>
+          <HelpIcon
+            label="Credit grant estimate details"
+            text="Manual tracking estimate based on observed spend since tracking start plus already-spent baseline. Does not enforce a spend cap."
+          />
+          {expired ? <Badge tone="warn">Expired</Badge> : null}
+          {!expired && depleted ? <Badge tone="warn">Depleted</Badge> : null}
+        </div>
+        <div className="flex items-center gap-2">
+          <span
+            className="text-body-sm font-medium tabular-nums text-text"
+            data-testid="credit-grant-remaining"
+          >
+            {fmtUsdCents(grant.estimated_remaining_usd_micros)} est. remaining
+          </span>
+          {canEdit ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              data-testid="edit-credit-budget-btn"
+              onClick={onEdit}
+            >
+              Edit
+            </Button>
+          ) : null}
+        </div>
+      </div>
+      <CreditMeterBar grant={grant} />
+    </div>
+  );
+}
 
 function CreditBudgetEditor({
   upstreamId,
   creditGrant,
+  open,
+  onOpenChange,
 }: {
   upstreamId: string;
   creditGrant: CreditGrantUsage | null;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
 }) {
   const upsertGrant = useUpsertUpstreamCreditGrant();
   const deleteGrant = useDeleteUpstreamCreditGrant();
-  const [budgetOpen, setBudgetOpen] = useState(false);
+  const [ownOpen, setOwnOpen] = useState(false);
+  const budgetOpen = open ?? ownOpen;
+  const setBudgetOpen = (next: boolean) => {
+    setOwnOpen(next);
+    onOpenChange?.(next);
+  };
   const [budgetTotal, setBudgetTotal] = useState('');
   const [budgetBaseline, setBudgetBaseline] = useState('');
   const [budgetLabel, setBudgetLabel] = useState('');
+  const [budgetTrackingStart, setBudgetTrackingStart] = useState('');
+  const [budgetExpires, setBudgetExpires] = useState('');
   const [budgetError, setBudgetError] = useState<string | null>(null);
+  const [confirmRemove, setConfirmRemove] = useState(false);
 
   const openBudgetEditor = () => {
     setBudgetTotal(
@@ -165,9 +316,39 @@ function CreditBudgetEditor({
         : '',
     );
     setBudgetLabel(creditGrant?.label ?? '');
+    setBudgetTrackingStart(
+      unixSecsToDateInput(creditGrant?.tracking_start_unix_secs),
+    );
+    setBudgetExpires(unixSecsToDateInput(creditGrant?.expires_at_unix_secs));
     setBudgetError(null);
+    setConfirmRemove(false);
     setBudgetOpen(true);
   };
+
+  // Seed draft once whenever the editor transitions closed -> open.
+  const prevOpenRef = useRef(false);
+  useEffect(() => {
+    if (budgetOpen && !prevOpenRef.current) {
+      setBudgetTotal(
+        creditGrant
+          ? String(creditGrant.total_amount_usd_micros / 1_000_000)
+          : '',
+      );
+      setBudgetBaseline(
+        creditGrant && creditGrant.baseline_spent_usd_micros > 0
+          ? String(creditGrant.baseline_spent_usd_micros / 1_000_000)
+          : '',
+      );
+      setBudgetLabel(creditGrant?.label ?? '');
+      setBudgetTrackingStart(
+        unixSecsToDateInput(creditGrant?.tracking_start_unix_secs),
+      );
+      setBudgetExpires(unixSecsToDateInput(creditGrant?.expires_at_unix_secs));
+      setBudgetError(null);
+      setConfirmRemove(false);
+    }
+    prevOpenRef.current = budgetOpen;
+  }, [budgetOpen, creditGrant]);
 
   const saveBudget = async () => {
     const totalUsd = Number(budgetTotal.trim());
@@ -182,6 +363,32 @@ function CreditBudgetEditor({
       setBudgetError('Baseline spent must be zero or positive.');
       return;
     }
+    const trackingStartUnchanged =
+      creditGrant != null &&
+      budgetTrackingStart.trim() ===
+        unixSecsToDateInput(creditGrant.tracking_start_unix_secs);
+    const trackingStartSecs = trackingStartUnchanged
+      ? creditGrant.tracking_start_unix_secs
+      : budgetTrackingStart.trim()
+        ? dateInputToUtcMidnightSecs(budgetTrackingStart)
+        : undefined;
+    if (budgetTrackingStart.trim() && trackingStartSecs === null) {
+      setBudgetError('Enter a valid tracking start date (YYYY-MM-DD).');
+      return;
+    }
+    const expiresUnchanged =
+      creditGrant != null &&
+      budgetExpires.trim() ===
+        unixSecsToDateInput(creditGrant.expires_at_unix_secs);
+    const expiresSecs = expiresUnchanged
+      ? (creditGrant.expires_at_unix_secs ?? null)
+      : budgetExpires.trim()
+        ? dateInputToUtcMidnightSecs(budgetExpires)
+        : null;
+    if (budgetExpires.trim() && expiresSecs === null) {
+      setBudgetError('Enter a valid expiry date (YYYY-MM-DD).');
+      return;
+    }
     setBudgetError(null);
     try {
       await upsertGrant.mutateAsync({
@@ -190,12 +397,10 @@ function CreditBudgetEditor({
           total_amount_usd_micros: Math.round(totalUsd * 1_000_000),
           baseline_spent_usd_micros: Math.round(baselineUsd * 1_000_000),
           label: budgetLabel.trim() || null,
-          ...(creditGrant
-            ? {
-                tracking_start_unix_secs: creditGrant.tracking_start_unix_secs,
-                expires_at_unix_secs: creditGrant.expires_at_unix_secs ?? null,
-              }
+          ...(trackingStartSecs !== undefined && trackingStartSecs !== null
+            ? { tracking_start_unix_secs: trackingStartSecs }
             : {}),
+          expires_at_unix_secs: expiresSecs,
         },
       });
       toast.success('Credit budget saved');
@@ -212,6 +417,7 @@ function CreditBudgetEditor({
     try {
       await deleteGrant.mutateAsync(upstreamId);
       toast.success('Credit budget removed');
+      setConfirmRemove(false);
       setBudgetOpen(false);
     } catch (err) {
       setBudgetError(
@@ -221,80 +427,175 @@ function CreditBudgetEditor({
   };
 
   if (!budgetOpen) {
+    // When a grant exists and isn't superseded, its Edit trigger lives in CreditGrantWell.
+    if (creditGrant && !creditGrant.superseded_by_billing_stop) return null;
     return (
-      <div>
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           size="sm"
           variant="ghost"
           data-testid="edit-credit-budget-btn"
           onClick={openBudgetEditor}
         >
-          {creditGrant ? 'Edit budget' : 'Set credit budget'}
+          {creditGrant ? 'Edit hidden budget' : 'Track credit grant'}
         </Button>
+        {creditGrant?.superseded_by_billing_stop ? (
+          <span className="text-caption text-text-faint">
+            Saved budget is hidden while a billing stop is active.
+          </span>
+        ) : null}
       </div>
     );
   }
 
   return (
     <div
-      className="flex flex-col gap-3 rounded-sm border border-subtle bg-bg-sub p-3"
+      className="flex flex-col gap-3 rounded-sm bg-overlay-3 p-3"
       data-testid="credit-budget-editor"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setBudgetOpen(false);
+        }
+      }}
     >
       {budgetError ? (
         <Notice tone="danger" role="alert">
           {budgetError}
         </Notice>
       ) : null}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="Grant total (USD)">
-          <input
+          <Input
             aria-label="Grant total (USD)"
             type="number"
             min="0"
             step="0.01"
-            className={INPUT_CLASS}
+            className={INPUT_SM_CLASS}
             value={budgetTotal}
             onChange={(e) => setBudgetTotal(e.target.value)}
           />
         </Field>
-        <Field label="Already spent (USD)">
-          <input
+        <Field
+          label="Already spent (USD)"
+          labelHelp={
+            <HelpIcon
+              label="Already spent baseline"
+              text="Spend incurred before tracking start. Leave 0 for a new grant."
+            />
+          }
+        >
+          <Input
             aria-label="Already spent (USD)"
             type="number"
             min="0"
             step="0.01"
-            className={INPUT_CLASS}
+            className={INPUT_SM_CLASS}
             value={budgetBaseline}
             placeholder="0"
             onChange={(e) => setBudgetBaseline(e.target.value)}
           />
         </Field>
         <Field label="Label (optional)">
-          <input
+          <Input
             aria-label="Credit grant label"
-            className={INPUT_CLASS}
+            className={INPUT_SM_CLASS}
             value={budgetLabel}
             placeholder="Monthly credit"
             onChange={(e) => setBudgetLabel(e.target.value)}
           />
         </Field>
+        <Field
+          label="Tracking start (UTC)"
+          labelHelp={
+            <HelpIcon
+              label="Tracking start date"
+              text="Leave blank to start tracking from today (UTC)."
+            />
+          }
+        >
+          <Input
+            aria-label="Tracking start (UTC)"
+            type="date"
+            className={INPUT_SM_CLASS}
+            value={budgetTrackingStart}
+            onChange={(e) => setBudgetTrackingStart(e.target.value)}
+          />
+        </Field>
+        <Field label="Expires (UTC, optional)">
+          <div className="flex items-center gap-1.5">
+            <Input
+              aria-label="Expires (UTC)"
+              type="date"
+              className={INPUT_SM_CLASS}
+              value={budgetExpires}
+              onChange={(e) => setBudgetExpires(e.target.value)}
+            />
+            {budgetExpires ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setBudgetExpires('')}
+              >
+                Clear date
+              </Button>
+            ) : null}
+          </div>
+        </Field>
+        <div className="sm:col-span-2">
+          <Field label="Label (optional)">
+            <input
+              aria-label="Credit grant label"
+              className={INPUT_SM_CLASS}
+              value={budgetLabel}
+              placeholder="Monthly credit"
+              onChange={(e) => setBudgetLabel(e.target.value)}
+            />
+          </Field>
+        </div>
       </div>
       <div className="flex flex-wrap items-center justify-end gap-2">
         {creditGrant ? (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="mr-auto"
-            disabled={upsertGrant.isPending || deleteGrant.isPending}
-            onClick={() => void clearBudget()}
-          >
-            Clear
-          </Button>
+          confirmRemove ? (
+            <div className="mr-auto flex flex-wrap items-center gap-2">
+              <span className="text-caption text-danger-text">
+                Remove this credit grant?
+              </span>
+              <Button
+                size="sm"
+                variant="danger"
+                loading={deleteGrant.isPending}
+                onClick={() => void clearBudget()}
+              >
+                Confirm remove
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => setConfirmRemove(false)}
+              >
+                Keep
+              </Button>
+            </div>
+          ) : (
+            <Button
+              size="sm"
+              variant="danger"
+              className="mr-auto"
+              disabled={upsertGrant.isPending || deleteGrant.isPending}
+              onClick={() => setConfirmRemove(true)}
+            >
+              Remove budget
+            </Button>
+          )
         ) : null}
         <Button
           size="sm"
           disabled={upsertGrant.isPending || deleteGrant.isPending}
-          onClick={() => setBudgetOpen(false)}
+          onClick={() => {
+            setConfirmRemove(false);
+            setBudgetOpen(false);
+          }}
         >
           Cancel
         </Button>
@@ -308,6 +609,271 @@ function CreditBudgetEditor({
           Save budget
         </Button>
       </div>
+    </div>
+  );
+}
+
+const OPENAI_ADMIN_KEYS_URL =
+  'https://platform.openai.com/settings/organization/admin-keys';
+
+function OpenAiReportingDrawer({
+  open,
+  onOpenChange,
+  initialOrgId,
+  initialProjectId,
+  upstreamId,
+  upstreamSpecRevision,
+  canBindScope,
+  isWif,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialOrgId: string | null;
+  initialProjectId: string | null;
+  upstreamId?: string;
+  upstreamSpecRevision?: number;
+  canBindScope: boolean;
+  isWif: boolean;
+}) {
+  const upsertOpenaiOrgKey = useUpsertOpenAiOrgReportingCredential();
+  const updateUpstream = useUpdateUpstream({ inlineError: true });
+  const [orgInput, setOrgInput] = useState(initialOrgId ?? '');
+  const [projectInput, setProjectInput] = useState(initialProjectId ?? '');
+  const [orgKeyInput, setOrgKeyInput] = useState('');
+  const [orgError, setOrgError] = useState<string | null>(null);
+  const busy = upsertOpenaiOrgKey.isPending || updateUpstream.isPending;
+
+  const saveOpenaiOrgReportingKey = async () => {
+    const trimmedOrg = orgInput.trim();
+    const trimmedProject = projectInput.trim();
+    const trimmedKey = orgKeyInput.trim();
+    if (!trimmedOrg) {
+      setOrgError('Enter the OpenAI organization ID (org-...).');
+      return;
+    }
+    if (
+      !trimmedKey &&
+      !(
+        trimmedOrg !== (initialOrgId ?? '') ||
+        trimmedProject !== (initialProjectId ?? '')
+      )
+    ) {
+      setOrgError('Enter an OpenAI organization admin key (sk-admin-...).');
+      return;
+    }
+    setOrgError(null);
+    try {
+      if (trimmedKey) {
+        await upsertOpenaiOrgKey.mutateAsync({
+          orgId: trimmedOrg,
+          administrator_key: trimmedKey,
+        });
+      }
+      const needsScopeBind =
+        canBindScope &&
+        (trimmedOrg !== (initialOrgId ?? '') ||
+          trimmedProject !== (initialProjectId ?? ''));
+      if (needsScopeBind) {
+        if (upstreamId && upstreamSpecRevision !== undefined) {
+          await updateUpstream.mutateAsync({
+            id: upstreamId,
+            spec_revision: upstreamSpecRevision,
+            body: {
+              openai_org_id: trimmedOrg,
+              project_id: trimmedProject || null,
+            },
+          });
+          toast.success(
+            trimmedKey
+              ? `Saved reporting key and bound ${trimmedOrg} to this upstream`
+              : `Updated reporting scope for ${trimmedOrg}`,
+          );
+        } else if (trimmedKey) {
+          toast.warning(
+            `Saved reporting key for ${trimmedOrg}, but this upstream's reporting scope is not bound yet.`,
+          );
+        }
+      } else if (trimmedKey) {
+        toast.success(`Saved reporting key for ${trimmedOrg}`);
+      } else {
+        setOrgError(
+          'Enter an OpenAI organization admin key (sk-admin-...) to save.',
+        );
+        return;
+      }
+      setOrgKeyInput('');
+      onOpenChange(false);
+    } catch (err) {
+      setOrgError(
+        err instanceof Error
+          ? err.message
+          : 'Could not save OpenAI reporting key.',
+      );
+    }
+  };
+
+  return (
+    <Drawer
+      open={open}
+      onOpenChange={onOpenChange}
+      title="OpenAI reported usage"
+      width="md"
+    >
+      <div
+        className="flex flex-col gap-4 p-4 sm:p-6"
+        data-testid="openai-org-key-drawer"
+      >
+        <Notice tone="info">
+          <div className="space-y-1">
+            <p>
+              The organization admin key is stored{' '}
+              <strong>deployment-wide</strong> for this OpenAI organization and
+              shared by all matching upstreams.
+            </p>
+            {isWif ? (
+              <p>
+                OpenAI’s Usage and Costs API requires a static{' '}
+                <code className="font-mono text-data">sk-admin-…</code> key;
+                workload identity covers inference only.
+              </p>
+            ) : null}
+            <ConsoleLink href={OPENAI_ADMIN_KEYS_URL}>
+              OpenAI Admin keys
+            </ConsoleLink>
+          </div>
+        </Notice>
+        {orgError ? (
+          <Notice tone="danger" role="alert">
+            {orgError}
+          </Notice>
+        ) : null}
+        <Field
+          label="OpenAI organization ID"
+          hint={
+            !canBindScope
+              ? 'Read-only without upstreams:update permission.'
+              : undefined
+          }
+        >
+          <Input
+            aria-label="OpenAI organization ID"
+            className={`${INPUT_SM_CLASS} font-mono`}
+            placeholder="org-..."
+            spellCheck={false}
+            value={orgInput}
+            disabled={busy || !canBindScope}
+            onChange={(e) => setOrgInput(e.target.value)}
+          />
+        </Field>
+        <Field
+          label="Project ID (optional)"
+          hint={
+            !canBindScope
+              ? 'Read-only without upstreams:update permission.'
+              : 'Restrict reported usage and costs to a single OpenAI project.'
+          }
+        >
+          <Input
+            aria-label="OpenAI project ID"
+            className={`${INPUT_SM_CLASS} font-mono`}
+            placeholder="proj_..."
+            spellCheck={false}
+            value={projectInput}
+            disabled={busy || !canBindScope}
+            onChange={(e) => setProjectInput(e.target.value)}
+          />
+        </Field>
+        <Field
+          label="Admin API key"
+          hint={
+            initialOrgId
+              ? 'Leave blank to update only this upstream’s org/project scope.'
+              : undefined
+          }
+        >
+          <Input
+            aria-label="OpenAI admin API key"
+            type="password"
+            className={`${INPUT_SM_CLASS} font-mono`}
+            placeholder="sk-admin-..."
+            autoComplete="off"
+            value={orgKeyInput}
+            disabled={busy}
+            onChange={(e) => setOrgKeyInput(e.target.value)}
+          />
+        </Field>
+        <div className="flex justify-end gap-2 pt-2">
+          <Button size="sm" disabled={busy} onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            loading={busy}
+            data-testid="openai-org-key-drawer-save"
+            onClick={() => void saveOpenaiOrgReportingKey()}
+          >
+            Save reporting key
+          </Button>
+        </div>
+      </div>
+    </Drawer>
+  );
+}
+
+function VertexMonitoringHint({
+  projectId,
+  serviceAccountEmail,
+}: {
+  projectId?: string | null;
+  serviceAccountEmail?: string | null;
+}) {
+  const [copied, setCopied] = useState(false);
+  const iamHref = projectId
+    ? `https://console.cloud.google.com/iam-admin/iam?project=${encodeURIComponent(projectId)}`
+    : 'https://console.cloud.google.com/iam-admin/iam';
+  const gcloudCmd =
+    projectId && serviceAccountEmail
+      ? `gcloud projects add-iam-policy-binding ${projectId} --member="serviceAccount:${serviceAccountEmail}" --role="roles/monitoring.viewer"`
+      : projectId
+        ? `gcloud projects add-iam-policy-binding ${projectId} --member="serviceAccount:<SA_EMAIL>" --role="roles/monitoring.viewer"`
+        : null;
+  return (
+    <div className="flex flex-col gap-2 rounded-sm bg-overlay-3 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-text-muted">
+        <span>
+          Grant{' '}
+          <code className="rounded-xs bg-overlay-3 px-1 font-mono text-data text-text">
+            roles/monitoring.viewer
+          </code>{' '}
+          for Cloud Monitoring metrics.
+        </span>
+        <ConsoleLink href={iamHref}>Open GCP IAM</ConsoleLink>
+      </div>
+      {gcloudCmd ? (
+        <div className="flex items-center gap-2">
+          <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap rounded-xs bg-bg px-2 py-1 font-mono text-data text-text-muted">
+            {gcloudCmd}
+          </code>
+          <Button
+            size="sm"
+            variant="ghost"
+            iconLeft={copied ? <Check /> : <Copy />}
+            onClick={() => {
+              void copyText(gcloudCmd).then((ok) => {
+                if (ok) {
+                  setCopied(true);
+                  window.setTimeout(() => setCopied(false), 2000);
+                } else {
+                  toast.error('Could not copy command');
+                }
+              });
+            }}
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -326,12 +892,43 @@ export function ApiUsageCard({
   monthError = null,
   usageModeShown = false,
   vertexBillingHref,
+  wifBillingRecovery,
   setupProgress,
   setupAction,
   creditGrant = null,
   upstreamId,
+  upstreamSpecRevision,
   canEditBudget = false,
+  openaiOrgId = null,
+  openaiProjectId = null,
+  isVertexWif = false,
+  vertexProjectId = null,
+  vertexServiceAccountEmail = null,
+  onReplaceKey,
+  onSwitchToWif,
+  onEditEndpoint,
+  onRecheckKey,
+  openaiDrawerOpen: controlledOpenaiDrawerOpen,
+  onOpenaiDrawerOpenChange,
+  budgetEditorOpen,
+  onBudgetEditorOpenChange,
 }: Props) {
+  const can = useOrdinaryPermission();
+  const canUpdateOpenaiOrgKey = can('openai_org_credential:update');
+  const canBindOpenaiOrgScope = can('upstreams:update');
+  const [ownOpenaiDrawerOpen, setOwnOpenaiDrawerOpen] = useState(false);
+  const openaiDrawerOpen = controlledOpenaiDrawerOpen ?? ownOpenaiDrawerOpen;
+  const setOpenaiDrawerOpen = (next: boolean) => {
+    setOwnOpenaiDrawerOpen(next);
+    onOpenaiDrawerOpenChange?.(next);
+  };
+  const [ownBudgetOpen, setOwnBudgetOpen] = useState(false);
+  const isBudgetOpen = budgetEditorOpen ?? ownBudgetOpen;
+  const setBudgetOpen = (next: boolean) => {
+    setOwnBudgetOpen(next);
+    onBudgetEditorOpenChange?.(next);
+  };
+  const [anthropicFixOpen, setAnthropicFixOpen] = useState(false);
   const showLoading = data === undefined && isLoading;
   const chartId = useChartId();
 
@@ -445,17 +1042,15 @@ export function ApiUsageCard({
     estimated && !nativeProvider && provenance?.pending_first_report === true;
   // A background refetch failed while the previous answer stays on screen.
   const notRefreshed = month !== undefined && monthError !== null;
-  const nativeBillingStop = nativeProvider && month?.billing_stop != null;
-  const monthState =
-    provenance?.source === 'estimated'
-      ? month?.pricing_completeness
-      : undefined;
-  const monthQualifier =
-    monthState && month ? pricingQualifier(month) : undefined;
 
   // The header holds only the provenance badge; chart controls sit in the
   // toolbar row above the chart. While the first report is on its way the
   // description says so instead of an Estimated badge contradicting Access.
+  const reportFailureBadgeLabel =
+    estimated && (reportState === 'denied' || reportState === 'failed')
+      ? `Reporting ${REPORT_STATE_LABEL[reportState].toLowerCase()}`
+      : null;
+
   const singleAfterBadgeLabel = reported
     ? stale
       ? 'Last report'
@@ -467,28 +1062,76 @@ export function ApiUsageCard({
         : reportState && reportState !== 'estimated'
           ? REPORT_STATE_LABEL[reportState]
           : null;
-  const goToUsageMode = () => {
+
+  const handleGetReportedUsage = () => {
+    if (provenance?.fix === 'non_anthropic_base_url' && onEditEndpoint) {
+      onEditEndpoint();
+      const row = document.querySelector<HTMLElement>(
+        '[data-testid="upstream-endpoint-row"]',
+      );
+      row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      return;
+    }
+    if (
+      effectiveProvider === 'anthropic' &&
+      (provenance?.key_class === 'workspace_bound' ||
+        provenance?.fix === 'key_workspace_scoped_usage_unavailable' ||
+        provenance?.fix === 'role_insufficient') &&
+      (onReplaceKey || onSwitchToWif || onRecheckKey)
+    ) {
+      setAnthropicFixOpen((prev) => !prev);
+      return;
+    }
     const row = document.querySelector<HTMLElement>(
       '[data-testid="api-key-usage-mode"]',
     );
-    row?.scrollIntoView({ block: 'center' });
+    row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
     row?.focus();
   };
 
-  const action =
+  const showOpenaiOrgCta =
     estimated &&
-    !pendingFirstReport &&
-    usageModeShown &&
-    provenance?.provider !== 'xai' &&
-    provider !== 'xai' ? (
-      <button
+    effectiveProvider === 'openai' &&
+    reportState !== 'not_applicable';
+
+  const action = showOpenaiOrgCta ? (
+    canUpdateOpenaiOrgKey ? (
+      <SdkButton
         type="button"
         className={buttonClassName('ghost', 'sm')}
-        onClick={goToUsageMode}
+        data-testid="openai-get-reported-usage-btn"
+        onClick={() => setOpenaiDrawerOpen(!openaiDrawerOpen)}
       >
         Get reported usage
-      </button>
-    ) : undefined;
+      </SdkButton>
+    ) : (
+      <Hint label="Requires openai_org_credential:update permission to configure OpenAI reported usage.">
+        <span>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled
+            data-testid="openai-get-reported-usage-btn"
+          >
+            Get reported usage
+          </Button>
+        </span>
+      </Hint>
+    )
+  ) : estimated &&
+    !pendingFirstReport &&
+    usageModeShown &&
+    reportState !== 'not_applicable' &&
+    effectiveProvider !== 'xai' &&
+    effectiveProvider !== 'gemini' ? (
+    <SdkButton
+      type="button"
+      className={buttonClassName('ghost', 'sm')}
+      onClick={handleGetReportedUsage}
+    >
+      Get reported usage
+    </SdkButton>
+  ) : undefined;
 
   // What the figures are and whose they are. Key status and the fix that
   // makes usage reported belong to the pane notice and Access.
@@ -539,17 +1182,19 @@ export function ApiUsageCard({
     <DetailSection
       span="full"
       data-testid="api-usage-card"
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span>API usage</span>
-          {estimated && setupProgress ? (
-            setupProgress
-          ) : singleAfterBadgeLabel ? (
+      title="API usage"
+      titleAddon={
+        <>
+          {singleAfterBadgeLabel ? (
             <Badge>{singleAfterBadgeLabel}</Badge>
           ) : null}
+          {reportFailureBadgeLabel ? (
+            <Badge tone="warn">{reportFailureBadgeLabel}</Badge>
+          ) : null}
+          {estimated && setupProgress ? setupProgress : null}
           {notRefreshed ? <Badge>Not refreshed</Badge> : null}
           <HelpIcon label="API usage provenance" text={afterHelpText} />
-        </span>
+        </>
       }
       description={
         pendingFirstReport ? 'Reported figures arrive within 5 min' : undefined
@@ -557,106 +1202,152 @@ export function ApiUsageCard({
       action={estimated && setupAction ? setupAction : action}
     >
       <div className="flex flex-col gap-4">
-        {nativeProvider && !nativeBillingStop ? (
-          <div className="flex flex-col gap-2">
-            <p className="text-caption text-text-faint">This month (UTC)</p>
-            {monthLoading && !month ? (
-              <Skeleton className="h-5 w-40" />
-            ) : (
-              <dl
-                className={
-                  creditGrant && !creditGrant.superseded_by_billing_stop
-                    ? 'grid grid-cols-2 gap-4 @md:grid-cols-3'
-                    : 'grid grid-cols-2 gap-4'
-                }
-              >
-                <div>
-                  <dt className="text-caption text-text-faint">Tokens used</dt>
-                  <dd className="text-body font-medium tabular-nums">
-                    {month ? month.tokens.toLocaleString() : 'No reading'}
-                  </dd>
-                </div>
-                <div className="border-l border-subtle pl-4">
-                  <dt className="text-caption text-text-faint">
-                    Cost at list price
-                  </dt>
-                  <dd className="text-body font-medium tabular-nums">
-                    {month
-                      ? isIndeterminatePricing(monthState)
-                        ? '—'
-                        : fmtUsd(month.cost_usd_micros)
-                      : 'No reading'}
-                  </dd>
-                  {isIndeterminatePricing(monthState) ||
-                  monthState === 'partial' ? (
-                    <dd className="text-caption text-text-faint">
-                      {monthQualifier}
-                    </dd>
-                  ) : null}
-                </div>
-                {creditGrant && !creditGrant.superseded_by_billing_stop ? (
-                  <div className="col-span-2 border-t border-border-row pt-3 @md:col-span-1 @md:border-l @md:border-t-0 @md:border-subtle @md:pl-4 @md:pt-0">
-                    <dt className="text-caption text-text-faint">
-                      Est. remaining
-                    </dt>
-                    <dd
-                      className="text-body font-medium tabular-nums text-text"
-                      data-testid="credit-grant-remaining"
-                    >
-                      {fmtUsdCents(creditGrant.estimated_remaining_usd_micros)}{' '}
-                      est. remaining
-                    </dd>
-                    <dd className="text-caption text-text-muted">
-                      {formatCreditGrantSub(
-                        creditGrant,
-                        provenance?.source === 'reported'
-                          ? 'Reported'
-                          : 'Estimated',
-                      )}
-                    </dd>
-                  </div>
-                ) : null}
-              </dl>
-            )}
-            {monthError ? (
-              <p role="alert" className="text-caption text-warn-text">
-                {month ? 'Usage not refreshed' : 'Usage unavailable'}
-              </p>
-            ) : null}
-            {effectiveProvider === 'gemini' && !vertexBillingHref ? (
-              <a
-                className={QUIET_LINK_CLASS}
-                href="https://aistudio.google.com/docs/billing#monitor-usage"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Gemini usage and billing in AI Studio
-              </a>
-            ) : vertexBillingHref ? (
-              <a
-                className={QUIET_LINK_CLASS}
-                href={vertexBillingHref}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Google Cloud credits and billing
-              </a>
-            ) : null}
-          </div>
-        ) : (
-          <CreditStrip
-            provider={provider}
-            month={month}
-            provenance={provenance}
-            creditGrant={creditGrant}
-            isLoading={monthLoading}
-            loadError={monthError}
+        {openaiDrawerOpen && canUpdateOpenaiOrgKey ? (
+          <OpenAiReportingDrawer
+            open={openaiDrawerOpen}
+            onOpenChange={setOpenaiDrawerOpen}
+            initialOrgId={openaiOrgId}
+            initialProjectId={openaiProjectId}
+            upstreamId={upstreamId}
+            upstreamSpecRevision={upstreamSpecRevision}
+            canBindScope={canBindOpenaiOrgScope}
+            isWif={effectiveProvider === 'openai' && !usageModeShown}
           />
-        )}
-        {canEditBudget && upstreamId ? (
+        ) : null}
+        {anthropicFixOpen && estimated ? (
+          <div
+            className="flex flex-col gap-2.5 rounded-sm bg-overlay-3 p-3"
+            data-testid="anthropic-reported-usage-panel"
+          >
+            {provenance?.key_class === 'workspace_bound' ||
+            provenance?.fix === 'key_workspace_scoped_usage_unavailable' ? (
+              <>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-body-sm font-medium text-text">
+                      Workspace-bound keys cannot read Anthropic usage reports
+                    </p>
+                    <p className="mt-0.5 text-caption text-text-muted">
+                      Replace with an All workspaces key, or switch to Workload
+                      identity (WIF) with{' '}
+                      <code className="font-mono text-data">org:admin</code>.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {onReplaceKey ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      iconLeft={<KeyRound />}
+                      onClick={() => {
+                        setAnthropicFixOpen(false);
+                        onReplaceKey();
+                      }}
+                    >
+                      Replace key
+                    </Button>
+                  ) : null}
+                  {onSwitchToWif ? (
+                    <Button
+                      size="sm"
+                      iconLeft={<Fingerprint />}
+                      onClick={() => {
+                        setAnthropicFixOpen(false);
+                        onSwitchToWif();
+                      }}
+                    >
+                      Switch to WIF
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAnthropicFixOpen(false)}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div>
+                  <p className="text-body-sm font-medium text-text">
+                    Admin role required for Anthropic usage reports
+                  </p>
+                  <p className="mt-0.5 text-caption text-text-muted">
+                    Set the linked account’s organization role to{' '}
+                    <strong>Admin</strong> in Anthropic Console, then re-check.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ConsoleLink href={CONSOLE_MEMBERS_URL}>
+                    Open Console Members
+                  </ConsoleLink>
+                  {onRecheckKey ? (
+                    <Button size="sm" onClick={onRecheckKey}>
+                      Re-check
+                    </Button>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAnthropicFixOpen(false)}
+                  >
+                    Dismiss
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : null}
+        <CreditStrip
+          provider={effectiveProvider}
+          month={month}
+          provenance={provenance}
+          creditGrant={null}
+          isLoading={monthLoading}
+          loadError={monthError}
+          wifRecovery={wifBillingRecovery}
+          vertexBillingHref={vertexBillingHref}
+          balanceAction={
+            canEditBudget && upstreamId && !creditGrant && !isBudgetOpen ? (
+              <SdkButton
+                type="button"
+                className="text-caption text-accent-text underline underline-offset-2 focus-visible:outline-2 focus-visible:outline-accent"
+                data-testid="edit-credit-budget-btn"
+                onClick={() => setBudgetOpen(true)}
+              >
+                Track credit grant
+              </SdkButton>
+            ) : undefined
+          }
+        />
+        {!month?.billing_stop && month?.last_billing_rejection ? (
+          <LastBillingRejection rejection={month.last_billing_rejection} />
+        ) : null}
+        {isVertexWif && !reported ? (
+          <VertexMonitoringHint
+            projectId={vertexProjectId}
+            serviceAccountEmail={vertexServiceAccountEmail}
+          />
+        ) : null}
+        {creditGrant && !creditGrant.superseded_by_billing_stop ? (
+          <CreditGrantWell
+            grant={creditGrant}
+            sourceLabel={reported ? 'Reported' : 'Estimated'}
+            canEdit={canEditBudget && Boolean(upstreamId) && !isBudgetOpen}
+            onEdit={() => setBudgetOpen(true)}
+          />
+        ) : null}
+        {canEditBudget &&
+        upstreamId &&
+        (isBudgetOpen || creditGrant?.superseded_by_billing_stop) ? (
           <CreditBudgetEditor
             upstreamId={upstreamId}
             creditGrant={creditGrant}
+            open={isBudgetOpen}
+            onOpenChange={setBudgetOpen}
           />
         ) : null}
         <div className="flex flex-col gap-3 border-t border-border-row pt-4">

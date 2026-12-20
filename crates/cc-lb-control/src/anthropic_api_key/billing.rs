@@ -18,6 +18,9 @@ pub enum BillingStopKind {
     OpenaiOrganizationSpendLimitExceeded,
     OpenaiProjectSpendLimitExceeded,
     OpenaiOrganizationUsageLimitExceeded,
+    OpenaiApiKeySpendLimitExceeded,
+    OpenaiInsufficientQuota,
+    GeminiBillingDisabled,
     GeminiPaymentRequired,
     GeminiFailedPrecondition,
     XaiSpendingLimit,
@@ -39,6 +42,9 @@ impl BillingStopKind {
             Self::OpenaiOrganizationUsageLimitExceeded => {
                 "openai_organization_usage_limit_exceeded"
             }
+            Self::OpenaiApiKeySpendLimitExceeded => "openai_api_key_spend_limit_exceeded",
+            Self::OpenaiInsufficientQuota => "openai_insufficient_quota",
+            Self::GeminiBillingDisabled => "gemini_billing_disabled",
             Self::GeminiPaymentRequired => "gemini_payment_required",
             Self::GeminiFailedPrecondition => "gemini_failed_precondition",
             Self::XaiSpendingLimit => "xai_spending_limit",

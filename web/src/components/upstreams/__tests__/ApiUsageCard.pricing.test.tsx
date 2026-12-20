@@ -391,7 +391,7 @@ describe('ApiUsageCard estimated pricing', () => {
       );
       expect(
         screen.getByText('Cost at list price').parentElement?.textContent,
-      ).toContain(figure);
+      ).toContain(figure === '—' ? '—' : figure.replace(/00$/, ''));
       expect(screen.getByText(caption)).toBeDefined();
       expect(screen.getByTestId('api-usage-legend-slot').textContent).toContain(
         figure,
@@ -498,7 +498,7 @@ describe('ApiUsageCard estimated pricing', () => {
     expect(chartTimestamps()).toEqual([0, 60, 120]);
     expect(plottedValues()).toEqual([2.5, undefined, undefined]);
     expect(screen.getByText('List price unavailable').className).toBe(
-      'text-caption text-text-faint',
+      'text-caption text-text-muted',
     );
     const cost = screen.getByText('Cost at list price').parentElement;
     expect(cost?.textContent).toContain('—');
@@ -524,10 +524,10 @@ describe('ApiUsageCard estimated pricing', () => {
     );
     expect(
       screen.getByText('Cost at list price').parentElement?.textContent,
-    ).toContain('$2.5000');
+    ).toContain('$2.50');
     expect(
       screen.getByText('Cost at list price').parentElement?.textContent,
-    ).not.toContain('$2.5000+');
+    ).not.toContain('$2.50+');
     expect(screen.getByText('Partly priced')).toBeDefined();
   });
   it('keeps provider-reported org bucket values unchanged', () => {
@@ -543,7 +543,7 @@ describe('ApiUsageCard estimated pricing', () => {
     expect(screen.queryByText('Price unknown')).toBeNull();
     expect(
       screen.getByText('Cost at list price').parentElement?.textContent,
-    ).toContain('$0.0000');
+    ).toContain('$0.00');
   });
   it.each(['known_zero', 'unmetered'] as const)(
     'preserves the fully classified %s estimated zero',
@@ -573,7 +573,7 @@ describe('ApiUsageCard estimated pricing', () => {
       );
       expect(
         screen.getByText('Cost at list price').parentElement?.textContent,
-      ).toContain('$0.0000');
+      ).toContain('$0.00');
       expect(screen.getByTestId('api-usage-legend-slot').textContent).toContain(
         '$0.0000',
       );

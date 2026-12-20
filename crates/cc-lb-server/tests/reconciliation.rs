@@ -57,6 +57,35 @@ async fn storage_fixture() -> (tempfile::TempDir, Arc<Storage>) {
     (dir, storage)
 }
 
+#[tokio::test]
+async fn model_support_crosses_replicas_but_not_credential_replacement() {
+    use cc_lb_control::model_support::{ModelSupport, Support, persist, restore};
+    let (_dir, db) = storage_fixture().await;
+    let mut record = UpstreamRecord {
+        id: Uuid::new_v4(),
+        enabled: true,
+        kind: UpstreamKind::GeminiApiKey,
+        revision: 1,
+        ..Default::default()
+    };
+    let scheduler = ModelSupport::default();
+    let proxy = ModelSupport::default();
+    let path = "/v1beta/models/example:generateContent";
+    let assess = |record: &UpstreamRecord| proxy.assess(record, "example", path, None, 100);
+    for (time, method, expected) in [
+        (80, "embedContent", Support::Unsupported),
+        (90, "generateContent", Support::Supported),
+    ] {
+        scheduler.observe_catalog(&record, &serde_json::json!({"models":[{"name":"models/example","supportedGenerationMethods":[method]}]}), time);
+        persist(db.as_ref(), &record, &scheduler).await.unwrap();
+        restore(db.as_ref(), std::slice::from_ref(&record), &proxy).await;
+        assert_eq!(assess(&record), Some(expected));
+    }
+    record.owner_epoch += 1;
+    restore(db.as_ref(), std::slice::from_ref(&record), &proxy).await;
+    assert_eq!(assess(&record), None);
+}
+
 fn stores(storage: Arc<Storage>) -> Arc<Stores> {
     Arc::new(Stores {
         upstreams: storage.clone(),
@@ -71,6 +100,7 @@ fn stores(storage: Arc<Storage>) -> Arc<Stores> {
         organization_metadata: storage.clone(),
         plan_tiers: storage.clone(),
         prompt_cache_observations: storage.clone(),
+        meta: storage.clone(),
         anthropic_compatibility_kv: storage,
         audit: None,
         federation: None,
@@ -550,6 +580,7 @@ async fn revision_hash_changes_when_oauth_becomes_reconnect_required() {
 
 #[tokio::test]
 async fn cancel_during_tick_is_graceful() {
+    let (_dir, storage) = storage_fixture().await;
     let blocking_store = Arc::new(BlockingUpstreamStore::default());
     let blocking_stores = Arc::new(Stores {
         upstreams: blocking_store.clone(),
@@ -564,11 +595,11 @@ async fn cancel_during_tick_is_graceful() {
         organization_metadata: Arc::new(EmptyOrganizationMetadataStore),
         plan_tiers: Arc::new(EmptyPlanTierStore),
         prompt_cache_observations: Arc::new(EmptyPromptCacheObservationStore),
+        meta: storage.clone(),
         anthropic_compatibility_kv: Arc::new(EmptyCompatibilityKvStore),
         audit: None,
         federation: None,
     });
-    let (_dir, storage) = storage_fixture().await;
     let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("engine build"));
     let real_stores = stores(storage);
     let data_dir = tempfile::tempdir().expect("tempdir");

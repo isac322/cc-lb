@@ -221,6 +221,7 @@ impl ProxyHarness {
             organization_metadata: self.storage.clone(),
             plan_tiers: self.storage.clone(),
             prompt_cache_observations: self.storage.clone(),
+            meta: self.storage.clone(),
             anthropic_compatibility_kv: self.storage.clone(),
             audit: Some(self.storage.clone()),
             federation: None,

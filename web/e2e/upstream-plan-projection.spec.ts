@@ -1,5 +1,6 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
+import { catalogWithoutWif } from './upstreamCatalog';
 
 const NOW = new Date('2026-12-10T12:00:00Z');
 const KEY_ID = 'static-key';
@@ -72,6 +73,8 @@ async function installFixtures(page: Page) {
         });
       case '/admin/health':
         return json({ status: 'ok', version: 'fixture', uptime_secs: 1 });
+      case '/admin/v1/upstreams/catalog':
+        return json(catalogWithoutWif);
       case '/admin/v1/upstreams':
         return json({
           upstreams: fleet.map((entry) =>
@@ -174,6 +177,8 @@ for (const viewport of [
     await expect(row(LATE_ID).getByText('Subscription', { exact: true })).toBeVisible();
     expect(metadataGets).toEqual([]);
 
+    const sdk = uiSdkFor(page);
+    const searchTarget = { component: 'input', label: 'Search upstreams' };
     const search = page.getByPlaceholder('Search upstreams', { exact: true });
     await search.fill('ChatGPT Pro 200');
     await expect(list.getByRole('button')).toHaveCount(1);
@@ -191,12 +196,39 @@ for (const viewport of [
     await expect(search).toHaveValue(LATE_PLAN);
     expect(metadataGets).toEqual([]);
 
+    const searchControls = await sdk.read(searchTarget);
+    expect(searchControls).toMatchObject([
+      { actions: expect.arrayContaining(['setValue']) },
+    ]);
+    const ref = searchControls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...searchTarget, ref },
+      action: 'setValue',
+      args: ['ChatGPT Pro 200'],
+    })).toEqual({ ok: true });
+    await expect(search).toHaveValue('ChatGPT Pro 200');
+    await expect(row(REGULAR_ID)).toBeVisible();
+    await expect(row(LATE_ID)).toHaveCount(0);
+    await expect(list.getByRole('button')).toHaveCount(1);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'input', key: 'value', source: 'agent',
+    }));
+    await search.fill(LATE_PLAN);
+    await expect(row(LATE_ID).getByText(LATE_PLAN, { exact: true })).toBeVisible();
+    expect(metadataGets).toEqual([]);
+
     if (mobile) {
       await page.getByRole('button', { name: 'Open command palette' }).click();
     } else {
       await page.keyboard.press('Control+k');
     }
     const palette = page.getByRole('dialog', { name: 'Command palette' });
+    const openPalette = {
+      component: 'dialog',
+      label: 'Command palette',
+      state: { open: true },
+    };
+    await expect.poll(() => sdk.read(openPalette)).toHaveLength(1);
     const paletteSearch = palette.getByPlaceholder('Search resources or run commands…');
     await paletteSearch.fill('East workspace');
     await expect(palette.getByRole('option', { name: /East workspace/ })).toContainText('ChatGPT Pro 200');
@@ -207,6 +239,7 @@ for (const viewport of [
 
     await result.click();
     await expect(palette).toBeHidden();
+    await expect.poll(() => sdk.read(openPalette)).toHaveLength(0);
     const detail = page.getByTestId('upstream-detail-pane');
     await expect(detail.getByText(LATE_EMAIL, { exact: true })).toBeVisible();
     expect(metadataGets).toEqual([LATE_ID]);

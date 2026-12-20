@@ -125,6 +125,8 @@ pub trait DynamicViewRebinder: Send + Sync {
 
 #[derive(Clone, Default)]
 pub struct AdminPorts {
+    /// Only the combined process can check the serving identity locally.
+    pub local_wif_recheck: bool,
     pub warmup: Option<Arc<dyn WarmupPort>>,
     pub subscription_quota_ingestion: Option<Arc<dyn SubscriptionQuotaIngestionPort>>,
     pub replica_identity: Option<ReplicaIdentity>,

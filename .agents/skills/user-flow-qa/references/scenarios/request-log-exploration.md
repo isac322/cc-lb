@@ -70,7 +70,7 @@ only at request termination, and it never enters the billing or limit path.
 - A preset sends only canonical `since_unix_secs` and keeps live tail enabled.
 - Custom displays the effective configured timezone, requires both valid bounds,
   uses dashboard-styled `YYYY-MM-DD HH:mm` text inputs plus a date-only calendar
-  (Base UI popover at desktop width, Base UI Modal below 1024px) instead of
+  (UI SDK popover at desktop width, Modal below 1024px) instead of
   browser-native datetime controls, rejects
   nonexistent/ambiguous DST wall times and `since > until`, and disables live
   tail. Calendar picks preserve typed times (or default Since to `00:00` and

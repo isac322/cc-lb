@@ -3100,6 +3100,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
     let response = lifecycle
         .finish_success_response(
             upstream_response(StatusCode::OK, BUFFERED),
+            &UpstreamRecord::default(),
             Arc::new(TestSigner),
             false,
             false,

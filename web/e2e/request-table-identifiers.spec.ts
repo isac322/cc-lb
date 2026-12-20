@@ -1,5 +1,5 @@
-import { expect, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, test, uiSdkFor, type Page } from './ui-sdk';
 
 // Sanitized admin event shapes captured during dashboard QA (2026-11-15).
 // Provider/model/status values are independent of the table's layout helpers.
@@ -26,6 +26,16 @@ const history = [...rows, ...Array.from({ length: 30 }, (_, index) => ({
   ...rows[0], event_id: `history-${index}`, request_id: `history-${index}`,
 }))];
 
+const logsFilters = 'event_kind=all&since_unix_secs=1794683200&until_unix_secs=1794683300';
+
+function hasLogsFilters(page: Page, expected: string): boolean {
+  const { pathname, searchParams } = new URL(page.url());
+  const expectedParams = new URLSearchParams(expected);
+  searchParams.sort();
+  expectedParams.sort();
+  return pathname === '/logs' && searchParams.toString() === expectedParams.toString();
+}
+
 for (const theme of ['light', 'dark']) {
   for (const width of [390, 768, 1440]) {
     test(`request identifiers remain distinguishable at ${width}px ${theme}`, async ({ page }, testInfo) => {
@@ -48,7 +58,7 @@ for (const theme of ['light', 'dark']) {
         if (path === '/admin/v1/upstreams/oauth/status') return json({ upstreams: [] });
         return json({});
       });
-      await page.goto('/logs?event_kind=all&since_unix_secs=1794683200&until_unix_secs=1794683300');
+      await page.goto(`/logs?${logsFilters}`);
       await expect(page.getByRole('row', { name: 'View request captured-gemini', exact: true })).toBeVisible();
       await page.evaluate(() => document.fonts.ready);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -77,6 +87,9 @@ for (const theme of ['light', 'dark']) {
           await expect(drawer.getByText(row.upstream_name, { exact: true }).first()).toBeVisible();
           await page.keyboard.press('Escape');
           await expect(drawer).toHaveCount(0);
+          if (!hasLogsFilters(page, logsFilters)) {
+            throw new Error('Closing Request detail changed Logs filters');
+          }
           continue;
         }
         // DOM text and title alone do not prove that the operator can read it.
@@ -138,6 +151,12 @@ for (const theme of ['light', 'dark']) {
         await expect(mark).toBeVisible();
         await expect.poll(() => mark.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
       }
+      const sdk = uiSdkFor(page);
+      await expect.poll(() => sdk.read({
+        component: 'select',
+        label: 'Harness',
+        state: { open: true },
+      })).toHaveLength(1);
       const codex = page.getByRole('option', { name: 'Codex', exact: true });
       const src = await codex.locator('img').getAttribute('src');
       await Promise.all([
@@ -148,15 +167,37 @@ for (const theme of ['light', 'dark']) {
         codex.click(),
       ]);
       await expect(legacyRow).toHaveCount(0);
+      await expect.poll(() => sdk.read({
+        component: 'select',
+        label: 'Harness',
+        state: { open: false, value: 'codex' },
+      })).toHaveLength(1);
       await codexRow.click();
       const detail = page.getByRole('dialog', { name: 'Request detail' });
       await expect(detail.getByText('Codex', { exact: true })).toBeVisible();
       await expect(detail.locator(`img[src="${src}"]`)).toBeVisible();
       await expect(detail.getByText('2.1.3', { exact: true })).toBeVisible();
+      const openDetail = () => sdk.read({
+        component: 'dialog',
+        label: 'Request detail',
+        state: { open: true },
+      });
+      await expect.poll(openDetail).toHaveLength(1);
       await page.keyboard.press('Escape');
+      await expect.poll(openDetail).toHaveLength(0);
+      if (!hasLogsFilters(page, `${logsFilters}&harness=codex`)) {
+        throw new Error('Closing Request detail changed Logs filters with Harness selected');
+      }
       await page.getByRole('button', { name: 'Remove harness filter' }).click();
       await expect(legacyRow).toBeVisible();
       if (width === 1440 && theme === 'dark') {
+        const harness = { component: 'select', label: 'Harness' };
+        expect(await sdk.act({ target: harness, action: 'setValue', args: ['codex'] })).toEqual({ ok: true });
+        await expect(legacyRow).toHaveCount(0);
+        await expect(codexRow).toBeVisible();
+        await expect.poll(() => hasLogsFilters(page, `${logsFilters}&harness=codex`)).toBe(true);
+        await page.getByRole('button', { name: 'Remove harness filter' }).click();
+        await expect(legacyRow).toBeVisible();
         await page.getByRole('combobox', { name: 'Session', exact: true }).click();
         await Promise.all([
           page.waitForRequest((request) => {

@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { AlertTriangle, ArrowLeft } from 'lucide-react';
 import { type CSSProperties, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../../../lib/api';
@@ -608,7 +609,7 @@ function TimeRailGap({
             index < points.length - 1 ? points[index + 1].pct - point.pct : 100,
           );
           return (
-            <button
+            <SdkButton
               key={point.id}
               type="button"
               data-rail-point={point.id}
@@ -668,7 +669,7 @@ function TimeRailGap({
                   )}
                 />
               )}
-            </button>
+            </SdkButton>
           );
         })}
         {activePoint ? (

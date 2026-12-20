@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import preflightOkOrg from './__contract__/preflight_ok_org.json';
 import {
   API_KEY_ACCESS_NOT_CHECKED,
   ApiError,
@@ -7,6 +8,7 @@ import {
   fetchWithAuth,
   preflightWifCandidate,
   RequestEventPartialSchema,
+  recheckWif,
   UpstreamSchema,
   WifCandidatePreflightResponseSchema,
 } from './api';
@@ -40,6 +42,121 @@ function stubAbortableFetch(): void {
     }),
   );
 }
+
+describe('saved WIF re-check in integrated mode', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('recognizes a verified exchange even when the provider rejects inference', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(
+        Response.json({
+          ...preflightOkOrg,
+          verdict: 'rejected',
+          wif_exchange_verified: true,
+        }),
+      ),
+    );
+    await expect(
+      recheckWif('saved-wif', new AbortController().signal),
+    ).resolves.toBe('ok');
+  });
+});
+
+describe('saved WIF re-check in split mode', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('waits for the matching receipt and ignores an older successful check', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { recheck_id: 'wanted', status: 'pending' },
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ wif_recheck: { recheck_id: 'older', status: 'ok' } }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          wif_recheck: { recheck_id: 'wanted', status: 'pending' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          wif_recheck: { recheck_id: 'wanted', status: 'rejected' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const finished = vi.fn();
+    const result = recheckWif('saved-wif', new AbortController().signal).then(
+      finished,
+    );
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(finished).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await result;
+    expect(finished).toHaveBeenCalledWith('rejected');
+    expect(
+      fetchMock.mock.calls.map(([url, init]) => [url, init.method]),
+    ).toEqual([
+      ['/admin/v1/upstreams/saved-wif/preflight', 'POST'],
+      ['/admin/v1/upstreams/saved-wif?recheck_id=wanted', 'GET'],
+      ['/admin/v1/upstreams/saved-wif?recheck_id=wanted', 'GET'],
+      ['/admin/v1/upstreams/saved-wif?recheck_id=wanted', 'GET'],
+    ]);
+  });
+
+  it('returns a superseded receipt without waiting for the polling deadline', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { recheck_id: 'wanted', status: 'pending' },
+          { status: 202 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          wif_recheck: { recheck_id: 'wanted', status: 'superseded' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const result = expect(
+      recheckWif('saved-wif', new AbortController().signal),
+    ).resolves.toBe('superseded');
+    await vi.advanceTimersByTimeAsync(1_000);
+    await result;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops polling when the operator leaves the surface', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json(
+          { recheck_id: 'wanted', status: 'pending' },
+          { status: 202 },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const controller = new AbortController();
+    const result = expect(
+      recheckWif('saved-wif', controller.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(3_000);
+    await result;
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('fetchWithAuth', () => {
   beforeEach(() => {

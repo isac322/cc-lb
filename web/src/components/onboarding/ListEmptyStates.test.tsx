@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { UpstreamsListEmpty } from './ListEmptyStates';
 
 afterEach(() => {
@@ -23,6 +24,16 @@ describe('UpstreamsListEmpty', () => {
     });
     expect(newUpstreamButton).toBeDefined();
     fireEvent.click(newUpstreamButton);
+    expect(onCreate).toHaveBeenCalledOnce();
+  });
+
+  it('hands an SDK Create action to the same upstream setup flow', async () => {
+    const sdk = createSdkTestAgent();
+    const onCreate = vi.fn();
+    render(<UpstreamsListEmpty onCreate={onCreate} />);
+
+    const [create] = await sdk.query({ kind: 'button', text: 'New upstream' });
+    await sdk.act([{ ref: create!.ref, action: 'press' }]);
     expect(onCreate).toHaveBeenCalledOnce();
   });
 });

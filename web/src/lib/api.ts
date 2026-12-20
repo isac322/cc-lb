@@ -1132,6 +1132,7 @@ export const ApiKeyAccessSchema = z.object({
     .enum(['configured', 'admin_resolved', 'unverified'])
     .nullable()
     .optional(),
+  openai_org_id: z.string().nullable().optional(),
   provider_report_state: ProviderReportStateSchema.nullable().optional(),
   /** Redacted backend metadata; never rendered as raw provider output. */
   provider_report_status_metadata: z.string().nullable().optional(),
@@ -1281,6 +1282,106 @@ export async function recheckApiKey(
   );
 }
 
+const IntegratedWifRecheckSchema = PreflightWireResponseSchema.extend({
+  wif_exchange_verified: z.boolean().optional(),
+});
+
+const WifRecheckAcceptedSchema = z.object({
+  recheck_id: z.string(),
+  status: z.literal('pending'),
+});
+
+const WifRecheckStatusSchema = z.object({
+  recheck_id: z.string(),
+  status: z.enum(['pending', 'ok', 'rejected', 'unreachable', 'superseded']),
+});
+
+type WifRecheckResult = Exclude<
+  z.infer<typeof WifRecheckStatusSchema>['status'],
+  'pending'
+>;
+
+async function waitForWifRecheckPoll(
+  interval: number,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const abort = () => {
+    clearTimeout(timer);
+    reject(signal.reason);
+  };
+  const timer = setTimeout(() => {
+    signal.removeEventListener('abort', abort);
+    resolve();
+  }, interval);
+  signal.addEventListener('abort', abort, { once: true });
+  return promise;
+}
+
+/**
+ * Integrated mode responds with a preflight verdict. Split mode accepts the
+ * check for the proxy worker; only the matching receipt can finish this check.
+ */
+export async function recheckWif(
+  id: string,
+  signal: AbortSignal,
+): Promise<WifRecheckResult> {
+  const path = `/admin/v1/upstreams/${id}`;
+  const response = await postJson<unknown, Record<string, never>>(
+    `${path}/preflight`,
+    {},
+    { signal },
+  );
+  const accepted = WifRecheckAcceptedSchema.safeParse(response);
+  if (!accepted.success) {
+    const { verdict, wif_exchange_verified: exchanged } =
+      IntegratedWifRecheckSchema.parse(response);
+    if (exchanged ?? verdict === 'ok') return 'ok';
+    return verdict === 'unreachable' ? 'unreachable' : 'rejected';
+  }
+
+  const recheckId = accepted.data.recheck_id;
+  const receiptPath = `${path}?recheck_id=${encodeURIComponent(recheckId)}`;
+  const started = Date.now();
+  // Split receipts can stay pending for five minutes before the server expires them.
+  const deadline = started + 305_000;
+  while (Date.now() < deadline) {
+    await waitForWifRecheckPoll(
+      Date.now() - started < 10_000 ? 1_000 : 5_000,
+      signal,
+    );
+    const detail = await getJson<{ wif_recheck?: unknown }>(receiptPath, {
+      signal,
+    });
+    const receipt = WifRecheckStatusSchema.safeParse(detail.wif_recheck);
+    if (
+      receipt.success &&
+      receipt.data.recheck_id === recheckId &&
+      receipt.data.status !== 'pending'
+    ) {
+      return receipt.data.status;
+    }
+  }
+
+  throw new Error(
+    'The WIF check has not reported a result. Check again for the latest state.',
+  );
+}
+
+export function wifRecheckFailureMessage(
+  result: Exclude<WifRecheckResult, 'ok'>,
+): string {
+  switch (result) {
+    case 'rejected':
+      return 'Workload identity verification failed. Review the identity and provider exchange configuration.';
+    case 'unreachable':
+      return 'Could not reach the provider to verify workload identity. Try again.';
+    case 'superseded':
+      return 'This check no longer applies. Re-check the current configuration.';
+  }
+}
+
 /**
  * `GET /admin/v1/upstreams/{id}/workspaces`: 403 when listing is refused —
  * `workspace_list_denied` (role), or `non_anthropic_base_url` (custom host).
@@ -1353,11 +1454,7 @@ export interface UpstreamKeyUsageResponse extends DashboardUsageResponse {
   month: KeyUsageMonth;
 }
 
-/**
- * Why an API-key provider stopped serving requests for billing reasons,
- * classified from the latest terminal request event cc-lb logged for it.
- * Anthropic values retain their historical vocabulary and matching semantics.
- */
+/** Provider-safe reasons for active stops and historical billing rejections. */
 export const KeyBillingStopKindSchema = z.enum([
   'credits_exhausted',
   'billing_error',
@@ -1367,8 +1464,11 @@ export const KeyBillingStopKindSchema = z.enum([
   'openai_organization_spend_limit_exceeded',
   'openai_project_spend_limit_exceeded',
   'openai_organization_usage_limit_exceeded',
+  'openai_api_key_spend_limit_exceeded',
+  'openai_insufficient_quota',
   'gemini_payment_required',
   'gemini_failed_precondition',
+  'gemini_billing_disabled',
   'xai_spending_limit',
   'xai_zero_rpm',
 ]);
@@ -1388,6 +1488,13 @@ export interface KeyUsageMonth {
   unpriced_request_count?: number;
   unmetered_request_count?: number;
   billing_stop: {
+    kind: KeyBillingStopKind;
+    observed_at_unix_secs: number;
+    last_probe_at_unix_secs?: number;
+    next_probe_at_unix_secs?: number;
+  } | null;
+  /** Legacy WIF evidence only; not proof of a current routing stop. */
+  last_billing_rejection?: {
     kind: KeyBillingStopKind;
     observed_at_unix_secs: number;
   } | null;
@@ -1858,6 +1965,8 @@ export const UpstreamLinkSchema = z.object({
 });
 export type UpstreamLink = z.infer<typeof UpstreamLinkSchema>;
 
+export const WIF_RECONFIGURATION_REQUIRED = 'wif_reconfiguration_required';
+
 export const UpstreamSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -1878,6 +1987,8 @@ export const UpstreamSchema = z.object({
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
   key_hint: z.string().optional(),
+  openai_org_id: z.string().nullable().optional(),
+  openai_project_id: z.string().nullable().optional(),
   /** Inventory only, omitted without permission to read OAuth account status. */
   oauth_reconnect: OAuthReconnectProjectionSchema.optional(),
   /** Inventory only. Null means no known plan; omission also covers older servers. */

@@ -1,4 +1,7 @@
 import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import {
   ArrowUpRight,
   Copy,
@@ -1325,7 +1328,7 @@ export function FederationPage() {
                       const iCount =
                         identitiesByIssuerId.get(issuer.id)?.length ?? 0;
                       return (
-                        <button
+                        <SdkButton
                           key={issuer.id}
                           type="button"
                           aria-current={isSelected ? 'true' : undefined}
@@ -1375,18 +1378,18 @@ export function FederationPage() {
                               {shortIssuerHost(issuer.issuer_url)}
                             </span>
                           </div>
-                        </button>
+                        </SdkButton>
                       );
                     })}
                   </div>
                 ) : isSigningKeysSelected || isUnmatchedSelected ? (
-                  <button
+                  <SdkButton
                     type="button"
                     onClick={() => setSelectedPane(null)}
                     className="w-full rounded-sm border border-transparent px-3 py-2 text-left text-caption text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
                   >
                     Issuer setup (0 configured)
-                  </button>
+                  </SdkButton>
                 ) : null}
               </div>
 
@@ -1398,7 +1401,7 @@ export function FederationPage() {
                 {issuersInitialized &&
                 identitiesInitialized &&
                 unmatchedIdentities.length > 0 ? (
-                  <button
+                  <SdkButton
                     type="button"
                     aria-current={isUnmatchedSelected ? 'true' : undefined}
                     onClick={() => setSelectedPane(UNMATCHED_IDENTITIES_PANE)}
@@ -1425,9 +1428,9 @@ export function FederationPage() {
                         ? 'In latest 200 loaded · no matching issuer'
                         : 'Authority not tied to a configured issuer'}
                     </div>
-                  </button>
+                  </SdkButton>
                 ) : null}
-                <button
+                <SdkButton
                   type="button"
                   aria-current={isSigningKeysSelected ? 'true' : undefined}
                   onClick={() => setSelectedPane(SIGNING_KEYS_PANE)}
@@ -1470,7 +1473,7 @@ export function FederationPage() {
                       {activeSigningKey.algorithm}
                     </div>
                   ) : null}
-                </button>
+                </SdkButton>
               </div>
             </aside>
 
@@ -1543,7 +1546,7 @@ export function FederationPage() {
                                   '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
                                 )}
                               >
-                                <button
+                                <SdkButton
                                   type="button"
                                   aria-label={`Copy subject ID ${identity.subject}`}
                                   title={identity.subject}
@@ -1559,7 +1562,7 @@ export function FederationPage() {
                                     className="size-3 shrink-0"
                                     aria-hidden="true"
                                   />
-                                </button>
+                                </SdkButton>
                               </TableCell>
                               <TableCell
                                 className={cx(
@@ -1702,7 +1705,7 @@ export function FederationPage() {
                                   '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
                                 )}
                               >
-                                <button
+                                <SdkButton
                                   type="button"
                                   aria-label={`Copy signing key ID ${key.kid}`}
                                   title={key.kid}
@@ -1714,7 +1717,7 @@ export function FederationPage() {
                                     className="size-3 shrink-0"
                                     aria-hidden="true"
                                   />
-                                </button>
+                                </SdkButton>
                               </TableCell>
                               <TableCell
                                 className={cx(
@@ -1869,7 +1872,7 @@ export function FederationPage() {
                         <h2 className="text-title-page text-text">
                           {selectedIssuer.name}
                         </h2>
-                        <button
+                        <SdkButton
                           type="button"
                           aria-label={`Copy issuer ID ${selectedIssuer.id}`}
                           title={selectedIssuer.id}
@@ -1885,13 +1888,13 @@ export function FederationPage() {
                             className="size-3 shrink-0"
                             aria-hidden="true"
                           />
-                        </button>
+                        </SdkButton>
                         {!selectedIssuer.enabled ? (
                           <StatusBadge tone="neutral" label="Disabled" />
                         ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <button
+                        <SdkButton
                           type="button"
                           aria-label={`Copy issuer URL ${selectedIssuer.issuer_url}`}
                           title={selectedIssuer.issuer_url}
@@ -1907,7 +1910,7 @@ export function FederationPage() {
                             className="size-3 shrink-0"
                             aria-hidden="true"
                           />
-                        </button>
+                        </SdkButton>
                       </div>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -1943,7 +1946,7 @@ export function FederationPage() {
                       </div>
                       <div className="flex flex-wrap gap-1.5">
                         {selectedIssuer.audiences.map((aud) => (
-                          <button
+                          <SdkButton
                             key={aud}
                             type="button"
                             aria-label={`Copy audience ${aud}`}
@@ -1958,7 +1961,7 @@ export function FederationPage() {
                               className="size-3 shrink-0"
                               aria-hidden="true"
                             />
-                          </button>
+                          </SdkButton>
                         ))}
                       </div>
                     </div>
@@ -2194,7 +2197,7 @@ export function FederationPage() {
                                               {claim.key}
                                             </Badge>
                                           ) : (
-                                            <button
+                                            <SdkButton
                                               key={`${claim.key}:${claim.value}`}
                                               type="button"
                                               aria-label={`Copy ${claim.key} ${claim.value}`}
@@ -2217,7 +2220,7 @@ export function FederationPage() {
                                                   10,
                                                 )}
                                               </span>
-                                            </button>
+                                            </SdkButton>
                                           ),
                                         )}
                                       </div>
@@ -2390,7 +2393,7 @@ export function FederationPage() {
                                       '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
                                     )}
                                   >
-                                    <button
+                                    <SdkButton
                                       type="button"
                                       aria-label={`Copy subject ID ${identity.subject}`}
                                       title={identity.subject}
@@ -2413,7 +2416,7 @@ export function FederationPage() {
                                         className="size-3 shrink-0"
                                         aria-hidden="true"
                                       />
-                                    </button>
+                                    </SdkButton>
                                   </TableCell>
                                   <TableCell
                                     className={cx(
@@ -2517,7 +2520,7 @@ export function FederationPage() {
               </Notice>
             ) : null}
             <Field label="Display name">
-              <input
+              <Input
                 id="fed-issuer-name"
                 disabled={issuerPending}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2532,7 +2535,7 @@ export function FederationPage() {
               label="Issuer URL"
               hint="Must match the JWT iss claim exactly."
             >
-              <input
+              <Input
                 id="fed-issuer-url"
                 disabled={issuerPending}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2547,7 +2550,7 @@ export function FederationPage() {
               label="Accepted audiences"
               hint="Comma or newline separated values accepted in aud."
             >
-              <input
+              <Input
                 id="fed-issuer-audiences"
                 disabled={issuerPending}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2565,7 +2568,7 @@ export function FederationPage() {
               label="JWKS URI override (optional)"
               hint="Leave empty to resolve via OIDC Discovery (/.well-known/openid-configuration)."
             >
-              <input
+              <Input
                 id="fed-issuer-jwks-uri"
                 disabled={issuerPending}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2580,7 +2583,7 @@ export function FederationPage() {
               label="Proxy header (optional)"
               hint="Optional reverse-proxy IAP JWT header (for example cf-access-jwt-assertion or x-goog-iap-jwt-assertion) to authenticate proxy requests directly without token exchange."
             >
-              <input
+              <Input
                 id="fed-issuer-proxy-header"
                 disabled={issuerPending}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS, 'font-mono')}
@@ -2614,7 +2617,7 @@ export function FederationPage() {
                   label="Fallback subject claim (optional)"
                   hint="Optional claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Matches explicit_principal sub_exact rules with allow_fallback_subject enabled."
                 >
-                  <input
+                  <Input
                     id="fed-issuer-fallback-subject-claim"
                     disabled={issuerPending}
                     className={cx(
@@ -2636,8 +2639,9 @@ export function FederationPage() {
                   label="Inline JWKS JSON"
                   hint='Optional {"keys": [...]} JSON set. Avoids outbound JWKS HTTP fetches.'
                 >
-                  <textarea
+                  <Textarea
                     id="fed-issuer-inline-jwks"
+                    data-agent-secret=""
                     disabled={issuerPending}
                     className={cx(
                       INPUT_CLASS,
@@ -2788,7 +2792,7 @@ export function FederationPage() {
             ) : null}
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Rule name">
-                <input
+                <Input
                   id="fed-rule-name"
                   disabled={rulePending}
                   className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2911,7 +2915,7 @@ export function FederationPage() {
                     />
                   </Field>
                   <Field label="JIT name prefix (optional)">
-                    <input
+                    <Input
                       id="fed-rule-jit-prefix"
                       disabled={rulePending}
                       className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2930,7 +2934,7 @@ export function FederationPage() {
                   label="Default allowed models (optional)"
                   hint="Comma-separated model globs; empty inherits unrestricted."
                 >
-                  <input
+                  <Input
                     id="fed-rule-jit-models"
                     disabled={rulePending}
                     className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2979,7 +2983,7 @@ export function FederationPage() {
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="sub exact">
-                <input
+                <Input
                   id="fed-rule-sub-exact"
                   disabled={rulePending}
                   className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -2991,7 +2995,7 @@ export function FederationPage() {
                 />
               </Field>
               <Field label="sub prefix">
-                <input
+                <Input
                   id="fed-rule-sub-prefix"
                   disabled={rulePending}
                   className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -3003,7 +3007,7 @@ export function FederationPage() {
                 />
               </Field>
               <Field label="email">
-                <input
+                <Input
                   id="fed-rule-email"
                   disabled={rulePending}
                   className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -3015,7 +3019,7 @@ export function FederationPage() {
                 />
               </Field>
               <Field label="email domain">
-                <input
+                <Input
                   id="fed-rule-email-domain"
                   disabled={rulePending}
                   className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -3043,7 +3047,7 @@ export function FederationPage() {
                   return (
                     <div key={key} className="min-w-0 space-y-2">
                       <Field label={label} hint={hint}>
-                        <input
+                        <Input
                           id={`fed-rule-${key}`}
                           disabled={rulePending}
                           className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -3078,7 +3082,7 @@ export function FederationPage() {
                             className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
                           >
                             <span className="font-mono break-all">{value}</span>
-                            <button
+                            <SdkButton
                               type="button"
                               disabled={rulePending}
                               aria-label={`Remove ${item} ${value}`}
@@ -3097,7 +3101,7 @@ export function FederationPage() {
                               )}
                             >
                               <X className="h-3 w-3" />
-                            </button>
+                            </SdkButton>
                           </span>
                         ))}
                       </div>
@@ -3109,7 +3113,7 @@ export function FederationPage() {
                 label="Token TTL (seconds)"
                 hint="Default 900s, hard cap 3600s."
               >
-                <input
+                <Input
                   id="fed-rule-ttl"
                   type="number"
                   min={1}
@@ -3151,7 +3155,7 @@ export function FederationPage() {
                         Exact claims (key = value)
                       </span>
                       <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-                        <input
+                        <Input
                           id="fed-rule-exact-claim-key"
                           disabled={rulePending}
                           className={cx(
@@ -3169,7 +3173,7 @@ export function FederationPage() {
                             })
                           }
                         />
-                        <input
+                        <Input
                           id="fed-rule-exact-claim-value"
                           disabled={rulePending}
                           className={cx(
@@ -3231,7 +3235,7 @@ export function FederationPage() {
                           <span className="font-mono break-all">
                             {entry.key}={entry.value}
                           </span>
-                          <button
+                          <SdkButton
                             type="button"
                             disabled={rulePending}
                             aria-label={`Remove exact claim ${entry.key}`}
@@ -3250,7 +3254,7 @@ export function FederationPage() {
                             )}
                           >
                             <X className="h-3 w-3" />
-                          </button>
+                          </SdkButton>
                         </span>
                       ))}
                     </div>
@@ -3311,7 +3315,7 @@ export function FederationPage() {
                                 <span className="font-mono break-all">
                                   {unknownId}
                                 </span>
-                                <button
+                                <SdkButton
                                   type="button"
                                   disabled={rulePending}
                                   aria-label={`Remove upstream ${unknownId}`}
@@ -3331,13 +3335,13 @@ export function FederationPage() {
                                   )}
                                 >
                                   <X className="h-3 w-3" />
-                                </button>
+                                </SdkButton>
                               </span>
                             ))}
                           {upstreamsQuery.isError ? (
                             <span className="inline-flex flex-wrap items-center gap-2 text-caption text-danger-text">
                               <span>Could not load upstreams.</span>
-                              <button
+                              <SdkButton
                                 type="button"
                                 disabled={rulePending}
                                 onClick={() => void upstreamsQuery.refetch()}
@@ -3347,7 +3351,7 @@ export function FederationPage() {
                                 )}
                               >
                                 Retry
-                              </button>
+                              </SdkButton>
                             </span>
                           ) : upstreamsQuery.isLoading &&
                             upstreams.length === 0 ? (

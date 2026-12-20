@@ -8,7 +8,9 @@
 // in `replace` mode from an upstream's Access section, where the Kind step and the
 // name are skipped and saving replaces the stored key (and workspace).
 
-import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { RadioGroup } from '@ui-sdk/react/radio';
 import { KeyRound, Layers } from 'lucide-react';
 import {
   type ClipboardEvent,
@@ -705,7 +707,9 @@ export function useApiKeyConnect({
           {isReplace
             ? saving
               ? 'Saving…'
-              : 'Save key'
+              : opened?.credential_mode === 'wif'
+                ? 'Switch to API key'
+                : 'Save key'
             : saving
               ? 'Adding…'
               : 'Add upstream'}
@@ -775,7 +779,7 @@ export function useApiKeyConnect({
         >
           {/* Read-only, not disabled, while a check runs: disabling the
               focused field would drop keyboard focus to <body>. */}
-          <input
+          <Input
             type="password"
             className={cx(INPUT_CLASS, 'font-mono aria-busy:cursor-progress')}
             value={keyValue}
@@ -804,14 +808,14 @@ export function useApiKeyConnect({
             the Guide action itself, so the quiet link steps aside. */}
         {provider === 'anthropic' &&
           (keyRejected ? null : (
-            <button
+            <SdkButton
               type="button"
               className={cx(QUIET_LINK_CLASS, '-mt-1')}
               disabled={busy}
               onClick={openGuide}
             >
               Don't have a key?
-            </button>
+            </SdkButton>
           ))}
         {endpointError ? (
           <Notice tone="warning" role="alert">
@@ -900,7 +904,7 @@ export function useApiKeyConnect({
               error={workspaceFormatError ?? undefined}
               required
             >
-              <input
+              <Input
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS, 'font-mono')}
                 value={workspaceId}
                 autoFocus
@@ -1012,14 +1016,14 @@ function KeyProblemNotice({
   const guideAction = onOpenGuide ? (
     <>
       {' '}
-      <button
+      <SdkButton
         type="button"
         className={ANCHOR_CLASS}
         disabled={busy}
         onClick={onOpenGuide}
       >
         How to create a key
-      </button>
+      </SdkButton>
     </>
   ) : null;
   if (requestError) {
@@ -1127,10 +1131,12 @@ function GuideStep({
         title="Create the key"
         subtitle="A few picks in Anthropic Console → paste it back here."
       />
-      <BaseRadioGroup
+      <RadioGroup<GuideTier>
         name="key-coverage"
         value={tier}
-        onValueChange={(value) => onTierChange(value as GuideTier)}
+        onValueChange={(value) => {
+          if (value !== null) onTierChange(value);
+        }}
         className="flex flex-col gap-2"
       >
         <KindOption
@@ -1150,7 +1156,7 @@ function GuideStep({
           description="Bound at creation → inference only, usage stays an estimate."
           onActivate={() => onTierChange('one')}
         />
-      </BaseRadioGroup>
+      </RadioGroup>
       <ol className="flex list-decimal flex-col gap-2 pl-5 text-body-sm text-text marker:text-text-faint">
         <li>
           <ConsoleLink href={CONSOLE_KEYS_URL}>
@@ -1257,7 +1263,7 @@ function FinishStep({
             {final.detail}
           </Notice>
         ) : null}
-        <div className="@container rounded-sm border border-subtle p-3">
+        <div className="well @container p-3">
           <DetailFacts>
             <DetailFact label="Provider">{label}</DetailFact>
             <DetailFact label="Inference">
@@ -1286,7 +1292,7 @@ function FinishStep({
             label="Upstream name"
             hint="Only used inside cc-lb — pick something recognizable."
           >
-            <input
+            <Input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
               value={name}
               autoFocus
@@ -1304,7 +1310,7 @@ function FinishStep({
             label="Project ID"
             hint="Optional provider project provenance. It never authorizes administrator reporting."
           >
-            <input
+            <Input
               className={cx(
                 INPUT_CLASS,
                 PENDING_INPUT_CLASS,
@@ -1345,7 +1351,7 @@ function FinishStep({
           }
         />
       )}
-      <div className="@container rounded-sm border border-subtle p-3">
+      <div className="well @container p-3">
         <DetailFacts>
           <DetailFact label="Inference">
             {final?.inference === 'ok' ? (
@@ -1419,7 +1425,7 @@ function FinishStep({
           label="Upstream name"
           hint="Only used inside cc-lb — pick something recognizable."
         >
-          <input
+          <Input
             className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
             value={name}
             autoFocus

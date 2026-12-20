@@ -403,6 +403,15 @@ describe('TimeRangeStrip', () => {
     expect(tabEvent.defaultPrevented).toBe(false);
     expect(onSelectionCommit).not.toHaveBeenCalled();
 
+    const dismissedDrawer = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    dismissedDrawer.preventDefault();
+    act(() => window.dispatchEvent(dismissedDrawer));
+    expect(onSelectionCommit).not.toHaveBeenCalled();
+
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(onSelectionCommit).toHaveBeenCalledWith(null);
 

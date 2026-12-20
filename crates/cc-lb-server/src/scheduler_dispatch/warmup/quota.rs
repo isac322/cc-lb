@@ -8,6 +8,7 @@ use cc_lb_storage_api::{
 };
 
 const QUOTA_PREFLIGHT_MAX_AGE_SECS: i64 = 180;
+const MAX_FUTURE_CLOCK_SKEW_SECS: i64 = 5;
 const FIVE_HOUR_WINDOW_SECS: i64 = 5 * 60 * 60;
 const SEVEN_DAY_WINDOW_SECS: i64 = 7 * 24 * 60 * 60;
 const WARMUP_WINDOW_TOL_SECS: i64 = 3;
@@ -172,6 +173,7 @@ pub(super) fn warmup_preflight_reject(upstream: &UpstreamRecord) -> Option<Warmu
         upstream.kind,
         UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
     ) || !upstream.warmup_enabled
+        || crate::vertex_status::wif_requires_reconfiguration(upstream)
     {
         return Some(WarmupPreflightReject::Skip(
             WarmupSkipReason::UpstreamDisabled,
@@ -190,6 +192,28 @@ pub(super) fn quota_preflight_decision_from_snapshots(
     lane: WarmupLane,
     snapshots: &[SubscriptionQuotaCandidateSnapshot],
     now_unix_secs: i64,
+) -> WarmupQuotaPreflightDecision {
+    quota_decision_from_snapshots(kind, lane, snapshots, now_unix_secs, false)
+}
+
+/// Like [`quota_preflight_decision_from_snapshots`], but ignores fresh
+/// snapshots that omit `resets_at_unix_secs` while reporting positive
+/// utilization so partial observations cannot drive reconciliation loops.
+pub(super) fn quota_reconcile_decision_from_snapshots(
+    kind: UpstreamKind,
+    lane: WarmupLane,
+    snapshots: &[SubscriptionQuotaCandidateSnapshot],
+    now_unix_secs: i64,
+) -> WarmupQuotaPreflightDecision {
+    quota_decision_from_snapshots(kind, lane, snapshots, now_unix_secs, true)
+}
+
+fn quota_decision_from_snapshots(
+    kind: UpstreamKind,
+    lane: WarmupLane,
+    snapshots: &[SubscriptionQuotaCandidateSnapshot],
+    now_unix_secs: i64,
+    require_zero_util_when_reset_missing: bool,
 ) -> WarmupQuotaPreflightDecision {
     if let Some(cycle_key) = lane.weekly_windows(kind).iter().find_map(|window| {
         snapshots
@@ -235,6 +259,12 @@ pub(super) fn quota_preflight_decision_from_snapshots(
         }
 
         let Some(reset) = quota_snapshot_future_reset(snapshot, now_unix_secs) else {
+            if require_zero_util_when_reset_missing
+                && snapshot.resets_at_unix_secs.is_none()
+                && snapshot.utilization != Some(0.0)
+            {
+                continue;
+            }
             return WarmupQuotaPreflightDecision::SendWarmup;
         };
         // OpenAI and Gemini may report a full rolling duration before any
@@ -351,7 +381,7 @@ fn quota_snapshot_is_usable(
             .and_then(|observed_at| i64::try_from(observed_at / 1_000).ok())
             .is_some_and(|observed_at| {
                 let age_secs = now_unix_secs - observed_at;
-                (0..=QUOTA_PREFLIGHT_MAX_AGE_SECS).contains(&age_secs)
+                (-MAX_FUTURE_CLOCK_SKEW_SECS..=QUOTA_PREFLIGHT_MAX_AGE_SECS).contains(&age_secs)
             })
 }
 

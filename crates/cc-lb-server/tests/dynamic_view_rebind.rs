@@ -32,6 +32,7 @@ fn stores(storage: Arc<SqliteStorage>) -> Stores {
         organization_metadata: storage.clone(),
         plan_tiers: storage.clone(),
         prompt_cache_observations: storage.clone(),
+        meta: storage.clone(),
         anthropic_compatibility_kv: storage,
         audit: None,
         federation: None,

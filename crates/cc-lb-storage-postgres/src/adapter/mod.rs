@@ -43,6 +43,7 @@ pub mod upstreams;
 pub mod usage_rollups;
 mod warmup_attempt_mapping;
 pub mod warmup_attempts;
+mod wif_recheck;
 
 #[derive(Clone)]
 pub struct PostgresStorage {

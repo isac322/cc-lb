@@ -1,4 +1,4 @@
-import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
+import { Fingerprint, KeyRound, RefreshCw } from 'lucide-react';
 import type { ReactElement } from 'react';
 import { PROVIDER_LABELS, type ProviderFamily } from '../../lib/providers';
 
@@ -51,7 +51,7 @@ export function CredentialIcon({
 }): ReactElement {
   const Icon =
     credential === 'wif'
-      ? ShieldCheck
+      ? Fingerprint
       : credential === 'api_key'
         ? KeyRound
         : RefreshCw;

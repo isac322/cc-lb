@@ -4,19 +4,30 @@
 // rules run for real. QA ids are named in each test.
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { act, cleanup, render, screen, within } from '@testing-library/react';
+import type { UserEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 vi.mock('sonner', () => ({
   toast: { error: vi.fn(), success: vi.fn() },
+}));
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    to,
+    hash,
+    children,
+    ...rest
+  }: {
+    to: string;
+    hash?: string;
+    children: import('react').ReactNode;
+    [key: string]: unknown;
+  }) => (
+    <a href={`${to}${hash ? `#${hash}` : ''}`} {...rest}>
+      {children}
+    </a>
+  ),
 }));
 
 import { toast } from 'sonner';
@@ -32,6 +43,11 @@ import type {
   Upstream,
 } from '../../../lib/api';
 import { queryClient } from '../../../lib/queryClient';
+import {
+  createSdkTestAgent,
+  createSdkUser,
+  focusSdk,
+} from '../../../lib/test-utils/ui-sdk';
 import { STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { KEY_CHARACTERS_REASON } from './parseApiKeyPaste';
 import {
@@ -51,6 +67,7 @@ interface Reply {
   status: number;
   body: unknown;
 }
+let user: UserEvent;
 let calls: Call[] = [];
 let route: (call: Call) => Reply | Promise<Reply>;
 
@@ -74,6 +91,7 @@ function carriesWorkspace(call: Call): boolean {
 }
 
 beforeEach(() => {
+  user = createSdkUser();
   calls = [];
   route = (call) => ({
     status: 404,
@@ -233,7 +251,6 @@ const ORG_ACCESS: ApiKeyAccess = {
 };
 
 async function pickWorkspace(dialog: HTMLElement, name: RegExp) {
-  const user = userEvent.setup();
   await user.click(within(dialog).getByRole('combobox', { name: 'Workspace' }));
   await user.click(await screen.findByRole('option', { name }));
 }
@@ -262,17 +279,18 @@ function renderDialog(target: UpstreamConnectTarget) {
     dialog: screen.getByRole('dialog'),
     onClose,
     onCreated,
+    unmount: view.unmount,
     /** The parent re-rendering with new props, as a poll refresh does. */
     retarget: (next: UpstreamConnectTarget) => view.rerender(tree(next)),
   };
 }
 
-function openApiKeyStep() {
+async function openApiKeyStep() {
   const rendered = renderDialog({ mode: 'create' });
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /Anthropic/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   return rendered;
@@ -284,12 +302,21 @@ function keyInput(dialog: HTMLElement): HTMLInputElement {
   ) as HTMLInputElement;
 }
 
+async function pasteInto(input: HTMLElement, text: string) {
+  focusSdk(input);
+  await user.paste(text);
+}
+
+async function fillField(input: HTMLElement, value: string) {
+  const field = input as HTMLInputElement | HTMLTextAreaElement;
+  if (field.value) await user.clear(field);
+  if (value) {
+    await user.type(field, value.replaceAll('{', '{{').replaceAll('[', '[['));
+  }
+}
+
 async function paste(dialog: HTMLElement, text: string) {
-  await act(async () => {
-    fireEvent.paste(keyInput(dialog), {
-      clipboardData: { getData: () => text },
-    });
-  });
+  await pasteInto(keyInput(dialog), text);
 }
 
 function railItems(dialog: HTMLElement): HTMLElement[] {
@@ -355,8 +382,24 @@ function expectOneArrow(el: HTMLElement) {
   expect((el.textContent ?? '').split('→').length - 1).toBe(1);
 }
 
+test('dismisses the SDK connect dialog without checking or writing credentials', async () => {
+  const agent = createSdkTestAgent();
+  const { dialog, onClose, unmount } = await openApiKeyStep();
+  onClose.mockImplementation(unmount);
+  expect(keyInput(dialog)).toBeDefined();
+
+  const [connect] = await agent.query({ kind: 'dialog' });
+  if (!connect) throw new Error('Expected the SDK connect dialog');
+  await agent.act([{ ref: connect.ref, action: 'setOpen', args: [false] }]);
+
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(preflightCalls()).toHaveLength(0);
+  expect(keyWriteCalls()).toHaveLength(0);
+});
+
 describe('provider selection and imported credentials', () => {
-  test('selects a provider before choosing its credential type', () => {
+  test('selects a provider before choosing its credential type', async () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
     expect(
@@ -370,7 +413,7 @@ describe('provider selection and imported credentials', () => {
     expect(dialog.textContent).not.toContain('API key');
     expect(dialog.textContent).not.toContain('Subscription');
 
-    fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+    await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
@@ -387,10 +430,10 @@ describe('provider selection and imported credentials', () => {
 
     const backFromKind = within(dialog).getByRole('button', { name: 'Back' });
     expect(backFromKind.className).toContain('border-subtle-strong');
-    fireEvent.click(backFromKind);
+    await user.click(backFromKind);
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
-    fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+    await user.click(within(dialog).getByRole('button', { name: /API key/ }));
     expect(currentStep(dialog)).toBe('Key');
   });
 
@@ -400,15 +443,15 @@ describe('provider selection and imported credentials', () => {
         ? { status: 200, body: BOUND }
         : { status: 404, body: {} };
     const { dialog } = renderDialog({ mode: 'create' });
-    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    await user.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
+    await user.click(within(dialog).getByRole('button', { name: /API key/ }));
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-    fireEvent.click(within(dialog).getByRole('button', { name: /OpenAI/ }));
-    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    await user.click(within(dialog).getByRole('button', { name: /OpenAI/ }));
+    await user.click(within(dialog).getByRole('button', { name: /API key/ }));
     const input = await within(dialog).findByPlaceholderText(
       'Paste the provider key',
     );
@@ -445,19 +488,20 @@ describe('provider selection and imported credentials', () => {
         return { status: 404, body: {} };
       };
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
-      fireEvent.click(
+      await user.click(
         within(dialog).getByRole('button', {
           name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
         }),
       );
-      fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+      await user.click(within(dialog).getByRole('button', { name: /API key/ }));
       await paste(dialog, key);
       await within(dialog).findByText(`${label} key verified`);
       expect(within(dialog).queryByText(/Workspace|Anthropic/)).toBeNull();
-      fireEvent.change(within(dialog).getByLabelText('Upstream name'), {
-        target: { value: `${label} production` },
-      });
-      fireEvent.click(
+      await fillField(
+        within(dialog).getByLabelText('Upstream name'),
+        `${label} production`,
+      );
+      await user.click(
         within(dialog).getByRole('button', { name: 'Add upstream' }),
       );
       await act(async () => {});
@@ -491,10 +535,10 @@ describe('provider-native API-key checks', () => {
           }
         : { status: 404, body: {} };
     const rendered = renderDialog({ mode: 'create' });
-    fireEvent.click(
+    await user.click(
       within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
     );
-    fireEvent.click(
+    await user.click(
       within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'openai-invalid-key');
@@ -516,14 +560,14 @@ describe('provider-native API-key checks', () => {
           }
         : { status: 200, body: upstream({ kind: 'gemini_api_key' }) };
     const rendered = renderDialog({ mode: 'create' });
-    fireEvent.click(
+    await user.click(
       within(rendered.dialog).getByRole('button', { name: /Gemini/ }),
     );
-    fireEvent.click(
+    await user.click(
       within(rendered.dialog).getByRole('button', { name: /API key/ }),
     );
     await paste(rendered.dialog, 'AIza-unreachable-key');
-    fireEvent.click(
+    await user.click(
       within(rendered.dialog).getByRole('button', {
         name: 'Save without checking',
       }),
@@ -533,10 +577,11 @@ describe('provider-native API-key checks', () => {
         name: 'Key not verified',
       }),
     ).toBeTruthy();
-    fireEvent.change(within(rendered.dialog).getByLabelText('Upstream name'), {
-      target: { value: 'Gemini unverified' },
-    });
-    fireEvent.click(
+    await fillField(
+      within(rendered.dialog).getByLabelText('Upstream name'),
+      'Gemini unverified',
+    );
+    await user.click(
       within(rendered.dialog).getByRole('button', { name: 'Add upstream' }),
     );
     await act(async () => {});
@@ -558,23 +603,25 @@ test('saves optional OpenAI project provenance without workspace fields', async 
       ? { status: 200, body: wire({ verdict: 'ok', inference: 'ok' }) }
       : { status: 200, body: created };
   const rendered = renderDialog({ mode: 'create' });
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
   await paste(rendered.dialog, 'sk-proj-with-provenance');
   await within(rendered.dialog).findByRole('heading', {
     name: 'OpenAI key verified',
   });
-  fireEvent.change(within(rendered.dialog).getByLabelText('Project ID'), {
-    target: { value: 'proj-production' },
-  });
-  fireEvent.change(within(rendered.dialog).getByLabelText('Upstream name'), {
-    target: { value: 'OpenAI production' },
-  });
-  fireEvent.click(
+  await fillField(
+    within(rendered.dialog).getByLabelText('Project ID'),
+    'proj-production',
+  );
+  await fillField(
+    within(rendered.dialog).getByLabelText('Upstream name'),
+    'OpenAI production',
+  );
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: 'Add upstream' }),
   );
   await act(async () => {});
@@ -596,13 +643,13 @@ test('does not preflight or save an empty custom endpoint', async () => {
     body: wire({ verdict: 'ok', inference: 'ok' }),
   });
   const rendered = renderDialog({ mode: 'create' });
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /OpenAI/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', { name: /API key/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(rendered.dialog).getByRole('button', {
       name: 'Use a custom endpoint',
     }),
@@ -646,7 +693,9 @@ describe('provider-native replacement', () => {
         api_key_value: key,
         base_url: existing.base_url,
       });
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Save key' }));
+      await user.click(
+        within(dialog).getByRole('button', { name: 'Save key' }),
+      );
       await act(async () => {});
       const put = calls.find((call) => call.method === 'PUT');
       expect(put?.headers.get('if-match')).toBe('W/"12"');
@@ -661,13 +710,13 @@ describe('provider-native replacement', () => {
 // ─── Kind step and rail ──────────────────────────────────────────────────────
 
 describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
-  test('UI-D-01: provider then kind cards; choosing API key goes straight to Key', () => {
+  test('UI-D-01: provider then kind cards; choosing API key goes straight to Key', async () => {
     const { dialog } = renderDialog({ mode: 'create' });
     expect(within(dialog).getByText('Choose provider')).toBeDefined();
     expect(
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
-    fireEvent.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
+    await user.click(within(dialog).getByRole('button', { name: /Anthropic/ }));
     const subscription = within(dialog).getByRole('button', {
       name: /Subscription/,
     });
@@ -683,7 +732,7 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
       within(dialog).queryByRole('button', { name: 'Continue' }),
     ).toBeNull();
 
-    fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+    await user.click(within(dialog).getByRole('button', { name: /API key/ }));
     expect(railTitles(dialog)).toEqual([
       'Provider',
       'Connect',
@@ -693,8 +742,8 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
     expect(currentStep(dialog)).toBe('Key');
   });
 
-  test('UI-D-02 / UI-AY-03: exactly one current step, done and upcoming announced', () => {
-    const { dialog } = openApiKeyStep();
+  test('UI-D-02 / UI-AY-03: exactly one current step, done and upcoming announced', async () => {
+    const { dialog } = await openApiKeyStep();
     const ol = within(dialog).getByRole('list', { name: 'Steps' });
     expect(ol.tagName).toBe('OL');
     expect(ol.querySelectorAll('[aria-current="step"]')).toHaveLength(1);
@@ -718,9 +767,9 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
   });
 
   test('UI-D-03: rail shape per branch', async () => {
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     // Guide is inserted before Key.
-    fireEvent.click(
+    await user.click(
       within(dialog).getByRole('button', { name: "Don't have a key?" }),
     );
     expect(railTitles(dialog)).toEqual([
@@ -731,7 +780,7 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
       'Name & save',
     ]);
     expect(currentStep(dialog)).toBe('Create the key');
-    fireEvent.click(
+    await user.click(
       within(dialog).getByRole('button', { name: 'Paste a key instead' }),
     );
     expect(currentStep(dialog)).toBe('Key');
@@ -739,7 +788,7 @@ describe('kind step and rail (UI-D-01, UI-D-02, UI-D-03, UI-AY-03)', () => {
 
     // Org-scoped: Workspace joins the rail once the key asks for one.
     route = () => ({ status: 200, body: ORG_LIST });
-    const org = openApiKeyStep();
+    const org = await openApiKeyStep();
     expect(railTitles(org.dialog)).toEqual([
       'Provider',
       'Connect',
@@ -771,7 +820,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
   test('UI-D-06: a clean paste checks itself; typing waits for Check key / Enter', async () => {
     const pending = Promise.withResolvers<Reply>();
     route = () => pending.promise;
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, `  ${KEY}\n`);
     expect(preflightCalls()).toHaveLength(1);
     expect(preflightCalls()[0]?.body).toEqual({ api_key_value: KEY });
@@ -786,12 +835,10 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
     calls = [];
     route = () => ({ status: 200, body: BOUND });
-    const typed = openApiKeyStep();
-    fireEvent.change(keyInput(typed.dialog), { target: { value: KEY } });
+    const typed = await openApiKeyStep();
+    await fillField(keyInput(typed.dialog), KEY);
     expect(preflightCalls()).toHaveLength(0);
-    await act(async () => {
-      fireEvent.keyDown(keyInput(typed.dialog), { key: 'Enter' });
-    });
+    await user.keyboard('{Enter}');
     expect(preflightCalls()).toHaveLength(1);
     await within(typed.dialog).findByText('Key verified');
   });
@@ -799,9 +846,9 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
   test('UI-AY-01: the key field keeps focus through a check and its rejection', async () => {
     const pending = Promise.withResolvers<Reply>();
     route = () => pending.promise;
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     const input = keyInput(dialog);
-    input.focus();
+    focusSdk(input);
     await paste(dialog, KEY);
     expect(preflightCalls()).toHaveLength(1);
     // Busy, not disabled: a disabled focused field drops focus to <body>.
@@ -835,7 +882,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
   ])(
     '%s: gated before any request, one alert, Guide in the notice',
     async (_, key, fieldError, notice) => {
-      const { dialog } = openApiKeyStep();
+      const { dialog } = await openApiKeyStep();
       await paste(dialog, key);
       expect(preflightCalls()).toHaveLength(0);
       expect(keyInput(dialog).value).toBe(key);
@@ -851,7 +898,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
         within(dialog).queryByRole('button', { name: "Don't have a key?" }),
       ).toBeNull();
       expectNoRetiredCopy(dialog);
-      fireEvent.click(
+      await user.click(
         within(alert as HTMLElement).getByRole('button', {
           name: 'How to create a key',
         }),
@@ -871,7 +918,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
             },
           }
         : { status: 404, body: {} };
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, OAT_KEY);
     expect(preflightCalls()).toHaveLength(0);
     expect(describedError(keyInput(dialog))).toBe(
@@ -888,13 +935,11 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
       'Sign in with Claude instead',
     ]);
-    await act(async () => {
-      fireEvent.click(
-        within(dialog).getByRole('button', {
-          name: 'Sign in with Claude instead',
-        }),
-      );
-    });
+    await user.click(
+      within(dialog).getByRole('button', {
+        name: 'Sign in with Claude instead',
+      }),
+    );
     expect(railTitles(dialog)).toEqual([
       'Provider',
       'Connect',
@@ -908,7 +953,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
   test('UI-D-10: s01–s03 share one danger field error and one notice tone', async () => {
     const tones: string[] = [];
     for (const key of [ADMIN_KEY, ENTERPRISE_KEY, OAT_KEY]) {
-      const { dialog } = openApiKeyStep();
+      const { dialog } = await openApiKeyStep();
       await paste(dialog, key);
       describedError(keyInput(dialog));
       tones.push(alerts(dialog)[0]?.getAttribute('data-tone') ?? '');
@@ -927,7 +972,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
     // Stay in the key step while editing, as an operator does. Reopening the
     // full provider/kind wizard for every key state only repeats UI-D-01.
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     expect(helpPaths(dialog)).toEqual(["Don't have a key?"]);
 
     for (const key of [ADMIN_KEY, ENTERPRISE_KEY]) {
@@ -946,20 +991,18 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     );
     expect(helpPaths(dialog)).toEqual(['How to create a key']);
 
-    fireEvent.click(
+    await user.click(
       within(dialog).getByRole('button', {
         name: 'Use a custom endpoint',
       }),
     );
     const baseUrl = within(dialog).getByRole('textbox', { name: /Base URL/ });
-    fireEvent.change(baseUrl, {
-      target: { value: 'https://proxy.example.com' },
-    });
+    await fillField(baseUrl, 'https://proxy.example.com');
     await paste(dialog, KEY);
     await within(dialog).findByText('Your endpoint rejected this key.');
     expect(helpPaths(dialog)).toEqual([]);
 
-    fireEvent.change(baseUrl, { target: { value: '' } });
+    await fillField(baseUrl, '');
     route = () => ({ status: 200, body: UNREACHABLE });
     await paste(dialog, KEY);
     await within(dialog).findByRole('alert');
@@ -969,7 +1012,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
   test('UI-D-27 / UI-AY-04 / UI-CP-08: custom endpoint disclosure', async () => {
     route = () => ({ status: 200, body: rejected('key_invalid') });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     // Principle 7: Base URL only behind the disclosure in the dialog.
     expect(
       within(dialog).queryByRole('textbox', { name: /Base URL/ }),
@@ -981,7 +1024,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     const controls = opener.getAttribute('aria-controls');
     expect(controls).toBeTruthy();
 
-    fireEvent.click(opener);
+    await user.click(opener);
     const field = within(dialog).getByRole('textbox', {
       name: /Base URL/,
     }) as HTMLInputElement;
@@ -997,7 +1040,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     ).toBe(field);
 
     // A rejection on the custom host, then a URL edit clears it.
-    fireEvent.change(field, { target: { value: 'https://proxy.example.com' } });
+    await fillField(field, 'https://proxy.example.com');
     await paste(dialog, KEY);
     expect(preflightCalls()[0]?.body).toEqual({
       api_key_value: KEY,
@@ -1005,12 +1048,10 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
     });
     const notice = await within(dialog).findByRole('alert');
     expect(notice.textContent).toBe('Check the key and Base URL → Check key.');
-    fireEvent.change(field, {
-      target: { value: 'https://proxy2.example.com' },
-    });
+    await fillField(field, 'https://proxy2.example.com');
     expect(alerts(dialog)).toHaveLength(0);
 
-    fireEvent.click(fold);
+    await user.click(fold);
     const reopened = within(dialog).getByRole('button', {
       name: 'Use a custom endpoint',
     });
@@ -1031,15 +1072,13 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
   test('UI-D-28: a custom endpoint skips the client gate; the server verdict renders the same', async () => {
     route = () => ({ status: 200, body: rejected('key_admin') });
-    const { dialog } = openApiKeyStep();
-    fireEvent.click(
+    const { dialog } = await openApiKeyStep();
+    await user.click(
       within(dialog).getByRole('button', { name: 'Use a custom endpoint' }),
     );
-    fireEvent.change(
+    await fillField(
       within(dialog).getByRole('textbox', { name: /Base URL/ }),
-      {
-        target: { value: 'http://127.0.0.1:9' },
-      },
+      'http://127.0.0.1:9',
     );
     await paste(dialog, ADMIN_KEY);
     expect(preflightCalls()).toHaveLength(1);
@@ -1059,13 +1098,13 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
       'https://api.anthropic.com/?x=1',
       'https://api.anthropic.com/#frag',
     ]) {
-      const { dialog } = openApiKeyStep();
-      fireEvent.click(
+      const { dialog } = await openApiKeyStep();
+      await user.click(
         within(dialog).getByRole('button', { name: 'Use a custom endpoint' }),
       );
-      fireEvent.change(
+      await fillField(
         within(dialog).getByRole('textbox', { name: /Base URL/ }),
-        { target: { value: nearMiss } },
+        nearMiss,
       );
       await paste(dialog, KEY);
       expect(preflightCalls().at(-1)?.body).toEqual({
@@ -1078,7 +1117,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
   test('UI-D-31: a hidden character is a field error and never a request', async () => {
     for (const hidden of ['\u200B', '\u00A0']) {
-      const { dialog } = openApiKeyStep();
+      const { dialog } = await openApiKeyStep();
       await paste(dialog, `sk-ant-api03-ab${hidden}cd0123456789`);
       expect(describedError(keyInput(dialog))).toBe(KEY_CHARACTERS_REASON);
       expect(alerts(dialog)).toHaveLength(0);
@@ -1099,7 +1138,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
         reason: 'API keys contain no spaces or line breaks',
       },
     });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText(
       'API keys contain no spaces or line breaks',
@@ -1130,14 +1169,12 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
           })
         : ORG_DENIED,
     });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Pick a workspace');
     const input = within(dialog).getByPlaceholderText('wrkspc_…');
-    fireEvent.change(input, { target: { value: missing } });
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    });
+    await fillField(input, missing);
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
     const alert = await within(dialog).findByRole('alert');
     expect(alerts(dialog)).toHaveLength(1);
     expect(alert.getAttribute('data-tone')).toBe('warning');
@@ -1151,12 +1188,12 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 
   test('UI-D-22: a malformed workspace id is caught without a request', async () => {
     route = () => ({ status: 200, body: ORG_DENIED });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Pick a workspace');
     const input = within(dialog).getByPlaceholderText('wrkspc_…');
-    fireEvent.change(input, { target: { value: 'ws_123' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await fillField(input, 'ws_123');
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
     expect(preflightCalls()).toHaveLength(1);
     expect((input as HTMLInputElement).value).toBe('ws_123');
     // UI-AY-06 on the workspace input.
@@ -1178,7 +1215,7 @@ describe('key step (UI-D-06…11, UI-D-22, UI-D-27, UI-D-29, UI-D-31, UI-D-32)',
 describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
   test('UI-AY-05: forbidden and unreachable are one alert; request failure is one alert', async () => {
     route = () => ({ status: 200, body: FORBIDDEN });
-    const forbidden = openApiKeyStep();
+    const forbidden = await openApiKeyStep();
     await paste(forbidden.dialog, KEY);
     const f = await within(forbidden.dialog).findByRole('alert');
     expect(alerts(forbidden.dialog)).toHaveLength(1);
@@ -1188,7 +1225,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     expect(primaryButtons(forbidden.dialog).map((b) => b.textContent)).toEqual([
       'Check key',
     ]);
-    fireEvent.click(
+    await user.click(
       within(forbidden.dialog).getByRole('button', { name: 'Save anyway' }),
     );
     expect(
@@ -1205,7 +1242,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     cleanup();
 
     route = () => ({ status: 200, body: UNREACHABLE });
-    const down = openApiKeyStep();
+    const down = await openApiKeyStep();
     await paste(down.dialog, KEY);
     const d = await within(down.dialog).findByRole('alert');
     expect(alerts(down.dialog)).toHaveLength(1);
@@ -1215,7 +1252,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     expect(primaryButtons(down.dialog).map((b) => b.textContent)).toEqual([
       'Try again',
     ]);
-    fireEvent.click(
+    await user.click(
       within(down.dialog).getByRole('button', {
         name: 'Save without checking',
       }),
@@ -1233,7 +1270,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
       status: 503,
       body: { error: 'storage_unavailable', message: 'database is down' },
     });
-    const broken = openApiKeyStep();
+    const broken = await openApiKeyStep();
     await paste(broken.dialog, KEY);
     const b = await within(broken.dialog).findByRole('alert');
     expect(alerts(broken.dialog)).toHaveLength(1);
@@ -1246,15 +1283,13 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
 
   test('UI-D-15 copy: an unreachable custom endpoint names the endpoint', async () => {
     route = () => ({ status: 200, body: UNREACHABLE });
-    const { dialog } = openApiKeyStep();
-    fireEvent.click(
+    const { dialog } = await openApiKeyStep();
+    await user.click(
       within(dialog).getByRole('button', { name: 'Use a custom endpoint' }),
     );
-    fireEvent.change(
+    await fillField(
       within(dialog).getByRole('textbox', { name: /Base URL/ }),
-      {
-        target: { value: 'http://127.0.0.1:9' },
-      },
+      'http://127.0.0.1:9',
     );
     await paste(dialog, KEY);
     const alert = await within(dialog).findByRole('alert');
@@ -1265,7 +1300,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
 
   test('UI-CP-01 / UI-CP-07: Finish facts for a bound key', async () => {
     route = () => ({ status: 200, body: BOUND });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
     expect(
@@ -1295,7 +1330,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
       status: 200,
       body: carriesWorkspace(call) ? ORG_SELECTED : ORG_LIST,
     });
-    const { dialog } = openApiKeyStep();
+    const { dialog } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Pick a workspace');
     expect(
@@ -1309,9 +1344,7 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
     expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
       'Continue',
     ]);
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
     await within(dialog).findByText('Key verified');
     expect(preflightCalls()[1]?.body).toEqual({
       api_key_value: KEY,
@@ -1333,15 +1366,13 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
 
   test('UI-CP-01: Finish on a custom endpoint keeps estimates', async () => {
     route = () => ({ status: 200, body: CUSTOM_OK });
-    const { dialog } = openApiKeyStep();
-    fireEvent.click(
+    const { dialog } = await openApiKeyStep();
+    await user.click(
       within(dialog).getByRole('button', { name: 'Use a custom endpoint' }),
     );
-    fireEvent.change(
+    await fillField(
       within(dialog).getByRole('textbox', { name: /Base URL/ }),
-      {
-        target: { value: 'https://proxy.example.com' },
-      },
+      'https://proxy.example.com',
     );
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
@@ -1354,10 +1385,10 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
 
   test('UI-D-30: Cancel abandons without creating anything', async () => {
     route = () => ({ status: 200, body: BOUND });
-    const { dialog, onClose } = openApiKeyStep();
+    const { dialog, onClose } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(calls.filter((c) => c.path === UPSTREAMS)).toHaveLength(0);
   });
@@ -1381,14 +1412,12 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
       }
       return { status: 200, body: upstream({ spec_revision: 8 }) };
     };
-    const { dialog, onCreated } = openApiKeyStep();
+    const { dialog, onCreated } = await openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    await act(async () => {
-      fireEvent.click(
-        within(dialog).getByRole('button', { name: 'Add upstream' }),
-      );
-    });
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Add upstream' }),
+    );
     await within(dialog).findByText(
       "Anthropic rejected this key — check for a typo, or it's expired or deleted.",
     );
@@ -1412,7 +1441,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     keyRejected = false;
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    fireEvent.click(
+    await user.click(
       within(dialog).getByRole('button', { name: 'Add upstream' }),
     );
     await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
@@ -1434,9 +1463,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     const { dialog } = renderDialog({ mode: 'replace', upstream: upstream() });
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Save key' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Save key' }));
     const alert = await within(dialog).findByRole('alert');
     expect(alerts(dialog)).toHaveLength(1);
     expect(alert.getAttribute('data-tone')).toBe('danger');
@@ -1469,9 +1496,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     current = 8;
     retarget({ mode: 'replace', upstream: upstream({ spec_revision: 8 }) });
 
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Save key' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Save key' }));
     const put = calls.filter((c) => c.method === 'PUT');
     expect(put).toHaveLength(1);
     expect(put[0]?.headers.get('if-match')).toBe('W/"7"');
@@ -1508,9 +1533,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     expect(primaryButtons(dialog).map((b) => b.textContent)).toEqual([
       'Save key',
     ]);
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Save key' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Save key' }));
     const put = calls.filter((c) => c.method === 'PUT');
     expect(put).toHaveLength(1);
     expect(put[0]?.path).toBe('/admin/v1/upstreams/up-api-1/api-key');
@@ -1542,13 +1565,9 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     expect(
       within(dialog).getByRole('combobox', { name: 'Workspace' }).textContent,
     ).toContain('Production');
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
     await within(dialog).findByText('Key verified');
-    await act(async () => {
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Save key' }));
-    });
+    await user.click(within(dialog).getByRole('button', { name: 'Save key' }));
     const put = calls.filter((c) => c.method === 'PUT');
     expect(put[0]?.body).toEqual({ api_key_value: KEY, workspace_id: PROD.id });
   });
@@ -1594,9 +1613,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     });
     expect(continueButton).toHaveProperty('disabled', true);
     await pickWorkspace(dialog, /Staging/);
-    await act(async () => {
-      fireEvent.click(continueButton);
-    });
+    await user.click(continueButton);
     await within(dialog).findByText('Key verified');
     expect(preflightCalls()[1]?.body).toEqual({
       api_key_value: KEY,
@@ -1644,8 +1661,10 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   };
 
   const cloud = renderDialog({ mode: 'create' });
-  fireEvent.click(within(cloud.dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(
+  await user.click(
+    within(cloud.dialog).getByRole('button', { name: /Gemini/ }),
+  );
+  await user.click(
     within(cloud.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
   // Vertex mode selection is also single-click (no Continue) and has a bordered Back button.
@@ -1655,16 +1674,15 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   expect(
     within(cloud.dialog).getByRole('button', { name: 'Back' }).className,
   ).toContain('border-subtle-strong');
-  fireEvent.click(
+  await user.click(
     within(cloud.dialog).getByRole('button', { name: /Cloud API key/ }),
   );
-  fireEvent.change(within(cloud.dialog).getByLabelText('API key'), {
-    target: { value: 'AIza-cloud-key' },
-  });
-  fireEvent.change(within(cloud.dialog).getByLabelText('Project ID'), {
-    target: { value: 'runbear' },
-  });
-  fireEvent.click(
+  await fillField(
+    within(cloud.dialog).getByLabelText('API key'),
+    'AIza-cloud-key',
+  );
+  await fillField(within(cloud.dialog).getByLabelText('Project ID'), 'runbear');
+  await user.click(
     within(cloud.dialog).getByRole('button', { name: 'Continue' }),
   );
   await act(async () => {});
@@ -1674,7 +1692,7 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     project_id: 'runbear',
     location: 'global',
   });
-  fireEvent.click(
+  await user.click(
     within(cloud.dialog).getByRole('button', { name: 'Add upstream' }),
   );
   await vi.waitFor(() => expect(cloud.onCreated).toHaveBeenCalledTimes(1));
@@ -1689,19 +1707,20 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
   cleanup();
 
   const express = renderDialog({ mode: 'create' });
-  fireEvent.click(
+  await user.click(
     within(express.dialog).getByRole('button', { name: /Gemini/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(express.dialog).getByRole('button', { name: /Google Cloud/ }),
   );
-  fireEvent.click(
+  await user.click(
     within(express.dialog).getByRole('button', { name: /Express key/ }),
   );
-  fireEvent.change(within(express.dialog).getByLabelText('API key'), {
-    target: { value: 'AIza-express-key' },
-  });
-  fireEvent.click(
+  await fillField(
+    within(express.dialog).getByLabelText('API key'),
+    'AIza-express-key',
+  );
+  await user.click(
     within(express.dialog).getByRole('button', { name: 'Continue' }),
   );
   await act(async () => {});
@@ -1710,7 +1729,7 @@ test('QA-WEB-4 creates Vertex specs and installs their keys separately', async (
     api_key_value: 'AIza-express-key',
     express: true,
   });
-  fireEvent.click(
+  await user.click(
     within(express.dialog).getByRole('button', { name: 'Add upstream' }),
   );
   await vi.waitFor(() => expect(express.onCreated).toHaveBeenCalledTimes(1));
@@ -1731,18 +1750,16 @@ test('Vertex permission copy for a forbidden preflight', async () => {
       ? { status: 200, body: FORBIDDEN }
       : { status: 404, body: {} };
   const { dialog } = renderDialog({ mode: 'create' });
-  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
-  fireEvent.click(
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
+  await user.click(
     within(dialog).getByRole('button', { name: /Cloud API key/ }),
   );
-  fireEvent.change(within(dialog).getByLabelText('API key'), {
-    target: { value: 'AIza-forbidden' },
-  });
-  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
-    target: { value: 'runbear' },
-  });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  await fillField(within(dialog).getByLabelText('API key'), 'AIza-forbidden');
+  await fillField(within(dialog).getByLabelText('Project ID'), 'runbear');
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
   expect(
     await within(dialog).findByText(
       /roles\/aiplatform\.user and quota-project permissions/,
@@ -1778,27 +1795,43 @@ test('Vertex connects by creating the typed spec then installing credentials', a
     return { status: 404, body: {} };
   };
   const { dialog, onCreated } = renderDialog({ mode: 'create' });
-  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
-  fireEvent.click(
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
+  await user.click(
     within(dialog).getByRole('button', { name: /Credential file/ }),
   );
   const pasteField = within(dialog).getByLabelText('Paste credential JSON');
-  fireEvent.paste(pasteField, {
-    clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
-  });
+  await pasteInto(pasteField, GOOGLE_CREDENTIAL_JSON);
   expect((pasteField as HTMLTextAreaElement).value).toBe('');
   expect(dialog.textContent).not.toContain('fixture-client-id');
-  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
-    target: { value: 'fixture-project' },
-  });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  const agent = createSdkTestAgent();
+  expect(
+    await agent.query({ kind: 'textarea', text: 'Paste credential JSON' }),
+  ).toEqual([
+    expect.objectContaining({
+      component: 'textarea',
+      label: 'Paste credential JSON',
+      actions: [],
+    }),
+  ]);
+  expect(JSON.stringify(agent.snapshot()).includes('fixture-private-')).toBe(
+    false,
+  );
+  await fillField(
+    within(dialog).getByLabelText('Project ID'),
+    'fixture-project',
+  );
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
   expect(
     within(dialog).getByText(
       'cc-lb checks the credential before installing it.',
     ),
   ).toBeDefined();
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Add upstream' }),
+  );
   await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(installed));
   expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
     name: 'Vertex credential',
@@ -1847,22 +1880,33 @@ test('Vertex changes credential type through the dedicated install route', async
     upstream: existing,
   });
   const pasteField = within(dialog).getByLabelText('Paste credential JSON');
-  fireEvent.paste(pasteField, {
-    clipboardData: { getData: () => '{"type":"unsupported"}' },
-  });
+  await pasteInto(pasteField, '{"type":"unsupported"}');
   expect(
     within(dialog).getByText('Choose a supported Google credential type.'),
   ).toBeDefined();
   expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
-  await userEvent.setup().upload(
-    within(dialog).getByLabelText('Credential JSON file'),
-    new File([GOOGLE_CREDENTIAL_JSON], 'credential.json', {
-      type: 'application/json',
-    }),
-  );
+  const file = new File([GOOGLE_CREDENTIAL_JSON], 'credential.json', {
+    type: 'application/json',
+  });
+  const picker = () =>
+    within(dialog).getByLabelText<HTMLInputElement>('Credential JSON file');
+  expect(
+    within(dialog).getByText('Credential JSON').closest('label')?.control,
+  ).toBe(picker());
+  await user.upload(picker(), file);
   await within(dialog).findByText('Credential loaded: Authorized user');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(
+  expect(picker().files?.[0]).toBe(file);
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Discard selection' }),
+  );
+  expect(picker().files?.length).toBe(0);
+  expect(
+    within(dialog).queryByText('Credential loaded: Authorized user'),
+  ).toBeNull();
+  await user.upload(picker(), file);
+  await within(dialog).findByText('Credential loaded: Authorized user');
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  await user.click(
     within(dialog).getByRole('button', { name: 'Save credential' }),
   );
   await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
@@ -1918,10 +1962,10 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
       within(dialog).getByLabelText<HTMLInputElement>('Location');
     expect(project.readOnly).toBe(false);
     expect(location.readOnly).toBe(false);
-    fireEvent.change(project, { target: { value: 'new-project' } });
-    fireEvent.change(location, { target: { value: 'us-central1' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(
+    await fillField(project, 'new-project');
+    await fillField(location, 'us-central1');
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await user.click(
       within(dialog).getByRole('button', { name: 'Save settings' }),
     );
     await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
@@ -1990,20 +2034,20 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
       mode: 'replace',
       upstream: existing,
     });
-    fireEvent.change(within(dialog).getByLabelText('Location'), {
-      target: { value: 'us-central1' },
-    });
+    await fillField(within(dialog).getByLabelText('Location'), 'us-central1');
     if (isCredential) {
-      fireEvent.paste(within(dialog).getByLabelText('Paste credential JSON'), {
-        clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
-      });
+      await pasteInto(
+        within(dialog).getByLabelText('Paste credential JSON'),
+        GOOGLE_CREDENTIAL_JSON,
+      );
     } else {
-      fireEvent.change(within(dialog).getByLabelText('API key'), {
-        target: { value: 'AIza-replacement-key' },
-      });
+      await fillField(
+        within(dialog).getByLabelText('API key'),
+        'AIza-replacement-key',
+      );
     }
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-    fireEvent.click(
+    await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    await user.click(
       await within(dialog).findByRole('button', { name: 'Save changes' }),
     );
     await within(dialog).findByText(
@@ -2013,7 +2057,7 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
       'Credential rejected',
     );
     expect(onClose).not.toHaveBeenCalled();
-    fireEvent.click(
+    await user.click(
       within(dialog).getByRole('button', {
         name: isCredential ? 'Save credential' : 'Save key',
       }),
@@ -2043,18 +2087,21 @@ test.each(['vertex_credential', 'vertex_api_key'] as const)(
   },
 );
 
-test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', () => {
+test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', async () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
-  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
-  fireEvent.click(
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
+  await user.click(
     within(dialog).getByRole('button', { name: /Cloud API key/ }),
   );
-  fireEvent.change(within(dialog).getByLabelText('API key'), {
-    target: { value: '{"type":"authorized_user"}' },
-  });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  await fillField(
+    within(dialog).getByLabelText('API key'),
+    '{"type":"authorized_user"}',
+  );
+  await user.click(within(dialog).getByRole('button', { name: 'Continue' }));
   expect(
     within(dialog).getByText('Use a Vertex API key, not credential JSON.'),
   ).toBeDefined();
@@ -2116,12 +2163,12 @@ test('shows backend detail caption when xAI key_forbidden preflight returns deta
   };
 
   const { dialog } = renderDialog({ mode: 'create' });
-  fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+  await user.click(within(dialog).getByRole('button', { name: /xAI/ }));
+  await user.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
-  fireEvent.change(input, { target: { value: 'xai-test-key-value-123456' } });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Check key' }));
+  await fillField(input, 'xai-test-key-value-123456');
+  await user.click(within(dialog).getByRole('button', { name: 'Check key' }));
 
   const alert = await within(dialog).findByRole('alert');
   expect(alert.textContent).toContain(
@@ -2171,12 +2218,12 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
   };
 
   const { dialog } = renderDialog({ mode: 'create' });
-  fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /API key/ }));
+  await user.click(within(dialog).getByRole('button', { name: /xAI/ }));
+  await user.click(within(dialog).getByRole('button', { name: /API key/ }));
 
   const input = within(dialog).getByLabelText(/^API key/);
-  fireEvent.change(input, { target: { value: 'xai-media-only-key-123456' } });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Check key' }));
+  await fillField(input, 'xai-media-only-key-123456');
+  await user.click(within(dialog).getByRole('button', { name: 'Check key' }));
 
   await within(dialog).findByRole('heading', { name: 'Key not verified' });
   expect(
@@ -2186,7 +2233,9 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
     'no compatible text model available to verify inference',
   );
 
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Add upstream' }),
+  );
   await vi.waitFor(() => {
     const saveCall = keyWriteCalls()[0];
     expect(saveCall).toBeDefined();
@@ -2197,36 +2246,38 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
   cleanup();
 });
 
-test('bordered Back button is present on API-key guide, WIF, and Vertex mode/input steps', () => {
+test('bordered Back button is present on API-key guide, WIF, and Vertex mode/input steps', async () => {
   // Anthropic API-key guide step has bordered Back
-  const { dialog } = openApiKeyStep();
-  fireEvent.click(
+  const { dialog } = await openApiKeyStep();
+  await user.click(
     within(dialog).getByRole('button', { name: /Don't have a key/i }),
   );
   const guideBack = within(dialog).getByRole('button', { name: 'Back' });
   expect(guideBack.className).toContain('border-subtle-strong');
-  fireEvent.click(guideBack);
+  await user.click(guideBack);
   expect(currentStep(dialog)).toBe('Connect');
 
   // WIF step has bordered Back
-  fireEvent.click(
+  await user.click(
     within(dialog).getByRole('button', { name: /Workload identity \(WIF\)/ }),
   );
   const wifBack = within(dialog).getByRole('button', { name: 'Back' });
   expect(wifBack.className).toContain('border-subtle-strong');
-  fireEvent.click(wifBack);
+  await user.click(wifBack);
   expect(currentStep(dialog)).toBe('Connect');
 
   // Return to Provider -> Gemini -> Google Cloud -> Express -> Back chain
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
-  fireEvent.click(within(dialog).getByRole('button', { name: /Google Cloud/ }));
+  await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+  await user.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  await user.click(
+    within(dialog).getByRole('button', { name: /Google Cloud/ }),
+  );
   const modeBack = within(dialog).getByRole('button', { name: 'Back' });
   expect(modeBack.className).toContain('border-subtle-strong');
-  fireEvent.click(within(dialog).getByRole('button', { name: /Express key/ }));
+  await user.click(within(dialog).getByRole('button', { name: /Express key/ }));
   const inputBack = within(dialog).getByRole('button', { name: 'Back' });
   expect(inputBack.className).toContain('border-subtle-strong');
-  fireEvent.click(inputBack);
+  await user.click(inputBack);
   expect(within(dialog).getByText('Connect Google Cloud')).toBeDefined();
   cleanup();
 });
@@ -2357,34 +2408,25 @@ test('Manual 2-step WIF connect flow submits single POST with identity_id and ve
   await within(dialog).findByRole('heading', {
     name: 'Connect Anthropic WIF',
   });
-  fireEvent.click(within(dialog).getByRole('radio', { name: 'Manual' }));
+  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByRole('heading', {
-    name: 'Register trust in Anthropic',
+    name: 'Connect Anthropic WIF',
   });
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
-
-  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
-  await vi.waitFor(() => {
-    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
-  });
-  fireEvent.click(nextToBind);
-
-  await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs & save',
-  });
+  expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
 
-  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
-    target: { value: 'fdrl_01' },
-  });
-  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
-    target: { value: 'org_01' },
-  });
-  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
-    target: { value: 'svac_01' },
-  });
+  await fillField(
+    within(dialog).getByLabelText('Federation rule ID'),
+    'fdrl_01',
+  );
+  await fillField(within(dialog).getByLabelText('Organization ID'), 'org_01');
+  await fillField(
+    within(dialog).getByLabelText('Service account ID'),
+    'svac_01',
+  );
 
-  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+  await user.click(within(dialog).getByTestId('wif-connect-submit'));
 
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
@@ -2527,10 +2569,9 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
   );
 
   const dialog = await screen.findByRole('dialog');
-  const user = userEvent.setup();
   await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByRole('heading', {
-    name: 'Register trust in Gemini',
+    name: 'Connect Vertex AI WIF',
   });
 
   // Wait for initial `aws-ec2` identity to finish settling before switching.
@@ -2560,18 +2601,8 @@ test('switching Google exchange from google_sts to google_direct_metadata re-ali
     ).toBeNull();
   });
 
-  await vi.waitFor(() => {
-    expect(
-      (within(dialog).getByTestId('wif-wizard-next') as HTMLButtonElement)
-        .disabled,
-    ).toBe(false);
-  });
-  await user.click(within(dialog).getByTestId('wif-wizard-next'));
-
   await within(dialog).findByLabelText('Project ID');
-  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
-    target: { value: 'demo-proj-1' },
-  });
+  await fillField(within(dialog).getByLabelText('Project ID'), 'demo-proj-1');
 
   await user.click(within(dialog).getByTestId('wif-connect-submit'));
   await vi.waitFor(() => {
@@ -2711,37 +2742,32 @@ test('split admin deployment (preflight_supported: false) skips live verificatio
   );
 
   const dialog = await screen.findByRole('dialog');
-  fireEvent.click(within(dialog).getByRole('radio', { name: 'Manual' }));
+  await user.click(within(dialog).getByRole('radio', { name: 'Manual' }));
   await within(dialog).findByText('Step 1 · Issuer (Kubernetes)');
-  const nextToBind = within(dialog).getByTestId('wif-wizard-next');
-  await vi.waitFor(() => {
-    expect((nextToBind as HTMLButtonElement).disabled).toBe(false);
-  });
-  fireEvent.click(nextToBind);
-
-  await within(dialog).findByRole('heading', {
-    name: 'Bind Anthropic IDs & save',
-  });
+  expect(within(dialog).queryByTestId('wif-wizard-next')).toBeNull();
   expect(within(dialog).queryByTestId('wif-verify-btn')).toBeNull();
   expect(
     within(dialog).getByText(/Live 3-stage verification is unavailable/),
   ).toBeTruthy();
 
   // Attempting to submit before required Stage 2 IDs are filled surfaces validation error.
-  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+  await user.click(within(dialog).getByTestId('wif-connect-submit'));
   await within(dialog).findByRole('alert');
 
-  fireEvent.change(within(dialog).getByLabelText('Federation rule ID'), {
-    target: { value: 'fdrl_split_01' },
-  });
-  fireEvent.change(within(dialog).getByLabelText('Organization ID'), {
-    target: { value: 'org_split_01' },
-  });
-  fireEvent.change(within(dialog).getByLabelText('Service account ID'), {
-    target: { value: 'svac_split_01' },
-  });
+  await fillField(
+    within(dialog).getByLabelText('Federation rule ID'),
+    'fdrl_split_01',
+  );
+  await fillField(
+    within(dialog).getByLabelText('Organization ID'),
+    'org_split_01',
+  );
+  await fillField(
+    within(dialog).getByLabelText('Service account ID'),
+    'svac_split_01',
+  );
 
-  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+  await user.click(within(dialog).getByTestId('wif-connect-submit'));
 
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
@@ -2868,10 +2894,20 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   );
 
   const dialog = await screen.findByRole('dialog');
-  const quotaInput = (await within(dialog).findByLabelText(
-    'Quota project ID',
-  )) as HTMLInputElement;
-  expect(quotaInput.value).toBe('existing-billing-qp');
+  await user.click(
+    await within(dialog).findByRole('radio', { name: 'Manual' }),
+  );
+  // Catalog hydration switches from STS to direct metadata, replacing the quota input.
+  await vi.waitFor(() => {
+    expect(
+      within(dialog).getByRole('combobox', { name: 'Google exchange' })
+        .textContent,
+    ).toContain('GCP Metadata direct access token');
+  });
+  const quotaInput = within(dialog).getByRole('textbox', {
+    name: 'Quota project ID',
+  });
+  expect(quotaInput).toHaveProperty('value', 'existing-billing-qp');
   // Single compatible identity hides the selector inside wif-replace too.
   expect(
     within(dialog).queryByRole('combobox', { name: 'Workload identity' }),
@@ -2881,17 +2917,27 @@ test('Switch to WIF (wif-replace) for Vertex sends flat preflight DTO, preserves
   const submitBtn = within(dialog).getByTestId('wif-connect-submit');
   expect(submitBtn.className).toContain('bg-accent');
 
-  fireEvent.change(quotaInput, {
-    target: { value: 'project-9860b797-ff6a-42bc-bcc' },
-  });
-  fireEvent.click(submitBtn);
+  await fillField(quotaInput, 'project-9860b797-ff6a-42bc-bcc');
+  await user.click(submitBtn);
   await vi.waitFor(() => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
   expect(preflightBodies).toHaveLength(0);
+  expect(putRequests).toHaveLength(1);
   expect(putRequests[0]?.headers.get('if-match')).toBe('W/"3"');
-  expect(putRequests[0]?.body.skip_preflight).toBe(false);
-  expect(putRequests[0]?.body.allow_unverified).toBe(false);
+  expect(putRequests[0]?.body).toEqual({
+    wif_config: {
+      version: 1,
+      identity_id: 'gke-runbear-local-metadata',
+      exchange: {
+        kind: 'google_direct_metadata',
+        quota_project_id: 'project-9860b797-ff6a-42bc-bcc',
+        scopes: ['https://www.googleapis.com/auth/cloud-platform'],
+      },
+    },
+    skip_preflight: false,
+    allow_unverified: false,
+  });
   cleanup();
 });
 
@@ -3006,26 +3052,45 @@ test('With AI agent mode hides single-identity dropdown, shows org:admin toggle 
     within(dialog).getByText('Include org:admin for reported usage'),
   ).toBeTruthy();
 
-  fireEvent.change(within(dialog).getByTestId('wif-handoff-input'), {
-    target: {
-      value: JSON.stringify({
-        schema: 'cc-lb.wif.handoff.v1',
-        provider: 'anthropic',
-        exchange_kind: 'anthropic_rfc7523',
-        identity_id: 'gke-main',
-        federation_rule_id: 'fdrl_ai_001',
-        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
-        service_account_id: 'svac_ai_001',
-        workspace_id: 'wrkspc_01abc',
-      }),
-    },
+  const handoff =
+    within(dialog).getByLabelText<HTMLTextAreaElement>('Agent handoff JSON');
+  const syntheticCredential = 'synthetic-wif-credential';
+  const invalidHandoff = JSON.stringify({ schema: syntheticCredential });
+  await pasteInto(handoff, invalidHandoff);
+  expect(handoff.value).toBe(invalidHandoff);
+  expect(
+    within(dialog).getByText(`Unsupported schema: ${syntheticCredential}`),
+  ).toBeDefined();
+  const agent = createSdkTestAgent();
+  const [handoffControl] = await agent.query({
+    kind: 'textarea',
+    text: 'Agent handoff JSON',
   });
+  expect(handoffControl?.value === '[redacted]').toBe(true);
+  expect(JSON.stringify(agent.snapshot()).includes(syntheticCredential)).toBe(
+    false,
+  );
+
+  await user.clear(handoff);
+  await pasteInto(
+    handoff,
+    JSON.stringify({
+      schema: 'cc-lb.wif.handoff.v1',
+      provider: 'anthropic',
+      exchange_kind: 'anthropic_rfc7523',
+      identity_id: 'gke-main',
+      federation_rule_id: 'fdrl_ai_001',
+      organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+      service_account_id: 'svac_ai_001',
+      workspace_id: 'wrkspc_01abc',
+    }),
+  );
 
   const parsedBar = await within(dialog).findByTestId('wif-parsed-bar');
   expect(parsedBar.textContent).toContain('fdrl_ai_001');
   expect(parsedBar.textContent).toContain('svac_ai_001');
 
-  fireEvent.click(within(dialog).getByTestId('wif-connect-submit'));
+  await user.click(within(dialog).getByTestId('wif-connect-submit'));
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
@@ -3194,59 +3259,152 @@ test('Verify-on-submit handles 409 name conflict, 400 stage failure, and 422 unv
 
   const dialog = await screen.findByRole('dialog');
   await within(dialog).findByTestId('wif-handoff-input');
-  fireEvent.change(within(dialog).getByTestId('wif-handoff-input'), {
-    target: {
-      value: JSON.stringify({
-        schema: 'cc-lb.wif.handoff.v1',
-        provider: 'anthropic',
-        exchange_kind: 'anthropic_rfc7523',
-        identity_id: 'gke-main',
-        federation_rule_id: 'fdrl_vos_01',
-        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
-        service_account_id: 'svac_vos_01',
-      }),
-    },
-  });
+  await pasteInto(
+    within(dialog).getByTestId('wif-handoff-input'),
+    JSON.stringify({
+      schema: 'cc-lb.wif.handoff.v1',
+      provider: 'anthropic',
+      exchange_kind: 'anthropic_rfc7523',
+      identity_id: 'gke-main',
+      federation_rule_id: 'fdrl_vos_01',
+      organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+      service_account_id: 'svac_vos_01',
+    }),
+  );
   await within(dialog).findByTestId('wif-parsed-bar');
 
-  // 1) 409 name conflict focuses Name input
+  // 1) 409 name conflict focuses Name input and shows inline error
   const submitBtn = within(dialog).getByTestId('wif-connect-submit');
-  fireEvent.click(submitBtn);
-  const conflictAlert = await within(dialog).findByRole('alert');
-  expect(conflictAlert.textContent).toContain('already exists');
+  await user.click(submitBtn);
+  const conflictMsg = await within(dialog).findByText(/already exists/);
+  expect(conflictMsg).toBeTruthy();
   const nameInput = within(dialog).getByTestId('wif-name-input');
   expect(document.activeElement).toBe(nameInput);
   expect(nameInput.getAttribute('aria-invalid')).toBe('true');
 
   // 2) 400 stage failure renders WifPreflightStages in statusSlot
   responseMode = 'stage_fail';
-  fireEvent.change(nameInput, { target: { value: 'Unique WIF' } });
-  fireEvent.click(submitBtn);
+  await fillField(nameInput, 'Unique WIF');
+  await user.click(submitBtn);
   const stagesEl = await within(dialog).findByTestId('wif-preflight-stages');
   expect(stagesEl.textContent).toContain('Audience mismatch');
 
-  // 3) 422 unverified pauses once and arms allow_unverified
+  // 3) 422 unverified keeps primary as Re-verify & save, puts Save unverified inside warning notice
   responseMode = 'unverified';
-  fireEvent.click(submitBtn);
+  await user.click(submitBtn);
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
+    expect(submitBtn.textContent).toContain('Re-verify & save');
+    expect(within(dialog).getByTestId('wif-save-unverified')).toBeTruthy();
   });
 
-  // Editing any field clears armed allow_unverified back to Add WIF upstream
-  fireEvent.change(nameInput, { target: { value: 'Unique WIF 2' } });
+  // Editing any field clears unverified warning back to Add WIF
+  await fillField(nameInput, 'Unique WIF 2');
   await vi.waitFor(() => {
-    expect(submitBtn.textContent).toBe('Add WIF upstream');
+    expect(submitBtn.textContent).toBe('Add WIF');
+    expect(within(dialog).queryByTestId('wif-save-unverified')).toBeNull();
   });
 
-  // Re-submit hits 422 again -> arm -> second click sends allow_unverified: true
-  fireEvent.click(submitBtn);
-  await vi.waitFor(() => {
-    expect(submitBtn.textContent).toContain('Add anyway (unverified)');
-  });
-  fireEvent.click(submitBtn);
+  // Re-submit hits 422 again -> click explicit Save unverified button -> sends allow_unverified: true
+  await user.click(submitBtn);
+  const saveUnverifiedBtn = await within(dialog).findByTestId(
+    'wif-save-unverified',
+  );
+  await user.click(saveUnverifiedBtn);
   await vi.waitFor(() => {
     expect(onCreated).toHaveBeenCalledTimes(1);
   });
   expect(attempts.at(-1)?.allow_unverified).toBe(true);
+  cleanup();
+});
+
+test('Edit WIF hides single-step wizard rail, shows bound identity summary, and Switch WIF -> API key shows warning notice', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/admin/v1/upstreams/catalog')) {
+        return new Response(
+          JSON.stringify({
+            wif_runtime: {
+              enabled: true,
+              file_roots_configured: false,
+              k8s_token_request_enabled: false,
+              cloud_metadata_enabled: true,
+              spiffe_socket_enabled: false,
+              preflight_supported: true,
+              identities: [
+                {
+                  id: 'gke-main',
+                  label: 'GKE Metadata',
+                  kind: 'gcp_metadata',
+                  target_summary: 'metadata default SA',
+                  allowed_providers: ['anthropic'],
+                  compatible_providers: ['anthropic'],
+                  supports_google_direct: false,
+                  available: true,
+                },
+              ],
+            },
+            kinds: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    }),
+  );
+
+  const wifUpstream = upstream({
+    id: 'u-wif-edit-1',
+    name: 'Anthropic WIF',
+    kind: 'anthropic_api_key',
+    credential_mode: 'wif',
+    wif_config: {
+      version: 1,
+      identity_id: 'gke-main',
+      exchange: {
+        kind: 'anthropic_rfc7523',
+        federation_rule_id: 'fdrl_01',
+        organization_id: 'd816d349-7981-4b71-b6be-f28de13682ea',
+        service_account_id: 'svac_01',
+      },
+    },
+  });
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const { rerender } = render(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{ mode: 'wif-replace', upstream: wifUpstream }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const editDialog = await screen.findByRole('dialog');
+  expect(editDialog.querySelector('[data-slot="wizard-rail"]')).toBeNull();
+  expect(within(editDialog).getByText(/gke-main/)).toBeTruthy();
+
+  rerender(
+    <QueryClientProvider client={qc}>
+      <UpstreamConnectDialog
+        target={{ mode: 'replace', upstream: wifUpstream }}
+        onClose={() => {}}
+        onCreated={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+
+  const revertDialog = await screen.findByRole('dialog');
+  expect(
+    within(revertDialog).getByText(/Switch Anthropic WIF to API key/),
+  ).toBeTruthy();
+  expect(
+    within(revertDialog).getByText(
+      /Saving removes the WIF configuration and stores the API key\./,
+    ),
+  ).toBeTruthy();
   cleanup();
 });

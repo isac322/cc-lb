@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { poolUpstreams, subscriptionPreference } from './issue1297Fixture';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 type FrameKind = 'document' | 'console' | 'split';
 
@@ -96,7 +96,8 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     routeKey: '/providers/$provider',
     url: '/providers/anthropic',
     expectedPath: '/providers/anthropic',
-    readySelector: '[data-testid="overview-top-cluster"]',
+    readySelector:
+      '[data-frame="document"]:has(h1:text-is("Anthropic")) [data-testid="overview-top-cluster"]',
     expectedScrollPolicy: 'page',
   },
   {
@@ -685,6 +686,12 @@ for (const vp of VIEWPORTS) {
         timeout: 15_000,
       });
 
+      // The fallback Overview also renders the top cluster while the provider
+      // inventory loads. Measure the provider frame only after it takes over.
+      if (scenario.routeKey === '/providers/$provider') {
+        await expect(page.locator('#main-content h1')).toHaveText('Anthropic');
+      }
+
       const expectedFrame = declared[scenario.routeKey];
       const metrics = await page.evaluate(() => {
         const main = document.querySelector('#main-content');
@@ -833,12 +840,22 @@ for (const vp of VIEWPORTS) {
     expect(fedBar.panelGap, `T3 federation gap @ ${vp.width}`).toBe(32);
 
     // T5: switching Federation tab to Automated setup must not shift the tab bar.
+    const sdk = uiSdkFor(page);
+    const federationTabs = { component: 'document-tabs', label: 'Federation sections' };
+    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'config' } })).toHaveLength(1);
     await page.getByRole('tab', { name: 'Automated setup' }).click();
+    await expect.poll(() => sdk.read({ ...federationTabs, state: { value: 'setup' } })).toHaveLength(1);
     const afterSwitchTop = await page
       .locator('[data-slot="page-tabs"] > div')
       .first()
       .evaluate((el) => Math.round(el.getBoundingClientRect().top));
     expect(Math.abs(afterSwitchTop - fedBar.barTop), `T5 tab switch @ ${vp.width}`).toBeLessThanOrEqual(1);
+    expect(await sdk.act({ target: federationTabs, action: 'setValue', args: ['config'] })).toEqual({ ok: true });
+    await expect(page.getByRole('tab', { name: /^Configuration/ })).toHaveAttribute('aria-selected', 'true');
+    const selections = (await sdk.changes()).filter(change =>
+      change.component === federationTabs.component && change.key === 'value',
+    );
+    expect(selections.slice(-2).map(change => change.source)).toEqual(['mouse', 'agent']);
   });
 }
 
@@ -1044,7 +1061,7 @@ for (const vp of VIEWPORTS) {
     expect(wifAi.scrollTop, 'D4 step scrollTop reset on wif-ai').toBe(0);
 
     await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
-    await expect(dlg.getByRole('heading', { name: 'Register trust in Anthropic' })).toBeVisible();
+    await expect(dlg.getByRole('heading', { name: 'Connect Anthropic WIF' })).toBeVisible();
     await expect(dlg.getByText('Step 1 · Issuer (Custom OIDC · Inline keys)')).toBeVisible();
     const step2 = await measureWizard();
     assertContained(step2, 'wif');
@@ -1124,18 +1141,23 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
   await page.goto('/settings', { waitUntil: 'domcontentloaded' });
   await expect(page.getByText('Workload identities')).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText('aws-sts')).toBeVisible();
-  await expect(page.getByText('gemini, vertex only')).toBeVisible();
+  await expect(page.getByText('gemini, vertex', { exact: true })).toBeVisible();
 
   // Single compatible provider (aws-sts -> gemini) launches directly into the Google WIF wizard.
   await page.getByTestId('wif-add-upstream-aws-sts').click();
   await expect(page).toHaveURL(/\/upstreams/);
   const googleDlg = page.locator('[role="dialog"]').last();
   await expect(
-    googleDlg.getByRole('heading', { name: 'Connect Gemini WIF' }),
+    googleDlg.getByRole('heading', { name: 'Connect Vertex AI WIF' }),
   ).toBeVisible();
+  const sdk = uiSdkFor(page);
+  const openWifWizard = { component: 'dialog', label: 'New WIF upstream', state: { open: true } };
+  const openWizard = { component: 'dialog', label: 'New upstream', state: { open: true } };
+  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(1);
   await googleDlg.getByRole('button', { name: 'Cancel' }).click();
+  await expect.poll(() => sdk.read(openWifWizard)).toHaveLength(0);
 
-  // Anthropic WIF Manual 2-step flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
+  // Anthropic WIF single-screen Manual flow with private K8s inline JWKS + Quick-Paste + verify-on-submit.
   await page.getByRole('button', { name: 'Add upstream' }).first().click();
   const dlg = page.locator('[role="dialog"]').last();
   await dlg.getByRole('button', { name: /Anthropic/i }).click();
@@ -1144,23 +1166,18 @@ test('Settings Workload identities handoff and 3-step WIF connect flow work end-
     dlg.getByRole('heading', { name: 'Connect Anthropic WIF' }),
   ).toBeVisible();
   await dlg.getByRole('radio', { name: 'Manual', exact: true }).click();
-  await expect(
-    dlg.getByRole('heading', { name: 'Register trust in Anthropic' }),
-  ).toBeVisible();
   await expect(dlg.getByText('kubectl get --raw /openid/v1/jwks')).toBeVisible();
-
-  await dlg.getByTestId('wif-wizard-next').click();
-  await expect(
-    dlg.getByRole('heading', { name: 'Bind Anthropic IDs & save' }),
-  ).toBeVisible();
+  await expect(dlg.getByTestId('wif-wizard-next')).toHaveCount(0);
 
   // Quick-Paste fills all 4 Anthropic IDs at once; submit verifies and creates in one RPC.
-  await dlg.getByLabel('Paste Anthropic Step 4 snippet').fill(
+  await dlg.getByLabel('Paste Claude Console Step 4 snippet').fill(
     'curl -d \'{"federation_rule_id":"fdrl_01E2E","organization_id":"123e4567-e89b-12d3-a456-426614174000","service_account_id":"svac_01E2E"}\'',
   );
   await expect(dlg.getByTestId('anthropic-snippet-status')).toContainText('Auto-filled');
   await expect(dlg.getByTestId('wif-verify-btn')).toHaveCount(0);
   await expect(dlg.getByTestId('wif-connect-submit')).toBeEnabled();
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
   await dlg.getByTestId('wif-connect-submit').click();
   await expect(dlg).toBeHidden();
+  await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
 });

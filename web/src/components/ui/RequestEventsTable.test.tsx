@@ -527,6 +527,47 @@ describe('RequestEventsTable', () => {
     expect(screen.getByText('Latency by responsibility')).toBeDefined();
   });
 
+  it.each(['click', 'Enter', 'Space'] as const)(
+    'anchors the range on %s without opening the request drawer',
+    async (gesture) => {
+      const user = userEvent.setup();
+      const onAnchorRange = vi.fn();
+      const timestamp = 1718553120000;
+      render(
+        <RequestEventsTable
+          events={[
+            {
+              event_id: 'evt_anchor',
+              request_id: 'req_anchor',
+              ts: timestamp / 1000,
+              ts_ms: timestamp,
+              status: 200,
+              duration_ms: 100,
+              _phase: 'final',
+            },
+          ]}
+          principalNameMap={principalNameMap}
+          onAnchorRange={onAnchorRange}
+        />,
+      );
+
+      const anchor = screen.getByRole('button', {
+        name: 'Show ±5m around this request',
+      });
+      if (gesture === 'click') {
+        await user.click(anchor);
+      } else {
+        anchor.focus();
+        await user.keyboard(gesture === 'Enter' ? '{Enter}' : ' ');
+      }
+
+      expect(onAnchorRange).toHaveBeenCalledExactlyOnceWith(timestamp, 300);
+      expect(
+        screen.queryByRole('dialog', { name: 'Request detail' }),
+      ).toBeNull();
+    },
+  );
+
   it('handles JS int overflow gracefully', () => {
     const events: RequestEventWithPhase[] = [
       {

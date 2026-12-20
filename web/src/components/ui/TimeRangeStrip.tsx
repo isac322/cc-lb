@@ -543,7 +543,11 @@ export function TimeRangeStrip({
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && selectionRef.current != null) {
+      if (
+        event.key === 'Escape' &&
+        !event.defaultPrevented &&
+        selectionRef.current != null
+      ) {
         draftRef.current = null;
         schedulePaint();
         onSelectionCommitRef.current(null);

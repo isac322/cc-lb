@@ -16,6 +16,7 @@ pub(crate) use self::identity::{
     DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS, MAX_IDENTITY_VALUE_BYTES, WsRateLimitCooldownCache,
 };
 mod limits;
+mod model_support;
 pub(crate) mod routing;
 mod streaming;
 #[cfg(test)]
@@ -2302,6 +2303,7 @@ impl Lifecycle {
         ctx: &RequestContext,
         principal: &Principal,
         pool: &[UpstreamCandidate],
+        eligibility: &model_support::Eligibility,
         initially_excluded: &[Uuid],
         has_sub_pref: bool,
         now_unix_millis: u64,
@@ -2313,7 +2315,7 @@ impl Lifecycle {
         let mut fallback_candidates = Vec::new();
         let mut excluded = initially_excluded.to_vec();
         while fallback_candidates.len() < MAX_WS_FALLBACK_CANDIDATES {
-            let remaining: Vec<UpstreamCandidate> = pool
+            let mut remaining: Vec<UpstreamCandidate> = pool
                 .iter()
                 .filter(|candidate| !excluded.contains(&candidate.upstream_id))
                 .cloned()
@@ -2322,7 +2324,12 @@ impl Lifecycle {
                 break;
             }
             let before_len = remaining.len();
-            let pre_narrow = remaining.clone();
+            let pre_narrow = eligibility
+                .prefer(&mut remaining, |c| {
+                    !has_sub_pref
+                        || !subscription_hard_blocked(&ctx.canonical_model_id, c, now_unix_millis)
+                })
+                .unwrap_or_else(|| remaining.clone());
             let remaining = self::routing::apply_codex_model_tier_soft_prefer(
                 view,
                 remaining,
@@ -2648,6 +2655,8 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let eligibility =
+            model_support::Eligibility::filter(&view, &ctx, Some(body), &mut pool, now_unix_secs);
         pool.retain(|candidate| {
             !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
                 && (!has_sub_pref
@@ -2667,6 +2676,7 @@ impl Lifecycle {
             &ctx,
             &principal,
             &pool,
+            &eligibility,
             &[],
             has_sub_pref,
             now_unix_millis,
@@ -3327,6 +3337,13 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let eligibility = model_support::Eligibility::filter(
+            view,
+            &ctx,
+            Some(body),
+            &mut candidates,
+            now_unix_secs,
+        );
         let is_prewarm = is_openai && is_openai_prewarm_request(body);
         let is_candidate_blocked = |candidate: &UpstreamCandidate| {
             session_rate_limited_upstreams.contains(&candidate.upstream_id)
@@ -4009,7 +4026,13 @@ impl Lifecycle {
         {
             pre_filter_candidates = Some(candidates.clone());
         }
-        let mut ws_soft_prefer_fallback: Option<Vec<UpstreamCandidate>> = None;
+        let mut ws_soft_prefer_fallback = if precomputed_ws_result.is_none() && target.is_none() {
+            eligibility.prefer(&mut candidates, |candidate| {
+                !is_candidate_blocked(candidate)
+            })
+        } else {
+            None
+        };
         if precomputed_ws_result.is_none() && target.is_none() && is_openai {
             let before_len = candidates.len();
             let pre_narrow = candidates.clone();
@@ -4022,7 +4045,7 @@ impl Lifecycle {
                 |candidate| !is_candidate_blocked(candidate),
             );
             if candidates.len() < before_len {
-                ws_soft_prefer_fallback = Some(pre_narrow);
+                ws_soft_prefer_fallback.get_or_insert(pre_narrow);
             }
         }
         let mut result = if let Some(precomputed) = precomputed_ws_result.take() {
@@ -4186,6 +4209,7 @@ impl Lifecycle {
                     &ctx,
                     &principal,
                     &pool,
+                    &eligibility,
                     &[selected_id],
                     has_sub_pref,
                     now_unix_millis,
@@ -4523,9 +4547,8 @@ impl Lifecycle {
                 .with_param(error.param)
         })?;
         let store_missing = body.get("store").is_none_or(Value::is_null);
-        let public_shape =
-            normalized.body.is_some() || normalized.echo_metadata.is_some() || store_missing;
-        if !public_shape && body.get("stream_id").is_none() {
+        let public_shape = normalized.normalize_response || store_missing;
+        if normalized.body.is_none() && !store_missing && body.get("stream_id").is_none() {
             return Ok((frame.clone(), false, None));
         }
         let mut out = normalized.body.unwrap_or_else(|| body.into_owned());
@@ -5642,6 +5665,13 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let eligibility = model_support::Eligibility::filter(
+            &view,
+            &ctx,
+            body_view.value(),
+            &mut candidates,
+            now_unix_secs,
+        );
         let grok_owner_id = request_affinity
             .as_ref()
             .filter(|affinity| {
@@ -6398,12 +6428,25 @@ impl Lifecycle {
                 candidates = partitioned.selected;
             }
             let mut soft_prefer_fallback = if request_affinity.is_none() {
-                prefer_gemini_service_tier(
+                let fallback = eligibility.prefer(&mut candidates, |candidate| {
+                    !self.is_upstream_degraded_or_rate_limited(
+                        candidate.upstream_id,
+                        now_unix_secs,
+                        now_unix_millis,
+                    ) && (!has_sub_pref
+                        || !subscription_hard_blocked(
+                            &ctx.canonical_model_id,
+                            candidate,
+                            now_unix_millis,
+                        ))
+                });
+                let tier_fallback = prefer_gemini_service_tier(
                     request_kind,
                     &ctx.canonical_model_id,
                     ctx.requested_service_tier.as_deref(),
                     &mut candidates,
-                )
+                );
+                fallback.or(tier_fallback)
             } else {
                 None
             };
@@ -6450,7 +6493,7 @@ impl Lifecycle {
                     )
                 };
                 if candidates.len() < before_len {
-                    soft_prefer_fallback = Some(pre_narrow);
+                    soft_prefer_fallback.get_or_insert(pre_narrow);
                 }
             }
             let mut result = if http_in_panic_mode {
@@ -6923,6 +6966,7 @@ impl Lifecycle {
         };
         let single_owner = openai_single_owner || xai_single_owner;
         let mut failover = FailoverRouter {
+            eligibility,
             view: &view,
             cached,
             router_pipeline: &router_pipeline,
@@ -7709,7 +7753,8 @@ impl Lifecycle {
                     stop,
                     request_model.as_deref().unwrap_or(&ctx.canonical_model_id),
                 );
-                let reason = match stop {
+                let stop_reason = stop.reason();
+                let reason = match stop_reason {
                     ApiKeyStopReason::Billing => FailoverReason::ApiKeyBilling,
                     ApiKeyStopReason::Invalid => FailoverReason::ApiKeyInvalid,
                 };
@@ -7728,7 +7773,8 @@ impl Lifecycle {
                 ) {
                     continue;
                 }
-                if stop == ApiKeyStopReason::Billing && collected.status == StatusCode::BAD_REQUEST
+                if stop_reason == ApiKeyStopReason::Billing
+                    && collected.status == StatusCode::BAD_REQUEST
                 {
                     // A 400 reads as a permanent client error; a billing stop
                     // is retryable once credit returns, so clients see the
@@ -8668,6 +8714,7 @@ impl Lifecycle {
         response = self
             .finish_success_response(
                 response,
+                routed.record,
                 signer,
                 body_view.stream(),
                 native_sse_framing_error,
@@ -9021,6 +9068,7 @@ impl Lifecycle {
     async fn finish_success_response(
         &self,
         mut response: Response<Body>,
+        dispatched_record: &UpstreamRecord,
         signer: Arc<dyn Signer>,
         stream_requested: bool,
         native_sse_framing_error: bool,
@@ -9504,6 +9552,20 @@ impl Lifecycle {
                 .as_ref()
                 .and_then(|body| sonic_rs::from_slice::<Value>(body).ok())
         };
+        // Client listings may be paginated or scoped to a single operation.
+        // Only scheduler discovery can replace a credential's catalog.
+        if !transform_ctx.codex_backend
+            && matches!(status.as_u16(), 400 | 403 | 404)
+            && let Some(error) = response_body_json.as_ref().and_then(|v| v.get("error"))
+        {
+            self.dynamic_view.load().model_support.observe_error(
+                dispatched_record,
+                &event_ctx.canonical_model_id,
+                &transform_ctx.request_path,
+                error,
+                dispatch_unix_secs,
+            );
+        }
         let tier_policy = if response_affinity_context
             .openai_oauth_sent_service_tier
             .is_some()
@@ -14618,9 +14680,9 @@ fn record_api_key_stop(
     collected: &types::CollectedResponse,
     model: &str,
 ) -> Option<ApiKeyStopReason> {
-    let reason = streaming::classify_collected_api_key_stop(record, collected)?;
-    view.api_key_stops.record(record, reason, model);
-    Some(reason)
+    let stop = streaming::classify_collected_api_key_stop(record, collected)?;
+    view.api_key_stops.record(record, stop, model);
+    Some(stop.reason())
 }
 
 fn gemini_http_retry_after(collected: &types::CollectedResponse) -> Option<Duration> {

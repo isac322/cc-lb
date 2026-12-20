@@ -520,6 +520,8 @@ pub(super) struct UpstreamResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     openai_org_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    openai_project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     vertex: Option<VertexResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     workspace_id: Option<String>,
@@ -527,6 +529,8 @@ pub(super) struct UpstreamResponse {
     wif_config: Option<cc_lb_domain::WifConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     wif_principal: Option<cc_lb_storage_api::WifPrincipal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wif_recheck: Option<cc_lb_storage_api::WifRecheckStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     links: Vec<UpstreamLinkView>,
 }
@@ -1473,10 +1477,16 @@ fn subscription_plan_projection(
     )
 }
 
+#[derive(Deserialize)]
+struct UpstreamDetailQuery {
+    recheck_id: Option<Uuid>,
+}
+
 async fn get_upstream(
     State(state): State<AdminState>,
     projection: Option<Extension<GrantedProjection>>,
     Path(id): Path<String>,
+    Query(query): Query<UpstreamDetailQuery>,
 ) -> Result<Response, UpstreamError> {
     let record = find_upstream(&state, &id)
         .await?
@@ -1494,6 +1504,9 @@ async fn get_upstream(
             });
         payload.wif_principal =
             wif_principal_projection(&record, details.as_ref(), can_read_account);
+    }
+    if record.credential_mode == cc_lb_domain::CredentialMode::Wif {
+        payload.wif_recheck = storage.get_wif_recheck(record.id, query.recheck_id).await?;
     }
     payload.links = load_links_for_single_upstream(storage, record.id).await?;
     let mut response = Json(payload).into_response();
@@ -1879,6 +1892,8 @@ fn split_manual_warmup_settled_response(
 }
 
 struct FireNowAttempted {
+    warmup_enabled: bool,
+    observed_next_reset: Option<u64>,
     oauth_token_generation: Option<u64>,
     holder: String,
     candidate_cycle_key: i64,
@@ -2259,7 +2274,23 @@ async fn fire_now_upstream_warmup_inner(
         },
     )
     .await?;
+    let now_i64 = unix_now_secs_i64(&*state.clock)?;
+    let observed_next_reset = match &dispatch_attempt {
+        FireNowDispatchAttempt::Response { observations, .. } => {
+            Some(next_fire_now_evaluation_secs(
+                upstream.kind,
+                lane,
+                &latest_quota,
+                observations,
+                now_i64,
+            ))
+            .and_then(|secs| u64::try_from(secs).ok())
+        }
+        _ => None,
+    };
     Ok(FireNowStage::Attempted(FireNowAttempted {
+        warmup_enabled: upstream.warmup_enabled,
+        observed_next_reset,
         oauth_token_generation: matches!(
             upstream.kind,
             UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
@@ -2280,6 +2311,8 @@ async fn finish_fire_now_attempt(
     upstream_id: Uuid,
     lane: WarmupLane,
     FireNowAttempted {
+        warmup_enabled,
+        observed_next_reset,
         oauth_token_generation,
         holder,
         candidate_cycle_key,
@@ -2322,6 +2355,37 @@ async fn finish_fire_now_attempt(
             let response_cycle_key = record.cycle_key.unwrap_or(candidate_cycle_key);
             tracing::info!(target: "warmup", upstream_id = %upstream_id, holder = %holder, cycle_key = %candidate_cycle_key, response_cycle_key = %response_cycle_key, action = "dispatch_succeeded");
             write_warmup_status_after_success(storage, upstream_id, &*state.clock).await;
+            if warmup_enabled
+                && let Some(scheduler) = state.scheduler.as_ref()
+                && let Some(cycle_key_u64) = observed_next_reset
+            {
+                let now_u64 = cc_lb_clock::unix_secs(state.clock.now());
+                if cycle_key_u64 > now_u64 {
+                    let prefix = UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+                    let task = cc_lb_scheduler::jobs::warmup::next_warmup_task(
+                        upstream_id,
+                        cycle_key_u64,
+                        lane,
+                    );
+                    if let Err(error) = scheduler
+                        .reconcile_pending_adaptive_task_for_prefix(
+                            &prefix,
+                            task,
+                            now_u64,
+                            cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            target: "warmup",
+                            upstream_id = %upstream_id,
+                            lane = lane.as_str(),
+                            %error,
+                            "fire-now warmup schedule reconcile failed"
+                        );
+                    }
+                }
+            }
             Ok(Json(FireNowFiredResponse {
                 fired: true,
                 lane,
@@ -2365,6 +2429,77 @@ fn fire_now_not_fired_response(
         }),
     )
         .into_response()
+}
+
+/// Matches `next_warmup_evaluation_after_success` in `cc-lb-server`:
+/// response-present windows override cached snapshots, while omitted target
+/// windows retain fresh cached future resets (or bound the fallback by the
+/// shortest present window duration).
+fn next_fire_now_evaluation_secs(
+    kind: UpstreamKind,
+    lane: WarmupLane,
+    latest_quota: &[SubscriptionQuotaSample],
+    observations: &[UnifiedQuotaObservation],
+    now_unix_secs: i64,
+) -> i64 {
+    const MAX_AGE_SECS: i64 = 180;
+    const MAX_FUTURE_SKEW_SECS: i64 = 5;
+    let mut earliest_reset: Option<i64> = None;
+    let mut shortest_present_duration: Option<i64> = None;
+    let mut unknown_target = false;
+
+    for window in lane.target_windows(kind) {
+        let latest = latest_window_quota(latest_quota, *window);
+        let response_present = observations
+            .iter()
+            .any(|observation| observation.window == *window);
+        if !response_present
+            && latest.is_some_and(|sample| {
+                sample.sample_kind == cc_lb_storage_api::SubscriptionQuotaSampleKind::Absent
+            })
+        {
+            continue;
+        }
+        let duration = window_secs(*window);
+        shortest_present_duration =
+            Some(shortest_present_duration.map_or(duration, |current| current.min(duration)));
+        let response_reset = observations
+            .iter()
+            .filter(|observation| observation.window == *window)
+            .filter_map(|observation| observation.resets_at_unix_secs)
+            .filter_map(|reset| i64::try_from(reset).ok())
+            .filter(|reset| *reset > now_unix_secs)
+            .min();
+        let target_reset = if response_present {
+            response_reset
+        } else {
+            latest
+                .filter(|sample| {
+                    sample.sample_kind == cc_lb_storage_api::SubscriptionQuotaSampleKind::Sample
+                        && i64::try_from(sample.observed_at_unix_millis / 1_000)
+                            .ok()
+                            .is_some_and(|observed_at| {
+                                let age_secs = now_unix_secs - observed_at;
+                                (-MAX_FUTURE_SKEW_SECS..=MAX_AGE_SECS).contains(&age_secs)
+                            })
+                })
+                .and_then(cycle_key_from_latest_observation)
+                .filter(|reset| *reset > now_unix_secs)
+        };
+        match target_reset {
+            Some(reset) => {
+                earliest_reset = Some(earliest_reset.map_or(reset, |current| current.min(reset)));
+            }
+            None => unknown_target = true,
+        }
+    }
+
+    let fallback = now_unix_secs.saturating_add(shortest_present_duration.unwrap_or(7 * 86_400));
+    match earliest_reset {
+        Some(reset) if unknown_target => reset.min(fallback),
+        Some(reset) => reset,
+        None => fallback,
+    }
 }
 
 fn latest_window_quota(
@@ -3085,9 +3220,13 @@ async fn check_stored_vertex(
             .ok_or_else(|| UpstreamError::Internal {
                 detail: "vertex WIF upstream missing wif_config".to_owned(),
             })?;
-        let minted =
-            super::wif::mint_wif_for_preflight(state, UpstreamKind::VertexCredential, wif_config)
-                .await?;
+        let minted = super::wif::mint_wif_for_preflight(
+            state,
+            UpstreamKind::VertexCredential,
+            wif_config,
+            None,
+        )
+        .await?;
         let outcome = super::api_key::preflight::vertex_api_key_preflight_bearer(
             state,
             config,
@@ -3886,6 +4025,10 @@ async fn seed_warmup_if_toggled(
     before: &UpstreamRecord,
     after: &UpstreamRecord,
 ) -> Result<(), UpstreamError> {
+    if before.warmup_enabled && !after.warmup_enabled {
+        cancel_pending_warmup_tasks(state, after.kind, after.id).await;
+        return Ok(());
+    }
     let toggled_on = !before.warmup_enabled && after.warmup_enabled;
     if !toggled_on {
         return Ok(());
@@ -3899,8 +4042,29 @@ async fn seed_warmup_if_toggled(
         .map_err(Into::into)
 }
 
+async fn cancel_pending_warmup_tasks(state: &AdminState, kind: UpstreamKind, upstream_id: Uuid) {
+    let Some(scheduler) = state.scheduler.as_ref() else {
+        return;
+    };
+    for &lane in WarmupLane::lanes_for_kind(kind) {
+        let prefix = UpstreamWarmupJob::lane_key_prefix(upstream_id, lane);
+        if let Err(error) = scheduler
+            .cancel_pending_adaptive_tasks_by_prefix(&prefix)
+            .await
+        {
+            tracing::warn!(
+                target: "warmup",
+                %upstream_id,
+                lane = lane.as_str(),
+                %error,
+                "failed to cancel pending warmup tasks"
+            );
+        }
+    }
+}
+
 /// Seeds one bootstrap warm-up task per lane the upstream's credential
-/// supports. Conflicts mean the task already exists and are not errors.
+/// supports, replacing any stale unstarted `Pending` tasks for that lane.
 pub(super) async fn push_warmup_bootstrap_tasks(
     state: &AdminState,
     upstream: &UpstreamRecord,
@@ -3916,10 +4080,18 @@ pub(super) async fn push_warmup_bootstrap_tasks(
         None
     };
     for task in warmup_bootstrap_tasks(upstream.kind, upstream.id, bundle.as_ref(), seed_secs) {
-        match scheduler.push_adaptive_task(task).await {
-            Ok(()) | Err(SchedulerError::Conflict(_)) => {}
-            Err(error) => return Err(error),
-        }
+        let AdaptiveJob::Warmup(job) = &task.args else {
+            continue;
+        };
+        let prefix = UpstreamWarmupJob::lane_key_prefix(job.upstream_id, job.lane);
+        scheduler
+            .reconcile_pending_adaptive_task_for_prefix(
+                &prefix,
+                task,
+                seed_secs,
+                cc_lb_scheduler::worker::PendingReconcileMode::ReplacePending,
+            )
+            .await?;
     }
     Ok(())
 }
@@ -3970,6 +4142,7 @@ async fn delete_upstream(
         Ok(()) => {
             let post_commit_tracker = state.post_commit_tracker.clone();
             complete_after_commit(&post_commit_tracker, async move {
+                cancel_pending_warmup_tasks(&state, current.kind, current.id).await;
                 let payload = AuditPayload::UpstreamDelete {
                     upstream_id: current.id.to_string(),
                 };
@@ -4360,10 +4533,15 @@ pub(super) fn upstream_response(
         api_key_access,
         key_hint,
         openai_org_id: details.and_then(|d| d.openai_org_id.clone()),
+        openai_project_id: (record.kind == UpstreamKind::OpenaiApiKey)
+            .then_some(details)
+            .flatten()
+            .and_then(|d| d.project_id.clone()),
         vertex,
         workspace_id: record.workspace_id.clone(),
         wif_config: record.wif_config.clone(),
         wif_principal: None,
+        wif_recheck: None,
         links: Vec::new(),
     }
 }
@@ -5368,6 +5546,7 @@ mod tests {
 
         // Ambiguous enqueue -> 504 warmup_outcome_unknown WITH attributed audit row.
         context.state.lifecycle = Some(crate::AdminPorts {
+            local_wif_recheck: false,
             warmup: None,
             subscription_quota_ingestion: None,
             replica_identity: None,
@@ -5403,6 +5582,7 @@ mod tests {
         // Confirmed non-acceptance -> 503 warmup_unavailable and no new audit row.
         let before_count = audits.len();
         context.state.lifecycle = Some(crate::AdminPorts {
+            local_wif_recheck: false,
             warmup: None,
             subscription_quota_ingestion: None,
             replica_identity: None,
@@ -7058,5 +7238,96 @@ mod tests {
         let body: Value = serde_json::from_slice(&bytes).expect("response is json");
         assert_eq!(body["fired"], false);
         assert_eq!(body["reason"], "oauth_credentials_missing");
+    }
+
+    #[test]
+    fn next_fire_now_evaluation_preserves_earliest_target_when_response_omits_shorter_window() {
+        let now = 1_800_000_000_i64;
+        let now_ms = (now as u64) * 1_000;
+        let five_hour_reset = now + 3_600;
+        let weekly_reset = now + 6 * 86_400;
+        let sample = |window, sample_kind, observed_at_ms, resets_at| SubscriptionQuotaSample {
+            upstream_id: Uuid::nil(),
+            window,
+            source: cc_lb_storage_api::SubscriptionQuotaSource::Api,
+            sample_kind,
+            observed_at_unix_millis: observed_at_ms,
+            sample_id: Uuid::nil(),
+            utilization: Some(0.1),
+            status: Some(cc_lb_storage_api::SubscriptionQuotaStatus::Allowed),
+            resets_at_unix_secs: resets_at,
+            surpassed_threshold: None,
+            representative_claim: None,
+            fallback_percentage: None,
+            fallback_available: None,
+            overage_in_use: None,
+            overage_period_monthly_utilization: None,
+            upgrade_paths: None,
+            disabled_reason: None,
+            extra_usage_enabled: None,
+            extra_usage_monthly_limit: None,
+            extra_usage_used_credits: None,
+            credits: None,
+            ingested_at_unix_millis: observed_at_ms,
+        };
+        let weekly_obs = [UnifiedQuotaObservation {
+            window: SubscriptionQuotaWindow::SevenDay,
+            resets_at_unix_secs: Some(weekly_reset as u64),
+            ..UnifiedQuotaObservation::default()
+        }];
+
+        // Fresh 5h snapshot preserved when response reports only 7d.
+        let latest_with_fresh_5h = [sample(
+            SubscriptionQuotaWindow::FiveHour,
+            cc_lb_storage_api::SubscriptionQuotaSampleKind::Sample,
+            now_ms - 30_000,
+            Some(five_hour_reset as u64),
+        )];
+        assert_eq!(
+            next_fire_now_evaluation_secs(
+                UpstreamKind::OpenaiOauth,
+                WarmupLane::Primary,
+                &latest_with_fresh_5h,
+                &weekly_obs,
+                now,
+            ),
+            five_hour_reset
+        );
+
+        // Stale 5h snapshot bounds fallback to now + 5h instead of 7d.
+        let latest_with_stale_5h = [sample(
+            SubscriptionQuotaWindow::FiveHour,
+            cc_lb_storage_api::SubscriptionQuotaSampleKind::Sample,
+            now_ms - 300_000,
+            Some(five_hour_reset as u64),
+        )];
+        assert_eq!(
+            next_fire_now_evaluation_secs(
+                UpstreamKind::OpenaiOauth,
+                WarmupLane::Primary,
+                &latest_with_stale_5h,
+                &weekly_obs,
+                now,
+            ),
+            now + 5 * 3_600
+        );
+
+        // Explicitly absent 5h selects the reported 7d reset.
+        let latest_with_absent_5h = [sample(
+            SubscriptionQuotaWindow::FiveHour,
+            cc_lb_storage_api::SubscriptionQuotaSampleKind::Absent,
+            now_ms,
+            None,
+        )];
+        assert_eq!(
+            next_fire_now_evaluation_secs(
+                UpstreamKind::OpenaiOauth,
+                WarmupLane::Primary,
+                &latest_with_absent_5h,
+                &weekly_obs,
+                now,
+            ),
+            weekly_reset
+        );
     }
 }

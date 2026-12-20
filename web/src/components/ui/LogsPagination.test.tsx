@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { LogsPagination } from './LogsPagination';
 
 describe('LogsPagination', () => {
@@ -38,7 +39,8 @@ describe('LogsPagination', () => {
     ).toBe(true);
   });
 
-  it('shows next-page pending feedback inside the existing button slot', () => {
+  it('shows next-page pending feedback inside the existing button slot', async () => {
+    const agent = createSdkTestAgent();
     const onNext = vi.fn();
     const props = {
       page: 0,
@@ -66,6 +68,14 @@ describe('LogsPagination', () => {
 
     fireEvent.click(pendingButton);
     expect(onNext).not.toHaveBeenCalled();
+    const [pending] = await agent.query({
+      kind: 'button',
+      text: 'Loading next page',
+    });
+    expect(pending.actions).not.toContain('press');
+    rerender(<LogsPagination {...props} />);
+    await agent.act([{ ref: 'Next page', action: 'press' }]);
+    expect(onNext).toHaveBeenCalledOnce();
   });
 
   it('renders correctly on the first page', () => {

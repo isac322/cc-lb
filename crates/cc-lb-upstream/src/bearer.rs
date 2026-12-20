@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use async_trait::async_trait;
+use cc_lb_domain::InferenceScope;
 use http::HeaderValue;
 use thiserror::Error;
 
@@ -13,6 +14,7 @@ pub struct MintedBearer {
     id: u64,
     header: HeaderValue,
     expires_at_unix: u64,
+    inference_scope: Option<InferenceScope>,
 }
 
 impl MintedBearer {
@@ -30,6 +32,7 @@ impl MintedBearer {
             id,
             header,
             expires_at_unix,
+            inference_scope: None,
         })
     }
 
@@ -41,7 +44,20 @@ impl MintedBearer {
             id,
             header,
             expires_at_unix,
+            inference_scope: None,
         }
+    }
+
+    /// Attaches a currently valid, explicit scope from this token's own grant.
+    #[must_use]
+    pub fn with_inference_scope(mut self, scope: InferenceScope) -> Self {
+        self.inference_scope = Some(scope);
+        self
+    }
+
+    /// Tests whether this token's grant excludes the outbound operation.
+    pub fn scope_denies(&self, path: &str) -> bool {
+        self.inference_scope.is_some_and(|scope| scope.denies(path))
     }
 
     /// Monotonic token generation identifier assigned by the owning source.

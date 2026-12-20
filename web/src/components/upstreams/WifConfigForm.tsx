@@ -1,3 +1,7 @@
+import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { Textarea } from '@ui-sdk/react/textarea';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type {
@@ -35,6 +39,8 @@ export interface WifFormDraft {
   openaiIdentityProviderId: string;
   openaiServiceAccountId: string;
   openaiSubjectTokenType: OpenaiSubjectTokenType;
+  openaiOrgId: string;
+  openaiProjectId: string;
   googleWorkloadIdentityProvider: string;
   googleServiceAccountEmail: string;
   googleQuotaProjectId: string;
@@ -50,6 +56,8 @@ const DEFAULT_ANTHROPIC_AUDIENCE = 'https://api.anthropic.com';
 const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
 const DEFAULT_CLOUD_PLATFORM_SCOPE =
   'https://www.googleapis.com/auth/cloud-platform';
+const DEFAULT_GEMINI_SCOPE =
+  'https://www.googleapis.com/auth/generative-language.retriever';
 
 export function providerKeyForKind(kind: UpstreamKind): WifTargetProvider {
   switch (kind) {
@@ -164,6 +172,8 @@ export function initialWifDraft(
       ex?.kind === 'openai_rfc8693' ? ex.service_account_id : '',
     openaiSubjectTokenType:
       ex?.kind === 'openai_rfc8693' ? ex.subject_token_type : 'jwt',
+    openaiOrgId: '',
+    openaiProjectId: '',
     googleWorkloadIdentityProvider:
       ex?.kind === 'google_sts' ? ex.workload_identity_provider : '',
     googleServiceAccountEmail:
@@ -175,7 +185,9 @@ export function initialWifDraft(
     googleScopes:
       ex?.kind === 'google_sts'
         ? ex.scopes.join(', ')
-        : DEFAULT_CLOUD_PLATFORM_SCOPE,
+        : kind === 'gemini_api_key'
+          ? DEFAULT_GEMINI_SCOPE
+          : DEFAULT_CLOUD_PLATFORM_SCOPE,
     googleDirectQuotaProjectId:
       ex?.kind === 'google_direct_metadata'
         ? (ex.quota_project_id ?? existingVertexQuotaProjectId ?? '')
@@ -183,7 +195,9 @@ export function initialWifDraft(
     googleDirectScopes:
       ex?.kind === 'google_direct_metadata'
         ? ex.scopes.join(', ')
-        : DEFAULT_CLOUD_PLATFORM_SCOPE,
+        : kind === 'gemini_api_key'
+          ? DEFAULT_GEMINI_SCOPE
+          : DEFAULT_CLOUD_PLATFORM_SCOPE,
     baseUrlOpen: Boolean(existingBaseUrl),
     baseUrl: existingBaseUrl ?? '',
     skipPreflight: false,
@@ -401,14 +415,17 @@ export function buildWifConfig(
 }
 
 const OPENAI_TOKEN_TYPE_OPTIONS: SelectOption[] = [
-  { value: 'jwt', label: 'OIDC JWT (urn:ietf:params:oauth:token-type:jwt)' },
+  { value: 'jwt', label: 'OIDC JWT (default)' },
   {
     value: 'id_token',
-    label: 'OIDC ID token (urn:ietf:params:oauth:token-type:id_token)',
+    label: 'OIDC ID token',
   },
 ];
 
-const IDENTITY_KIND_SHORT: Record<WifDeploymentIdentity['kind'], string> = {
+export const IDENTITY_KIND_SHORT: Record<
+  WifDeploymentIdentity['kind'],
+  string
+> = {
   file: 'Projected file',
   k8s_token_request: 'K8s TokenRequest',
   gcp_metadata: 'GCP Metadata',
@@ -424,6 +441,8 @@ export function WifConfigForm({
   catalog,
   busy = false,
   hideIdentitySelector = false,
+  hideGoogleExchangeSelector = false,
+  showAnthropicQuickFill = true,
   enforcePreflight = false,
   showEndpointDisclosure = true,
   endpointHint = 'Requests go here instead of the provider default endpoint (HTTPS required unless explicitly allowlisted).',
@@ -434,6 +453,8 @@ export function WifConfigForm({
   catalog?: UpstreamCatalog | null;
   busy?: boolean;
   hideIdentitySelector?: boolean;
+  hideGoogleExchangeSelector?: boolean;
+  showAnthropicQuickFill?: boolean;
   enforcePreflight?: boolean;
   showEndpointDisclosure?: boolean;
   endpointHint?: string;
@@ -445,6 +466,7 @@ export function WifConfigForm({
     Boolean(draft.baseUrlOpen || (!enforcePreflight && draft.skipPreflight)),
   );
   const [snippetStatus, setSnippetStatus] = useState<string | null>(null);
+  const [snippetError, setSnippetError] = useState<string | null>(null);
   const [snippetDraft, setSnippetDraft] = useState('');
 
   const applyAnthropicSnippet = (raw: string): number => {
@@ -470,6 +492,7 @@ export function WifConfigForm({
         ? { anthropicWorkspaceId: parsed.workspaceId }
         : {}),
     });
+    setSnippetError(null);
     setSnippetStatus(`Auto-filled ${count} field${count === 1 ? '' : 's'}`);
     return count;
   };
@@ -570,7 +593,7 @@ export function WifConfigForm({
                 : `Leave blank to use ${autoAudience}.`
           }
         >
-          <input
+          <Input
             aria-label="Audience override"
             className={INPUT_CLASS}
             value={draft.audienceOverride}
@@ -618,7 +641,7 @@ export function WifConfigForm({
           <span className="font-mono">cc-lb.toml</span>
           {enforcePreflight
             ? ' before verifying this upstream.'
-            : ' or toggle skip preflight below to save a draft.'}
+            : ' or open Advanced options → Skip live token preflight to save a draft.'}
         </Notice>
       ) : null}
 
@@ -639,7 +662,15 @@ export function WifConfigForm({
         <Notice tone="warning">
           No configured deployment workload identity matches this provider or
           exchange mode. Review{' '}
-          <span className="font-mono">Settings → Workload identities</span>.
+          <Link
+            to="/settings"
+            search={{ category: undefined, field: undefined, q: undefined }}
+            hash="workload-identities"
+            className="text-accent-text underline underline-offset-2"
+          >
+            Settings → Workload identities
+          </Link>
+          .
         </Notice>
       ) : null}
 
@@ -731,7 +762,7 @@ export function WifConfigForm({
         </Field>
       ) : null}
 
-      {isGoogle ? (
+      {isGoogle && !hideGoogleExchangeSelector ? (
         <Field label="Google exchange">
           <Select
             aria-label="Google exchange"
@@ -762,44 +793,62 @@ export function WifConfigForm({
 
       {draft.exchangeKind === 'anthropic_rfc7523' ? (
         <div className="flex flex-col gap-3">
-          <div className="well flex flex-col gap-1.5 p-2.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label
-                htmlFor="anthropic-wif-quick-paste"
-                className="text-caption font-medium text-text"
-              >
-                Quick fill from Anthropic Step 4 curl snippet
-              </label>
-              {snippetStatus ? (
-                <span
-                  data-testid="anthropic-snippet-status"
-                  className="text-caption font-medium text-ok"
+          {showAnthropicQuickFill ? (
+            <div className="well flex flex-col gap-1.5 p-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label
+                  htmlFor="anthropic-wif-quick-paste"
+                  className="text-caption font-medium text-text"
                 >
-                  {snippetStatus}
-                </span>
+                  Quick fill from Claude Console Step 4 curl snippet
+                </label>
+                {snippetStatus ? (
+                  <span
+                    data-testid="anthropic-snippet-status"
+                    className="text-caption font-medium text-traffic-success-text"
+                  >
+                    {snippetStatus}
+                  </span>
+                ) : null}
+              </div>
+              <Textarea
+                id="anthropic-wif-quick-paste"
+                aria-label="Paste Claude Console Step 4 snippet"
+                data-agent-secret
+                rows={2}
+                className={`${INPUT_CLASS} h-auto py-1.5 font-mono text-data`}
+                value={snippetDraft}
+                placeholder="Paste the curl command or JSON from Claude Console Step 4 (Test)…"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setSnippetDraft(raw);
+                  const applied = applyAnthropicSnippet(raw);
+                  if (applied > 0) {
+                    setSnippetDraft('');
+                  } else {
+                    setSnippetStatus(null);
+                    setSnippetError(
+                      raw.trim()
+                        ? 'No Anthropic IDs found (expected fdrl_…, org UUID, svac_…).'
+                        : null,
+                    );
+                  }
+                }}
+              />
+              {snippetError ? (
+                <p role="alert" className="text-caption text-danger-text">
+                  {snippetError}
+                </p>
               ) : null}
             </div>
-            <input
-              id="anthropic-wif-quick-paste"
-              aria-label="Paste Anthropic Step 4 snippet"
-              className={INPUT_CLASS}
-              value={snippetDraft}
-              placeholder="Paste the entire curl command or JSON from Step 4 (Test)…"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setSnippetDraft(raw);
-                const applied = applyAnthropicSnippet(raw);
-                if (applied > 0) setSnippetDraft('');
-                else setSnippetStatus(null);
-              }}
-            />
-          </div>
+          ) : null}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <Field label="Federation rule ID">
-              <input
+              <Input
                 aria-label="Federation rule ID"
+                data-agent-secret
                 className={INPUT_CLASS}
                 value={draft.anthropicFederationRuleId}
                 placeholder="fdrl_..."
@@ -824,7 +873,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Organization ID">
-              <input
+              <Input
                 aria-label="Organization ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicOrganizationId}
@@ -835,7 +884,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Service account ID">
-              <input
+              <Input
                 aria-label="Service account ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicServiceAccountId}
@@ -848,7 +897,7 @@ export function WifConfigForm({
               />
             </Field>
             <Field label="Workspace ID (optional)">
-              <input
+              <Input
                 aria-label="Workspace ID"
                 className={INPUT_CLASS}
                 value={draft.anthropicWorkspaceId}
@@ -863,7 +912,7 @@ export function WifConfigForm({
       ) : draft.exchangeKind === 'openai_rfc8693' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <Field label="Identity provider ID">
-            <input
+            <Input
               aria-label="Identity provider ID"
               className={INPUT_CLASS}
               value={draft.openaiIdentityProviderId}
@@ -874,7 +923,7 @@ export function WifConfigForm({
             />
           </Field>
           <Field label="Service account ID">
-            <input
+            <Input
               aria-label="Service account ID"
               className={INPUT_CLASS}
               value={draft.openaiServiceAccountId}
@@ -884,42 +933,60 @@ export function WifConfigForm({
               onChange={(e) => set('openaiServiceAccountId', e.target.value)}
             />
           </Field>
-          <Field label="Subject token type">
-            <Select
-              aria-label="Subject token type"
-              value={draft.openaiSubjectTokenType}
-              options={OPENAI_TOKEN_TYPE_OPTIONS}
+          <Field
+            label="Organization ID (optional)"
+            hint="Non-secret org-... ID for matching your per-org OpenAI admin key."
+          >
+            <Input
+              aria-label="OpenAI Organization ID"
+              className={INPUT_CLASS}
+              value={draft.openaiOrgId}
+              placeholder="org-..."
+              spellCheck={false}
               disabled={busy}
-              className="w-full"
-              onChange={(next) =>
-                set('openaiSubjectTokenType', next as OpenaiSubjectTokenType)
-              }
+              onChange={(e) => set('openaiOrgId', e.target.value)}
+            />
+          </Field>
+          <Field
+            label="Project ID (optional)"
+            hint="Scopes OpenAI usage and cost reporting to one project."
+          >
+            <Input
+              aria-label="OpenAI Project ID"
+              className={INPUT_CLASS}
+              value={draft.openaiProjectId}
+              placeholder="proj_..."
+              spellCheck={false}
+              disabled={busy}
+              onChange={(e) => set('openaiProjectId', e.target.value)}
             />
           </Field>
         </div>
       ) : draft.exchangeKind === 'google_sts' ? (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field
-            label="Workload Identity Provider"
-            hint="//iam.googleapis.com/projects/... (https:// converts automatically)"
-          >
-            <input
-              aria-label="Workload Identity Provider"
-              className={INPUT_CLASS}
-              value={draft.googleWorkloadIdentityProvider}
-              placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/prov"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) =>
-                set(
-                  'googleWorkloadIdentityProvider',
-                  normalizeGoogleWipResource(e.target.value),
-                )
-              }
-            />
-          </Field>
+          <div className="sm:col-span-2">
+            <Field
+              label="Workload Identity Provider"
+              hint="//iam.googleapis.com/projects/... (https:// converts automatically)"
+            >
+              <Input
+                aria-label="Workload Identity Provider"
+                className={`${INPUT_CLASS} font-mono text-data`}
+                value={draft.googleWorkloadIdentityProvider}
+                placeholder="//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/pool/providers/prov"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) =>
+                  set(
+                    'googleWorkloadIdentityProvider',
+                    normalizeGoogleWipResource(e.target.value),
+                  )
+                }
+              />
+            </Field>
+          </div>
           <Field label="Service account email (optional)">
-            <input
+            <Input
               aria-label="Service account email"
               className={INPUT_CLASS}
               value={draft.googleServiceAccountEmail}
@@ -929,8 +996,15 @@ export function WifConfigForm({
               onChange={(e) => set('googleServiceAccountEmail', e.target.value)}
             />
           </Field>
-          <Field label="Quota project ID (optional)">
-            <input
+          <Field
+            label="Quota project ID (optional)"
+            hint={
+              kind === 'gemini_api_key'
+                ? 'Required for Gemini Direct OAuth requests (x-goog-user-project).'
+                : undefined
+            }
+          >
+            <Input
               aria-label="Quota project ID"
               className={INPUT_CLASS}
               value={draft.googleQuotaProjectId}
@@ -940,53 +1014,40 @@ export function WifConfigForm({
               onChange={(e) => set('googleQuotaProjectId', e.target.value)}
             />
           </Field>
-          <Field label="OAuth scopes">
-            <input
-              aria-label="OAuth scopes"
-              className={INPUT_CLASS}
-              value={draft.googleScopes}
-              placeholder={DEFAULT_CLOUD_PLATFORM_SCOPE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('googleScopes', e.target.value)}
-            />
-          </Field>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <Field label="Quota project ID (optional)">
-            <input
-              aria-label="Quota project ID"
-              className={INPUT_CLASS}
-              value={draft.googleDirectQuotaProjectId}
-              placeholder="my-gcp-project"
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) =>
-                set('googleDirectQuotaProjectId', e.target.value)
+          <div className="sm:col-span-2">
+            <Field
+              label="Quota project ID (optional)"
+              hint={
+                kind === 'gemini_api_key'
+                  ? 'Required for Gemini Direct OAuth requests (x-goog-user-project).'
+                  : undefined
               }
-            />
-          </Field>
-          <Field label="OAuth scopes">
-            <input
-              aria-label="OAuth scopes"
-              className={INPUT_CLASS}
-              value={draft.googleDirectScopes}
-              placeholder={DEFAULT_CLOUD_PLATFORM_SCOPE}
-              spellCheck={false}
-              disabled={busy}
-              onChange={(e) => set('googleDirectScopes', e.target.value)}
-            />
-          </Field>
+            >
+              <Input
+                aria-label="Quota project ID"
+                className={INPUT_CLASS}
+                value={draft.googleDirectQuotaProjectId}
+                placeholder="my-gcp-project"
+                spellCheck={false}
+                disabled={busy}
+                onChange={(e) =>
+                  set('googleDirectQuotaProjectId', e.target.value)
+                }
+              />
+            </Field>
+          </div>
         </div>
       )}
 
       {showPromotedAudience ? audienceField : null}
 
       <div className="border-t border-subtle pt-2">
-        <button
+        <SdkButton
           type="button"
-          className="inline-flex items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+          className="inline-flex min-h-7 max-md:min-h-10 items-center gap-1.5 text-caption font-medium text-text-muted transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
           aria-expanded={advancedOpen}
           onClick={() => setAdvancedOpen((prev) => !prev)}
         >
@@ -1002,10 +1063,54 @@ export function WifConfigForm({
               ? `· aud: ${optionalTrim(draft.audienceOverride) ?? 'Auto'}`
               : ''}
           </span>
-        </button>
+        </SdkButton>
 
         {advancedOpen ? (
           <div className="mt-3 flex flex-col gap-3">
+            {draft.exchangeKind === 'openai_rfc8693' ? (
+              <Field label="Subject token type">
+                <Select
+                  aria-label="Subject token type"
+                  value={draft.openaiSubjectTokenType}
+                  options={OPENAI_TOKEN_TYPE_OPTIONS}
+                  disabled={busy}
+                  className="w-full"
+                  onChange={(next) =>
+                    set(
+                      'openaiSubjectTokenType',
+                      next as OpenaiSubjectTokenType,
+                    )
+                  }
+                />
+              </Field>
+            ) : null}
+
+            {draft.exchangeKind === 'google_sts' ||
+            draft.exchangeKind === 'google_direct_metadata' ? (
+              <Field label="OAuth scopes">
+                <input
+                  aria-label="OAuth scopes"
+                  className={`${INPUT_CLASS} font-mono text-data`}
+                  value={
+                    draft.exchangeKind === 'google_sts'
+                      ? draft.googleScopes
+                      : draft.googleDirectScopes
+                  }
+                  placeholder={DEFAULT_CLOUD_PLATFORM_SCOPE}
+                  spellCheck={false}
+                  disabled={busy}
+                  onChange={(e) =>
+                    set(
+                      draft.exchangeKind === 'google_sts'
+                        ? 'googleScopes'
+                        : 'googleDirectScopes',
+                      e.target.value,
+                    )
+                  }
+                />
+              </Field>
+            ) : null}
+
             {!showPromotedAudience ? audienceField : null}
 
             {showEndpointDisclosure ? (

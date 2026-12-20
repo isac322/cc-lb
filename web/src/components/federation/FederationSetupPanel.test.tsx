@@ -6,7 +6,16 @@ import {
   waitFor,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { observe } from '@ui-sdk/core/observe';
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from 'vitest';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { FederationSetupPanel } from './FederationSetupPanel';
 
 beforeEach(() => {
@@ -28,6 +37,13 @@ test('renders Automated setup prompt, updates Copy prompt/Copied state on Proxy 
     .spyOn(navigator.clipboard, 'writeText')
     .mockResolvedValue(undefined);
   const onOpenConfiguration = vi.fn();
+  const sdk = createSdkTestAgent();
+  const formatChanges: string[] = [];
+  onTestFinished(
+    observe(({ component, key, source }) => {
+      if (component === 'radio' && key === 'value') formatChanges.push(source);
+    }),
+  );
   render(
     <FederationSetupPanel
       issuerCount={2}
@@ -81,13 +97,88 @@ test('renders Automated setup prompt, updates Copy prompt/Copied state on Proxy 
   expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
   expect(screen.queryByText(/"enabled": true/)).toBeNull();
 
+  const outputFormat = { kind: 'radio', text: 'Setup output format' };
+  expect(
+    (await sdk.query(outputFormat)).filter(({ offPage }) => !offPage),
+  ).toEqual([]);
+
   // Clearing invalid claim filter restores generated output.
   fireEvent.change(claimInput, { target: { value: '' } });
   expect(screen.getByRole('button', { name: 'Copy prompt' })).toBeDefined();
 
+  const format = (await sdk.query(outputFormat)).find(
+    ({ offPage }) => !offPage,
+  );
+  expect(format).toMatchObject({ value: 'prompt' });
+  await sdk.act([{ ref: format!.ref, action: 'setValue', args: ['manual'] }]);
+  expect(
+    screen.getByText(
+      '1. Register issuer and mapping rule via Admin API (curl)',
+    ),
+  ).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy prompt' })).toBeNull();
+  expect(sdk.snapshot()).toContainEqual(
+    expect.objectContaining({ ref: format!.ref, value: 'manual' }),
+  );
+  expect(formatChanges.at(-1)).toBe('agent');
+
   // Configuration handoff callback works.
   fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
   expect(onOpenConfiguration).toHaveBeenCalledTimes(1);
+});
+
+test('redacts claim JSON from SDK discovery without changing the copied prompt', async () => {
+  const user = userEvent.setup();
+  const sdk = createSdkTestAgent();
+  const writeText = vi
+    .spyOn(navigator.clipboard, 'writeText')
+    .mockResolvedValue(undefined);
+  render(<FederationSetupPanel />);
+
+  await user.click(screen.getByText('Optional overrides'));
+  const label = 'Claim match JSON (optional)';
+  const subject = 'private-subject-fixture';
+  fireEvent.change(screen.getByLabelText(label), {
+    target: { value: JSON.stringify({ sub_exact: subject }) },
+  });
+
+  const [claim] = (await sdk.query({ kind: 'input', text: label })).filter(
+    ({ offPage }) => !offPage,
+  );
+  expect(claim).toMatchObject({ value: '[redacted]' });
+  expect(JSON.stringify(sdk.snapshot())).not.toContain(subject);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Copy prompt' }));
+  await waitFor(() =>
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining(subject)),
+  );
+});
+
+test('activates the unrestricted rule checkbox through its native label', async () => {
+  const user = userEvent.setup();
+  render(<FederationSetupPanel />);
+
+  await user.click(screen.getByText('Optional overrides'));
+  fireEvent.change(screen.getByLabelText('Claim match JSON (optional)'), {
+    target: { value: '{}' },
+  });
+  expect(
+    screen.getByText(/Claim filter has no active constraint/),
+  ).toBeDefined();
+
+  const label = /^Allow unrestricted rule/;
+  const checkbox = screen.getByRole('checkbox', {
+    name: label,
+  }) as HTMLInputElement;
+  await user.click(screen.getByText(label));
+  expect(checkbox.checked).toBe(true);
+  expect(screen.getByRole('button', { name: 'Copy prompt' })).toBeDefined();
+
+  await user.click(screen.getByText(label));
+  expect(checkbox.checked).toBe(false);
+  expect(
+    screen.getByText(/Claim filter has no active constraint/),
+  ).toBeDefined();
 });
 
 test('distinguishes loading and error live-state status instead of asserting empty federation', () => {

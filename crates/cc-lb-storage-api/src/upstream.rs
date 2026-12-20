@@ -9,9 +9,140 @@ pub use cc_lb_domain::{
     VertexUpstreamConfig, WifConfig, canonical_wif_config_hash, canonical_wif_config_json,
 };
 
-use crate::StorageResult;
+use crate::{AuditActorFields, AuditEntry, StorageError, StorageResult};
 
 pub use cc_lb_domain::UpstreamKind;
+
+/// A provider definitively rejected the configured WIF token exchange.
+pub const WIF_RECONFIGURATION_REQUIRED: &str = "wif_reconfiguration_required";
+
+/// The operator-visible result of a delegated check of a stored WIF credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifRecheckState {
+    Pending,
+    Ok,
+    Rejected,
+    Unreachable,
+    Superseded,
+}
+
+impl WifRecheckState {
+    pub fn from_storage(value: &str) -> StorageResult<Self> {
+        match value {
+            "pending" => Ok(Self::Pending),
+            "ok" => Ok(Self::Ok),
+            "rejected" => Ok(Self::Rejected),
+            "unreachable" => Ok(Self::Unreachable),
+            "superseded" => Ok(Self::Superseded),
+            _ => Err(StorageError::Corrupted {
+                message: "invalid WIF recheck state".into(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WifRecheckStatus {
+    pub recheck_id: Uuid,
+    pub status: WifRecheckState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifRecheckLease {
+    pub recheck_id: Uuid,
+    pub upstream_id: Uuid,
+    pub revision: u64,
+    pub token: Uuid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifRecheckOutcome {
+    Exchanged,
+    /// A definitive exchange rejection. This may latch the credential failure.
+    Terminal,
+    /// The saved config is not allowed by the credential worker's policy.
+    Rejected,
+    /// The worker could not establish whether the configured exchange works.
+    Unreachable,
+    Superseded,
+}
+
+impl WifRecheckOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exchanged => "ok",
+            Self::Terminal | Self::Rejected => "rejected",
+            Self::Unreachable => "unreachable",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    /// Audit the worker's actual revision-fenced outcome, without provider
+    /// response bodies or credentials. The recheck ID identifies the request.
+    pub fn completion_audit(self, lease: WifRecheckLease, ts: u64) -> AuditEntry {
+        let actor = AuditActorFields::system("wif_recheck");
+        let verdict = self.as_str();
+        AuditEntry {
+            ts,
+            request_id: lease.recheck_id.to_string(),
+            route: format!("/admin/v1/upstreams/{}/preflight", lease.upstream_id),
+            upstream: lease.upstream_id.to_string(),
+            status: match self {
+                Self::Exchanged => 200,
+                Self::Terminal | Self::Rejected => 422,
+                Self::Unreachable => 502,
+                Self::Superseded => 409,
+            },
+            admin_action: Some(format!(
+                "upstream_recheck(id={}, recheck_id={}, verdict={verdict})",
+                lease.upstream_id, lease.recheck_id,
+            )),
+            actor: Some(actor.actor),
+            actor_authority: Some(actor.authority),
+            actor_subject: Some(actor.subject),
+            actor_kind: Some(actor.kind),
+            payload: Some(serde_json::json!({
+                "upstream_id": lease.upstream_id,
+                "recheck_id": lease.recheck_id,
+                "spec_revision": lease.revision,
+                "verdict": verdict,
+            })),
+            ..Default::default()
+        }
+    }
+}
+
+/// Explicit, durable checks of saved WIF credentials. No caller-supplied
+/// credential configuration or destinations cross the delegation boundary.
+#[async_trait]
+pub trait WifRecheckStore: Send + Sync {
+    /// Queue the current revision or return its already pending request.
+    async fn enqueue_wif_recheck(
+        &self,
+        upstream_id: Uuid,
+        revision: u64,
+        requested_by: &str,
+    ) -> StorageResult<Uuid>;
+
+    /// Read one specific recheck of this upstream, or the latest when `recheck_id` is absent.
+    async fn get_wif_recheck(
+        &self,
+        upstream_id: Uuid,
+        recheck_id: Option<Uuid>,
+    ) -> StorageResult<Option<WifRecheckStatus>>;
+
+    async fn claim_wif_recheck(&self, token: Uuid) -> StorageResult<Option<WifRecheckLease>>;
+
+    /// Settle a live lease, atomically applying any credential recovery at
+    /// the checked revision. Returns false when the worker no longer owns it.
+    async fn finish_wif_recheck(
+        &self,
+        lease: WifRecheckLease,
+        outcome: WifRecheckOutcome,
+    ) -> StorageResult<bool>;
+}
+
 /// Returns whether a credential failure reason is terminal for an upstream kind.
 pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) -> bool {
     credential_failure_is_terminal_for_mode(kind, kind.default_credential_mode(), reason)
@@ -19,14 +150,14 @@ pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) 
 
 /// Returns whether a credential failure reason is terminal for `(kind, credential_mode)`.
 ///
-/// Keyless WIF upstreams always use replica-local backoff and never latch permanent DB errors.
+/// For WIF, only a definitive token exchange configuration failure latches.
 pub fn credential_failure_is_terminal_for_mode(
     kind: UpstreamKind,
     credential_mode: CredentialMode,
     reason: Option<&str>,
 ) -> bool {
     if credential_mode == CredentialMode::Wif {
-        return false;
+        return reason == Some(WIF_RECONFIGURATION_REQUIRED);
     }
     match kind {
         UpstreamKind::VertexCredential => {
@@ -79,6 +210,12 @@ pub struct UpstreamRecord {
     pub last_apply_at_unix_secs: Option<u64>,
     pub deleted_at_unix_secs: Option<u64>,
     pub revision: u64,
+    /// First spec revision whose billing observations apply to this target.
+    #[serde(default)]
+    pub billing_identity_revision: u64,
+    /// Changes on WIF credential replacement or recovery, independent of continuation ownership.
+    #[serde(default)]
+    pub wif_auth_revision: u64,
     #[serde(default)]
     pub owner_epoch: u64,
     pub oauth_token_generation: u64,
@@ -175,6 +312,22 @@ pub struct UpstreamWifCreate {
     pub wif_config: WifConfig,
 }
 
+/// Optional target and reporting-scope updates applied atomically with a WIF
+/// credential write inside the same revision-checked transaction.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WifCredentialWriteOptions {
+    /// `None` preserves; `Some(None)` clears; `Some(Some(url))` sets.
+    pub base_url_update: Option<Option<Url>>,
+    /// Regional Vertex target project ID update (`vertex_credential` only).
+    pub vertex_project_id: Option<String>,
+    /// Regional Vertex target location update (`vertex_credential` only).
+    pub vertex_location: Option<String>,
+    /// Atomic OpenAI reporting scope update (`openai_api_key` only).
+    pub openai_reporting_scope: Option<OpenAiReportingScopeUpdate>,
+    /// An exchange verified this exact credential before the revision-checked save.
+    pub verified_exchange: bool,
+}
+
 /// Atomic update to an OpenAI upstream's reporting organization/project scope,
 /// applied inside the revision-checked [`UpstreamUpdate`] transaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -217,9 +370,9 @@ pub struct UpstreamUpdate {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpstreamStatusUpdate {
-    /// For OAuth records, terminal refresh failures cannot be replaced by
-    /// nonterminal errors or cleared through status updates.
-    /// Credential writes clear them.
+    /// Nonterminal status updates cannot overwrite sticky credential failures.
+    /// Credential replacement clears them. A WIF terminal update requires the
+    /// current spec revision and advances it when the upstream becomes terminal.
     pub last_apply_error: Option<Option<String>>,
     pub last_apply_at_unix_secs: Option<Option<u64>>,
     /// When `Some(value)`, write `value` to `upstream_status_v1.last_warmup_at`.
@@ -307,15 +460,32 @@ pub trait UpstreamStore: Send + Sync {
         wif_config: WifConfig,
         base_url_update: Option<Option<Url>>,
     ) -> StorageResult<UpstreamRecord> {
-        if base_url_update.is_none() {
+        self.set_wif_credential_with_options(
+            id,
+            expected_revision,
+            wif_config,
+            WifCredentialWriteOptions {
+                base_url_update,
+                ..WifCredentialWriteOptions::default()
+            },
+        )
+        .await
+    }
+    async fn set_wif_credential_with_options(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+        wif_config: WifConfig,
+        options: WifCredentialWriteOptions,
+    ) -> StorageResult<UpstreamRecord> {
+        if options == WifCredentialWriteOptions::default() {
             return self
                 .set_wif_credential(id, expected_revision, wif_config)
                 .await;
         }
         Err(crate::StorageError::Fatal {
-            message:
-                "set_wif_credential_with_destination requires a WIF-aware storage implementation"
-                    .to_owned(),
+            message: "set_wif_credential_with_options requires a WIF-aware storage implementation"
+                .to_owned(),
         })
     }
     /// Returns the live (non-soft-deleted) record with this name.
@@ -332,6 +502,20 @@ pub trait UpstreamStore: Send + Sync {
         update: UpstreamUpdate,
     ) -> StorageResult<UpstreamRecord>;
     async fn set_status(&self, id: Uuid, status: UpstreamStatusUpdate) -> StorageResult<()>;
+    /// Applies a successful WIF recheck to the live credential at `expected_revision`.
+    /// Returns `true` when applied, including on healthy or disabled upstreams.
+    /// Advances the spec and WIF auth revisions, clears any terminal auth failure,
+    /// and makes any retained billing stop due for recovery once enabled.
+    async fn clear_wif_credential_failure(
+        &self,
+        _id: Uuid,
+        _expected_revision: u64,
+    ) -> StorageResult<bool> {
+        Err(crate::StorageError::Fatal {
+            message: "clear_wif_credential_failure requires a WIF-aware storage implementation"
+                .to_owned(),
+        })
+    }
     async fn store_oauth_tokens(
         &self,
         id: Uuid,

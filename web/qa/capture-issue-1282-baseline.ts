@@ -10,10 +10,13 @@ import type {
   ViteDevServer,
 } from 'vite';
 import { type FixtureState, installFixtures, PRINCIPAL_ID } from '../e2e/issue1282Fixture';
+import { UI_SDK_QA_OUT_DIR, uiSdkFor } from './ui-sdk-browser';
 
-const [appRoot, outputRoot, sourceSha, portArg = '5175'] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const legacyBaseline = args.includes('--legacy-baseline');
+const [appRoot, outputRoot, sourceSha, portArg = '5175'] = args.filter((arg) => arg !== '--legacy-baseline');
 if (!appRoot || !outputRoot || !sourceSha) {
-  throw new Error('Usage: bun qa/capture-issue-1282-baseline.ts <base-web-root> <output-root> <base-sha> [port]');
+  throw new Error('Usage: bun qa/capture-issue-1282-baseline.ts <web-root> <output-root> <source-sha> [port] [--legacy-baseline]');
 }
 
 const port = Number(portArg);
@@ -21,6 +24,11 @@ const port = Number(portArg);
 const vite = (await import(
   pathToFileURL(resolve(appRoot, 'node_modules/vite/dist/node/index.js')).href
 )) as { createServer: typeof CreateViteServer; preview?: typeof PreviewViteServer };
+const outDir = legacyBaseline ? 'dist' : UI_SDK_QA_OUT_DIR;
+const hasBundle = existsSync(resolve(appRoot, outDir, 'index.html'));
+if (!legacyBaseline && (!hasBundle || typeof vite.preview !== 'function')) {
+  throw new Error(`Build the selected web root with VITE_UI_SDK_QA=1 and --outDir ${UI_SDK_QA_OUT_DIR}, or pass --legacy-baseline for a historical capture.`);
+}
 let server: ViteDevServer | PreviewServer | undefined;
 let browser: Browser | undefined;
 const deadline = Promise.withResolvers<never>();
@@ -31,9 +39,9 @@ const readyTimer = setTimeout(
 
 try {
   // Resolve the server's actual listen promise; CLI log styling is not readiness.
-  if (typeof vite.preview === 'function' && existsSync(resolve(appRoot, 'dist/index.html'))) {
+  if (typeof vite.preview === 'function' && hasBundle) {
     server = await Promise.race([
-      vite.preview({ root: appRoot, preview: { host: '127.0.0.1', port, strictPort: true } }),
+      vite.preview({ root: appRoot, build: { outDir }, preview: { host: '127.0.0.1', port, strictPort: true } }),
       deadline.promise,
     ]);
   } else {
@@ -67,6 +75,7 @@ try {
       });
       try {
         const page = await context.newPage();
+        const sdk = legacyBaseline ? undefined : uiSdkFor(page);
         const state: FixtureState = { registry: 'empty', referencesFail: false };
         await installFixtures(page, theme, state);
         const origin = `http://127.0.0.1:${port}`;
@@ -87,6 +96,14 @@ try {
             return box !== null && box.x < width && box.width > 0 && opacity === '1';
           })
           .toBe(true);
+        if (sdk) {
+          await expect.poll(() => sdk.read({ component: 'dialog', label: 'Cache keepalive settings', state: { open: true } }), {
+            message: 'The SDK should report the keepalive settings drawer as open',
+          }).toHaveLength(1);
+          await expect.poll(() => sdk.read({ component: 'switch', label: 'Cache keepalive enabled', state: { checked: true } }), {
+            message: 'The SDK should report keepalive as enabled for this principal',
+          }).toHaveLength(1);
+        }
         const keepaliveFile = `keepalive-drawer-${width}-${theme}.png`;
         await page.screenshot({ path: resolve(outputRoot, keepaliveFile) });
         localCaptures.push({
@@ -105,6 +122,12 @@ try {
             .or(page.getByText('No plugins uploaded.', { exact: true }))
             .first(),
         ).toBeVisible();
+        if (sdk) {
+          await expect.poll(async () => {
+            const buttons = await sdk.read({ component: 'button', label: 'Retry' });
+            return buttons.filter(({ actions }) => actions.includes('press'));
+          }, { message: 'The SDK should expose an actionable retry for the plugin catalog error' }).toHaveLength(1);
+        }
         const catalogFile = `plugin-catalog-initial-error-${width}-${theme}.png`;
         await page.screenshot({ path: resolve(outputRoot, catalogFile) });
         localCaptures.push({
@@ -122,6 +145,12 @@ try {
             .or(page.getByText('This plugin is uploaded but not used anywhere yet.', { exact: true }))
             .first(),
         ).toBeVisible();
+        if (sdk) {
+          await expect.poll(async () => {
+            const buttons = await sdk.read({ component: 'button', label: 'Retry' });
+            return buttons.filter(({ actions }) => actions.includes('press'));
+          }, { message: 'The SDK should expose an actionable retry for the plugin usage error' }).toHaveLength(1);
+        }
         const detailFile = `plugin-detail-usage-error-${width}-${theme}.png`;
         await page.screenshot({ path: resolve(outputRoot, detailFile) });
         localCaptures.push({ state: 'plugin-detail-usage-error', width, height, theme, file: detailFile });

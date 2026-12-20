@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { expect, type Page, test } from '@playwright/test';
 import type { AuthSession, ConfigEditorResponse, ConfigValidationReport } from '../src/lib/api';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const DOWNLOAD_PATH = '/admin/v1/config/draft/download';
 const SAVED_AT = 1_790_000_000;
@@ -98,7 +98,7 @@ async function mockSettingsApi(page: Page) {
   });
 }
 
-for (const activation of ['first mouse click', 'keyboard activation'] as const) {
+for (const activation of ['first mouse click', 'keyboard activation', 'SDK activation'] as const) {
   test(`Settings downloads the validated draft on ${activation}`, async ({ page }) => {
     await mockSettingsApi(page);
     await page.goto('/settings?field=timeouts.upstream_total_secs');
@@ -109,8 +109,17 @@ for (const activation of ['first mouse click', 'keyboard activation'] as const) 
     const validate = page.getByRole('button', { name: 'Validate', exact: true });
     await expect(validate).toBeEnabled();
     await expect(download).toBeDisabled();
+    const sdk = uiSdkFor(page);
+    const downloadButton = { component: 'button', label: 'Download TOML' };
+    await expect.poll(() => sdk.read({
+      ...downloadButton,
+      state: { disabled: true },
+    })).toHaveLength(1);
     await validate.click();
     await expect(download).toBeEnabled();
+    await expect.poll(async () =>
+      (await sdk.read(downloadButton)).map(({ actions }) => actions.includes('press')),
+    ).toEqual([true]);
 
     await download.scrollIntoViewIfNeeded();
     const box = await download.boundingBox();
@@ -121,9 +130,11 @@ for (const activation of ['first mouse click', 'keyboard activation'] as const) 
     const [request, file] = await Promise.all([
       page.waitForRequest((req) => new URL(req.url()).pathname === DOWNLOAD_PATH, { timeout: 5_000 }),
       page.waitForEvent('download', { timeout: 5_000 }),
-      activation === 'first mouse click'
-        ? page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
-        : download.press('Enter'),
+      activation === 'SDK activation'
+        ? sdk.act({ target: downloadButton, action: 'press' }).then(result => expect(result).toEqual({ ok: true }))
+        : activation === 'first mouse click'
+          ? page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+          : download.press('Enter'),
     ]);
     expect(request.method()).toBe('POST');
     expect(request.postDataJSON()).toEqual({ expected_revision: 2 });

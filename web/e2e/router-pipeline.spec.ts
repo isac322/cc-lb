@@ -1,5 +1,5 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 type PluginChainEntry = {
   id: string;
@@ -381,7 +381,7 @@ async function installRouterPipelineFixtures(
         const updated = {
           strategy,
           revision: current.revision + 1,
-        };
+        } as const;
         terminalStrategies.set(pid, updated);
         return route.fulfill({
           status: 200,
@@ -541,8 +541,16 @@ test.describe('Router Pipeline', () => {
     await expect(drawer.getByTestId('plugin-empty-behavior')).toBeVisible();
     await expect(drawer.getByTestId('plugin-examples')).toBeVisible();
 
+    const sdk = uiSdkFor(page);
+    const openMetadata = () => sdk.read({
+      component: 'dialog',
+      label: 'subscription-preference',
+      state: { open: true },
+    });
+    await expect.poll(openMetadata).toHaveLength(1);
     await drawer.getByRole('button', { name: 'Close' }).click();
     await expect(drawer).not.toBeVisible();
+    await expect.poll(openMetadata).toHaveLength(0);
   });
 
   test('complex chain auto-opens Advanced with disabled Basic', async ({
@@ -577,6 +585,10 @@ test.describe('Router Pipeline', () => {
     );
     await basicTab.click({ force: true });
     await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
+    await expect.poll(() => uiSdkFor(page).read({
+      component: 'tabs',
+      selectedLabel: 'Advanced',
+    })).toHaveLength(1);
     await expect(
       page
         .getByText(
@@ -629,6 +641,11 @@ test.describe('Router Pipeline', () => {
       .filter({ hasText: pluginName });
     await expect(disabledPicker).toBeDisabled();
     await expect(disabledPicker).toContainText('Already in chain');
+    await expect.poll(() => uiSdkFor(page).read({
+      component: 'popover',
+      label: 'Add filter',
+      state: { open: true },
+    })).toHaveLength(1);
   });
 
   test('terminal radio cards reflect strategy change', async ({ page }) => {
@@ -672,6 +689,13 @@ test.describe('Router Pipeline', () => {
       name: /First eligible/,
     });
     await expect(firstEligibleRadio).toBeChecked();
+    const sdk = uiSdkFor(page);
+    const firstEligibleSelected = () => sdk.read({
+      component: 'radio',
+      label: 'When multiple upstreams qualify, pick',
+      state: { value: 'first-pick' },
+    });
+    await expect.poll(firstEligibleSelected).toHaveLength(1);
 
     const reloadGetPromise = page.waitForResponse(
       (response) =>
@@ -695,5 +719,24 @@ test.describe('Router Pipeline', () => {
         .getByRole('radiogroup', { name: 'When multiple upstreams qualify, pick' })
         .getByRole('radio', { name: /First eligible/ }),
     ).toBeChecked();
+    await expect.poll(firstEligibleSelected).toHaveLength(1);
+
+    const terminal = { component: 'radio', label: 'When multiple upstreams qualify, pick' };
+    const [control] = await firstEligibleSelected();
+    const [agentResponse, result] = await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/admin/v1/principals/principal-admin/router-terminal') &&
+          response.request().method() === 'PUT',
+      ),
+      sdk.act({ target: terminal, action: 'setValue', args: ['random'] }),
+    ]);
+    expect(result).toEqual({ ok: true });
+    expect(agentResponse.status()).toBe(200);
+    expect(await agentResponse.json()).toEqual({ strategy: 'random', revision: 3 });
+    await expect(termGroup.getByRole('radio', { name: /Random/ })).toBeChecked();
+    await expect.poll(() => sdk.read({ ...terminal, state: { value: 'random' } })).toHaveLength(1);
+    await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ref: control.ref, component: 'radio', key: 'value', source: 'agent' }),
+    ]));
   });
 });

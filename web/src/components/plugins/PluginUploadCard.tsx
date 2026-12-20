@@ -1,9 +1,11 @@
 import type { UseMutationResult } from '@tanstack/react-query';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { UploadCloud } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../lib/api';
 import type { UploadWasmResponse } from '../../lib/queries';
+import { FileInput } from '../ui/NativeControls';
 import { ConfirmDialog, cx, Section } from '../ui/primitives';
 
 interface ReplacementConfirmationBody {
@@ -114,73 +116,66 @@ export function PluginUploadCard({
   }, [autoFocus, onAutoFocus, uploading]);
 
   const dropZone = (
-    <div
-      ref={browseRef}
-      role="button"
-      tabIndex={uploading ? -1 : 0}
-      aria-disabled={uploading || undefined}
-      aria-label={uploading ? 'Uploading plugin' : 'Choose .wasm file'}
-      aria-busy={uploading}
-      // Phones get a compact one-line picker (icon beside the copy, no drag
-      // hint: touch has no drag and drop); from `md` it is the centered
-      // drop zone.
-      className={cx(
-        'flex items-center gap-3 rounded-sm border border-dashed border-subtle-strong px-4 py-3 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 md:flex-col md:justify-center md:gap-0 md:py-8 md:text-center',
-        uploading
-          ? 'cursor-wait opacity-70'
-          : 'cursor-pointer hover:border-text-faint hover:bg-hover-bg',
-      )}
-      onClick={() => {
-        if (!uploading) fileRef.current?.click();
-      }}
-      onKeyDown={(e) => {
-        if (!uploading && (e.key === 'Enter' || e.key === ' ')) {
-          e.preventDefault();
-          fileRef.current?.click();
-        }
-      }}
-      onDragOver={(e) => {
-        e.preventDefault();
-      }}
-      onDrop={(e) => {
-        e.preventDefault();
-        if (!uploading) handleFile(e.dataTransfer.files?.[0]);
-      }}
-    >
-      <UploadCloud
-        strokeWidth={1.75}
-        aria-hidden="true"
+    <>
+      <SdkButton
+        render={<div ref={browseRef} />}
+        disabled={uploading}
+        data-autofocus={autoFocus && !uploading ? '' : undefined}
+        tabIndex={uploading ? -1 : 0}
+        aria-disabled={uploading || undefined}
+        aria-label={uploading ? 'Uploading plugin' : 'Choose .wasm file'}
+        aria-busy={uploading}
+        // Phones get a compact one-line picker (icon beside the copy, no drag
+        // hint: touch has no drag and drop); from `md` it is the centered
+        // drop zone.
         className={cx(
-          'size-6 shrink-0 md:mb-2',
+          'flex items-center gap-3 rounded-sm border border-dashed border-subtle-strong px-4 py-3 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 md:flex-col md:justify-center md:gap-0 md:py-8 md:text-center',
           uploading
-            ? 'text-text-muted motion-safe:animate-pulse'
-            : 'text-text-faint',
+            ? 'cursor-wait opacity-70'
+            : 'cursor-pointer hover:border-text-faint hover:bg-hover-bg',
         )}
-      />
-      <div className="min-w-0">
-        <div className="text-body font-medium text-text">
-          {uploading ? 'Uploading…' : 'Choose .wasm file'}
+        onClick={() => {
+          if (!uploading) fileRef.current?.click();
+        }}
+        onDragOver={(e) => {
+          e.preventDefault();
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          if (!uploading) handleFile(e.dataTransfer.files?.[0]);
+        }}
+      >
+        <UploadCloud
+          strokeWidth={1.75}
+          aria-hidden="true"
+          className={cx(
+            'size-6 shrink-0 md:mb-2',
+            uploading
+              ? 'text-text-muted motion-safe:animate-pulse'
+              : 'text-text-faint',
+          )}
+        />
+        <div className="min-w-0">
+          <div className="text-body font-medium text-text">
+            {uploading ? 'Uploading…' : 'Choose .wasm file'}
+          </div>
+          <div className="mt-0.5 text-body-sm text-text-muted md:mt-1">
+            <span className="md:hidden">Tap to browse. Max 32 MiB.</span>
+            <span className="max-md:hidden">
+              Drag and drop or click to browse. Max 32 MiB.
+            </span>
+          </div>
         </div>
-        <div className="mt-0.5 text-body-sm text-text-muted md:mt-1">
-          <span className="md:hidden">Tap to browse. Max 32 MiB.</span>
-          <span className="max-md:hidden">
-            Drag and drop or click to browse. Max 32 MiB.
-          </span>
-        </div>
-      </div>
-      <input
+      </SdkButton>
+      <FileInput
         ref={fileRef}
-        type="file"
         aria-label="Plugin file"
         accept=".wasm"
         className="hidden"
         disabled={uploading}
-        onChange={(e) => {
-          handleFile(e.target.files?.[0]);
-          e.target.value = '';
-        }}
+        onFile={handleFile}
       />
-    </div>
+    </>
   );
 
   return (

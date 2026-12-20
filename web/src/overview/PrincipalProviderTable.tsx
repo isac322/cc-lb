@@ -1,4 +1,6 @@
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
 import { cx, INPUT_SM_CLASS, Skeleton } from '../components/ui/primitives';
@@ -171,14 +173,14 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
         className={className}
         numeric
       >
-        <button
+        <SdkButton
           className="inline-flex min-h-10 items-center gap-1 whitespace-nowrap hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
           onClick={sort}
           type="button"
         >
           <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
           {label}
-        </button>
+        </SdkButton>
       </TableHeadCell>
     );
   };
@@ -202,7 +204,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
     <div className="min-w-0">
       {rows.length > 8 ? (
         <div className="flex flex-wrap items-center gap-3 border-b border-row p-3">
-          <input
+          <Input
             aria-label="Filter principals by name"
             className={cx(INPUT_SM_CLASS, 'w-full sm:w-64')}
             onChange={(event) => setFilter(event.target.value)}

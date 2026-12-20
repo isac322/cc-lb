@@ -1,9 +1,8 @@
 // The API usage card's month strip: this calendar month (UTC) at Anthropic —
 // tokens used, credits used at list price, and the balance. No Anthropic API
 // returns a credit balance, so Balance is "—" with a Console Billing link,
-// unless the latest logged request for this upstream ran into a billing stop;
-// then the stop and its one fix are on screen. Provider-native billing stops
-// use the same danger surface with provider-specific guidance. Provenance
+// unless there is a billing stop; then the reason and its remedy are on screen.
+// WIF checks are shown separately from historical billing rejections. Provenance
 // (reported or estimated) is the card's header badge; key status and
 // permission fixes belong to the pane key notice and Access.
 
@@ -44,8 +43,11 @@ const STOP_LABEL: Record<KeyBillingStopKind, string> = {
   openai_organization_spend_limit_exceeded: 'Organization spend limit exceeded',
   openai_project_spend_limit_exceeded: 'Project spend limit exceeded',
   openai_organization_usage_limit_exceeded: 'Organization usage limit exceeded',
+  openai_api_key_spend_limit_exceeded: 'API key spend limit exceeded',
+  openai_insufficient_quota: 'Insufficient quota',
   gemini_payment_required: 'Payment required',
   gemini_failed_precondition: 'Billing prerequisite failed',
+  gemini_billing_disabled: 'Billing disabled',
   xai_spending_limit: 'Spend limit reached',
   xai_zero_rpm: 'Account not funded (0 RPM)',
 };
@@ -60,34 +62,76 @@ const OPENAI_ERROR_CODES_URL =
   'https://developers.openai.com/api/docs/guides/error-codes';
 const GEMINI_API_ERRORS_URL =
   'https://ai.google.dev/gemini-api/docs/api-errors';
+const OPENAI_LIMITS_URL =
+  'https://platform.openai.com/settings/organization/limits';
+
+export type WifBillingRecovery = 'eligible' | 'disabled' | 'auth_blocked';
 
 function stopLabel(kind: string): string {
   return STOP_LABEL[kind as KeyBillingStopKind] ?? 'Billing stop';
 }
 
+const OPENAI_BILLING_URL =
+  'https://platform.openai.com/settings/organization/billing/overview';
+const GEMINI_BILLING_URL =
+  'https://aistudio.google.com/docs/billing#monitor-usage';
+
 function stopGuidance(
   kind: string,
-  provider: KeyUsageProvenance['provider'],
+  provider: ProviderFamily,
   resumes: string,
+  wifRecovery: WifBillingRecovery | undefined,
+  vertexBillingHref: string | undefined,
 ): StopGuidance {
+  if (
+    vertexBillingHref &&
+    (kind === 'gemini_payment_required' ||
+      kind === 'gemini_failed_precondition' ||
+      kind === 'gemini_billing_disabled')
+  ) {
+    return {
+      action:
+        'Verify Cloud Billing for the Vertex AI project and any separate quota project.',
+      href: vertexBillingHref,
+      linkLabel: 'Google Cloud billing',
+    };
+  }
   switch (kind) {
     case 'credits_exhausted':
       return {
-        action:
-          'Buy credits or turn on auto-reload in Console → Billing → requests resume.',
+        action: wifRecovery
+          ? 'Buy credits or turn on auto-reload.'
+          : 'Buy credits or turn on auto-reload in Console Billing to resume requests.',
       };
     case 'tier_spend_cap':
       return {
-        action: `Request a tier increase in Console → resume before ${resumes}.`,
+        action: wifRecovery
+          ? 'Request a higher monthly spend tier.'
+          : `Request a tier increase in Console to resume before ${resumes}.`,
       };
     case 'spend_limit':
       return {
-        action: 'Raise the limit in Console → Billing → requests resume.',
+        action: wifRecovery
+          ? 'Raise the configured spend limit.'
+          : 'Raise the limit in Console Billing to resume requests.',
       };
     case 'billing_error':
+      if (provider !== 'anthropic') {
+        return provider === 'openai'
+          ? {
+              action: 'Review the OpenAI credit balance and payment settings.',
+              href: OPENAI_BILLING_URL,
+              linkLabel: 'OpenAI billing',
+            }
+          : {
+              action:
+                'Review billing for this upstream in the provider console.',
+            };
+      }
       return {
-        action:
-          'Fix the payment method in Console → Billing → requests resume.',
+        action: wifRecovery
+          ? 'Check your credit balance, spend limits and payment settings.'
+          : 'Fix the payment method in Console Billing to resume requests.',
       };
     case 'openai_credit_balance_exhausted':
       return {
@@ -112,6 +156,24 @@ function stopGuidance(
         action: 'Request a higher organization usage limit to resume requests.',
         href: OPENAI_ERROR_CODES_URL,
         linkLabel: 'OpenAI error codes',
+      };
+    case 'openai_api_key_spend_limit_exceeded':
+      return {
+        action: 'Review the credential’s spend limit in its OpenAI project.',
+        href: OPENAI_LIMITS_URL,
+        linkLabel: 'OpenAI limits',
+      };
+    case 'openai_insufficient_quota':
+      return {
+        action: 'Review the OpenAI credit balance and spend limits.',
+        href: OPENAI_BILLING_URL,
+        linkLabel: 'OpenAI billing',
+      };
+    case 'gemini_billing_disabled':
+      return {
+        action: 'Enable billing on the Gemini API project.',
+        href: GEMINI_BILLING_URL,
+        linkLabel: 'Gemini billing',
       };
     case 'gemini_payment_required':
       return {
@@ -234,6 +296,21 @@ export function formatCreditGrantSub(
   return parts.join(' · ');
 }
 
+export function LastBillingRejection({
+  rejection,
+}: {
+  rejection: NonNullable<KeyUsageMonth['last_billing_rejection']>;
+}) {
+  return (
+    <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-caption text-text-muted">
+      <span className="font-medium text-text">Last billing rejection</span>
+      <span>{stopLabel(rejection.kind)}</span>
+      <RelativeTime compact ts={rejection.observed_at_unix_secs * 1000} />
+      <span className="text-text-faint">Current billing status unverified</span>
+    </p>
+  );
+}
+
 export function CreditStrip({
   provider,
   month,
@@ -241,6 +318,9 @@ export function CreditStrip({
   creditGrant = null,
   isLoading,
   loadError = null,
+  wifRecovery,
+  vertexBillingHref,
+  balanceAction,
 }: {
   provider: ProviderFamily;
   month: KeyUsageMonth | undefined;
@@ -253,6 +333,10 @@ export function CreditStrip({
    * refreshed. The card's one announced refresh surface.
    */
   loadError?: string | null;
+  wifRecovery?: WifBillingRecovery;
+  vertexBillingHref?: string;
+  /** Inline action placed inside the Balance cell (e.g. "Track credit grant"). */
+  balanceAction?: ReactNode;
 }) {
   const loading = month === undefined && isLoading;
   const reported = provenance?.source === 'reported';
@@ -268,13 +352,28 @@ export function CreditStrip({
   const billing =
     provider === 'anthropic' ? (
       <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>
+    ) : provider === 'openai' ? (
+      <ConsoleLink href={OPENAI_BILLING_URL}>Billing</ConsoleLink>
+    ) : vertexBillingHref ? (
+      <ConsoleLink href={vertexBillingHref}>Billing</ConsoleLink>
+    ) : provider === 'gemini' ? (
+      <ConsoleLink href={GEMINI_BILLING_URL}>Billing</ConsoleLink>
     ) : null;
   const stop = month?.billing_stop ?? null;
-  const stopKind = stop?.kind as string | undefined;
+  const stopKind = stop?.kind;
   const guidance = stopKind
-    ? stopGuidance(stopKind, provenance?.provider, resets ?? '')
+    ? stopGuidance(
+        stopKind,
+        provider,
+        resets ?? '',
+        wifRecovery,
+        vertexBillingHref,
+      )
     : null;
-  const anthropicStop = stopKind ? isAnthropicStop(stopKind) : false;
+  const anthropicStop =
+    provider === 'anthropic' && !!stopKind && isAnthropicStop(stopKind);
+  const showGrantInStrip =
+    !stop && creditGrant != null && !creditGrant.superseded_by_billing_stop;
   const tokens = month ? splitNum(month.tokens) : null;
   const pricing =
     provenance?.source === 'estimated'
@@ -320,12 +419,16 @@ export function CreditStrip({
                   ? 'cc-lb traffic only'
                   : provenance?.attribution === 'workspace'
                     ? 'Whole workspace'
-                    : 'Reported'
+                    : null
                 : null
           }
         />
         <Cell
-          label={provider === 'xai' ? 'Cost at list price' : 'Credits used'}
+          label={
+            provider === 'xai' || provider === 'openai' || provider === 'gemini'
+              ? 'Cost at list price'
+              : 'Credits used'
+          }
           className={RULED_CELL_CLASS}
           value={
             loading
@@ -347,11 +450,7 @@ export function CreditStrip({
           }
         />
         <Cell
-          label={
-            !stop && creditGrant && !creditGrant.superseded_by_billing_stop
-              ? 'Est. remaining'
-              : 'Balance'
-          }
+          label={showGrantInStrip ? 'Est. remaining' : 'Balance'}
           className={cx(
             'col-span-2 border-t border-border-row pt-3',
             '@md:col-span-1 @md:border-t-0 @md:pt-0',
@@ -361,8 +460,15 @@ export function CreditStrip({
             loading ? (
               skeletonValue
             ) : stop ? (
-              <StatusBadge tone="danger" label={stopLabel(stopKind ?? '')} />
-            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+              <StatusBadge
+                tone={wifRecovery && loadError ? 'warn' : 'danger'}
+                label={
+                  wifRecovery && loadError
+                    ? `Last known: ${stopLabel(stop.kind)}`
+                    : stopLabel(stop.kind)
+                }
+              />
+            ) : showGrantInStrip ? (
               <span data-testid="credit-grant-remaining">
                 {fmtUsdCents(creditGrant.estimated_remaining_usd_micros)} est.
                 remaining
@@ -376,7 +482,7 @@ export function CreditStrip({
               skeletonSub
             ) : stop ? (
               <>
-                {stopKind === 'tier_spend_cap' ? (
+                {!wifRecovery && stopKind === 'tier_spend_cap' ? (
                   <>Resumes {resets}</>
                 ) : (
                   <>
@@ -387,14 +493,14 @@ export function CreditStrip({
                     />
                   </>
                 )}
-                {anthropicStop && billing ? (
+                {!wifRecovery && anthropicStop && billing ? (
                   <>
                     {' · '}
                     {billing}
                   </>
                 ) : null}
               </>
-            ) : creditGrant && !creditGrant.superseded_by_billing_stop ? (
+            ) : showGrantInStrip ? (
               <>
                 {formatCreditGrantSub(
                   creditGrant,
@@ -407,10 +513,22 @@ export function CreditStrip({
                   </>
                 ) : null}
               </>
-            ) : billing ? (
-              <>Not in API · {billing}</>
             ) : (
-              'Not in API'
+              <span className="inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                <span>Not in API</span>
+                {billing ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {billing}
+                  </>
+                ) : null}
+                {balanceAction ? (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    {balanceAction}
+                  </>
+                ) : null}
+              </span>
             )
           }
         />
@@ -424,6 +542,37 @@ export function CreditStrip({
           ) : anthropicStop ? (
             billing
           ) : null}
+        </p>
+      ) : null}
+      {stop && wifRecovery ? (
+        <p className="flex flex-wrap gap-x-4 gap-y-1 text-caption text-text-muted">
+          <span>
+            Last billing probe:{' '}
+            {stop.last_probe_at_unix_secs != null ? (
+              <RelativeTime compact ts={stop.last_probe_at_unix_secs * 1000} />
+            ) : (
+              'Not recorded'
+            )}
+          </span>
+          <span>
+            {wifRecovery === 'disabled' ? (
+              'Automatic billing checks suspended: upstream disabled'
+            ) : wifRecovery === 'auth_blocked' ? (
+              'Automatic billing checks suspended: WIF needs reconfiguration'
+            ) : loadError ? (
+              'Next automatic billing check unavailable'
+            ) : stop.next_probe_at_unix_secs != null ? (
+              <>
+                Next automatic billing check due{' '}
+                <RelativeTime
+                  compact
+                  ts={stop.next_probe_at_unix_secs * 1000}
+                />
+              </>
+            ) : (
+              'No automatic billing check scheduled'
+            )}
+          </span>
         </p>
       ) : null}
       {!loading && loadError ? (

@@ -16,14 +16,18 @@ import {
   recurringJobMetadata,
   resolveConfigFieldGuidance,
 } from '../lib/configEditorModel';
+import { createSdkTestAgent } from '../lib/test-utils/ui-sdk';
 import { Route as SettingsRoute } from './settings';
 
 const queryMocks = vi.hoisted(() => ({
   useConfigEditor: vi.fn(),
   useConfigHistory: vi.fn(),
+  useDeleteOpenAiOrgReportingCredential: vi.fn(),
+  useOpenAiOrgReportingCredentials: vi.fn(),
   useSaveConfigFile: vi.fn(),
   useSaveDraft: vi.fn(),
   useStatus: vi.fn(),
+  useUpsertOpenAiOrgReportingCredential: vi.fn(),
   useUpstreamCatalog: vi.fn(),
   useUpstreams: vi.fn(),
   useValidateConfig: vi.fn(),
@@ -483,6 +487,15 @@ function setSettingsLoaded(editor = editorResponse()) {
     }),
   );
   queryMocks.useUpstreams.mockReturnValue(loadedResult({ upstreams: [] }));
+  queryMocks.useOpenAiOrgReportingCredentials.mockReturnValue(
+    loadedResult({ credentials: [] }),
+  );
+  queryMocks.useUpsertOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
+  queryMocks.useDeleteOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
 }
 
 function applySearchUpdate(
@@ -646,11 +659,21 @@ beforeEach(() => {
   queryMocks.useUpstreams.mockReturnValue(loadingResult());
   queryMocks.useSaveConfigFile.mockReturnValue(mutationResult());
   queryMocks.useSaveDraft.mockReturnValue(mutationResult());
+  queryMocks.useOpenAiOrgReportingCredentials.mockReturnValue(loadingResult());
+  queryMocks.useUpsertOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
+  queryMocks.useDeleteOpenAiOrgReportingCredential.mockReturnValue(
+    mutationResult(),
+  );
   queryMocks.useValidateConfig.mockReturnValue(mutationResult());
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  // jsdom keeps the pending frame handle until its timer fires. Dropping a
+  // fake clock first would strand subsequent SDK actions on that frame.
+  if (vi.isFakeTimers()) await vi.runOnlyPendingTimersAsync();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1276,6 +1299,38 @@ test('settings search leads the editor toolbar and overlays results without shif
   expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalledWith(
     expect.objectContaining({ block: 'center' }),
   );
+});
+
+test('SDK search shows matching settings and clearing closes the results', async () => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  const sdk = createSdkTestAgent();
+  setSettingsLoaded();
+  render(<SettingsComponent />);
+
+  const [search] = await sdk.query({ kind: 'input', text: 'Search settings' });
+  expect(search).toMatchObject({
+    value: '',
+    actions: expect.arrayContaining(['setValue', 'clear']),
+  });
+  const input = screen.getByRole<HTMLInputElement>('combobox', {
+    name: 'Search settings',
+  });
+
+  await sdk.act([{ ref: search!.ref, action: 'setValue', args: ['tracing'] }]);
+  expect(input.value).toBe('tracing');
+  const option = within(screen.getByRole('listbox')).getByRole('option', {
+    name: /tracing level/i,
+  });
+  expect(option.getAttribute('aria-selected')).toBe('false');
+  expect(input.getAttribute('aria-expanded')).toBe('true');
+
+  await sdk.act([{ ref: search!.ref, action: 'clear' }]);
+  expect(input.value).toBe('');
+  expect(input.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByRole('listbox')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Clear search' })).toBeNull();
+  expect(routerMocks.navigate).not.toHaveBeenCalled();
 });
 
 test('search overlay dismiss keeps the query while clear resets both', async () => {
@@ -2272,6 +2327,45 @@ test('storage backend is a required two-option segmented selector, not a combobo
     draft: { storage: Record<string, unknown> };
   };
   expect(request.draft.storage).toEqual({ kind: 'sqlite' });
+});
+
+test('SDK storage backend selection changes only the local draft until saved', async () => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  const sdk = createSdkTestAgent();
+  const saveDraft = vi.fn();
+  queryMocks.useSaveDraft.mockReturnValue(mutationResult(saveDraft));
+  setSettingsLoaded();
+  const view = render(<SettingsComponent />);
+  showCategory(view, 'Storage & data');
+
+  const [backend] = await sdk.query({ kind: 'radio', text: 'Storage backend' });
+  expect(backend).toMatchObject({
+    value: 'postgres',
+    actions: expect.arrayContaining(['setValue']),
+  });
+  const save = screen.getByRole('button', { name: 'Save draft' });
+  expect(save.hasAttribute('disabled')).toBe(true);
+
+  await sdk.act([{ ref: backend!.ref, action: 'setValue', args: ['sqlite'] }]);
+
+  const group = screen.getByRole('radiogroup', { name: 'Storage backend' });
+  expect(
+    within(group)
+      .getByRole('radio', { name: 'SQLite' })
+      .getAttribute('aria-checked'),
+  ).toBe('true');
+  expect(
+    document.querySelector('[data-config-path="storage.path"]'),
+  ).not.toBeNull();
+  expect(document.querySelector('[data-config-path="storage.url"]')).toBeNull();
+  expect(save.hasAttribute('disabled')).toBe(false);
+  expect(saveDraft).not.toHaveBeenCalled();
+
+  fireEvent.click(save);
+  expect(saveDraft.mock.calls[0]?.[0]?.draft.storage).toEqual({
+    kind: 'sqlite',
+  });
 });
 
 test('switching storage backend clears a pending URL replacement', () => {
@@ -3723,7 +3817,7 @@ test('WorkloadIdentitiesSection displays deployment identities, counts, and navi
 
   expect(screen.getByText('Workload identities')).toBeDefined();
   expect(screen.getByText('k8s-prod')).toBeDefined();
-  expect(screen.getByText('gemini, vertex only')).toBeDefined();
+  expect(screen.getByText('gemini, vertex')).toBeDefined();
 
   fireEvent.click(screen.getByTestId('wif-add-upstream-aws-ec2'));
   expect(routerMocks.navigate).toHaveBeenCalledWith({

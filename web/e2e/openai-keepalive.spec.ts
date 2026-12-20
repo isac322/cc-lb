@@ -1,5 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import { expect, test, type Page, uiSdkFor } from './ui-sdk';
 
 const PRINCIPAL_ID = 'openai-principal';
 
@@ -174,13 +174,20 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     );
     await expect(helpText).not.toBeVisible();
     const help = page.getByRole('button', { name: 'Cache keepalive help' });
+    const readHelp = (open: boolean) => uiSdkFor(page).read({
+      component: 'tooltip',
+      label: 'Cache keepalive help',
+      state: { open },
+    });
     await page.getByRole('button', { name: 'Sessions', exact: true }).focus();
     await page.keyboard.press('Shift+Tab');
     await expect(helpText).toBeVisible();
     await expect(help).toBeFocused();
+    await expect.poll(() => readHelp(true)).toHaveLength(1);
     await page.keyboard.press('Escape');
     await expect(helpText).not.toBeVisible();
     await expect(help).toBeFocused();
+    await expect.poll(() => readHelp(false)).toHaveLength(1);
     await help.hover();
     await expect(helpText).toBeVisible();
     await page.mouse.move(0, 0);
@@ -206,11 +213,21 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await expect(
       page.getByRole('dialog', { name: /Cache keepalive settings/i }),
     ).toBeVisible();
-    await expect(
-      page.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
-      }),
-    ).toBeVisible();
+    const target = { component: 'switch', label: 'OpenAI Responses GPT-5.6+ keepalive' };
+    const openaiKeepalive = page.getByRole('switch', { name: target.label });
+    await expect(openaiKeepalive).toBeVisible();
+    const sdk = uiSdkFor(page);
+    await expect.poll(() => sdk.read({ ...target, state: { checked: false } })).toHaveLength(1);
+    if (viewport.width === 1440) {
+      const [control] = await sdk.read(target);
+      expect(await sdk.act({ target, action: 'setChecked', args: [true] })).toEqual({ ok: true });
+      await expect(openaiKeepalive).toBeChecked();
+      await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ ref: control.ref, component: 'switch', key: 'checked', source: 'agent' }),
+      ]));
+      expect(await sdk.act({ target, action: 'setChecked', args: [false] })).toEqual({ ok: true });
+      await expect(openaiKeepalive).not.toBeChecked();
+    }
     await page.keyboard.press('Escape');
 
     await page.getByRole('button', { name: 'Sessions' }).click();
@@ -247,6 +264,11 @@ for (const key of ['Enter', 'Space', 'hover']) {
     await page.goto(`/logs?principal_id=${PRINCIPAL_ID}`);
     const metric = page.getByRole('button', { name: /^Latency .* show breakdown$/ });
     const breakdown = page.getByText('Latency by responsibility', { exact: true });
+    const readBreakdown = (open: boolean) => uiSdkFor(page).read({
+      component: 'tooltip',
+      label: 'Latency 100 ms, show breakdown',
+      state: { open },
+    });
     await expect(metric).toBeVisible();
     await metric.focus();
     await page.keyboard.press('Shift+Tab');
@@ -257,10 +279,12 @@ for (const key of ['Enter', 'Space', 'hover']) {
     else await page.keyboard.press(key);
     await expect(breakdown).toBeVisible();
     await expect(metric).toBeFocused();
+    await expect.poll(() => readBreakdown(true)).toHaveLength(1);
     await page.keyboard.press('Escape');
     await expect(breakdown).not.toBeVisible();
     await expect(metric).toBeFocused();
     await expect(page.getByRole('dialog', { name: 'Request detail' })).not.toBeVisible();
+    await expect.poll(() => readBreakdown(false)).toHaveLength(1);
   });
 }
 
@@ -373,7 +397,21 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('region', { name: 'Cycle 2 timeline' })).toBeVisible();
     await expect(page.getByText('11-10 23:58:00', { exact: true })).toBeVisible();
     await expect(page.getByText('Next message 11-11 00:03:20', { exact: true })).toBeVisible();
-    await expect(page.getByRole('table')).toHaveCount(0);
+    const drawer = page.getByRole('dialog', { name: 'Cache keepalive sessions' });
+    await expect(drawer.getByRole('table')).toHaveCount(0);
+    // Playwright role locators don't filter out trees made inert by the SDK.
+    const proxyKeys = page.getByRole('region', { name: 'Proxy keys', includeHidden: true });
+    const backgroundTable = proxyKeys.getByRole('table', { includeHidden: true });
+    await expect(backgroundTable).toBeAttached();
+    await expect.poll(() => backgroundTable.evaluate((table) =>
+      table.closest<HTMLElement>('[inert]')?.inert,
+    )).toBe(true);
+    await page.keyboard.press('Tab');
+    await expect(drawer.locator(':focus')).toHaveCount(1);
+    const issueKey = proxyKeys.getByRole('button', { name: 'Issue key', includeHidden: true });
+    await expect(issueKey).toBeEnabled();
+    await issueKey.evaluate((button) => button.focus());
+    await expect(drawer.locator(':focus')).toHaveCount(1);
     await expect(page.getByLabel('Follow-up outcomes')).toHaveAttribute('title', '1 observed · 0 not needed · 0 no follow-up · 1 unknown · 0 pending');
     const firstCycle = page.getByRole('region', { name: 'Cycle 1 timeline' });
     await firstCycle.getByRole('button', { name: /Renewal #1:/ }).click();
@@ -382,6 +420,11 @@ for (const width of [390, 1440]) {
     await expect(page.getByRole('tooltip')).toContainText('Observed');
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog', { name: 'Cache keepalive sessions' })).toBeVisible();
+    await expect.poll(() => uiSdkFor(page).read({
+      component: 'dialog',
+      label: 'Cache keepalive sessions',
+      state: { open: true },
+    })).toHaveLength(1);
     const secondCycle = page.getByRole('region', { name: 'Cycle 2 timeline' });
     await secondCycle.getByRole('button', { name: /Renewal #1:/ }).click();
     await expect(page.getByRole('tooltip')).toContainText('Unknown');

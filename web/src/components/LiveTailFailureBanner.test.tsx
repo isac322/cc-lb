@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createSdkUser } from '../lib/test-utils/ui-sdk';
 import { LiveTailFailureBanner } from './LiveTailFailureBanner';
 
 describe('LiveTailFailureBanner', () => {
@@ -50,7 +50,7 @@ describe('LiveTailFailureBanner', () => {
 
   it('calls onRetry when Retry now button is clicked', async () => {
     const onRetry = vi.fn();
-    const user = userEvent.setup();
+    const user = createSdkUser();
 
     render(
       <LiveTailFailureBanner
@@ -63,10 +63,16 @@ describe('LiveTailFailureBanner', () => {
 
     await user.click(screen.getByRole('button', { name: 'Retry now' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+    await user.sdk.act([
+      { ref: 'Retry now', action: 'press' },
+      { ref: 'Dismiss', action: 'press' },
+    ]);
+    expect(onRetry).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText('Live tail disconnected')).toBeNull();
   });
 
   it('hides banner when Dismiss button is clicked', async () => {
-    const user = userEvent.setup();
+    const user = createSdkUser();
 
     const { container } = render(
       <LiveTailFailureBanner
@@ -84,7 +90,7 @@ describe('LiveTailFailureBanner', () => {
   });
 
   it('re-shows banner if permanentFailure toggles false then true again', async () => {
-    const user = userEvent.setup();
+    const user = createSdkUser();
 
     const { container, rerender } = render(
       <LiveTailFailureBanner

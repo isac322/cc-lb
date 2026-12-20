@@ -1,15 +1,20 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
-import type { Upstream } from '../../../lib/api';
+import { ApiError, type Upstream } from '../../../lib/api';
 import { WifDetailSection } from '../WifDetailSection';
 
+const mutateAsync = vi.fn();
 vi.mock('../../../lib/queries', () => ({
-  useRecheckApiKey: () => ({ isPending: false }),
+  useWifRecheck: () => ({ isPending: false, mutateAsync }),
+  useUpdateUpstream: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useUpstreamCatalog: () => ({}),
 }));
 vi.mock('../EndpointRow', () => ({ EndpointRow: () => null }));
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  mutateAsync.mockReset();
+});
 
 const upstream: Upstream = {
   id: 'synthetic-wif',
@@ -73,9 +78,9 @@ test('renders the granted scope and named Anthropic principal beside the target'
   expect(screen.getByText('Usage tests · admin')).toBeDefined();
   expect(screen.getByText('Example Org')).toBeDefined();
   expect(screen.getByText('Default')).toBeDefined();
-  expect(screen.getByText('wrkspc_TestUsage')).toBeDefined();
+  expect(screen.getByTitle('wrkspc_TestUsage')).toBeDefined();
   expect(
-    screen.queryByRole('button', { name: 'Add org:admin for usage reports' }),
+    screen.queryByRole('button', { name: 'Finish report setup' }),
   ).toBeNull();
 });
 
@@ -85,9 +90,80 @@ test('offers the report-link guide when the granted scope lacks org:admin', () =
     detail({ scopes: ['workspace:developer'], checked_at_unix_secs: 42 }, open),
   );
   expect(screen.getByText('workspace:developer')).toBeDefined();
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Add org:admin for usage reports' }),
-  );
+  fireEvent.click(screen.getByRole('button', { name: 'Finish report setup' }));
   expect(open).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Organization')).toBeNull();
+});
+
+function checkableDetail(record: Upstream) {
+  return (
+    <WifDetailSection
+      upstream={record}
+      canEdit={false}
+      canRecheck
+      endpointEditing={false}
+      onEndpointEditingChange={vi.fn()}
+      onEditWif={vi.fn()}
+    />
+  );
+}
+
+test('explains terminal WIF authentication and disabled routing without raw reason codes', () => {
+  const { rerender } = render(
+    checkableDetail({
+      ...upstream,
+      enabled: false,
+      status: {
+        ...upstream.status,
+        last_apply_error: 'wif_reconfiguration_required',
+      },
+    }),
+  );
+  expect(screen.getByText('WIF needs reconfiguration')).toBeDefined();
+  expect(screen.getByText(/rejected the token exchange/)).toBeDefined();
+  expect(
+    screen.getByText(/disabled and does not receive traffic/),
+  ).toBeDefined();
+  expect(screen.queryByText('wif_reconfiguration_required')).toBeNull();
+
+  rerender(checkableDetail(upstream));
+  expect(screen.queryByText('WIF needs reconfiguration')).toBeNull();
+  expect(screen.queryByText(/does not receive traffic/)).toBeNull();
+  expect(screen.queryByText('Configured')).toBeNull();
+});
+
+test.each(['rejected', 'superseded'] as const)(
+  'a %s re-check never shows verification success',
+  async (result) => {
+    mutateAsync.mockResolvedValue(result);
+    render(checkableDetail(upstream));
+    fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain(
+      result === 'superseded'
+        ? 'Re-check the current configuration'
+        : 'Review the identity and provider exchange configuration',
+    );
+    expect(screen.queryByText(/WIF exchange verified/)).toBeNull();
+  },
+);
+
+test('a stale response tells the operator to check the current revision', async () => {
+  mutateAsync.mockRejectedValue(
+    new ApiError(409, 'stale_revision', null, 'conflict'),
+  );
+  render(checkableDetail(upstream));
+  fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    'Re-check the current configuration',
+  );
+});
+
+test('verification success does not imply billing recovery', async () => {
+  mutateAsync.mockResolvedValue('ok');
+  render(checkableDetail(upstream));
+  fireEvent.click(screen.getByRole('button', { name: 'Re-check' }));
+  expect((await screen.findByRole('status')).textContent).toContain(
+    'WIF exchange verified. This check does not confirm billing recovery.',
+  );
 });

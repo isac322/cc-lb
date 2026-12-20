@@ -1,5 +1,8 @@
 import type { WifExchangeConfig, WifTargetProvider } from './api';
 
+const DEFAULT_OPENAI_AUDIENCE = 'https://api.openai.com/v1';
+const DEFAULT_ANTHROPIC_AUDIENCE = 'https://api.anthropic.com';
+
 export type WifPromptExchangeKind = WifExchangeConfig['kind'];
 
 export interface WifPromptIdentityFacts {
@@ -52,6 +55,7 @@ export interface ParsedWifHandoff {
   federation_rule_id?: string;
   organization_id?: string;
   workspace_id?: string | null;
+  openai_org_id?: string | null;
   project_id?: string | null;
   location?: string;
   workload_identity_provider?: string;
@@ -90,7 +94,7 @@ export function sanitizeGcpProviderId(identityId: string): string {
   if (!slug || !/^[a-z]/.test(slug)) {
     slug = `id-${slug || 'wif'}`;
   }
-  let candidate = `cc-lb-${slug}`;
+  let candidate = slug.startsWith('cc-lb-') ? slug : `cc-lb-${slug}`;
   if (candidate.length > 32 || slug !== raw) {
     const hash = fnv1a16(raw);
     const maxPrefix = 32 - 5;
@@ -116,7 +120,7 @@ function sharedSafetyBlock(adminOrigin: string, splitMode: boolean): string {
     ? `\n> **Split admin-server mode (\`probe_ok: false\`)**: Stage 1 claims below may contain unresolved placeholders (\`<...>\`). Ask me for the live runtime \`iss\` / \`sub\` / GSA email BEFORE running CLI commands or creating any provider trust rule.\n`
     : '';
   const rule5 = splitMode
-    ? `5. **Split admin-server handoff rule**: Live preflight cannot execute on this split admin-server node. Tell me to enable \`Skip live token preflight\` before saving, then test a real proxy request end-to-end.`
+    ? `5. **Split admin-server handoff rule**: Live preflight cannot execute on this split admin-server node; cc-lb automatically skips live preflight in split mode when you save, then test a real proxy request end-to-end.`
     : `5. **Verify-on-submit contract (no \`skip_preflight\`)**: Never tell me to enable \`skip_preflight\`. Your handoff completes when my submit in cc-lb passes live Stage 1 -> Stage 2 -> Stage 3 probes automatically.`;
 
   return `## Hard Safety & Verification Rules (MUST obey; stop immediately on violation)
@@ -194,14 +198,24 @@ function anthropicCardGuide(
    - Audience: \`${audience}\``;
   }
   if (identity.kind === 'azure_imds') {
+    const isV2 = issuerUrl.includes('/v2.0');
     return `   - Card: **Microsoft Entra**
+   - Directory (tenant) ID: extract from issuer URL
+   - Token issuer: **${isV2 ? 'v2.0 (login.microsoftonline.com)' : 'v1 (sts.windows.net)'}** *(Entra App Registration \`api://<APP_ID>\` for v1.0, App ID GUID for v2.0)*
    - Issuer URL: \`${issuerUrl}\`
    - Subject / Object ID: \`${sub}\`
    - Audience: \`${audience}\``;
   }
+  if (identity.reachability === 'public') {
+    return `   - Card: **Custom OIDC**
+   - Issuer URL: \`${issuerUrl}\`
+   - JWKS source: **OIDC Discovery** (public issuer — do NOT paste inline keys)
+   - Subject (\`sub\`): \`${sub}\`
+   - Audience: \`${audience}\``;
+  }
   return `   - Card: **Custom OIDC**
    - Issuer URL: \`${issuerUrl}\`
-   - JWKS source: **Inline keys** -> paste the public JWKS bundle exported in Step 1
+   - JWKS source: **Inline keys** -> ${identity.kind === 'file' ? 'ask me for the IdP public JWKS JSON file (`JWKS_PATH`)' : `paste the public JWKS bundle exported in Step 1`}
    - Subject (\`sub\`): \`${sub}\`
    - Audience: \`${audience}\``;
 }
@@ -234,7 +248,11 @@ export function buildWifAgentPrompt(opts: WifPromptOptions): string {
 
   if (provider === 'openai') {
     const audience =
-      audienceOverride || identity.fixedAudience || 'https://api.openai.com/v1';
+      audienceOverride ||
+      identity.fixedAudience ||
+      (identity.kind === 'azure_imds'
+        ? 'api://<AZURE_APP_ID>'
+        : 'https://api.openai.com/v1');
     const compatGuard =
       identity.kind === 'aws_sts'
         ? `> **Incompatible Stage 1 identity**: OpenAI RFC 8693 WIF requires an OIDC JWT / ID token, NOT AWS SigV4 (\`aws_sts\`).\n\n`
@@ -256,8 +274,8 @@ export function buildWifAgentPrompt(opts: WifPromptOptions): string {
 - **If you hold Org Owner permissions** and want official reported usage/cost in cc-lb:
   1. Open \`https://platform.openai.com/settings/organization/admin-keys\` (from Project view: click **Organization settings** -> **Admin keys**).
   2. Create a **Restricted** Admin key with **Usage API Scope -> \`Read\`** ONLY and set every other scope (\`Fine-tuning Checkpoints\`, \`Audit Logs Scope\`, \`Organization Administration\`) to **None** (never use \`All\`).
-  3. **NEVER paste \`sk-admin-...\` into \`cc-lb.wif.handoff.v1\` JSON or chat logs!** Tell me to paste that read-only key exclusively into cc-lb's dedicated secret field.
-- Record the non-secret Project ID (\`proj_...\`) in \`project_id\` below.\n`
+  3. **NEVER paste \`sk-admin-...\` into \`cc-lb.wif.handoff.v1\` JSON or chat logs!** Tell me to paste that read-only key into **Get reported usage** on the OpenAI upstream card (or **Settings -> OpenAI organization reporting**).
+- Record both the non-secret Organization ID (\`org-...\`) in \`openai_org_id\` and Project ID (\`proj_...\`) in \`project_id\` below.\n`
       : '';
 
     const creditsBlock = wantCredits
@@ -276,9 +294,15 @@ export function buildWifAgentPrompt(opts: WifPromptOptions): string {
       identity_provider_id: 'idp_...',
       service_account_id: 'user-... or sa_...',
       subject_token_type: 'jwt',
+      openai_org_id: 'org-... or null',
       project_id: 'proj_... or null',
     };
-    if (audienceOverride || identity.kind === 'azure_imds') {
+    if (
+      audienceOverride ||
+      (identity.fixedAudience &&
+        identity.fixedAudience !== DEFAULT_OPENAI_AUDIENCE) ||
+      identity.kind === 'azure_imds'
+    ) {
       contract.audience_override = audience;
     }
     if (wantCredits) {
@@ -304,7 +328,7 @@ ${privSection}
 3. Reuse an existing provider if \`Issuer URL = ${issuerUrl}\` and \`Audience = ${audience}\` match. Otherwise click **Create identity provider** (keep **Provider type** = \`OIDC\`):
    - Name: \`${sanitizeGcpProviderId(identity.id)}\`
    - OIDC Issuer URL: \`${issuerUrl}\`
-   - Audience: \`${audience}\`${reachability === 'private' ? '\n   - Open **Advanced** -> check **Use uploaded JWKS for token verification**, leave Discovery URL empty, and paste Step 1 JWKS.' : ''}
+   - Audience: \`${audience}\`${reachability === 'private' ? `\n   - Open **Advanced** -> check **Use uploaded JWKS for token verification**, leave Discovery URL empty, and ${identity.kind === 'file' ? 'ask me for the IdP public JWKS JSON (`JWKS_PATH`)' : 'paste Step 1 JWKS'}.` : ''}
 4. Copy the Provider ID (\`idp_...\` or \`wip_...\`).
 
 ### Step ${stepMapping} · Create Mapping & Project Service Account
@@ -324,7 +348,11 @@ ${JSON.stringify(contract, null, 2)}
 
   if (provider === 'anthropic') {
     const audience =
-      audienceOverride || identity.fixedAudience || 'https://api.anthropic.com';
+      audienceOverride ||
+      identity.fixedAudience ||
+      (identity.kind === 'azure_imds'
+        ? 'api://<AZURE_APP_ID>'
+        : 'https://api.anthropic.com');
     const compatGuard =
       identity.kind === 'aws_sts'
         ? `> **Note for AWS**: cc-lb \`aws_sts\` uses SigV4 \`GetCallerIdentity\`, not OIDC JWT. Anthropic RFC 7523 requires an OIDC JWT Stage 1 identity.\n\n`
@@ -365,7 +393,12 @@ ${JSON.stringify(contract, null, 2)}
       service_account_id: 'svac_...',
       workspace_id: 'wrkspc_... or null',
     };
-    if (audienceOverride || identity.kind === 'azure_imds') {
+    if (
+      audienceOverride ||
+      (identity.fixedAudience &&
+        identity.fixedAudience !== DEFAULT_ANTHROPIC_AUDIENCE) ||
+      identity.kind === 'azure_imds'
+    ) {
       contract.audience_override = audience;
     }
     if (wantCredits) {
@@ -393,7 +426,7 @@ ${privSection}
    - **Wizard Step 1 (Issuer)**: If the issuer already exists, stay on **Registered issuer** — the card under **New provider** is disabled with a \`Registered\` badge! Otherwise choose **New provider**:
 ${anthropicCardGuide(identity, issuerUrl, sub, gsaEmail, gcpProject, audience)}
    - **Wizard Step 2 (Federation rule)**:
-     - Enter **Rule name** (lowercase/numbers/hyphens, e.g. \`cc-lb-${sanitizeGcpProviderId(identity.id)}\`).
+     - Enter **Rule name** (lowercase/numbers/hyphens, e.g. \`${sanitizeGcpProviderId(identity.id)}\`).
      - Enter the issuer/subject/project fields above.
      - To override audience, expand **Advanced matching options** -> **Expected audience (optional)** (leave blank for default \`https://api.anthropic.com\`).
      - Select target **Workspace(s)** and expand **Advanced rule options** -> **OAuth scopes** (default chip is \`workspace:developer\`; remove it if replacing with \`workspace:inference\` or \`org:admin\`).
@@ -423,10 +456,13 @@ ${JSON.stringify(contract, null, 2)}
     : (opts.quotaProjectId ?? '').trim() || null;
   const providerId = sanitizeGcpProviderId(identity.id);
   const projectBash = bashDoubleQuoteEscape(gcpProject);
-  const awsAccountId = splitMode
-    ? '<AWS_12_DIGIT_ACCOUNT_ID>'
-    : '<AWS_12_DIGIT_ACCOUNT_ID>';
-  const awsRoleName = splitMode ? '<AWS_ROLE_NAME>' : '<AWS_ROLE_NAME>';
+  const awsAccountId = '<AWS_12_DIGIT_ACCOUNT_ID>';
+  const awsRoleName = '<AWS_ROLE_NAME>';
+  const effectiveGoogleAudience =
+    audienceOverride ||
+    (identity.kind === 'azure_imds'
+      ? identity.fixedAudience || 'api://<AZURE_APP_ID>'
+      : '');
 
   const directGuard =
     isDirect && identity.kind !== 'gcp_metadata'
@@ -450,8 +486,19 @@ ${JSON.stringify(contract, null, 2)}
       bashDoubleQuoteEscape(sub),
     );
   }
-  const placeholderGuard = splitMode
-    ? `\ncase "${guardValues.join(':')}" in\n  *"<"* ) echo "ERROR: Unresolved <...> placeholder. Ask operator for runtime claims first." >&2; exit 1 ;;\nesac\n`
+  if (!isDirect && reachability === 'private' && identity.kind === 'file') {
+    guardValues.push('"$JWKS_PATH"');
+  }
+  if (effectiveGoogleAudience) {
+    guardValues.push(bashDoubleQuoteEscape(effectiveGoogleAudience));
+  }
+  const hasPlaceholder =
+    splitMode ||
+    gcpProject.includes('<') ||
+    (effectiveQuotaProject?.includes('<') ?? false) ||
+    guardValues.some((v) => v.includes('<'));
+  const placeholderGuard = hasPlaceholder
+    ? `\ncase "${guardValues.join(':')}" in\n  *"<"* ) echo "ERROR: Unresolved <...> placeholder. Replace placeholders before running." >&2; exit 1 ;;\nesac\n`
     : '';
 
   const billingCheck = `BILLING_ENABLED="$(gcloud billing projects describe "$PROJECT_ID" --format='value(billingEnabled)' 2>/dev/null || echo 'UNKNOWN')"
@@ -481,20 +528,26 @@ elif [ "$POOL_STATE" = "DELETED" ]; then
 fi`;
 
   let jwksCmd = '';
+  let jwksPathVar = '';
   if (!isDirect && reachability === 'private') {
     if (identity.kind === 'k8s_token_request') {
+      jwksPathVar = '"$TMP_JWKS"';
       jwksCmd = `\nkubectl config current-context\nK8S_ISSUER="$(kubectl get --raw /.well-known/openid-configuration | python3 -c 'import sys,json; print(json.load(sys.stdin)["issuer"])')"\n[ "$K8S_ISSUER" = "${bashDoubleQuoteEscape(issuerUrl)}" ] || { echo "Issuer mismatch: $K8S_ISSUER" >&2; exit 1; }\nTMP_JWKS="$(mktemp)"\ntrap 'rm -f "\${TMP_JWKS:-}"' EXIT\nkubectl get --raw /openid/v1/jwks > "$TMP_JWKS"\n`;
     } else if (identity.kind === 'spiffe_socket') {
+      jwksPathVar = '"$TMP_JWKS"';
       jwksCmd = `\nTMP_JWKS="$(mktemp)"\ntrap 'rm -f "\${TMP_JWKS:-}"' EXIT\nspire-server bundle show -format spiffe > "$TMP_JWKS"\n`;
+    } else if (identity.kind === 'file') {
+      jwksPathVar = '"$JWKS_PATH"';
+      jwksCmd = `\n# Ask operator for the IdP public JWKS JSON bundle path before running:\nJWKS_PATH="<PATH_TO_IDP_JWKS_JSON>"\ntest -s "$JWKS_PATH" || { echo "ERROR: Provide a readable JWKS JSON file in JWKS_PATH." >&2; exit 1; }\n`;
     }
   }
 
   const updateFlags: string[] = [];
-  if (reachability === 'private')
-    updateFlags.push('--jwk-json-path="$TMP_JWKS"');
-  if (audienceOverride) {
+  if (reachability === 'private' && jwksPathVar)
+    updateFlags.push(`--jwk-json-path=${jwksPathVar}`);
+  if (effectiveGoogleAudience) {
     updateFlags.push(
-      `--allowed-audiences="${bashDoubleQuoteEscape(audienceOverride)}"`,
+      `--allowed-audiences="${bashDoubleQuoteEscape(effectiveGoogleAudience)}"`,
     );
   }
   const updateBranch =
@@ -515,7 +568,7 @@ MEMBER="principalSet://iam.googleapis.com/projects/\${PROJECT_NUMBER}/locations/
   gcloud iam workload-identity-pools providers create-oidc "$PROVIDER_ID" \\
     --project="$PROJECT_ID" --location="global" --workload-identity-pool="$POOL_ID" \\
     --issuer-uri="${bashDoubleQuoteEscape(issuerUrl)}" \\
-    --attribute-mapping="google.subject=assertion.sub"${reachability === 'private' ? ' \\\n    --jwk-json-path="$TMP_JWKS"' : ''}${audienceOverride ? ` \\\n    --allowed-audiences="${bashDoubleQuoteEscape(audienceOverride)}"` : ''} --quiet${updateBranch}
+    --attribute-mapping="google.subject=assertion.sub"${reachability === 'private' && jwksPathVar ? ` \\\n    --jwk-json-path=${jwksPathVar}` : ''}${effectiveGoogleAudience ? ` \\\n    --allowed-audiences="${bashDoubleQuoteEscape(effectiveGoogleAudience)}"` : ''} --quiet${updateBranch}
 fi
 MEMBER="principal://iam.googleapis.com/projects/\${PROJECT_NUMBER}/locations/global/workloadIdentityPools/\${POOL_ID}/subject/${bashDoubleQuoteEscape(sub)}"`;
 
@@ -567,8 +620,8 @@ echo "//iam.googleapis.com/projects/\${PROJECT_NUMBER}/locations/global/workload
     contract.workload_identity_provider = `//iam.googleapis.com/projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/cc-lb-wif/providers/${providerId}`;
   }
   contract.quota_project_id = effectiveQuotaProject;
-  if (!isDirect && audienceOverride) {
-    contract.audience_override = audienceOverride;
+  if (!isDirect && effectiveGoogleAudience) {
+    contract.audience_override = effectiveGoogleAudience;
   }
   contract.scopes = [
     isGemini
@@ -637,6 +690,7 @@ const ALLOWED_KEYS: Record<WifPromptExchangeKind, ReadonlySet<string>> = {
     'identity_provider_id',
     'service_account_id',
     'subject_token_type',
+    'openai_org_id',
     'project_id',
     'audience_override',
     'subscription_credits_status',
@@ -704,6 +758,21 @@ function isNonEmptyNoWhitespace(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0 && !/\s/.test(v);
 }
 
+function isValidIsoDate(raw: unknown): boolean {
+  const s = String(raw);
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day
+  );
+}
+
 function validateCreditGrant(grant: unknown): string | null {
   if (grant === undefined || grant === null) return null;
   if (typeof grant !== 'object' || Array.isArray(grant)) {
@@ -742,18 +811,40 @@ function validateCreditGrant(grant: unknown): string | null {
   if (
     record.tracking_start !== undefined &&
     record.tracking_start !== null &&
-    !/^\d{4}-\d{2}-\d{2}$/.test(String(record.tracking_start))
+    !isValidIsoDate(record.tracking_start)
   ) {
-    return 'credit_grant.tracking_start must use YYYY-MM-DD.';
+    return 'credit_grant.tracking_start must be a valid YYYY-MM-DD calendar date.';
   }
   if (
     record.expires_at !== undefined &&
     record.expires_at !== null &&
-    !/^\d{4}-\d{2}-\d{2}$/.test(String(record.expires_at))
+    !isValidIsoDate(record.expires_at)
   ) {
-    return 'credit_grant.expires_at must be null or YYYY-MM-DD.';
+    return 'credit_grant.expires_at must be null or a valid YYYY-MM-DD calendar date.';
   }
   return null;
+}
+
+const EXCHANGE_DISPLAY_LABEL: Record<string, string> = {
+  anthropic_rfc7523: 'Anthropic JWT-bearer',
+  openai_rfc8693: 'OpenAI token exchange',
+  google_sts: 'Google Cloud STS (federated)',
+  google_direct_metadata: 'GCP metadata access token',
+};
+
+const PROVIDER_DISPLAY_LABEL: Record<string, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+  vertex: 'Vertex AI (Cloud)',
+  gemini: 'Gemini Direct API',
+};
+
+function friendlyExchange(kind: unknown): string {
+  return EXCHANGE_DISPLAY_LABEL[String(kind)] ?? String(kind);
+}
+
+function friendlyProvider(kind: unknown): string {
+  return PROVIDER_DISPLAY_LABEL[String(kind)] ?? String(kind);
 }
 
 export function validateWifHandoffPaste(
@@ -818,7 +909,7 @@ export function validateWifHandoffPaste(
   if (parsed.exchange_kind !== expectedExchangeKind) {
     return {
       ok: false,
-      reason: `Exchange mismatch: expected ${expectedExchangeKind}, got ${String(parsed.exchange_kind)}.`,
+      reason: `This payload uses ${friendlyExchange(parsed.exchange_kind)}, but ${friendlyExchange(expectedExchangeKind)} is selected.`,
     };
   }
   if (parsed.identity_id !== expectedIdentityId) {
@@ -871,7 +962,7 @@ export function validateWifHandoffPaste(
     if (parsed.provider !== 'openai') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected openai, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but OpenAI is selected.`,
       };
     }
     if (
@@ -904,6 +995,17 @@ export function validateWifHandoffPaste(
       };
     }
     if (
+      parsed.openai_org_id !== undefined &&
+      parsed.openai_org_id !== null &&
+      !/^org-[A-Za-z0-9_-]{4,128}$/.test(String(parsed.openai_org_id))
+    ) {
+      return {
+        ok: false,
+        reason:
+          'openai_org_id must be null or match ^org-[A-Za-z0-9_-]{4,128}$.',
+      };
+    }
+    if (
       parsed.project_id !== undefined &&
       parsed.project_id !== null &&
       !/^proj_[A-Za-z0-9_-]{4,}$/.test(String(parsed.project_id))
@@ -917,7 +1019,7 @@ export function validateWifHandoffPaste(
     if (parsed.provider !== 'anthropic') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected anthropic, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but Anthropic is selected.`,
       };
     }
     if (
@@ -963,13 +1065,14 @@ export function validateWifHandoffPaste(
     if (expectedTarget === 'vertex_credential' && isGemini) {
       return {
         ok: false,
-        reason: 'Cannot paste a gemini_api_key payload into Vertex target.',
+        reason:
+          'This payload is for Gemini Direct API, but Vertex AI (Cloud) is selected.',
       };
     }
     if (parsed.provider !== 'vertex' && parsed.provider !== 'gemini') {
       return {
         ok: false,
-        reason: `Provider mismatch: expected vertex or gemini, got ${String(parsed.provider)}.`,
+        reason: `This payload is for ${friendlyProvider(parsed.provider)}, but Vertex AI / Gemini is selected.`,
       };
     }
     if (isGemini) {

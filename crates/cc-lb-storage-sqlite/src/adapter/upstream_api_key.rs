@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use cc_lb_storage_api::upstream::WIF_RECONFIGURATION_REQUIRED;
 use cc_lb_storage_api::{
     ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyOrgCapability,
     ApiKeyUsagePollCandidate, ApiKeyUsagePollOutcome, ApiUsageAttribution,
@@ -9,7 +10,7 @@ use cc_lb_storage_api::{
     ProviderReportState, RemediationCode, StorageError, StorageResult, UpstreamApiKeyDetailsRecord,
     UpstreamApiKeyStore, UpstreamApiUsageBucketQuery, UpstreamApiUsageBucketRecord,
     UpstreamApiUsageBucketWrite, UpstreamCreditGrantRecord, UpstreamCreditGrantWrite,
-    UpstreamRequestOutcome,
+    UpstreamOutcomeOrder, UpstreamRequestOutcome,
 };
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
 use uuid::Uuid;
@@ -185,6 +186,41 @@ impl UpstreamApiKeyStore for SqliteStorage {
             Ok(())
         } else {
             Err(conflict("OpenAI reporting credential revision changed"))
+        }
+    }
+
+    async fn mark_openai_org_reporting_credential_denied_for_org(
+        &self,
+        org_id: &str,
+        expected_revision: u64,
+        expected_ciphertext: &[u8],
+        updated_at_unix_secs: u64,
+    ) -> StorageResult<()> {
+        let changed = sqlx::query(
+            "UPDATE openai_org_reporting_credentials_v1
+                SET status = 'denied',
+                    revision = revision + 1,
+                    updated_at_unix_secs = ?1,
+                    poll_claim_lease_until_unix_secs = NULL
+              WHERE organization_id = ?2
+                AND status = 'configured'
+                AND revision = ?3
+                AND encrypted_secret_ciphertext = ?4",
+        )
+        .bind(u64_to_i64(
+            updated_at_unix_secs,
+            "credential denied updated_at_unix_secs",
+        )?)
+        .bind(org_id)
+        .bind(u64_to_i64(expected_revision, "credential revision")?)
+        .bind(expected_ciphertext)
+        .execute(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
+        if changed.rows_affected() == 1 {
+            Ok(())
+        } else {
+            Err(conflict("OpenAI org reporting credential revision changed"))
         }
     }
 
@@ -365,6 +401,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
             "LEFT JOIN upstream_api_key_details_v1 d ON d.upstream_id = spec.id \
              WHERE spec.deleted_at IS NULL \
                AND spec.enabled = 1 \
+               AND (spec.credential_mode <> 'wif' OR status.last_apply_error IS NULL OR status.last_apply_error <> ?4) \
                AND (spec.credential_mode = 'stored_secret' OR (spec.credential_mode = 'wif' AND (spec.kind = 'anthropic_api_key' OR (spec.kind = 'openai_api_key' AND d.openai_org_id IS NOT NULL)))) \
                AND spec.kind IN ('anthropic_api_key', 'openai_api_key', 'gemini_api_key') \
                AND (?1 IS NULL OR spec.id = ?1) \
@@ -387,6 +424,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
         .bind(only_upstream.map(|id| id.to_string()))
         .bind(u64_to_i64(now_unix_secs, "usage poll now")?)
         .bind(usize_to_i64(limit, "usage poll candidate limit")?)
+        .bind(WIF_RECONFIGURATION_REQUIRED)
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;
@@ -410,7 +448,9 @@ impl UpstreamApiKeyStore for SqliteStorage {
     ) -> StorageResult<bool> {
         let updated_at = now_unix_secs_u64(self.clock())?;
         let mut tx = self.begin_immediate().await?;
-        ensure_pollable_spec_revision_in_tx(&mut tx, upstream_id, expected_spec_revision).await?;
+        if !pollable_spec_at_revision(&mut tx, upstream_id, expected_spec_revision).await? {
+            return Ok(false);
+        }
         // One statement: a missing row is inserted already claimed; an
         // existing row is claimed only while it is still eligible, due, and
         // unclaimed (or its lease expired). `rows_affected` is 0 otherwise.
@@ -474,8 +514,9 @@ impl UpstreamApiKeyStore for SqliteStorage {
         let now = now_unix_secs_u64(self.clock())?;
         let mut tx = self.begin_immediate().await?;
         if outcome.claim_token.is_some() {
-            ensure_pollable_spec_revision_in_tx(&mut tx, upstream_id, expected_spec_revision)
-                .await?;
+            if !pollable_spec_at_revision(&mut tx, upstream_id, expected_spec_revision).await? {
+                return Err(conflict("terminal WIF upstream"));
+            }
         } else {
             ensure_live_spec_revision_in_tx(&mut tx, upstream_id, expected_spec_revision).await?;
         }
@@ -631,14 +672,23 @@ impl UpstreamApiKeyStore for SqliteStorage {
         &self,
         upstream_id: Uuid,
         since_unix_ms: u64,
+        order: UpstreamOutcomeOrder,
     ) -> StorageResult<Option<UpstreamRequestOutcome>> {
-        let row = sqlx::query(
-            "SELECT list_status, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms \
-             FROM request_events_v1 \
-             WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL \
-             ORDER BY list_ts_ms DESC, list_event_key DESC \
-             LIMIT 1",
-        )
+        let row = sqlx::query(match order {
+            UpstreamOutcomeOrder::RequestStart =>
+                "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms AS observed_ms, list_event_key
+                 FROM request_events_v1
+                 WHERE upstream_id = ? AND list_ts_ms >= ? AND list_status IS NOT NULL
+                 ORDER BY list_ts_ms DESC, list_event_key DESC LIMIT 1",
+            UpstreamOutcomeOrder::UpgradeEvidence =>
+                "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code,
+                        CASE WHEN list_status >= 400 THEN list_ts_ms + COALESCE(list_duration_ms, 0)
+                             ELSE list_ts_ms END AS observed_ms, list_event_key
+                 FROM request_events_v1
+                 WHERE upstream_id = ? AND list_ts_ms >= ?
+                   AND (list_status >= 400 OR (list_status BETWEEN 200 AND 299 AND input_tokens > 0))
+                 ORDER BY observed_ms DESC, (list_status >= 400) DESC, list_event_key DESC LIMIT 1",
+        })
         .bind(upstream_id.to_string())
         .bind(u64_to_i64(since_unix_ms, "request outcome since")?)
         .fetch_optional(self.pool())
@@ -651,6 +701,7 @@ impl UpstreamApiKeyStore for SqliteStorage {
             .try_get::<i64, _>("list_status")
             .map_err(map_sqlx_error)?;
         Ok(Some(UpstreamRequestOutcome {
+            model: row.try_get("model").map_err(map_sqlx_error)?,
             status: u16::try_from(status).map_err(|_| StorageError::Corrupted {
                 message: format!("request event status {status} out of range"),
             })?,
@@ -660,9 +711,10 @@ impl UpstreamApiKeyStore for SqliteStorage {
                 .map_err(map_sqlx_error)?,
             upstream_error_code: row.try_get("upstream_error_code").map_err(map_sqlx_error)?,
             observed_at_unix_ms: i64_to_u64(
-                row.try_get("list_ts_ms").map_err(map_sqlx_error)?,
-                "request event list_ts_ms",
+                row.try_get("observed_ms").map_err(map_sqlx_error)?,
+                "request outcome timestamp",
             )?,
+            list_event_key: row.try_get("list_event_key").map_err(map_sqlx_error)?,
         }))
     }
 
@@ -1060,18 +1112,19 @@ async fn ensure_live_spec_revision_in_tx(
     Ok(())
 }
 
-/// Poll guard: [`ensure_live_spec_revision_in_tx`] plus `enabled`. Candidate
-/// selection only lists enabled upstreams; a disable that lands after that
-/// read bumps the revision, and this check keeps a claim or a claimed
-/// completion from ever succeeding against a disabled spec.
-async fn ensure_pollable_spec_revision_in_tx(
+/// Fences a usage claim or its completion; terminal WIF is not pollable.
+async fn pollable_spec_at_revision(
     tx: &mut Transaction<'static, Sqlite>,
     upstream_id: Uuid,
     expected_revision: u64,
-) -> StorageResult<()> {
-    let row: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM upstream_spec_v1
-          WHERE id = ? AND spec_revision = ? AND deleted_at IS NULL AND enabled = 1
+) -> StorageResult<bool> {
+    let pollable = sqlx::query_scalar(
+        "SELECT NOT (credential_mode = 'wif' AND EXISTS (
+             SELECT 1 FROM upstream_status_v1 status
+              WHERE status.upstream_id = upstream_spec_v1.id AND status.last_apply_error = ?3
+         ))
+           FROM upstream_spec_v1
+          WHERE id = ?1 AND spec_revision = ?2 AND deleted_at IS NULL AND enabled = 1
             AND (credential_mode = 'stored_secret'
                  OR (credential_mode = 'wif' AND kind = 'anthropic_api_key')
                  OR (credential_mode = 'wif' AND kind = 'openai_api_key'
@@ -1081,13 +1134,11 @@ async fn ensure_pollable_spec_revision_in_tx(
     )
     .bind(upstream_id.to_string())
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
+    .bind(WIF_RECONFIGURATION_REQUIRED)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
-    if row.is_none() {
-        return Err(conflict("stale, deleted, or disabled upstream"));
-    }
-    Ok(())
+    pollable.ok_or_else(|| conflict("stale, deleted, or disabled upstream"))
 }
 
 /// Insert-if-missing with not-checked defaults; every writer follows it with

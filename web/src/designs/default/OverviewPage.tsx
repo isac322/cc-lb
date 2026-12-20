@@ -1,4 +1,8 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
+import { slider } from '@ui-sdk/core/slider';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
+import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { ArrowDown, ArrowUp, Coins } from 'lucide-react';
 import {
   memo,
@@ -800,7 +804,7 @@ function SortableHeadCell({
       className={cx('@4xl/principals:w-36', className)}
       numeric
     >
-      <button
+      <SdkButton
         className={cx(
           'inline-flex items-center gap-1 rounded-sm transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
           // Phones: a 40px touch target inside the 36px header row.
@@ -814,7 +818,7 @@ function SortableHeadCell({
           <Arrow aria-hidden="true" className="size-3" strokeWidth={1.75} />
         ) : null}
         {label}
-      </button>
+      </SdkButton>
     </TableHeadCell>
   );
 }
@@ -1067,7 +1071,7 @@ export function TopPrincipalsSection({
         >
           {showAll ? (
             <div className="border-b border-row px-4 pb-3 md:px-6">
-              <input
+              <Input
                 aria-label="Filter principals by name"
                 className={cx(INPUT_SM_CLASS, 'w-full sm:w-64')}
                 onChange={(event) => setQuery(event.target.value)}
@@ -1469,26 +1473,54 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
 const POOL_QUOTA_WINDOW_SET = new Set<string>(POOL_QUOTA_WINDOWS);
 const POOL_MINUTE_SECS = 60;
 
-function PoolQuotaHover({
-  host,
-  seriesData,
-  rangeStartUnix,
-  rangeEndUnix,
-  windows,
-  windowLabels,
-}: {
-  host: HTMLDivElement;
+type PoolQuotaScrubberProps = {
   seriesData: readonly PoolQuotaChartRow[];
   rangeStartUnix: number;
   rangeEndUnix: number;
   windows: readonly PoolQuotaWindow[];
   windowLabels?: Partial<Record<PoolQuotaWindow, string>>;
-}) {
+};
+
+function PoolQuotaHover({
+  host,
+  ...props
+}: PoolQuotaScrubberProps & { host: HTMLDivElement }) {
   const plot = usePlotArea();
-  const [selected, setSelected] = useState<number | null>(null);
-  const firstMinute = Math.ceil(rangeStartUnix / POOL_MINUTE_SECS);
-  const lastMinute = Math.floor(rangeEndUnix / POOL_MINUTE_SECS);
+  const firstMinute = Math.ceil(props.rangeStartUnix / POOL_MINUTE_SECS);
+  const lastMinute = Math.floor(props.rangeEndUnix / POOL_MINUTE_SECS);
   if (!plot || plot.width <= 0 || firstMinute > lastMinute) return null;
+
+  return createPortal(
+    <div
+      className="absolute z-20 has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-accent"
+      data-slot="pool-history-hover"
+      style={{
+        left: plot.x,
+        top: plot.y,
+        width: plot.width,
+        height: plot.height,
+      }}
+    >
+      <PoolQuotaScrubber
+        {...props}
+        firstMinute={firstMinute}
+        lastMinute={lastMinute}
+      />
+    </div>,
+    host,
+  );
+}
+
+function PoolQuotaScrubber({
+  seriesData,
+  rangeStartUnix,
+  rangeEndUnix,
+  windows,
+  windowLabels,
+  firstMinute,
+  lastMinute,
+}: PoolQuotaScrubberProps & { firstMinute: number; lastMinute: number }) {
+  const [selected, setSelected] = useState<number | null>(null);
   const minute = Math.max(
     firstMinute,
     Math.min(lastMinute, selected ?? lastMinute),
@@ -1505,7 +1537,17 @@ function PoolQuotaHover({
       used: value != null ? `${formatQuotaPercent(value)} used` : '—',
     };
   });
-  const hoverMinute = (event: PointerEvent<HTMLDivElement>) => {
+  const handle = usePrimitive(slider, {
+    min: firstMinute,
+    max: lastMinute,
+    value: minute,
+    largeStep: 1,
+    onValueChange: (value) => {
+      if (typeof value === 'number') setSelected(value);
+    },
+  });
+  // The stepped plot uses the preceding minute, not the slider's nearest step.
+  const hoverMinute = (event: PointerEvent<HTMLInputElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = (event.clientX - rect.left) / rect.width;
@@ -1515,44 +1557,42 @@ function PoolQuotaHover({
     );
     setSelected(Math.max(firstMinute, Math.min(lastMinute, at)));
   };
-  return createPortal(
-    <div
-      aria-label="Pool quota history minute"
-      aria-valuemin={firstMinute}
-      aria-valuemax={lastMinute}
-      aria-valuenow={minute}
-      aria-valuetext={`${label}. ${values.map((entry) => `${entry.label}: ${entry.used}`).join('; ')}`}
-      className="absolute z-20 focus-visible:outline-2 focus-visible:outline-accent"
-      data-slot="pool-history-hover"
-      role="slider"
-      style={{
-        left: plot.x,
-        top: plot.y,
-        width: plot.width,
-        height: plot.height,
-      }}
-      tabIndex={0}
-      onBlur={() => setSelected(null)}
-      onFocus={() => setSelected((value) => value ?? lastMinute)}
-      onKeyDown={(event) => {
-        const next =
-          event.key === 'ArrowLeft' || event.key === 'ArrowDown'
-            ? minute - 1
-            : event.key === 'ArrowRight' || event.key === 'ArrowUp'
-              ? minute + 1
-              : event.key === 'Home'
-                ? firstMinute
-                : event.key === 'End'
-                  ? lastMinute
-                  : null;
-        if (next == null) return;
-        event.preventDefault();
-        setSelected(Math.max(firstMinute, Math.min(lastMinute, next)));
-      }}
-      onPointerLeave={() => setSelected(null)}
-      onPointerDown={hoverMinute}
-      onPointerMove={hoverMinute}
-    >
+  const input = usePart(
+    handle,
+    'thumb-input',
+    { id: '0', index: 0 },
+    {
+      'aria-label': 'Pool quota history minute',
+      dir: 'ltr',
+      onBlur: () => setSelected(null),
+      onFocus: () => setSelected((value) => value ?? lastMinute),
+      onPointerLeave: () => setSelected(null),
+      onPointerDown: (event) => {
+        if (event.button === 0) {
+          event.preventDefault();
+          event.currentTarget.focus({ preventScroll: true });
+        }
+        hoverMinute(event);
+      },
+      onPointerMove: hoverMinute,
+      render: ({ value, style, ...props }) => (
+        <input
+          {...props}
+          defaultValue={value}
+          aria-valuemin={firstMinute}
+          aria-valuemax={lastMinute}
+          aria-valuenow={minute}
+          aria-valuetext={`${label}. ${values.map((entry) => `${entry.label}: ${entry.used}`).join('; ')}`}
+          style={{ ...style, clipPath: 'none', touchAction: 'auto' }}
+        />
+      ),
+    },
+    'input',
+  );
+
+  return (
+    <>
+      {input}
       {selected != null ? (
         <>
           <div
@@ -1591,8 +1631,7 @@ function PoolQuotaHover({
           </div>
         </>
       ) : null}
-    </div>,
-    host,
+    </>
   );
 }
 

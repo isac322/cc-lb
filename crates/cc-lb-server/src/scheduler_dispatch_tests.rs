@@ -4,6 +4,8 @@ use super::*;
 mod support;
 #[path = "scheduler_dispatch_tests/warmup_lanes.rs"]
 mod warmup_lanes;
+#[path = "scheduler_dispatch_tests/warmup_reconcile.rs"]
+mod warmup_reconcile;
 
 use ::http::StatusCode;
 use async_trait::async_trait;

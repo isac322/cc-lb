@@ -1,5 +1,12 @@
-import { Dialog as BaseDialog } from '@base-ui/react/dialog';
-import { Popover as BasePopover } from '@base-ui/react/popover';
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import {
+  Dialog,
+  DialogBackdrop,
+  DialogClose,
+  DialogContent,
+  DialogTitle,
+} from '@ui-sdk/react/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@ui-sdk/react/popover';
 import { Eye, HelpCircle, Search, UserRound, X } from 'lucide-react';
 import {
   type CSSProperties,
@@ -132,37 +139,35 @@ export function AppShell({ children, onCommandPalette }: AppShellProps) {
       </aside>
 
       {/* "More" sheet below `lg`: the full navigation, opened from the tab bar. */}
-      <BaseDialog.Root onOpenChange={setMobileOpen} open={mobileOpen}>
-        <BaseDialog.Portal>
-          <BaseDialog.Backdrop className="fixed inset-0 z-40 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 lg:hidden" />
-          <BaseDialog.Popup
-            className="fixed left-0 top-0 z-50 w-72 max-w-[85vw] bg-bg border-r border-subtle-strong shadow-overlay grid grid-rows-[3rem_1fr_auto] outline-none transition-transform duration-150 ease-out data-[ending-style]:-translate-x-full data-[starting-style]:-translate-x-full motion-reduce:transition-none lg:hidden"
-            style={{ height: '100dvh' }}
-          >
-            <BaseDialog.Title className="sr-only">Navigation</BaseDialog.Title>
-            <div className="flex items-center justify-between pr-1">
-              <SidebarBrand collapsed={false} />
-              <BaseDialog.Close
-                aria-label="Close menu"
-                className={cx(TOPBAR_ICON_BUTTON, 'inline-flex h-11 w-11')}
-              >
-                <X className="w-4 h-4" aria-hidden="true" />
-              </BaseDialog.Close>
+      <Dialog onOpenChange={setMobileOpen} open={mobileOpen}>
+        <DialogBackdrop className="fixed inset-0 z-40 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0 lg:hidden" />
+        <DialogContent
+          className="fixed left-0 top-0 z-50 w-72 max-w-[85vw] bg-bg border-r border-subtle-strong shadow-overlay grid grid-rows-[3rem_1fr_auto] outline-none transition-transform duration-150 ease-out data-[ending-style]:-translate-x-full data-[starting-style]:-translate-x-full motion-reduce:transition-none lg:hidden"
+          style={{ height: '100dvh' }}
+        >
+          <DialogTitle className="sr-only">Navigation</DialogTitle>
+          <div className="flex items-center justify-between pr-1">
+            <SidebarBrand collapsed={false} />
+            <DialogClose
+              aria-label="Close menu"
+              className={cx(TOPBAR_ICON_BUTTON, 'inline-flex h-11 w-11')}
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </DialogClose>
+          </div>
+          <div className="overflow-y-auto min-h-0 pb-8">
+            <SidebarNav
+              collapsed={false}
+              mobile
+              onNavigate={() => setMobileOpen(false)}
+            />
+            <div className="px-3 pb-4">
+              <PreviewControls embedded />
             </div>
-            <div className="overflow-y-auto min-h-0 pb-8">
-              <SidebarNav
-                collapsed={false}
-                mobile
-                onNavigate={() => setMobileOpen(false)}
-              />
-              <div className="px-3 pb-4">
-                <PreviewControls embedded />
-              </div>
-            </div>
-            <SidebarFooter collapsed={false} version={version} />
-          </BaseDialog.Popup>
-        </BaseDialog.Portal>
-      </BaseDialog.Root>
+          </div>
+          <SidebarFooter collapsed={false} version={version} />
+        </DialogContent>
+      </Dialog>
 
       <div className="flex-1 flex flex-col min-w-0 bg-bg min-h-screen">
         <Topbar
@@ -293,7 +298,7 @@ function Topbar({
         </span>
       </div>
       <div className="flex items-center gap-1 md:gap-3 min-w-0">
-        <button
+        <SdkButton
           type="button"
           onClick={onCommandPalette}
           className="hidden md:flex items-center gap-2 h-8 pl-2.5 pr-1.5 text-body-sm text-text-muted border border-subtle rounded-sm transition-colors hover:text-text hover:border-subtle-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
@@ -302,15 +307,15 @@ function Topbar({
           <kbd className="font-sans text-caption text-text-faint px-1 border border-subtle rounded-sm">
             ⌘K
           </kbd>
-        </button>
-        <button
+        </SdkButton>
+        <SdkButton
           type="button"
           onClick={onCommandPalette}
           aria-label="Open command palette"
           className={cx(TOPBAR_ICON_BUTTON, 'inline-flex md:hidden h-11 w-11')}
         >
           <Search className="w-4 h-4" strokeWidth={1.75} aria-hidden="true" />
-        </button>
+        </SdkButton>
         <div
           className="hidden min-w-0 max-w-56 flex-col items-end xl:flex"
           data-testid="admin-identity"
@@ -343,8 +348,8 @@ function Topbar({
             ) : null}
           </span>
         </div>
-        <BasePopover.Root>
-          <BasePopover.Trigger
+        <Popover>
+          <PopoverTrigger
             aria-label={`Signed in as ${identityLabel}`}
             className={cx(
               TOPBAR_ICON_BUTTON,
@@ -356,30 +361,23 @@ function Topbar({
               strokeWidth={1.75}
               aria-hidden="true"
             />
-          </BasePopover.Trigger>
-          <BasePopover.Portal>
-            <BasePopover.Positioner
-              className="z-50"
-              side="bottom"
-              align="end"
-              sideOffset={4}
-            >
-              <BasePopover.Popup className="glass-strong max-w-[calc(100vw-2rem)] rounded-md px-3 py-2 outline-none">
-                <div className="truncate text-body text-text">
-                  {identityLabel}
-                </div>
-                <div className="text-caption text-text-faint">
-                  {identityKind}
-                </div>
-                {isBreakGlass ? (
-                  <p className="mt-1 max-w-64 text-caption text-text-muted">
-                    {BREAK_GLASS_HELP}
-                  </p>
-                ) : null}
-              </BasePopover.Popup>
-            </BasePopover.Positioner>
-          </BasePopover.Portal>
-        </BasePopover.Root>
+          </PopoverTrigger>
+          <PopoverContent
+            className="z-50 glass-strong max-w-[calc(100vw-2rem)] rounded-md px-3 py-2 outline-none"
+            side="bottom"
+            align="end"
+            sideOffset={4}
+            collisionPadding={5}
+          >
+            <div className="truncate text-body text-text">{identityLabel}</div>
+            <div className="text-caption text-text-faint">{identityKind}</div>
+            {isBreakGlass ? (
+              <p className="mt-1 max-w-64 text-caption text-text-muted">
+                {BREAK_GLASS_HELP}
+              </p>
+            ) : null}
+          </PopoverContent>
+        </Popover>
         <ConnectionStatus connection={connection} />
         <ThemeToggle />
       </div>

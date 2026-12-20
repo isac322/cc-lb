@@ -1,3 +1,5 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { X } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -393,10 +395,10 @@ export function CacheKeepaliveSettingsDrawer({
               hint={`Seconds (= ${formatSecs(lead5m)})`}
               labelHelp="Seconds before an Anthropic 5m or OpenAI 30m cache expires."
             >
-              <input
+              <Input
                 type="number"
                 min={0}
-                value={lead5m ?? ''}
+                value={String(lead5m ?? '')}
                 onChange={(e) => setLead5m(parseDraftNumber(e.target.value))}
                 disabled={busy}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -408,10 +410,10 @@ export function CacheKeepaliveSettingsDrawer({
               hint={`Seconds (= ${formatSecs(lead1h)})`}
               labelHelp="Seconds before an Anthropic 1h cache expires (OpenAI 12h retention is recorded, not renewed)."
             >
-              <input
+              <Input
                 type="number"
                 min={0}
-                value={lead1h ?? ''}
+                value={String(lead1h ?? '')}
                 onChange={(e) => setLead1h(parseDraftNumber(e.target.value))}
                 disabled={busy}
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
@@ -419,10 +421,10 @@ export function CacheKeepaliveSettingsDrawer({
             </Field>
 
             <Field label="Max renewals per session">
-              <input
+              <Input
                 type="number"
                 min={0}
-                value={maxRenewals ?? ''}
+                value={String(maxRenewals ?? '')}
                 onChange={(e) =>
                   setMaxRenewals(parseDraftNumber(e.target.value))
                 }
@@ -435,10 +437,10 @@ export function CacheKeepaliveSettingsDrawer({
               label="Max total duration"
               hint={`Seconds. = ${formatSecs(maxDuration)}`}
             >
-              <input
+              <Input
                 type="number"
                 min={0}
-                value={maxDuration ?? ''}
+                value={String(maxDuration ?? '')}
                 onChange={(e) =>
                   setMaxDuration(parseDraftNumber(e.target.value))
                 }
@@ -451,10 +453,10 @@ export function CacheKeepaliveSettingsDrawer({
               label="Snapshot max bytes"
               hint={`= ${formatBytes(snapshotBytes)}`}
             >
-              <input
+              <Input
                 type="number"
                 min={0}
-                value={snapshotBytes ?? ''}
+                value={String(snapshotBytes ?? '')}
                 onChange={(e) =>
                   setSnapshotBytes(parseDraftNumber(e.target.value))
                 }
@@ -481,7 +483,7 @@ export function CacheKeepaliveSettingsDrawer({
                   className="inline-flex h-6 items-center gap-0.5 pl-2 font-mono text-data rounded-xs bg-overlay-4 text-text"
                 >
                   {tool}
-                  <button
+                  <SdkButton
                     type="button"
                     onClick={() => removeTool(tool)}
                     aria-label={`Remove ${tool}`}
@@ -496,10 +498,10 @@ export function CacheKeepaliveSettingsDrawer({
                     )}
                   >
                     <X className="w-3 h-3" aria-hidden="true" />
-                  </button>
+                  </SdkButton>
                 </span>
               ))}
-              <input
+              <Input
                 id={toolInputId}
                 type="text"
                 value={newTool}

@@ -1,4 +1,3 @@
-import { expect, type Page, test } from '@playwright/test';
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type {
   DashboardSummaryResponse,
@@ -7,7 +6,9 @@ import type {
   UsageBucket,
 } from '../src/lib/api';
 import type { Theme } from '../src/lib/theme';
+import type { TimePreset } from '../src/lib/timePresets';
 import { activeAnthropicOAuthStatus } from './fixtures/oauthStatus';
+import { expect, type Page, test, uiSdkFor } from './ui-sdk';
 
 const TIMESTAMPS = [
   Date.UTC(2026, 7, 17, 13, 30) / 1000,
@@ -718,18 +719,25 @@ async function expectTooltipsDismissed(page: Page) {
   await expectTooltipsHidden(page);
 }
 
-type RangeChoice = '1h' | '6h' | '24h' | '7d';
-
 /**
  * Flips the range toggle without moving the pointer, so what follows is about
  * the range change and not about the mouse wandering off the chart.
  */
-async function selectRange(page: Page, range: RangeChoice) {
-  const control = page
-    .getByLabel('Usage range')
-    .getByText(range, { exact: true });
+async function selectRange(page: Page, range: TimePreset) {
+  const group = page.getByRole('radiogroup', { name: 'Usage range', exact: true });
+  const control = group.getByRole('radio', { name: range, exact: true });
   await expect(control).toBeVisible();
   await control.dispatchEvent('click');
+  await expect(group.getByRole('radio', { checked: true })).toHaveText(range);
+  await expect
+    .poll(() =>
+      uiSdkFor(page).read({
+        component: 'radio',
+        label: 'Usage range',
+        state: { value: range },
+      }),
+    )
+    .toHaveLength(1);
 }
 
 /**
@@ -934,6 +942,18 @@ test.describe('Overview KPI hover', () => {
     await hoverChartCenter(page, 'tokens');
     await expectSynchronizedTooltips(page);
     await expectTooltipsDismissed(page);
+
+    const sdk = uiSdkFor(page);
+    const target = { component: 'radio', label: 'Usage range' };
+    const [rangeControl] = await sdk.read({ ...target, selectedLabel: '7d' });
+    const fetchesBefore = fixtures.summaryRanges().length;
+    expect(await sdk.act({ target, action: 'setValue', args: ['24h'] })).toEqual({ ok: true });
+    await expect(page.getByRole('radiogroup', { name: 'Usage range', exact: true })
+      .getByRole('radio', { checked: true })).toHaveText('24h');
+    await expect.poll(() => fixtures.summaryRanges().slice(fetchesBefore)).toContain('24h');
+    await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ref: rangeControl.ref, component: 'radio', key: 'value', source: 'agent' }),
+    ]));
   });
 
   test('refreshes the cache metrics on its own polling cycle', async ({
@@ -1064,16 +1084,23 @@ test.describe('Overview KPI hover', () => {
       PRINCIPAL_COST_SEGMENTS,
     );
 
+    const readBreakdown = (open: boolean) => uiSdkFor(page).read({
+      component: 'tooltip',
+      label: 'Principal Alpha cost $3.0000, show breakdown',
+      state: { open },
+    });
     await trigger.focus();
     await expect(trigger).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(
       page.getByTestId('top-principal-cost-details'),
     ).toBeVisible();
+    await expect.poll(() => readBreakdown(true)).toHaveLength(1);
     await page.keyboard.press('Escape');
     await expect(
       page.getByTestId('top-principal-cost-details'),
     ).toHaveCount(0);
+    await expect.poll(() => readBreakdown(false)).toHaveLength(1);
 
     await hoverPrincipalCostMeter(page);
     await expect
@@ -1099,6 +1126,7 @@ test.describe('Overview KPI hover', () => {
         timeout: POLL_UPDATE_TIMEOUT_MS,
       })
       .toEqual(REFRESHED_PRINCIPAL_COST_VALUES);
+    await expect.poll(() => readBreakdown(true)).toHaveLength(1);
     // The bar was re-plotted with it: cache read empties out and cache create
     // 1h takes its place, which a memoized row would have missed.
     await expect

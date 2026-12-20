@@ -92,7 +92,9 @@ export async function installFixtures(
   await page.addInitScript((nextTheme) => {
     window.localStorage.setItem('cc-lb-admin-token', 'mock-token');
     window.localStorage.setItem('cclb.locale', 'en-US');
-    window.localStorage.setItem('cclb.theme', nextTheme);
+    if (window.localStorage.getItem('cclb.theme') === null) {
+      window.localStorage.setItem('cclb.theme', nextTheme);
+    }
   }, theme);
   await page.route('**/admin/**', async (route) => {
     const { pathname } = new URL(route.request().url());

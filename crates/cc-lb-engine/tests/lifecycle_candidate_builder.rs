@@ -432,6 +432,65 @@ async fn lifecycle_filters_built_candidates_through_pipeline_before_terminal_str
     Ok(())
 }
 
+#[tokio::test]
+async fn model_support_restores_unknown_but_not_rejected_candidates_after_policy_filter() {
+    let ids = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let pipeline = Arc::new(RouterPipelineCache {
+        user_filters: vec![Arc::new(KeepIdsFilter {
+            kept_upstream_ids: vec![ids[1]],
+            calls: calls.clone(),
+        })],
+        terminal: TerminalStrategy::FirstPick,
+        instantiation_error: None,
+        provider_filters: None,
+    });
+    let principal_view = Arc::new(PrincipalView::from_db(
+        &[principal("limited", vec![])],
+        HashMap::from([(
+            "limited".to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        )]),
+    ));
+    let view = test_view_with_principal_view(
+        principal_view,
+        ids.iter()
+            .map(|&id| upstream(id, UpstreamKind::AnthropicApiKey, true, None))
+            .collect(),
+    );
+    let now = 1_750_000_000;
+    for (id, row) in ids.into_iter().zip([
+        serde_json::json!({"id":"claude-test","capabilities":{}}),
+        serde_json::json!({"id":"another"}),
+        serde_json::json!({"id":"claude-test","lifecycle":"retired"}),
+    ]) {
+        view.model_support.observe_catalog(
+            view.upstream_by_id(id).unwrap(),
+            &serde_json::json!({"data":[row]}),
+            now,
+        );
+    }
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        managed_authn("limited"),
+        Arc::new(DynamicViewHolder::new(view)),
+        Arc::new(TestDispatcher),
+        LifecycleConfig::default(),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(now)),
+    );
+    let req = Request::post("/v1/messages")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from_static(
+            br#"{"model":"claude-test","messages":[],"max_tokens":1}"#,
+        ))
+        .unwrap();
+    let auth = lifecycle.authenticate(req.headers()).await.unwrap();
+    assert_eq!(
+        lifecycle.handle(req, &auth).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(*calls.lock().unwrap(), [vec![ids[0]], vec![ids[0], ids[1]]]);
+}
+
 fn test_view(principals: Vec<PrincipalRecord>, upstreams: Vec<UpstreamRecord>) -> Arc<DynamicView> {
     test_view_with_principal_view(
         Arc::new(PrincipalView::from_db(
@@ -505,6 +564,8 @@ fn upstream(
         credential_mode: Default::default(),
         wif_config: None,
         wif_config_hash: None,
+        billing_identity_revision: 0,
+        wif_auth_revision: 0,
     }
 }
 
@@ -532,7 +593,16 @@ impl FilterPlugin for KeepIdsFilter {
             .expect("filter calls lock")
             .push(candidate_ids(candidates));
         Ok(FilterOutput {
-            kept_upstream_ids: self.kept_upstream_ids.clone(),
+            kept_upstream_ids: self
+                .kept_upstream_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    candidates
+                        .iter()
+                        .any(|candidate| candidate.upstream_id == *id)
+                })
+                .collect(),
             reason: "candidate-builder pipeline kept survivors".to_owned(),
             per_candidate_reasons: Vec::new(),
             subscription_preference: None,

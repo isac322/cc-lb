@@ -106,17 +106,21 @@ impl cc_lb_wif::Stage2Transport for WifExchange {
                 release.await.unwrap();
             }
         }
-        Ok(cc_lb_wif::Stage2Response {
-            status: self.status,
-            headers: Vec::new(),
-            body: serde_json::to_vec(&json!({
+        let body = if self.status == 400 {
+            json!({"error": self.scope})
+        } else {
+            json!({
                 "access_token": WIF_TOKEN,
                 "expires_in": 3_153_600_000_i64,
                 "scope": self.scope,
                 "token_type": "Bearer",
                 "workspace_id": WIF_WORKSPACE,
-            }))
-            .unwrap(),
+            })
+        };
+        Ok(cc_lb_wif::Stage2Response {
+            status: self.status,
+            headers: Vec::new(),
+            body: serde_json::to_vec(&body).unwrap(),
         })
     }
 }
@@ -277,17 +281,32 @@ async fn anthropic_wif_reports_tokens_by_service_account_and_reuses_exchange() {
         .unwrap();
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].output_tokens, 9);
+    let renamed = UpstreamStore::update(
+        h.storage.as_ref(),
+        upstream.id,
+        upstream.revision,
+        UpstreamUpdate {
+            name: Some("renamed-wif".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     h.advance(INTERVAL);
     h.tick_with(&dispatch).await;
     assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(requests.lock().unwrap().len(), 7); // two reports per tick; metadata only once
+    let mut config = renamed.wif_config.unwrap();
+    let cc_lb_domain::WifExchangeConfig::AnthropicRfc7523 {
+        federation_rule_id, ..
+    } = &mut config.exchange
+    else {
+        panic!("expected an Anthropic exchange");
+    };
+    "fdrl_replacement".clone_into(federation_rule_id);
     let revised = h
         .storage
-        .set_wif_credential(
-            upstream.id,
-            upstream.revision,
-            upstream.wif_config.clone().unwrap(),
-        )
+        .set_wif_credential(upstream.id, renamed.revision, config)
         .await
         .unwrap();
     assert_ne!(revised.revision, upstream.revision);
@@ -360,6 +379,14 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
             wif_case("org:admin", 200, None, status, false).await;
         h.tick_with(&dispatch).await;
         let row = h.details(upstream.id).await;
+        assert!(
+            UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_apply_error
+                .is_none()
+        );
         assert_eq!(row.usage_report_state, state);
         assert_eq!(row.usage_poll_failures, failures);
         assert_eq!(row.usage_next_poll_after_unix_secs, next_poll);
@@ -374,6 +401,14 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
         wif_case("org:admin", 401, None, StatusCode::OK, false).await;
     h.tick_with(&dispatch).await;
     let row = h.details(upstream.id).await;
+    assert!(
+        UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_apply_error
+            .is_none()
+    );
     assert_eq!(row.usage_poll_failures, 1);
     assert!(row.wif_principal.is_none());
     assert!(!format!("{row:?}").contains(WIF_TOKEN));
@@ -395,6 +430,63 @@ async fn anthropic_wif_poll_classifies_denial_rate_limit_failure_and_custom_orig
     );
     assert_eq!(exchange.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_wif_terminal_usage_mint_stops_scheduler_until_verified_clear() {
+    let (h, mut dispatch, upstream, rejected, requests) =
+        wif_case("unauthorized_client", 400, None, StatusCode::OK, false).await;
+    h.tick_with(&dispatch).await;
+    let stopped = UpstreamStore::get_by_id(h.storage.as_ref(), upstream.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped.last_apply_error.as_deref(),
+        Some("wif_reconfiguration_required")
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    dispatch.replica_id = Some(Uuid::new_v4());
+    let refresh = cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob::new(upstream.id);
+    assert_eq!(
+        dispatch.dispatch_oauth_refresh(refresh).await.unwrap(),
+        cc_lb_scheduler::retry::JobOutcome::Skip
+    );
+    let warmup = cc_lb_scheduler::jobs::warmup::UpstreamWarmupJob::new(upstream.id, h.now());
+    assert_eq!(
+        dispatch.dispatch_warmup(warmup).await.unwrap(),
+        cc_lb_scheduler::retry::JobOutcome::Skip
+    );
+    assert_eq!(rejected.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(requests.lock().unwrap().is_empty());
+
+    assert!(
+        h.storage
+            .clear_wif_credential_failure(stopped.id, stopped.revision)
+            .await
+            .unwrap()
+    );
+    let restored = Arc::new(WifExchange {
+        calls: Default::default(),
+        scope: "org:admin",
+        status: 200,
+        gate: None,
+    });
+    dispatch.wif_usage_tokens = Arc::new(super::WifUsageTokens {
+        stage2: restored.clone(),
+        ..Default::default()
+    });
+    h.advance(INTERVAL);
+    h.tick_with(&dispatch).await;
+    assert_eq!(restored.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(!requests.lock().unwrap().is_empty());
+    assert_eq!(
+        h.details(upstream.id).await.usage_report_state,
+        Some(ApiKeyOrgCapability::Ok)
+    );
 }
 
 #[tokio::test]
@@ -871,6 +963,7 @@ impl Fixture {
             organization_metadata: self.storage_dyn.clone(),
             plan_tiers: self.storage_dyn.clone(),
             prompt_cache_observations: self.storage_dyn.clone(),
+            meta: self.storage_dyn.clone(),
             anthropic_compatibility_kv: self.storage_dyn.clone(),
             audit: Some(self.storage_dyn.clone()),
             federation: None,
@@ -1473,6 +1566,222 @@ async fn openai_wif_prefers_per_org_reporting_credential_over_singleton() {
     assert_eq!(
         details.provider_report_state,
         Some(cc_lb_storage_api::ProviderReportState::Reported)
+    );
+}
+
+#[tokio::test]
+async fn openai_scoped_org_never_falls_back_to_singleton_and_marks_org_denied_on_401() {
+    // 1. Missing per-org reporting key must fail closed rather than using singleton.
+    let fake_ok = OpenAiFake::spawn(false).await;
+    let fixture = Fixture::new_with_openai(fake_ok.url.clone(), fake_ok.url.clone()).await;
+    fixture.configure_openai_admin().await;
+
+    let org_id = "org-wifScopedNoKey";
+    let upstream = UpstreamStore::create_wif(
+        fixture.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif-scoped-missing".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_scope01".to_owned(),
+                    service_account_id: "user-scope01".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create OpenAI WIF upstream");
+    fixture
+        .storage
+        .set_upstream_openai_reporting_scope(
+            upstream.id,
+            Some(Some(org_id)),
+            Some(Some("proj_scoped")),
+            NOW,
+        )
+        .await
+        .expect("set openai_org_id");
+
+    fixture.tick().await;
+    assert!(
+        fake_ok.requests().is_empty(),
+        "scoped org must never fall back to deployment singleton when org key is absent"
+    );
+    let details_missing = fixture.details(upstream.id).await;
+    assert_eq!(
+        details_missing.provider_report_state,
+        Some(cc_lb_storage_api::ProviderReportState::NotConfigured)
+    );
+
+    // 2. Per-org credential returns 401 -> org row marked Denied; deployment singleton stays Configured.
+    let deny_router = Router::new()
+        .route(
+            "/v1/organization/usage/completions",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": "denied"})),
+                )
+            }),
+        )
+        .route(
+            "/v1/organization/costs",
+            get(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({"error": "denied"})),
+                )
+            }),
+        );
+    let deny_url = serve(deny_router).await;
+    let fixture_deny = Fixture::new_with_openai(deny_url.clone(), deny_url).await;
+    fixture_deny.configure_openai_admin().await;
+
+    let aad = cc_lb_storage_api::openai_org_reporting_credential_aad(org_id);
+    let ciphertext = fixture_deny
+        .aead
+        .encrypt(b"sk-admin-org-denied", &aad)
+        .expect("seal per-org credential");
+    fixture_deny
+        .storage
+        .upsert_openai_org_reporting_credential_for_org(
+            &cc_lb_storage_api::OpenAiOrgReportingCredentialUpsert {
+                organization_id: org_id.to_owned(),
+                label: Some("Scoped Org".to_owned()),
+                encrypted_secret_ciphertext: ciphertext,
+                redacted_hint: "sk-...nied".to_owned(),
+                status: OpenAiOrganizationReportingCredentialStatus::Configured,
+                updated_at_unix_secs: NOW,
+            },
+        )
+        .await
+        .expect("store per-org credential");
+    let denied_upstream = UpstreamStore::create_wif(
+        fixture_deny.storage.as_ref(),
+        cc_lb_storage_api::UpstreamWifCreate {
+            id: Uuid::new_v4(),
+            name: "openai-wif-scoped-denied".to_owned(),
+            kind: UpstreamKind::OpenaiApiKey,
+            base_url: Some(fixture_deny.openai_org_api.origin().clone()),
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            vertex: None,
+            vertex_quota_project_id: None,
+            wif_config: cc_lb_domain::WifConfig::for_identity(
+                "gke-prod",
+                cc_lb_domain::WifExchangeConfig::OpenaiRfc8693 {
+                    identity_provider_id: "idp_scope02".to_owned(),
+                    service_account_id: "user-scope02".to_owned(),
+                    subject_token_type: cc_lb_domain::OpenaiSubjectTokenType::Jwt,
+                    expected_audience: "https://api.openai.com/v1".to_owned(),
+                },
+            ),
+        },
+    )
+    .await
+    .expect("create denied OpenAI WIF upstream");
+    fixture_deny
+        .storage
+        .set_upstream_openai_reporting_scope(
+            denied_upstream.id,
+            Some(Some(org_id)),
+            Some(Some("proj_scoped")),
+            NOW,
+        )
+        .await
+        .expect("set openai_org_id");
+
+    fixture_deny.tick().await;
+
+    let org_row = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("read org row")
+        .expect("org row exists");
+    assert_eq!(
+        org_row.status,
+        OpenAiOrganizationReportingCredentialStatus::Denied
+    );
+    let singleton = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential()
+        .await
+        .expect("read singleton")
+        .expect("singleton exists");
+    assert_eq!(
+        singleton.status,
+        OpenAiOrganizationReportingCredentialStatus::Configured,
+        "per-org 401 must not mark the deployment singleton Denied"
+    );
+
+    // 3. Subsequent tick with Denied per-org row must still fail closed (never fall back to singleton).
+    let details_denied = fixture_deny.details(denied_upstream.id).await;
+    assert_eq!(
+        details_denied.provider_report_state,
+        Some(cc_lb_storage_api::ProviderReportState::Denied)
+    );
+
+    // 4. Delete + recreate resets revision to 1, but a stale ciphertext fence must NOT deny the replacement.
+    let stale_ciphertext = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_ciphertext_for_org(org_id)
+        .await
+        .expect("read denied org row")
+        .expect("denied org row exists")
+        .encrypted_secret_ciphertext;
+    fixture_deny
+        .storage
+        .delete_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("delete old org credential");
+    let replacement_ct = fixture_deny
+        .aead
+        .encrypt(b"sk-admin-org-replacement", &aad)
+        .expect("seal replacement credential");
+    fixture_deny
+        .storage
+        .upsert_openai_org_reporting_credential_for_org(
+            &cc_lb_storage_api::OpenAiOrgReportingCredentialUpsert {
+                organization_id: org_id.to_owned(),
+                label: Some("Scoped Org Replaced".to_owned()),
+                encrypted_secret_ciphertext: replacement_ct,
+                redacted_hint: "sk-...ment".to_owned(),
+                status: OpenAiOrganizationReportingCredentialStatus::Configured,
+                updated_at_unix_secs: NOW + 1,
+            },
+        )
+        .await
+        .expect("recreate org credential at revision 1");
+    let stale_err = fixture_deny
+        .storage
+        .mark_openai_org_reporting_credential_denied_for_org(org_id, 1, &stale_ciphertext, NOW + 2)
+        .await;
+    assert!(
+        stale_err.is_err(),
+        "stale revision-1 ciphertext must not deny recreated replacement credential"
+    );
+    let replacement_row = fixture_deny
+        .storage
+        .get_openai_org_reporting_credential_for_org(org_id)
+        .await
+        .expect("read replacement row")
+        .expect("replacement row exists");
+    assert_eq!(
+        replacement_row.status,
+        OpenAiOrganizationReportingCredentialStatus::Configured
     );
 }
 

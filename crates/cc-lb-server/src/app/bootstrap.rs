@@ -713,6 +713,7 @@ pub(super) async fn build_runtime_with_storage_core(
         organization_metadata: storage_for_dynamic.clone(),
         plan_tiers: storage_for_dynamic.clone(),
         prompt_cache_observations: storage_for_dynamic.clone(),
+        meta: storage_for_dynamic.clone(),
         anthropic_compatibility_kv: storage_for_dynamic.clone(),
         audit: Some(storage_for_dynamic.clone()),
         federation: Some(
@@ -934,6 +935,7 @@ pub(super) async fn build_runtime_with_storage_core(
     } else {
         DynamicViewPluginScope::All
     };
+    crate::wif_billing_backfill::restore(storage.as_ref()).await?;
     let stop_changes = storage.subscribe().await?;
     let stops = Arc::new(cc_lb_control::api_key_stops::ApiKeyStops::with_store(
         storage.clone(),
@@ -1508,7 +1510,7 @@ pub(super) async fn build_runtime_with_storage_core(
     }
     let anthropic_org_api =
         AnthropicOrgApi::production().map_err(BuildError::AnthropicOrgOrigin)?;
-    let (scheduler_ctx, limit_reset_usage_refresh, warmup_window_verifier) =
+    let (scheduler_ctx, limit_reset_usage_refresh, warmup_window_verifier, model_support_worker) =
         crate::scheduler_dispatch::build_scheduler_ctx(
             crate::scheduler_dispatch::SchedulerDispatchDeps {
                 backend: opened_scheduler.backend.clone(),
@@ -1545,11 +1547,13 @@ pub(super) async fn build_runtime_with_storage_core(
         let mut tasks = opened_scheduler
             .spawn(scheduler_ctx, scheduler_cancel.clone())
             .await?;
+        tasks.push(tokio::spawn(model_support_worker));
         tasks.push(tokio::spawn(crate::api_key_recovery::run(
             initial_view.api_key_stops.clone(),
             storage.clone(),
             anthropic_org_api.clone(),
             aead.clone(),
+            stores.vertex_state.clone(),
             scheduler_cancel.clone(),
         )));
         tasks

@@ -5624,6 +5624,7 @@ async fn billing_400_stops_key_and_later_requests_skip_it() {
     assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
     let stop = api_key_stop(&fixture, 1).expect("billing stop recorded");
     assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+    assert_eq!(stop.billing_kind.as_deref(), Some("credits_exhausted"));
     assert_eq!(stop.revision, 1);
     assert_eq!(stop.model, "claude-test");
     assert!(api_key_stop(&fixture, 2).is_none());
@@ -5657,25 +5658,72 @@ async fn delayed_event_stream_billing_error_fails_over_before_relay() {
 }
 
 #[tokio::test]
-async fn delayed_quota_without_a_peer_stops_the_key() {
+async fn delayed_quota_without_a_peer_stops_the_upstream() {
     let body = br#"{"error":{"code":"credit_balance_exhausted","type":"insufficient_quota"}}"#;
-    for content_type in ["application/json", "text/event-stream"] {
-        let fixture = Fixture::new(vec![openai_api_key(1, "key-a").replies(vec![
-            Reply::DelayedJson(StatusCode::TOO_MANY_REQUESTS, content_type, body),
-        ])]);
-        let (status, relayed) = fixture.send_request(openai_responses_request()).await;
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(relayed.as_ref(), body);
-        assert_eq!(
-            api_key_stop(&fixture, 1).unwrap().reason,
-            cc_lb_storage_api::ApiKeyStopReason::Billing
-        );
-        assert_eq!(
-            fixture.send_request(openai_responses_request()).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-        assert_eq!(fixture.hosts(), vec![host("key-a")]);
+    for wif in [false, true] {
+        for content_type in ["application/json", "text/event-stream"] {
+            let upstream = if wif {
+                wif_upstream(1, "key-a", UpstreamKind::OpenaiApiKey)
+            } else {
+                openai_api_key(1, "key-a")
+            };
+            let fixture = Fixture::new(vec![upstream.replies(vec![Reply::DelayedJson(
+                StatusCode::TOO_MANY_REQUESTS,
+                content_type,
+                body,
+            )])]);
+            let (status, relayed) = fixture.send_request(openai_responses_request()).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(relayed.as_ref(), body);
+            let stop = api_key_stop(&fixture, 1).unwrap();
+            assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+            assert_eq!(
+                stop.billing_kind.as_deref(),
+                Some("openai_credit_balance_exhausted")
+            );
+            assert_eq!(
+                fixture.send_request(openai_responses_request()).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(fixture.hosts(), vec![host("key-a")]);
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_wif_billing_with_healthy_peer_records_stop_after_fallback() {
+    let kind = UpstreamKind::OpenaiApiKey;
+    let fixture = Fixture::new(vec![
+        wif_upstream(1, "key-a", kind).replies(vec![Reply::DelayedJson(
+            StatusCode::TOO_MANY_REQUESTS,
+            "application/json",
+            br#"{"error":{"code":"insufficient_quota"}}"#,
+        )]),
+        openai_api_key(2, "key-b"),
+    ]);
+
+    assert_eq!(
+        fixture.send_request(openai_responses_request()).await.0,
+        StatusCode::OK
+    );
+    let view = fixture.dynamic_view.load();
+    tokio::time::timeout(Duration::from_secs(1), view.api_key_stops.changed())
+        .await
+        .expect("deferred provider billing rejection records a stop");
+    let stop = api_key_stop(&fixture, 1).unwrap();
+    assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+    assert_eq!(
+        stop.billing_kind.as_deref(),
+        Some("openai_insufficient_quota")
+    );
+    assert_eq!(
+        fixture.send_request(openai_responses_request()).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("key-a"), host("key-b"), host("key-b")]
+    );
 }
 
 #[tokio::test]
@@ -5781,8 +5829,10 @@ async fn billing_402_exhaustion_keeps_provider_status_and_stops_every_key() {
     assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(body, Bytes::from_static(ANTHROPIC_BILLING_402_BODY));
     assert_eq!(fixture.hosts(), vec![host("key-a"), host("key-b")]);
-    assert!(api_key_stop(&fixture, 1).is_some());
-    assert!(api_key_stop(&fixture, 2).is_some());
+    for id in [1, 2] {
+        let stop = api_key_stop(&fixture, id).expect("billing stop recorded");
+        assert_eq!(stop.billing_kind.as_deref(), Some("billing_error"));
+    }
 }
 
 #[tokio::test]
@@ -5799,6 +5849,7 @@ async fn openai_invalid_key_401_stops_key_and_later_requests_skip_it() {
     assert_eq!(status, StatusCode::OK);
     let stop = api_key_stop(&fixture, 1).expect("invalid stop recorded");
     assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Invalid);
+    assert_eq!(stop.billing_kind, None);
 
     let (status, _body) = fixture.send_request(openai_responses_request()).await;
     assert_eq!(status, StatusCode::OK);
@@ -5979,23 +6030,167 @@ async fn xai_spending_limit_403_stops_key_within_xai() {
         vec![host("xai-first"), host("xai-second"), host("xai-second")]
     );
     assert_eq!(
-        api_key_stop(&fixture, 2).map(|stop| stop.reason),
-        Some(cc_lb_storage_api::ApiKeyStopReason::Billing)
+        api_key_stop(&fixture, 2)
+            .and_then(|stop| stop.billing_kind)
+            .as_deref(),
+        Some("xai_spending_limit")
     );
 }
 
-#[tokio::test]
-async fn wif_api_key_rejection_is_not_stopped() {
-    let mut wif = api_key(1, "key-a").replies(vec![json_reply(
-        StatusCode::BAD_REQUEST,
-        CREDIT_BALANCE_BODY,
-    )]);
-    wif.record.credential_mode = cc_lb_domain::CredentialMode::Wif;
-    let fixture = Fixture::new(vec![wif, api_key(2, "key-b")]);
+fn wif_upstream(id: u128, name: &str, kind: UpstreamKind) -> TestUpstream {
+    let mut upstream = TestUpstream::new(id, name, kind);
+    upstream.record.credential_mode = cc_lb_domain::CredentialMode::Wif;
+    if kind == UpstreamKind::VertexCredential {
+        upstream.record.vertex = Some(cc_lb_domain::VertexUpstreamConfig {
+            target: cc_lb_domain::VertexTarget::Regional {
+                project_id: format!("project-{id:06}").into(),
+                location: "us-central1".to_owned().into(),
+            },
+            api_version: Default::default(),
+        });
+    }
+    upstream
+}
 
-    let (status, body) = fixture.send().await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body, Bytes::from_static(CREDIT_BALANCE_BODY));
-    assert_eq!(fixture.hosts(), vec![host("key-a")]);
-    assert!(api_key_stop(&fixture, 1).is_none());
+fn wif_request(kind: UpstreamKind) -> Request<Bytes> {
+    match kind {
+        UpstreamKind::AnthropicApiKey => messages_request(Bytes::from_static(REQUEST_BODY)),
+        UpstreamKind::OpenaiApiKey => openai_responses_request(),
+        UpstreamKind::GeminiApiKey | UpstreamKind::VertexCredential => Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from_static(
+                br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#,
+            ))
+            .unwrap(),
+        _ => panic!("unexpected WIF upstream type: {kind:?}"),
+    }
+}
+
+#[tokio::test]
+async fn wif_provider_billing_stops_upstream_and_repeated_requests_use_safe_peer() {
+    const OPENAI_BILLING: &[u8] = br#"{"error":{"code":"insufficient_quota"}}"#;
+    const GOOGLE_BILLING: &[u8] = br#"{"error":{"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"BILLING_DISABLED","domain":"googleapis.com"}]}}"#;
+    for (kind, status, body, billing_kind) in [
+        (
+            UpstreamKind::AnthropicApiKey,
+            StatusCode::BAD_REQUEST,
+            CREDIT_BALANCE_BODY,
+            "credits_exhausted",
+        ),
+        (
+            UpstreamKind::OpenaiApiKey,
+            StatusCode::TOO_MANY_REQUESTS,
+            OPENAI_BILLING,
+            "openai_insufficient_quota",
+        ),
+        (
+            UpstreamKind::GeminiApiKey,
+            StatusCode::FORBIDDEN,
+            GOOGLE_BILLING,
+            "gemini_billing_disabled",
+        ),
+        (
+            UpstreamKind::VertexCredential,
+            StatusCode::FORBIDDEN,
+            GOOGLE_BILLING,
+            "gemini_billing_disabled",
+        ),
+    ] {
+        let fixture = Fixture::new(vec![
+            wif_upstream(1, "blocked", kind).replies(vec![json_reply(status, body)]),
+            wif_upstream(2, "healthy", kind),
+        ]);
+
+        assert_eq!(
+            fixture.send_request(wif_request(kind)).await.0,
+            StatusCode::OK,
+            "{kind:?}"
+        );
+        let stop = api_key_stop(&fixture, 1).expect("billing exclusion recorded");
+        assert_eq!(stop.reason, cc_lb_storage_api::ApiKeyStopReason::Billing);
+        assert_eq!(stop.billing_kind.as_deref(), Some(billing_kind));
+        assert_eq!(stop.revision, 1);
+        assert!(!stop.model.is_empty());
+        assert!(api_key_stop(&fixture, 2).is_none());
+
+        assert_eq!(
+            fixture.send_request(wif_request(kind)).await.0,
+            StatusCode::OK,
+            "{kind:?}"
+        );
+        assert_eq!(
+            fixture.hosts(),
+            vec![host("blocked"), host("healthy"), host("healthy")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn wif_provider_authentication_and_permission_rejections_do_not_stop_upstream() {
+    const ANTHROPIC_AUTH: &[u8] = br#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+    const GOOGLE_AUTH: &[u8] = br#"{"error":{"status":"UNAUTHENTICATED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}"#;
+    const GOOGLE_PERMISSION: &[u8] = br#"{"error":{"status":"PERMISSION_DENIED","message":"Permission denied on the requested model","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IAM_PERMISSION_DENIED"}]}}"#;
+    for (kind, status, body) in [
+        (
+            UpstreamKind::AnthropicApiKey,
+            StatusCode::UNAUTHORIZED,
+            ANTHROPIC_AUTH,
+        ),
+        (
+            UpstreamKind::OpenaiApiKey,
+            StatusCode::UNAUTHORIZED,
+            OPENAI_INVALID_KEY_BODY,
+        ),
+        (
+            UpstreamKind::GeminiApiKey,
+            StatusCode::UNAUTHORIZED,
+            GOOGLE_AUTH,
+        ),
+        (
+            UpstreamKind::GeminiApiKey,
+            StatusCode::FORBIDDEN,
+            GOOGLE_PERMISSION,
+        ),
+        (
+            UpstreamKind::VertexCredential,
+            StatusCode::UNAUTHORIZED,
+            GOOGLE_AUTH,
+        ),
+        (
+            UpstreamKind::VertexCredential,
+            StatusCode::FORBIDDEN,
+            GOOGLE_PERMISSION,
+        ),
+    ] {
+        let fixture = Fixture::new(vec![
+            wif_upstream(1, "wif", kind).replies(vec![json_reply(status, body)]),
+        ]);
+
+        assert_eq!(
+            fixture.send_request(wif_request(kind)).await.0,
+            status,
+            "{kind:?}"
+        );
+        assert!(api_key_stop(&fixture, 1).is_none(), "{kind:?}");
+        assert_eq!(
+            fixture.send_request(wif_request(kind)).await.0,
+            StatusCode::OK,
+            "{kind:?}"
+        );
+        assert_eq!(fixture.hosts(), vec![host("wif"), host("wif")]);
+    }
+}
+
+#[tokio::test]
+async fn wif_reconfiguration_required_is_excluded_but_ambiguous_status_is_not() {
+    let kind = UpstreamKind::AnthropicApiKey;
+    let fixture = Fixture::new(vec![
+        wif_upstream(1, "reconfigure", kind).last_apply_error("wif_reconfiguration_required"),
+        wif_upstream(2, "ambiguous", kind).last_apply_error("status_401"),
+    ]);
+
+    assert_eq!(fixture.send().await.0, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("ambiguous")]);
 }
