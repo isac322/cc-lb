@@ -5,6 +5,8 @@
 // Each provider's official base URL is the default and is never stored as a
 // custom value.
 
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
@@ -235,7 +237,7 @@ export function EndpointRow({
         }
       >
         <div className="flex max-w-md flex-col gap-1">
-          <input
+          <Input
             type="text"
             aria-label="Base URL"
             aria-invalid={update.error ? true : undefined}
@@ -269,7 +271,7 @@ export function EndpointRow({
       data-testid="upstream-endpoint-row"
       action={
         canEdit ? (
-          <button
+          <SdkButton
             ref={changeRef}
             type="button"
             className={QUIET_LINK_CLASS}
@@ -277,7 +279,7 @@ export function EndpointRow({
             onClick={() => setEditing(true)}
           >
             Change
-          </button>
+          </SdkButton>
         ) : undefined
       }
     >

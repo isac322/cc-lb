@@ -1,4 +1,6 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Checkbox, CheckboxIndicator } from '@ui-sdk/react/checkbox';
+import { Input } from '@ui-sdk/react/input';
 import {
   Popover,
   PopoverContent,
@@ -130,7 +132,7 @@ function RoleChip({
     >
       <span className="min-w-0 wrap-anywhere">{label}</span>
       {removable && onRemove ? (
-        <button
+        <SdkButton
           type="button"
           aria-label={`Remove ${label} from ${actorName}`}
           disabled={pending}
@@ -138,7 +140,7 @@ function RoleChip({
           className="inline-flex shrink-0 cursor-pointer items-center justify-center rounded-sm p-0.5 text-text-faint transition-colors hover:bg-overlay-4 hover:text-danger-text focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:control-disabled"
         >
           <X className="size-3" aria-hidden="true" />
-        </button>
+        </SdkButton>
       ) : null}
     </span>
   );
@@ -519,7 +521,7 @@ export function AccessPeopleTable({
             className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
             aria-hidden="true"
           />
-          <input
+          <Input
             type="search"
             aria-label="Filter people"
             value={query}

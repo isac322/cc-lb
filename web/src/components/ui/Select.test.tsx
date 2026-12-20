@@ -62,8 +62,9 @@ describe('Select', () => {
     function LocaleSelect() {
       const [value, setValue] = useState('');
       return (
-        <Field label="Locale">
+        <Field label="Locale" required>
           <Select
+            required
             value={value}
             allLabel="Any locale"
             options={[{ value: 'ko-KR', label: 'Korean' }]}
@@ -80,6 +81,7 @@ describe('Select', () => {
     render(<LocaleSelect />);
     const trigger = screen.getByRole('combobox', { name: 'Locale' });
 
+    expect(trigger.getAttribute('aria-required')).toBe('true');
     await user.click(trigger);
     const option = await screen.findByRole('option', { name: 'Korean' });
     expect(option.closest('label')).toBeNull();

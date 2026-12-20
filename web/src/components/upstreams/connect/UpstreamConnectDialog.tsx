@@ -1,5 +1,7 @@
 // One dialog for every way an operator attaches an account to cc-lb.
 
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import {
   CornerUpLeft,
   ExternalLink,
@@ -841,13 +843,13 @@ function ConnectDialogBody({
                       className="w-full sm:w-auto"
                       onOpened={() => setStep('paste')}
                     />
-                    <button
+                    <SdkButton
                       type="button"
                       onClick={() => setStep('paste')}
                       className="text-caption text-text-faint underline underline-offset-2 hover:text-text max-md:min-h-10"
                     >
                       I already have a code
-                    </button>
+                    </SdkButton>
                   </div>
                   <WhatYouWillSee />
                 </>
@@ -918,7 +920,7 @@ function ConnectDialogBody({
                 />
                 <TokenLifetimeNote outcome={outcome} />
                 <Field label="Upstream name">
-                  <input
+                  <Input
                     className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                     value={oauthName}
                     autoFocus

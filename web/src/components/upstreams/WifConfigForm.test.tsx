@@ -166,8 +166,13 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     render(<Harness kind="vertex_credential" />);
 
     const identity = 'Workload identity';
+    const [identitySelect] = await agent.query({
+      kind: 'select',
+      text: identity,
+    });
+    expect(identitySelect.label).toBe(identity);
     await agent.act([
-      { ref: identity, action: 'setValue', args: ['azure-mi'] },
+      { ref: identitySelect.ref, action: 'setValue', args: ['azure-mi'] },
     ]);
     expect(
       screen.getByRole('textbox', { name: 'Audience override' }),

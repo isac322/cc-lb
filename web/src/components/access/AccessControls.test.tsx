@@ -268,7 +268,18 @@ test('filters people by search and role and inspects role permissions', async ()
   expect(screen.queryByText('Ada')).toBeNull();
   expect(screen.getByText('Grace')).toBeDefined();
 
-  // Developer is expanded by default in AccessRolesList and shows its permissions.
+  // The role disclosure starts expanded and supports both native button keys.
+  const disclosure = screen.getByRole('button', {
+    name: /^Developer/,
+    expanded: true,
+  });
+  expect(screen.getByText('upstream_credentials')).toBeDefined();
+  disclosure.focus();
+  await user.keyboard('{Enter}');
+  expect(disclosure.getAttribute('aria-expanded')).toBe('false');
+  expect(screen.queryByText('upstream_credentials')).toBeNull();
+  await user.keyboard(' ');
+  expect(disclosure.getAttribute('aria-expanded')).toBe('true');
   expect(screen.getByText('upstream_credentials')).toBeDefined();
 
   const [roleFilter] = await sdk.query({

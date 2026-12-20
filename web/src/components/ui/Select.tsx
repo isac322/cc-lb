@@ -9,7 +9,7 @@ import {
 } from '@ui-sdk/react/select';
 import { Check, ChevronDown } from 'lucide-react';
 import { isValidElement, type ReactNode, useMemo, useRef } from 'react';
-import { cx, INPUT_CLASS, INPUT_SM_CLASS, useFieldLabelId } from './primitives';
+import { cx, INPUT_CLASS, INPUT_SM_CLASS } from './primitives';
 
 export type SelectOption = {
   value: string;
@@ -101,6 +101,7 @@ export function Select({
   size = 'md',
   className,
   disabled,
+  required,
   id,
   name,
   'aria-label': ariaLabel,
@@ -117,6 +118,7 @@ export function Select({
   size?: 'sm' | 'md';
   className?: string;
   disabled?: boolean;
+  required?: boolean;
   id?: string;
   name?: string;
   'aria-label'?: string;
@@ -124,7 +126,6 @@ export function Select({
   'aria-describedby'?: string;
   'aria-invalid'?: boolean;
 } & { [dataAttribute: `data-${string}`]: string | boolean | undefined }) {
-  const fieldLabelId = useFieldLabelId();
   const changedByItem = useRef<Event | undefined>(undefined);
   const items = useMemo(() => {
     const items = options.map(selectItem);
@@ -161,6 +162,7 @@ export function Select({
         changedByItem.current = undefined;
       }}
       disabled={disabled}
+      required={required}
       name={name}
       modal
       loop={false}
@@ -168,9 +170,7 @@ export function Select({
       <SelectTrigger
         id={id}
         aria-label={ariaLabel}
-        aria-labelledby={
-          ariaLabelledBy ?? (ariaLabel ? undefined : fieldLabelId)
-        }
+        aria-labelledby={ariaLabelledBy}
         aria-describedby={ariaDescribedBy}
         aria-invalid={ariaInvalid || undefined}
         {...dataAttributes}
@@ -213,7 +213,6 @@ export function Select({
           />
         </span>
       </SelectTrigger>
-      {/* Field's native label would forward inline option clicks to the trigger. */}
       <SelectContent
         container={typeof document === 'undefined' ? undefined : document.body}
         align="center"

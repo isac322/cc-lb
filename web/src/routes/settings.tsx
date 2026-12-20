@@ -1,4 +1,5 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { Input } from '@ui-sdk/react/input';
 import { ChevronDown, Download, Plus, Trash2 } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
@@ -810,7 +811,7 @@ function OpenAiOrgReportingSection() {
                 ) : null}
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
                   <Field label="Organization ID">
-                    <input
+                    <Input
                       aria-label="OpenAI organization ID"
                       className={INPUT_CLASS}
                       placeholder="org-..."
@@ -821,7 +822,7 @@ function OpenAiOrgReportingSection() {
                     />
                   </Field>
                   <Field label="Label (optional)">
-                    <input
+                    <Input
                       aria-label="OpenAI organization label"
                       className={INPUT_CLASS}
                       placeholder="Personal"
@@ -831,7 +832,7 @@ function OpenAiOrgReportingSection() {
                     />
                   </Field>
                   <Field label="Admin API key">
-                    <input
+                    <Input
                       aria-label="OpenAI organization admin key"
                       type="password"
                       className={INPUT_CLASS}

@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { ArrowUpRight, Link2, Plus, Unlink } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -281,10 +282,12 @@ export function UpstreamLinksSection({
                 key={`${link.direction}:${link.peer_id}:${link.relation}`}
                 className="flex min-w-0 items-center justify-between gap-2 rounded-sm border border-subtle bg-bg-sub px-3 py-2"
               >
-                <button
+                <SdkButton
                   type="button"
                   data-testid={`upstream-link-jump-${link.peer_id}`}
-                  onClick={() => onSelectUpstream(link.peer_id)}
+                  onClick={() => {
+                    onSelectUpstream(link.peer_id);
+                  }}
                   className="flex min-w-0 flex-1 items-center gap-2 text-left transition-colors hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                 >
                   <ProviderLogo
@@ -306,7 +309,7 @@ export function UpstreamLinksSection({
                     className="size-3.5 shrink-0 text-text-faint"
                     aria-hidden="true"
                   />
-                </button>
+                </SdkButton>
                 {canUpdate ? (
                   <Button
                     size="sm"

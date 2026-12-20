@@ -1,3 +1,5 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { KeyRound, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -333,13 +335,13 @@ export function WifDetailSection({
                   : 'None'}
                 {onLinkUsageReports ? (
                   // Same flow as the usage card's chip: one path to link reports.
-                  <button
+                  <SdkButton
                     type="button"
                     onClick={onLinkUsageReports}
                     className="text-caption text-accent-text underline underline-offset-2 hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent max-md:min-h-10"
                   >
                     Add org:admin for usage reports
-                  </button>
+                  </SdkButton>
                 ) : null}
               </span>
             </DetailFact>
@@ -419,7 +421,7 @@ export function WifDetailSection({
             <DetailRow label="OpenAI reporting scope">
               <div className="flex w-full flex-col gap-2">
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <input
+                  <Input
                     aria-label="OpenAI organization ID"
                     className={INPUT_SM_CLASS}
                     placeholder="org-..."
@@ -428,7 +430,7 @@ export function WifDetailSection({
                     disabled={updateUpstream.isPending}
                     onChange={(e) => setOrgDraft(e.target.value)}
                   />
-                  <input
+                  <Input
                     aria-label="OpenAI project ID"
                     className={INPUT_SM_CLASS}
                     placeholder="proj_..."

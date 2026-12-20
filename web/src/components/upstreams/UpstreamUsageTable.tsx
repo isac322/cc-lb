@@ -6,6 +6,7 @@
 // then one line per window repeating its label.
 import { useMutationState } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import {
   type CSSProperties,
   type ReactNode,
@@ -1209,7 +1210,7 @@ function UpstreamUsageRows({
           )}
         >
           {collapsible ? (
-            <button
+            <SdkButton
               aria-controls={listId}
               aria-expanded={expanded}
               className="inline-flex items-center rounded-sm text-body text-text-muted underline decoration-border-strong underline-offset-4 transition-colors hover:text-text hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:min-h-11"
@@ -1218,7 +1219,7 @@ function UpstreamUsageRows({
               type="button"
             >
               {expanded ? 'Show fewer' : `Show all ${sorted.length}`}
-            </button>
+            </SdkButton>
           ) : null}
           {hasQuotaRows ? <PaceLegend /> : null}
         </div>

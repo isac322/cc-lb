@@ -8,6 +8,8 @@
 // in `replace` mode from an upstream's Access section, where the Kind step and the
 // name are skipped and saving replaces the stored key (and workspace).
 
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { RadioGroup } from '@ui-sdk/react/radio';
 import { KeyRound, Layers } from 'lucide-react';
 import {
@@ -775,7 +777,7 @@ export function useApiKeyConnect({
         >
           {/* Read-only, not disabled, while a check runs: disabling the
               focused field would drop keyboard focus to <body>. */}
-          <input
+          <Input
             type="password"
             className={cx(INPUT_CLASS, 'font-mono aria-busy:cursor-progress')}
             value={keyValue}
@@ -804,14 +806,14 @@ export function useApiKeyConnect({
             the Guide action itself, so the quiet link steps aside. */}
         {provider === 'anthropic' &&
           (keyRejected ? null : (
-            <button
+            <SdkButton
               type="button"
               className={cx(QUIET_LINK_CLASS, '-mt-1')}
               disabled={busy}
               onClick={openGuide}
             >
               Don't have a key?
-            </button>
+            </SdkButton>
           ))}
         {endpointError ? (
           <Notice tone="warning" role="alert">
@@ -900,7 +902,7 @@ export function useApiKeyConnect({
               error={workspaceFormatError ?? undefined}
               required
             >
-              <input
+              <Input
                 className={cx(INPUT_CLASS, PENDING_INPUT_CLASS, 'font-mono')}
                 value={workspaceId}
                 autoFocus
@@ -1012,14 +1014,14 @@ function KeyProblemNotice({
   const guideAction = onOpenGuide ? (
     <>
       {' '}
-      <button
+      <SdkButton
         type="button"
         className={ANCHOR_CLASS}
         disabled={busy}
         onClick={onOpenGuide}
       >
         How to create a key
-      </button>
+      </SdkButton>
     </>
   ) : null;
   if (requestError) {
@@ -1288,7 +1290,7 @@ function FinishStep({
             label="Upstream name"
             hint="Only used inside cc-lb — pick something recognizable."
           >
-            <input
+            <Input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
               value={name}
               autoFocus
@@ -1306,7 +1308,7 @@ function FinishStep({
             label="Project ID"
             hint="Optional provider project provenance. It never authorizes administrator reporting."
           >
-            <input
+            <Input
               className={cx(
                 INPUT_CLASS,
                 PENDING_INPUT_CLASS,
@@ -1421,7 +1423,7 @@ function FinishStep({
           label="Upstream name"
           hint="Only used inside cc-lb — pick something recognizable."
         >
-          <input
+          <Input
             className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
             value={name}
             autoFocus

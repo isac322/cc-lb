@@ -1,3 +1,4 @@
+import { Input } from '@ui-sdk/react/input';
 import { Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -54,7 +55,7 @@ export function PluginDetailOperate({
               className="mt-2 flex flex-wrap gap-2 sm:flex-nowrap"
               data-testid="plugin-label-edit-form"
             >
-              <input
+              <Input
                 type="text"
                 aria-label="Plugin label"
                 value={editLabelValue}

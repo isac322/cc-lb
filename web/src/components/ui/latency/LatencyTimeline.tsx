@@ -1,5 +1,6 @@
 import { popover } from '@ui-sdk/core/popover';
 import { portalTarget, renderedAt } from '@ui-sdk/core/renderer';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { ChevronRight, Star, Triangle } from 'lucide-react';
 import {
@@ -663,6 +664,9 @@ function InfoPopover({
   });
 
   const { api } = handle;
+  // The React popover can veto a pointer-enter preview, but cannot restart
+  // SDK hover intent on pointer movement. A controller open would lose the
+  // hover-to-press transition and the pointer bridge to the panel.
   const startHover = useCallback(
     (event: PointerEvent) => {
       const key = api.internal.firstTrigger();
@@ -1631,8 +1635,9 @@ function SseDetailsList({
           const isActive = active.isActive(m.key);
           const isSticky = active.isSticky(m.key);
           const description = markerDescription(m.key, provider, protocol);
+          const Trigger = description ? 'button' : SdkButton;
           const button = (
-            <button
+            <Trigger
               type="button"
               {...active.bind(m.key)}
               className={cx(
@@ -1659,7 +1664,7 @@ function SseDetailsList({
               <span className="tabular-nums shrink-0 w-20 text-right text-text-faint">
                 +{fmtMs(m.relayMs)}
               </span>
-            </button>
+            </Trigger>
           );
           if (!description) return <div key={m.key}>{button}</div>;
           return (
@@ -1708,8 +1713,9 @@ function DetailRow({
 }) {
   const isActive = active.isActive(stateKey);
   const isSticky = active.isSticky(stateKey);
+  const Trigger = description ? 'button' : SdkButton;
   const button = (
-    <button
+    <Trigger
       type="button"
       {...active.bind(stateKey)}
       className={cx(
@@ -1733,7 +1739,7 @@ function DetailRow({
       <span className="tabular-nums shrink-0 w-8 text-right text-text-faint">
         {pct(ms, total)}%
       </span>
-    </button>
+    </Trigger>
   );
   if (!description) return button;
   return (

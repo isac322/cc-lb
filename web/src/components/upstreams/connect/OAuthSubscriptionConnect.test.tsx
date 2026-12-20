@@ -534,6 +534,16 @@ describe('provider subscription OAuth flows', () => {
     fireEvent.change(within(dialog).getByLabelText('Authorization code'), {
       target: { value: callbackUrl },
     });
+    const agent = createSdkTestAgent();
+    const [code] = await agent.query({
+      kind: 'input',
+      text: 'Authorization code',
+    });
+    expect(code?.value === '[redacted]').toBe(true);
+    expect(JSON.stringify(agent.snapshot()).includes('ac_test-code_123')).toBe(
+      false,
+    );
+
     fireEvent.click(within(dialog).getByRole('button', { name: 'Connect' }));
     const name = (await within(dialog).findByLabelText(
       'Upstream name',

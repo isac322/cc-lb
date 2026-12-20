@@ -39,6 +39,7 @@ import {
 import type * as ApiModule from '../lib/api';
 import { ApiError } from '../lib/api';
 import * as queries from '../lib/queries';
+import { createSdkUser } from '../lib/test-utils/ui-sdk';
 import { Route } from './plugins';
 
 type SearchState = {
@@ -353,6 +354,55 @@ test('reports a deferred modal upload failure', async () => {
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalledWith('upload failed');
     expect(currentSearch.action).toBeUndefined();
+  });
+});
+
+test('allows choosing the same plugin file again after an upload fails', async () => {
+  const user = createSdkUser();
+  await mockPluginPageWithRealUpload();
+  const firstRequest = deferred<{
+    json: () => Promise<queries.UploadWasmResponse>;
+  }>();
+  const file = new File(['retry upload'], 'retry.wasm', {
+    type: 'application/wasm',
+  });
+  fetchWithAuthMock
+    .mockReturnValueOnce(firstRequest.promise)
+    .mockResolvedValueOnce({
+      json: async () => ({
+        id: 'retried-plugin',
+        sha256_hex: 'abcd',
+        size_bytes: file.size,
+        original_filename: file.name,
+        revision: 0,
+        idempotent: false,
+        action: 'created',
+      }),
+    });
+
+  renderWithProviders();
+  openUploadAction();
+  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
+  const input = within(dialog).getByLabelText<HTMLInputElement>('Plugin file');
+
+  await user.upload(input, file);
+  await waitFor(() => {
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
+    expect(input.disabled).toBe(true);
+  });
+
+  await act(async () => {
+    firstRequest.reject(new Error('upload failed'));
+  });
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledWith('upload failed');
+    expect(input.disabled).toBe(false);
+  });
+
+  await user.upload(input, file);
+  await waitFor(() => {
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(2);
+    expect(currentSearch.plugin).toBe('retried-plugin');
   });
 });
 

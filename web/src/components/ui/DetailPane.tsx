@@ -1,3 +1,4 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Check, ChevronLeft, ChevronRight, Copy, Trash2 } from 'lucide-react';
 import {
   createContext,
@@ -151,13 +152,13 @@ export function DetailHeader({
         PANE_INSET_CLASS,
       )}
     >
-      <button
+      <SdkButton
         type="button"
         onClick={onBack}
         className="col-start-1 row-start-1 -ml-1 inline-flex min-h-11 w-fit items-center gap-1 rounded-sm px-1 text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 md:hidden"
       >
         <ChevronLeft className="size-4" strokeWidth={1.75} /> {backLabel}
-      </button>
+      </SdkButton>
       <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-self-end gap-3">
         {pendingLabel ? (
           <span

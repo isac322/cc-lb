@@ -1,3 +1,5 @@
+import { Button as SdkButton } from '@ui-sdk/react/button';
+import { Input } from '@ui-sdk/react/input';
 import { type ReactNode, useMemo, useState } from 'react';
 import {
   Area,
@@ -325,7 +327,7 @@ function CreditBudgetEditor({
       ) : null}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Field label="Grant total (USD)">
-          <input
+          <Input
             aria-label="Grant total (USD)"
             type="number"
             min="0"
@@ -336,7 +338,7 @@ function CreditBudgetEditor({
           />
         </Field>
         <Field label="Already spent (USD)">
-          <input
+          <Input
             aria-label="Already spent (USD)"
             type="number"
             min="0"
@@ -348,7 +350,7 @@ function CreditBudgetEditor({
           />
         </Field>
         <Field label="Label (optional)">
-          <input
+          <Input
             aria-label="Credit grant label"
             className={INPUT_CLASS}
             value={budgetLabel}
@@ -357,7 +359,7 @@ function CreditBudgetEditor({
           />
         </Field>
         <Field label="Tracking start (UTC)">
-          <input
+          <Input
             aria-label="Tracking start (UTC)"
             type="date"
             className={INPUT_CLASS}
@@ -367,7 +369,7 @@ function CreditBudgetEditor({
         </Field>
         <Field label="Expires (UTC, optional)">
           <div className="flex items-center gap-1.5">
-            <input
+            <Input
               aria-label="Expires (UTC)"
               type="date"
               className={INPUT_CLASS}
@@ -498,7 +500,7 @@ function OpenAiOrgKeyDrawer({
       ) : null}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field label="OpenAI organization ID">
-          <input
+          <Input
             aria-label="OpenAI organization ID"
             className={INPUT_CLASS}
             placeholder="org-..."
@@ -509,7 +511,7 @@ function OpenAiOrgKeyDrawer({
           />
         </Field>
         <Field label="Admin API key">
-          <input
+          <Input
             aria-label="OpenAI admin API key"
             type="password"
             className={INPUT_CLASS}
@@ -716,27 +718,27 @@ export function ApiUsageCard({
     canUpdateOpenaiOrgKey;
 
   const action = showOpenaiOrgCta ? (
-    <button
+    <SdkButton
       type="button"
       className={buttonClassName('ghost', 'sm')}
       data-testid="openai-get-reported-usage-btn"
       onClick={() => setOpenaiDrawerOpen((prev) => !prev)}
     >
       Get reported usage
-    </button>
+    </SdkButton>
   ) : estimated &&
     !pendingFirstReport &&
     usageModeShown &&
     reportState !== 'not_applicable' &&
     provenance?.provider !== 'xai' &&
     provider !== 'xai' ? (
-    <button
+    <SdkButton
       type="button"
       className={buttonClassName('ghost', 'sm')}
       onClick={goToUsageMode}
     >
       Get reported usage
-    </button>
+    </SdkButton>
   ) : undefined;
 
   // What the figures are and whose they are. Key status and the fix that

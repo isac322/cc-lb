@@ -1,6 +1,7 @@
 import { createListbox, definePrimitive } from '@ui-sdk/core';
+import { Button as SdkButton } from '@ui-sdk/react/button';
 import { Input } from '@ui-sdk/react/input';
-import { usePart, usePrimitive } from '@ui-sdk/react/primitive';
+import { createParts, usePart, usePrimitive } from '@ui-sdk/react/primitive';
 import { Radio, RadioGroup } from '@ui-sdk/react/radio';
 import {
   ChevronDown,
@@ -23,6 +24,7 @@ import {
   type Ref,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -82,6 +84,7 @@ import {
   useValidateConfig,
 } from '../../lib/queries';
 import { HelpIcon } from '../ui/HelpIcon';
+import { CheckboxInput } from '../ui/NativeControls';
 import { PermissionState } from '../ui/PermissionState';
 import {
   Badge,
@@ -1810,8 +1813,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
                   you out after restart.
                 </span>
                 <label className="flex items-start gap-2 text-body text-text">
-                  <input
-                    type="checkbox"
+                  <CheckboxInput
                     data-testid="self-lockout-ack"
                     className="mt-0.5 size-4 accent-[var(--color-accent)]"
                     checked={selfLockoutAcknowledged}
@@ -1948,7 +1950,7 @@ function ValidationSummary({
         {issues.length ? (
           <div className="space-y-0.5 border-t border-row p-1.5">
             {issues.map((issue, index) => (
-              <button
+              <SdkButton
                 key={`${issue.path}-${issue.code}-${index}`}
                 type="button"
                 className="flex w-full min-w-0 items-start gap-2.5 rounded-sm px-2 py-1.5 text-left transition-colors hover:bg-overlay-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent"
@@ -1965,7 +1967,7 @@ function ValidationSummary({
                     {issue.path || 'configuration'} · {issue.code}
                   </span>
                 </span>
-              </button>
+              </SdkButton>
             ))}
           </div>
         ) : (
@@ -2077,21 +2079,60 @@ function CategoryTabs({
 
 const configSearchList = definePrimitive({
   name: 'config-search-list',
-  options: { paths: 'value' },
-  state: (_options: { paths: string[] }) => ({
+  options: { onActivate: 'callback' },
+  state: (_options: { onActivate: (path: string) => void }) => ({
     highlighted: null as string | null,
   }),
-  api: (context) =>
-    createListbox(context, {
+  api: (context) => {
+    const listbox = createListbox(context, {
       key: 'highlighted',
       focus: 'virtual',
-      items: () => context.options().paths,
-      filter: () => false,
+    });
+    return {
+      listbox,
+      activate: (path: string) => context.options().onActivate(path),
+      move(step: 1 | -1) {
+        const previous = context.store.get().highlighted;
+        listbox.move(step);
+        const state = context.store.get();
+        if (state.highlighted === previous) return;
+        const id = listbox.activeId(state);
+        // Native nearest scrolling also reveals the option through outer
+        // scroll containers, without moving focus or scrolling on hover.
+        if (id) {
+          document.getElementById(id)?.scrollIntoView?.({ block: 'nearest' });
+        }
+      },
+    };
+  },
+  slots: (slot) => ({
+    root: slot({}),
+    list: slot({
+      role: 'listbox',
+      keys: { none: 'Keyboard navigation stays on the search input.' },
     }),
-  // Keep the list in the toolbar's existing absolute overlay and let the
-  // SDK navigate its ranked results without binding or scrolling their DOM.
-  slots: (slot) => ({ root: slot({}) }),
+    option: slot<{ value: string; label: string }>({
+      role: 'option',
+      focus: 'active-descendant',
+      props: { value: 'string', label: 'string' },
+      attrs: (state, part) => ({
+        ...part.api.listbox.attrs(state, part),
+        type: 'button',
+        tabindex: '-1',
+        'aria-selected': String(state.highlighted === part.key),
+      }),
+      // Preserve input focus until the result click can navigate.
+      on: { mousedown: (event) => event.preventDefault() },
+      press: ({ api, key }) => api.activate(key),
+      bind: (element, part) => part.api.listbox.bind(element, part),
+    }),
+  }),
 });
+
+const { List: ConfigSearchResults, Option: ConfigSearchOption } = createParts(
+  configSearchList,
+  { list: 'div', option: 'button' },
+);
 
 /**
  * Compact header search: the input lives in the header action row and the
@@ -2132,50 +2173,45 @@ function ConfigSearch({
       suppressNextFocusOpenRef.current = true;
     input.focus();
   };
-  const paths = useMemo(() => results.map((result) => result.path), [results]);
-  const searchList = usePrimitive(configSearchList, { paths });
-  const { api: listbox, instance } = searchList;
-  const { highlighted } = useSyncExternalStore(
+  const searchList = usePrimitive(configSearchList, {
+    onActivate: (path) => {
+      onOpenChange(false);
+      onActivate(path);
+    },
+  });
+  const { api, instance } = searchList;
+  const { listbox } = api;
+  const listState = useSyncExternalStore(
     instance.subscribe,
     instance.get,
     instance.get,
   );
-  const keyboardNavigationRef = useRef(false);
-  const optionId = (path: string) =>
-    `${CONFIG_SEARCH_RESULTS_ID}-option-${path}`;
+  const reopenStepRef = useRef<1 | -1 | null>(null);
   const activePath =
-    showOverlay && highlighted !== null && paths.includes(highlighted)
-      ? highlighted
+    showOverlay &&
+    results.some((result) => result.path === listState.highlighted)
+      ? listState.highlighted
       : null;
-  const activeOptionId = activePath === null ? null : optionId(activePath);
-  // Close or any results change drops the active option.
+  const activeOptionId =
+    activePath === null ? undefined : listbox.activeId(listState);
   const prevResultsRef = useRef(results);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const resultsChanged = prevResultsRef.current !== results;
     prevResultsRef.current = results;
     if (!showOverlay || resultsChanged) listbox.highlight(null);
-  }, [listbox, showOverlay, results]);
-  // Keep the active option visible only after keyboard navigation. Pointer hover
-  // updates the highlight without changing the list's scroll position.
-  // scrollIntoView is absent in jsdom, so guard the call itself.
-  useEffect(() => {
-    if (!keyboardNavigationRef.current) return;
-    keyboardNavigationRef.current = false;
-    if (activeOptionId === null) return;
-    document
-      .getElementById(activeOptionId)
-      ?.scrollIntoView?.({ block: 'nearest' });
-  }, [activeOptionId]);
+    // The ranked inline options bind only once the overlay mounts.
+    const reopenStep = reopenStepRef.current;
+    reopenStepRef.current = null;
+    if (showOverlay && reopenStep !== null) api.move(reopenStep);
+  }, [api, listbox, showOverlay, results]);
   const moveActive = (delta: 1 | -1) => {
     if (!hasQuery) return;
-    if (!open) onOpenChange(true);
-    if (!results.length) return;
-    keyboardNavigationRef.current = true;
-    listbox.move(delta);
-  };
-  const activateOption = (path: string) => {
-    onOpenChange(false);
-    onActivate(path);
+    if (!open) {
+      reopenStepRef.current = delta;
+      onOpenChange(true);
+      return;
+    }
+    api.move(delta);
   };
   const search = (
     <div
@@ -2212,7 +2248,7 @@ function ConfigSearch({
         aria-haspopup="listbox"
         aria-expanded={showOverlay}
         aria-controls={showOverlay ? CONFIG_SEARCH_RESULTS_ID : undefined}
-        aria-activedescendant={activeOptionId ?? undefined}
+        aria-activedescendant={activeOptionId}
         aria-label="Search settings"
         data-testid="config-search"
         className={cx(
@@ -2246,14 +2282,14 @@ function ConfigSearch({
             case 'Enter':
               if (activePath !== null) {
                 event.preventDefault();
-                activateOption(activePath);
+                api.activate(activePath);
               }
               break;
           }
         }}
       />
       {hasQuery ? (
-        <button
+        <SdkButton
           type="button"
           aria-label="Clear search"
           className="absolute right-0.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-sm text-text-muted transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent max-md:h-10 max-md:w-10"
@@ -2264,7 +2300,7 @@ function ConfigSearch({
           }}
         >
           <X className="h-3.5 w-3.5" />
-        </button>
+        </SdkButton>
       ) : null}
       {showOverlay ? (
         <div
@@ -2278,38 +2314,28 @@ function ConfigSearch({
         </div>
       ) : null}
       {showOverlay ? (
-        <div
+        <ConfigSearchResults
           id={CONFIG_SEARCH_RESULTS_ID}
-          role="listbox"
           aria-label="Search results"
           data-testid="config-search-results"
           className="glass-strong absolute left-0 right-0 top-full z-50 mt-1 max-h-72 overflow-y-auto rounded-md p-1"
         >
           {results.length ? (
             results.map((result) => (
-              <button
+              <ConfigSearchOption
                 key={result.path}
-                id={optionId(result.path)}
-                type="button"
-                role="option"
-                aria-selected={result.path === activePath}
-                tabIndex={-1}
+                value={result.path}
+                label={result.label}
                 className={cx(
                   'flex min-h-[44px] w-full min-w-0 items-center justify-between gap-3 rounded-sm px-2.5 py-1.5 text-left transition-colors hover:bg-overlay-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent',
                   result.path === activePath && 'bg-selected hover:bg-selected',
                 )}
-                // Keep focus on the input: preventing the default mousedown
-                // focus shift means the option is still mounted when the
-                // click arrives, so pointer selection never races a
-                // focusout-driven unmount.
-                onMouseDown={(event) => event.preventDefault()}
                 onMouseMove={(event) => {
                   if (result.path !== activePath)
                     listbox.highlight(result.path, {
                       event: event.nativeEvent,
                     });
                 }}
-                onClick={() => activateOption(result.path)}
               >
                 <span className="min-w-0">
                   <span className="block truncate text-body-sm text-text">
@@ -2323,7 +2349,7 @@ function ConfigSearch({
                 {result.leaf.advanced ? (
                   <Badge tone="neutral">Advanced</Badge>
                 ) : null}
-              </button>
+              </ConfigSearchOption>
             ))
           ) : (
             <div
@@ -2336,7 +2362,7 @@ function ConfigSearch({
               No settings match this search.
             </div>
           )}
-        </div>
+        </ConfigSearchResults>
       ) : null}
     </div>
   );
@@ -3162,6 +3188,7 @@ function ScalarField({
   return (
     <div
       data-config-path={path}
+      data-agent-secret={isSensitive ? '' : undefined}
       data-field-embedded={embedded ? '' : undefined}
       tabIndex={-1}
       className={cx(
@@ -3375,7 +3402,7 @@ function ScalarField({
           />
         ) : (
           <div className="flex items-center gap-2">
-            <input
+            <Input
               id={inputId}
               data-field-control
               className={INPUT_WITH_ERROR_CLASS}
@@ -3493,7 +3520,7 @@ function StringArrayControl({
     <div className="space-y-2">
       {values.map((item, index) => (
         <div key={`${id}-${index}`} className="flex min-w-0 items-center gap-1">
-          <input
+          <Input
             id={index === 0 ? id : undefined}
             data-field-control={index === 0 ? true : undefined}
             className={INPUT_WITH_ERROR_CLASS}

@@ -1,3 +1,4 @@
+import { Input } from '@ui-sdk/react/input';
 import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -537,7 +538,7 @@ export function OpenaiOauthCompatDrawer({
                 strokeWidth={1.75}
                 className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
               />
-              <input
+              <Input
                 type="search"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
