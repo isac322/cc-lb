@@ -141,6 +141,8 @@ checks the exchange and stores the result. Read the matching receipt on the
 upstream detail endpoint. The scheduler fills the principal snapshot after
 an eligible poll.
 
+Every successful explicit WIF exchange advances the credential and spec revisions, including when no failure was previously visible. Clients should refresh the upstream ETag after verification. A late mint failure from the previous revision cannot suspend the verified credential. Billing and continuation ownership are independent of this refresh.
+
 ## Dynamic routing view
 
 Code: `crates/cc-lb-admin/src/v1/mod.rs`, `crates/cc-lb-control/src/dynamic_view.rs`, `crates/cc-lb-server/src/notify_listener.rs`, `crates/cc-lb-server/src/reconcile.rs`.

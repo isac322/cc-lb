@@ -2,7 +2,8 @@ use async_trait::async_trait;
 use cc_lb_clock::unix_millis;
 use cc_lb_storage_api::{
     ApiKeyProbeOutcome, ApiKeyStop, ProbeLeaseResult, StorageError, StorageResult,
-    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingState,
+    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingBackfill,
+    WifBillingState,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -317,15 +318,13 @@ impl UpstreamHealthStateStore for SqliteStorage {
         &self,
         id: Uuid,
         expected_revision: u64,
-        stop: Option<&ApiKeyStop>,
-        observed_at_unix_secs: u64,
+        candidate: Option<WifBillingBackfill<'_>>,
     ) -> StorageResult<()> {
         super::upstream_api_key_stop::finish_wif_billing_backfill(
             self,
             id,
             expected_revision,
-            stop,
-            observed_at_unix_secs,
+            candidate,
         )
         .await
     }

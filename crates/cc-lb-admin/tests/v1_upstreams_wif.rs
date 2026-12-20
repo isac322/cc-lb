@@ -1168,6 +1168,22 @@ async fn wif_usage_workspaces_export_status_update_and_preflight_contracts() {
     )
     .await;
     assert_eq!(checked.body["wif_recheck"]["status"], "ok");
+    assert_eq!(checked.body["spec_revision"], job.revision + 1);
+    assert!(matches!(
+        storage
+            .set_status(
+                anth_id,
+                cc_lb_storage_api::UpstreamStatusUpdate {
+                    expected_spec_revision: Some(job.revision),
+                    last_apply_error: Some(Some(
+                        cc_lb_storage_api::WIF_RECONFIGURATION_REQUIRED.into()
+                    )),
+                    ..Default::default()
+                }
+            )
+            .await,
+        Err(cc_lb_storage_api::StorageError::Conflict { .. })
+    ));
     assert_eq!(
         checked.body["wif_recheck"]["recheck_id"],
         recheck.body["recheck_id"]

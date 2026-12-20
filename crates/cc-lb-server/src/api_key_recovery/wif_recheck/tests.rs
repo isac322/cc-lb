@@ -204,8 +204,14 @@ async fn new_revision_prevents_dispatch_and_fences_an_inflight_result() {
             .unwrap()
     );
     assert_eq!(status(&db, upstream.id).await, WifRecheckState::Ok);
-    assert_eq!(current(&db, upstream.id).await.revision, disabled.revision);
-    assert!(!current(&db, upstream.id).await.enabled);
+    let verified = current(&db, upstream.id).await;
+    assert_eq!(verified.revision, disabled.revision + 1);
+    assert_eq!(verified.wif_auth_revision, verified.revision);
+    assert_eq!(
+        verified.billing_identity_revision,
+        disabled.billing_identity_revision
+    );
+    assert!(!verified.enabled);
 }
 
 #[tokio::test]
@@ -521,7 +527,10 @@ async fn worker_uses_the_saved_subject_and_fixed_exchange_not_the_upstream_host(
             .await
             .unwrap()
     );
-    assert_eq!(current(&db, healthy.id).await.revision, healthy.revision);
+    let checked = current(&db, healthy.id).await;
+    assert_eq!(checked.revision, healthy.revision + 1);
+    assert_eq!(checked.wif_auth_revision, checked.revision);
+    assert_eq!(checked.owner_epoch, healthy.owner_epoch);
     let candidates = db
         .list_api_key_usage_poll_candidates(now, Some(healthy.id), 1)
         .await

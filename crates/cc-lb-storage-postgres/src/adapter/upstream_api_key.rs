@@ -682,7 +682,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
         since_unix_ms: u64,
     ) -> StorageResult<Option<UpstreamRequestOutcome>> {
         let row = sqlx::query(
-            "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms \
+            "SELECT list_status, model, upstream_error_type, upstream_error_message, upstream_error_code, list_ts_ms, list_event_key \
              FROM request_events_v1 \
              WHERE upstream_id = $1 AND list_ts_ms >= $2 AND list_status IS NOT NULL \
              ORDER BY list_ts_ms DESC, list_event_key DESC \
@@ -713,6 +713,7 @@ impl UpstreamApiKeyStore for PostgresStorage {
                 row.try_get("list_ts_ms").map_err(map_sqlx_error)?,
                 "request event list_ts_ms",
             )?,
+            list_event_key: row.try_get("list_event_key").map_err(map_sqlx_error)?,
         }))
     }
 

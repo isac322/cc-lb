@@ -10,7 +10,7 @@ use cc_lb_storage_api::upstream::{UpstreamStatusUpdate, WIF_RECONFIGURATION_REQU
 use cc_lb_storage_api::{
     ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, RequestEvent, RequestEventStore,
     UpstreamApiKeyStore, UpstreamCreate, UpstreamHealthStateStore, UpstreamKind, UpstreamRecord,
-    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WifConfig,
+    UpstreamStore, UpstreamUpdate, UpstreamWifCreate, WifBillingBackfill, WifConfig,
 };
 use uuid::Uuid;
 
@@ -426,8 +426,13 @@ where
         let recovered = create_wif_upstream(store, "backfill-recovered").await?;
         let moved = create_wif_upstream(store, "backfill-moved").await?;
         let unproven = create_wif_upstream(store, "backfill-unproven").await?;
-        let same_second = create_wif_upstream(store, "backfill-same-second").await?;
-        let later_second = create_wif_upstream(store, "backfill-later-second").await?;
+        let order_cases = [
+            (create_wif_upstream(store, "backfill-earlier-tie").await?, 100, "a", 200, true),
+            (create_wif_upstream(store, "backfill-later-tie").await?, 100, "z", 200, false),
+            (create_wif_upstream(store, "backfill-earlier-ms").await?, 50, "z", 200, true),
+            (create_wif_upstream(store, "backfill-later-ms").await?, 150, "a", 200, false),
+            (create_wif_upstream(store, "backfill-later-second").await?, 1_000, "a", 429, false),
+        ];
         ensure!(
             store.pending_wif_billing_backfills().await?.is_empty(),
             "post-migration WIF upstreams are not automatically queued"
@@ -439,13 +444,10 @@ where
                 store,
                 "INSERT INTO upstream_wif_billing_history_v1 (upstream_id, backfill_identity_revision)
                  SELECT id, billing_identity_revision FROM upstream_spec_v1
-                  WHERE name IN (
-                      'backfill-paused', 'backfill-recovered', 'backfill-moved', 'backfill-unproven',
-                      'backfill-same-second', 'backfill-later-second'
-                  )",
+                  WHERE name LIKE 'backfill-%'",
             )
             .await?;
-        ensure!(snapshotted == 6);
+        ensure!(snapshotted == 4 + order_cases.len() as u64);
         ensure!(store.pending_wif_billing_backfills().await?.contains(&paused.id));
 
         let history_stop = ApiKeyStop {
@@ -458,7 +460,7 @@ where
             ..history_stop.clone()
         };
         store
-            .finish_wif_billing_backfill(paused.id, stale.revision, Some(&stale), observed)
+            .finish_wif_billing_backfill(paused.id, stale.revision, fixture_backfill(&stale, observed))
             .await?;
         ensure!(store.pending_wif_billing_backfills().await?.contains(&paused.id));
         ensure!(store.wif_billing_state(paused.id, paused.revision).await?.is_none());
@@ -473,9 +475,10 @@ where
             },
         )
         .await?;
+        let candidate = fixture_backfill(&history_stop, observed);
         let (first, second) = tokio::join!(
-            store.finish_wif_billing_backfill(paused.id, paused.revision, Some(&history_stop), observed),
-            store.finish_wif_billing_backfill(paused.id, paused.revision, Some(&history_stop), observed),
+            store.finish_wif_billing_backfill(paused.id, paused.revision, candidate),
+            store.finish_wif_billing_backfill(paused.id, paused.revision, candidate),
         );
         first?;
         second?;
@@ -495,7 +498,7 @@ where
         let cutoff = store.wif_billing_history_since(recovered.id).await?;
         ensure!(cutoff >= observed);
         store
-            .finish_wif_billing_backfill(recovered.id, recovered.revision, Some(&fresh), cutoff + 1)
+            .finish_wif_billing_backfill(recovered.id, recovered.revision, fixture_backfill(&fresh, cutoff + 1))
             .await?;
         ensure!(store.wif_billing_state(recovered.id, recovered.revision).await?.is_none());
 
@@ -513,28 +516,26 @@ where
         let cutoff = store.wif_billing_history_since(moved.id).await?;
         ensure!(cutoff >= observed);
         store
-            .finish_wif_billing_backfill(moved.id, moved.revision, Some(&old_target), cutoff + 1)
+            .finish_wif_billing_backfill(moved.id, moved.revision, fixture_backfill(&old_target, cutoff + 1))
             .await?;
         ensure!(store.wif_billing_state(moved.id, moved.revision).await?.is_none());
 
         store
-            .finish_wif_billing_backfill(unproven.id, unproven.revision, None, 0)
+            .finish_wif_billing_backfill(unproven.id, unproven.revision, None)
             .await?;
         let evidence = stop(&unproven, ApiKeyStopReason::Billing);
         store
-            .finish_wif_billing_backfill(unproven.id, unproven.revision, Some(&evidence), observed)
+            .finish_wif_billing_backfill(unproven.id, unproven.revision, fixture_backfill(&evidence, observed))
             .await?;
         ensure!(store.wif_billing_state(unproven.id, unproven.revision).await?.is_none());
 
-        for (target, later_ms, status) in [
-            (same_second, observed * 1_000 + 1, 200),
-            (later_second, (observed + 1) * 1_000, 429),
-        ] {
-            let request_id = Uuid::new_v4().to_string();
-            store
-                .append_request_event(&RequestEvent {
-                    ts: later_ms / 1_000,
-                    ts_ms: Some(later_ms),
+        for (target, competing_offset_ms, competing_key, status, should_stop) in order_cases {
+            let event = |offset_ms, key: &str, status| {
+                let ts_ms = observed * 1_000 + offset_ms;
+                let request_id = format!("{key}-{}", target.id);
+                RequestEvent {
+                    ts: ts_ms / 1_000,
+                    ts_ms: Some(ts_ms),
                     request_id: request_id.clone(),
                     event_id: Some(request_id),
                     upstream_id: Some(target.id),
@@ -542,21 +543,43 @@ where
                     model: Some("model-a".into()),
                     status,
                     ..Default::default()
-                })
-                .await?;
+                }
+            };
+            store.append_request_event(&event(100, "m", 400)).await?;
+            let latest = store.latest_upstream_request_outcome(target.id, 0).await?.unwrap();
+            // This independently committed event can arrive during the read/settle gap, but
+            // only a newer outcome in the indexed event order can supersede the candidate.
+            store.append_request_event(&event(competing_offset_ms, competing_key, status)).await?;
             let historical = stop(&target, ApiKeyStopReason::Billing);
+            let candidate = WifBillingBackfill {
+                stop: &historical,
+                observed_at_unix_ms: latest.observed_at_unix_ms,
+                list_event_key: &latest.list_event_key,
+            };
             store
-                .finish_wif_billing_backfill(target.id, target.revision, Some(&historical), observed)
+                .finish_wif_billing_backfill(target.id, target.revision, Some(candidate))
                 .await?;
             ensure!(
-                store.wif_billing_state(target.id, target.revision).await?.is_none(),
-                "a same-second success or later outcome must defeat the earlier billing candidate"
+                store.wif_billing_state(target.id, target.revision).await?.is_some() == should_stop,
+                "wrong backfill decision for {}",
+                target.name,
             );
         }
         ensure!(store.pending_wif_billing_backfills().await?.is_empty());
         Ok(())
     })
     .await
+}
+
+fn fixture_backfill(
+    stop: &ApiKeyStop,
+    observed_at_unix_secs: u64,
+) -> Option<WifBillingBackfill<'_>> {
+    Some(WifBillingBackfill {
+        stop,
+        observed_at_unix_ms: observed_at_unix_secs * 1_000,
+        list_event_key: "fixture-event",
+    })
 }
 
 scenario!(
@@ -664,11 +687,14 @@ scenario!(
         ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
         ensure!(poll_count(id).await?.is_empty());
         upstream = set_enabled(store, &restored, true).await?;
+        let previous_revision = upstream.revision;
         ensure!(
-            !store
-                .clear_wif_credential_failure(id, upstream.revision)
+            store
+                .clear_wif_credential_failure(id, previous_revision)
                 .await?
         );
+        upstream = UpstreamStore::get_by_id(store, id).await?.unwrap();
+        ensure!(upstream.revision == previous_revision + 1);
         ensure!(
             store
                 .set_status(id, terminal_status(Some(restored.revision)))

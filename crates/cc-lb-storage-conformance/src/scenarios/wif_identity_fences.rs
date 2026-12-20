@@ -266,10 +266,25 @@ pub async fn verified_recovery<B: ConformanceBackend>(backend: Arc<B>) -> Result
             "stale verification must not expedite"
         );
         ensure!(
-            !store
+            store
                 .clear_wif_credential_failure(original.id, original.revision)
                 .await?,
-            "healthy recheck does not advance revision"
+            "a matching healthy recheck advances the authentication fence"
+        );
+        let checked = current(store, original.id).await?;
+        ensure!(checked.revision == original.revision + 1);
+        ensure!(checked.wif_auth_revision == checked.revision);
+        ensure!(checked.owner_epoch == original.owner_epoch);
+        ensure!(checked.billing_identity_revision == original.billing_identity_revision);
+        ensure!(
+            terminal(store, &original).await.is_err(),
+            "terminal evidence from a mint started before recheck must not relatch the credential"
+        );
+        ensure!(
+            current(store, original.id)
+                .await?
+                .last_apply_error
+                .is_none()
         );
         let lease = Uuid::new_v4();
         let claimed = store
@@ -282,8 +297,8 @@ pub async fn verified_recovery<B: ConformanceBackend>(backend: Arc<B>) -> Result
                 .await?
         );
         ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
-        let latched = terminal(store, &original).await?;
-        ensure!(latched.wif_auth_revision > original.wif_auth_revision);
+        let latched = terminal(store, &checked).await?;
+        ensure!(latched.wif_auth_revision > checked.wif_auth_revision);
         ensure!(
             latched.owner_epoch == original.owner_epoch,
             "terminal status must not invalidate continuation ownership"
@@ -321,9 +336,19 @@ pub async fn verified_recovery<B: ConformanceBackend>(backend: Arc<B>) -> Result
         ensure!(verified.wif_auth_revision == verified.revision);
         ensure!(verified.billing_identity_revision == original.billing_identity_revision);
         ensure!(store.claim_api_key_probe(Uuid::new_v4()).await?.is_none());
+        ensure!(
+            store
+                .clear_wif_credential_failure(verified.id, verified.revision)
+                .await?
+        );
+        let checked_while_disabled = current(store, verified.id).await?;
+        ensure!(!checked_while_disabled.enabled);
+        ensure!(checked_while_disabled.revision == verified.revision + 1);
+        ensure!(checked_while_disabled.wif_auth_revision == checked_while_disabled.revision);
+        ensure!(checked_while_disabled.owner_epoch == verified.owner_epoch);
         let enabled = update(
             store,
-            &verified,
+            &checked_while_disabled,
             UpstreamUpdate {
                 enabled: Some(true),
                 ..Default::default()

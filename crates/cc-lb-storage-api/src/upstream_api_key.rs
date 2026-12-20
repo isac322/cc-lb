@@ -442,6 +442,8 @@ pub struct UpstreamRequestOutcome {
     pub upstream_error_message: Option<String>,
     pub upstream_error_code: Option<String>,
     pub observed_at_unix_ms: u64,
+    /// Storage ordering key that breaks ties between outcomes in the same millisecond.
+    pub list_event_key: String,
 }
 
 /// Internal storage seam for the deployment-scoped OpenAI organization

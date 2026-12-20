@@ -2460,12 +2460,12 @@ mod tests {
         };
         use uuid::Uuid;
 
-        let clock = std::sync::Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
-        let db = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock)
-            .await
-            .unwrap();
-        db.initialize().await.unwrap();
         for status in [StatusCode::BAD_REQUEST, StatusCode::TOO_MANY_REQUESTS] {
+            let clock = std::sync::Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+            let db = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock)
+                .await
+                .unwrap();
+            db.initialize().await.unwrap();
             let id = Uuid::new_v4();
             let kind = UpstreamKind::AnthropicApiKey;
             let record = db
@@ -2555,6 +2555,31 @@ mod tests {
                 .unwrap();
             assert_eq!(due.generation, generation);
             assert_eq!(due.revision, restored.revision);
+
+            // A background mint can still be in flight when the operator
+            // verifies an apparently healthy credential a second time.
+            let verified = check.resume_after_recheck(&db, &restored).await.unwrap();
+            assert_eq!(verified, restored.revision + 1);
+            assert!(matches!(
+                db.set_status(
+                    id,
+                    UpstreamStatusUpdate {
+                        last_apply_error: Some(Some(WIF_RECONFIGURATION_REQUIRED.into())),
+                        expected_spec_revision: Some(restored.revision),
+                        ..Default::default()
+                    }
+                )
+                .await,
+                Err(cc_lb_storage_api::StorageError::Conflict { .. })
+            ));
+            let current = UpstreamStore::get_by_id(&db, id).await.unwrap().unwrap();
+            assert!(current.last_apply_error.is_none());
+            assert_eq!(current.owner_epoch, restored.owner_epoch);
+            assert_eq!(
+                current.billing_identity_revision,
+                restored.billing_identity_revision
+            );
+            assert!(current.wif_auth_revision > restored.wif_auth_revision);
 
             let response = stored_wif_wire_response(
                 check.provider.wire,

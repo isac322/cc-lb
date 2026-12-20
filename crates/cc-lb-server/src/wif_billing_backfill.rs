@@ -5,7 +5,7 @@
 use cc_lb_control::api_key_stop::classify_recorded_billing;
 use cc_lb_storage_api::{
     ApiKeyStop, ApiKeyStopReason, CredentialMode, Storage, StorageResult, UpstreamRecord,
-    UpstreamRequestOutcome, UpstreamStore,
+    UpstreamRequestOutcome, UpstreamStore, WifBillingBackfill,
 };
 use uuid::Uuid;
 
@@ -14,19 +14,30 @@ pub(crate) async fn restore(storage: &dyn Storage) -> StorageResult<()> {
         let Some(record) = UpstreamStore::get_by_id(storage, id).await? else {
             continue;
         };
-        let last = storage.latest_upstream_request_outcome(id, 0).await?;
-        let observed = last
+        let evidence = storage
+            .latest_upstream_request_outcome(id, 0)
+            .await?
+            .and_then(|event| historical_stop(&record, event));
+        let candidate = evidence
             .as_ref()
-            .map_or(0, |event| event.observed_at_unix_ms / 1_000);
-        let stop = last.and_then(|event| historical_stop(&record, event));
+            .map(
+                |(stop, observed_at_unix_ms, list_event_key)| WifBillingBackfill {
+                    stop,
+                    observed_at_unix_ms: *observed_at_unix_ms,
+                    list_event_key,
+                },
+            );
         storage
-            .finish_wif_billing_backfill(id, record.revision, stop.as_ref(), observed)
+            .finish_wif_billing_backfill(id, record.revision, candidate)
             .await?;
     }
     Ok(())
 }
 
-fn historical_stop(record: &UpstreamRecord, event: UpstreamRequestOutcome) -> Option<ApiKeyStop> {
+fn historical_stop(
+    record: &UpstreamRecord,
+    event: UpstreamRequestOutcome,
+) -> Option<(ApiKeyStop, u64, String)> {
     // Legacy events lack a credential ID. The migration seeds the identity
     // floor from the spec revision, so only floor 1 proves a single target.
     // Comparing proxy timestamps with the DB clock cannot prove ownership.
@@ -37,7 +48,7 @@ fn historical_stop(record: &UpstreamRecord, event: UpstreamRequestOutcome) -> Op
         return None;
     }
     let kind = classify_recorded_billing(record.kind, &event)?;
-    Some(ApiKeyStop {
+    let stop = ApiKeyStop {
         upstream_id: record.id,
         revision: record.revision,
         billing_identity_revision: record.billing_identity_revision,
@@ -49,7 +60,8 @@ fn historical_stop(record: &UpstreamRecord, event: UpstreamRequestOutcome) -> Op
             .unwrap_or_default(),
         generation: Uuid::new_v4(),
         failures: 0,
-    })
+    };
+    Some((stop, event.observed_at_unix_ms, event.list_event_key))
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -143,7 +155,22 @@ mod tests {
                     .await
                     .unwrap();
                 }
-                "credit" => blocked = Some(id),
+                "credit" => {
+                    // The success and refusal share a millisecond. The earlier event key must
+                    // not mask the latest (refused) outcome during upgrade.
+                    db.append_request_event(&RequestEvent {
+                        ts,
+                        ts_ms: Some(ts * 1_000),
+                        request_id: format!("earlier-success-{id}"),
+                        event_id: Some(format!("earlier-success-{id}")),
+                        upstream_id: Some(id),
+                        status: 200,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    blocked = Some(id);
+                }
                 _ => {}
             }
         }

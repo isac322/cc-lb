@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
     ApiKeyProbeOutcome, ApiKeyStop, ChangeChannel, ProbeLeaseResult, StorageError, StorageResult,
-    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingState,
-    encode_upstream_health_notify_payload,
+    UpstreamHealthSnapshot, UpstreamHealthStateStore, UpstreamHealthUpsert, WifBillingBackfill,
+    WifBillingState, encode_upstream_health_notify_payload,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -314,15 +314,13 @@ impl UpstreamHealthStateStore for PostgresStorage {
         &self,
         id: Uuid,
         expected_revision: u64,
-        stop: Option<&ApiKeyStop>,
-        observed_at_unix_secs: u64,
+        candidate: Option<WifBillingBackfill<'_>>,
     ) -> StorageResult<()> {
         super::upstream_api_key_stop::finish_wif_billing_backfill(
             self,
             id,
             expected_revision,
-            stop,
-            observed_at_unix_secs,
+            candidate,
         )
         .await
     }

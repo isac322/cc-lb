@@ -209,14 +209,7 @@ pub(crate) async fn recheck_upstream_api_key(
         return complete_after_commit(&post_commit_tracker, async move {
             let store = crate::v1::upstreams::storage(&state)?;
             let revision = check.resume_after_recheck(store, &record).await?;
-            if check.exchanged
-                && revision == record.revision
-                && !UpstreamStore::get_by_id(store, record.id)
-                    .await?
-                    .is_some_and(|current| {
-                        current.revision == revision && current.deleted_at_unix_secs.is_none()
-                    })
-            {
+            if check.exchanged && revision == record.revision {
                 return crate::v1::upstreams::stale_or_conflict(
                     &state,
                     &record.id.to_string(),

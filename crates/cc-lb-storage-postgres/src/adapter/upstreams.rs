@@ -707,7 +707,7 @@ async fn set_split_wif_credential(
     )
     .await?;
     if options.verified_exchange {
-        restore_verified_wif_in_tx(&mut tx, id, true).await?;
+        restore_verified_wif_in_tx(&mut tx, id).await?;
     }
 
     notify(&mut tx, id).await?;
@@ -1369,33 +1369,33 @@ pub(super) async fn clear_wif_credential_failure_in_tx(
     id: Uuid,
     expected_revision: u64,
 ) -> StorageResult<bool> {
-    let eligible = sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM upstream_spec_v1
+    // Fence terminal evidence already in flight, even if no failure has been saved yet.
+    let applied = sqlx::query(
+        "UPDATE upstream_spec_v1
+            SET spec_revision = spec_revision + 1, wif_auth_revision = spec_revision + 1,
+                updated_at = NOW()
           WHERE id = $1 AND spec_revision = $2
-            AND deleted_at IS NULL AND credential_mode = 'wif' FOR UPDATE",
+            AND deleted_at IS NULL AND credential_mode = 'wif'",
     )
     .bind(id)
     .bind(u64_to_i64(expected_revision, "upstream spec revision")?)
-    .fetch_optional(&mut **tx)
+    .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?
-    .is_some();
-    if !eligible {
-        return Ok(false);
-    }
-    let cleared = restore_verified_wif_in_tx(tx, id, false).await?;
-    if cleared {
+    .rows_affected()
+        != 0;
+    if applied {
+        restore_verified_wif_in_tx(tx, id).await?;
         notify(tx, id).await?;
     }
-    Ok(cleared)
+    Ok(applied)
 }
 
 async fn restore_verified_wif_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
-    spec_already_advanced: bool,
-) -> StorageResult<bool> {
-    let cleared = sqlx::query(
+) -> StorageResult<()> {
+    sqlx::query(
         "UPDATE upstream_status_v1 SET last_apply_error = NULL, updated_at = NOW()
           WHERE upstream_id = $1 AND last_apply_error = $2",
     )
@@ -1403,30 +1403,19 @@ async fn restore_verified_wif_in_tx(
     .bind(WIF_RECONFIGURATION_REQUIRED)
     .execute(&mut **tx)
     .await
-    .map_err(map_sqlx_error)?
-    .rows_affected()
-        != 0;
-    if cleared && !spec_already_advanced {
-        sqlx::query("UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, wif_auth_revision = spec_revision + 1, updated_at = NOW() WHERE id = $1")
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(map_sqlx_error)?;
-    }
+    .map_err(map_sqlx_error)?;
     sqlx::query(
         "UPDATE upstream_api_key_stop_v1
             SET next_probe_at = LEAST(next_probe_at, clock_timestamp()),
                 updated_at = clock_timestamp(),
-                probe_token = CASE WHEN $2 THEN NULL ELSE probe_token END,
-                probe_lease_until = CASE WHEN $2 THEN NULL ELSE probe_lease_until END
+                probe_token = NULL, probe_lease_until = NULL
           WHERE upstream_id = $1 AND reason = 'billing'",
     )
     .bind(id)
-    .bind(cleared || spec_already_advanced)
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
-    Ok(cleared)
+    Ok(())
 }
 
 async fn clear_split_apply_error_in_tx(

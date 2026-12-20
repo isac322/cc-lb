@@ -8,7 +8,7 @@
 use cc_lb_storage_api::upstream::{UpstreamStatusUpdate, WIF_RECONFIGURATION_REQUIRED};
 use cc_lb_storage_api::{
     API_KEY_STOP_FIRST_PROBE_DELAY_SECS, API_KEY_STOP_PROBE_LEASE_SECS, ApiKeyProbeOutcome,
-    ApiKeyStop, ApiKeyStopReason, StorageError, StorageResult, WifBillingState,
+    ApiKeyStop, ApiKeyStopReason, StorageError, StorageResult, WifBillingBackfill, WifBillingState,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -210,9 +210,9 @@ pub(crate) async fn finish_wif_billing_backfill(
     storage: &PostgresStorage,
     id: Uuid,
     expected_revision: u64,
-    stop: Option<&ApiKeyStop>,
-    observed_at_unix_secs: u64,
+    candidate: Option<WifBillingBackfill<'_>>,
 ) -> StorageResult<()> {
+    let stop = candidate.map(|candidate| candidate.stop);
     if stop.is_some_and(|stop| {
         stop.upstream_id != id
             || stop.revision != expected_revision
@@ -223,9 +223,10 @@ pub(crate) async fn finish_wif_billing_backfill(
             reason: "backfill requires a billing stop for the specified upstream revision".into(),
         });
     }
-    let observed = super::u64_to_i64(observed_at_unix_secs, "WIF billing observation")?;
-    let observed_ms = observed.saturating_mul(1_000);
-    let next_second_ms = observed_ms.saturating_add(1_000);
+    let observed_ms = super::u64_to_i64(
+        candidate.map_or(0, |candidate| candidate.observed_at_unix_ms),
+        "WIF billing observation",
+    )?;
     let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
     let identity: Option<i64> = sqlx::query_scalar(
         "SELECT billing_identity_revision FROM upstream_spec_v1
@@ -255,16 +256,13 @@ pub(crate) async fn finish_wif_billing_backfill(
          )
          SELECT upstream_id, 'billing', $3, $4, 0,
                 clock_timestamp() + $5::BIGINT * INTERVAL '1 second',
-                to_timestamp($6::BIGINT::DOUBLE PRECISION), $7
+                to_timestamp($6::BIGINT::DOUBLE PRECISION / 1000), $7
            FROM finished
-          WHERE $4::UUID IS NOT NULL AND $6 > ignore_through_unix_secs
+          WHERE $4::UUID IS NOT NULL AND $6::BIGINT / 1000 > ignore_through_unix_secs
             AND NOT EXISTS (
                 SELECT 1 FROM request_events_v1
-                 WHERE upstream_id = $1 AND list_ts_ms >= $9 AND list_status IS NOT NULL
-            ) AND NOT EXISTS (
-                SELECT 1 FROM request_events_v1
-                 WHERE upstream_id = $1 AND list_ts_ms >= $8 AND list_ts_ms < $9
-                   AND list_status BETWEEN 200 AND 299
+                 WHERE upstream_id = $1 AND (list_ts_ms, list_event_key) > ($6, $8)
+                   AND list_status IS NOT NULL
             )
          ON CONFLICT(upstream_id) DO NOTHING",
     )
@@ -273,10 +271,9 @@ pub(crate) async fn finish_wif_billing_backfill(
     .bind(stop.map(|stop| stop.model.as_str()))
     .bind(stop.map(|stop| stop.generation))
     .bind(delay_secs(API_KEY_STOP_FIRST_PROBE_DELAY_SECS))
-    .bind(observed)
-    .bind(stop.and_then(|stop| stop.billing_kind.as_deref()))
     .bind(observed_ms)
-    .bind(next_second_ms)
+    .bind(stop.and_then(|stop| stop.billing_kind.as_deref()))
+    .bind(candidate.map(|candidate| candidate.list_event_key))
     .execute(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;

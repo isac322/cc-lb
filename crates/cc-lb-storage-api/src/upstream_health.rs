@@ -205,6 +205,14 @@ pub struct WifBillingState {
     pub next_probe_at_unix_secs: Option<u64>,
 }
 
+/// Historical stop paired with the exact order of the request event that proved it.
+#[derive(Clone, Copy)]
+pub struct WifBillingBackfill<'a> {
+    pub stop: &'a ApiKeyStop,
+    pub observed_at_unix_ms: u64,
+    pub list_event_key: &'a str,
+}
+
 /// Result of one leased billing-recovery probe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKeyProbeOutcome {
@@ -271,8 +279,7 @@ pub trait UpstreamHealthStateStore: Send + Sync {
         &self,
         id: Uuid,
         expected_revision: u64,
-        stop: Option<&ApiKeyStop>,
-        observed_at_unix_secs: u64,
+        candidate: Option<WifBillingBackfill<'_>>,
     ) -> StorageResult<()>;
 
     /// History at or before this UNIX second predates recovery or the current billing identity.

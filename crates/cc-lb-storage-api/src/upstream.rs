@@ -502,9 +502,10 @@ pub trait UpstreamStore: Send + Sync {
         update: UpstreamUpdate,
     ) -> StorageResult<UpstreamRecord>;
     async fn set_status(&self, id: Uuid, status: UpstreamStatusUpdate) -> StorageResult<()>;
-    /// Clears a sticky WIF auth failure after a verified exchange at `expected_revision`.
-    /// Returns whether the failure was cleared and the spec revision advanced.
-    /// Keeps any billing stop and makes it due for recovery once enabled.
+    /// Applies a successful WIF recheck to the live credential at `expected_revision`.
+    /// Returns `true` when applied, including on healthy or disabled upstreams.
+    /// Advances the spec and WIF auth revisions, clears any terminal auth failure,
+    /// and makes any retained billing stop due for recovery once enabled.
     async fn clear_wif_credential_failure(
         &self,
         _id: Uuid,

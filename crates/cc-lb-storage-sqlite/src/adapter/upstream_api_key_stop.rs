@@ -8,7 +8,7 @@ use cc_lb_storage_api::upstream::{UpstreamStatusUpdate, WIF_RECONFIGURATION_REQU
 use cc_lb_storage_api::{
     API_KEY_STOP_FIRST_PROBE_DELAY_SECS, API_KEY_STOP_NOTIFY_PAYLOAD,
     API_KEY_STOP_PROBE_LEASE_SECS, ApiKeyProbeOutcome, ApiKeyStop, ApiKeyStopReason, ChangeChannel,
-    StorageError, StorageResult, WifBillingState,
+    StorageError, StorageResult, WifBillingBackfill, WifBillingState,
 };
 use sqlx::Row;
 use uuid::Uuid;
@@ -241,10 +241,10 @@ pub(crate) async fn finish_wif_billing_backfill(
     storage: &SqliteStorage,
     id: Uuid,
     expected_revision: u64,
-    stop: Option<&ApiKeyStop>,
-    observed_at_unix_secs: u64,
+    candidate: Option<WifBillingBackfill<'_>>,
 ) -> StorageResult<()> {
-    if stop.is_some_and(|stop| {
+    if candidate.is_some_and(|candidate| {
+        let stop = candidate.stop;
         stop.upstream_id != id
             || stop.revision != expected_revision
             || stop.reason != ApiKeyStopReason::Billing
@@ -254,7 +254,10 @@ pub(crate) async fn finish_wif_billing_backfill(
             reason: "backfill requires a billing stop for the specified upstream revision".into(),
         });
     }
-    let observed = super::upstreams::u64_to_i64(observed_at_unix_secs, "WIF billing observation")?;
+    let observed_ms = super::upstreams::u64_to_i64(
+        candidate.map_or(0, |candidate| candidate.observed_at_unix_ms),
+        "WIF billing observation",
+    )?;
     let mut tx = begin_immediate(storage.pool()).await?;
     let id = id.to_string();
     let cutoff: Option<i64> = sqlx::query_scalar(
@@ -273,10 +276,11 @@ pub(crate) async fn finish_wif_billing_backfill(
     .await
     .map_err(map_sqlx_error)?;
     let mut changed = false;
-    if let Some(stop) = stop.filter(|_| cutoff.is_some_and(|cutoff| observed > cutoff)) {
+    if let Some(candidate) =
+        candidate.filter(|_| cutoff.is_some_and(|cutoff| observed_ms / 1_000 > cutoff))
+    {
+        let stop = candidate.stop;
         let now = now_ms(storage);
-        let observed_ms = observed.saturating_mul(1_000);
-        let next_second_ms = observed_ms.saturating_add(1_000);
         changed = sqlx::query(
             "INSERT INTO upstream_api_key_stop_v1 (
                  upstream_id, reason, model, generation, failures, next_probe_at_ms,
@@ -285,11 +289,8 @@ pub(crate) async fn finish_wif_billing_backfill(
              SELECT ?1, 'billing', ?2, ?3, 0, ?4, ?5, ?6, ?7
               WHERE NOT EXISTS (
                   SELECT 1 FROM request_events_v1
-                   WHERE upstream_id = ?1 AND list_ts_ms >= ?8 AND list_status IS NOT NULL
-              ) AND NOT EXISTS (
-                  SELECT 1 FROM request_events_v1
-                   WHERE upstream_id = ?1 AND list_ts_ms >= ?5 AND list_ts_ms < ?8
-                     AND list_status BETWEEN 200 AND 299
+                   WHERE upstream_id = ?1 AND (list_ts_ms, list_event_key) > (?5, ?8)
+                     AND list_status IS NOT NULL
               )
              ON CONFLICT(upstream_id) DO NOTHING",
         )
@@ -300,7 +301,7 @@ pub(crate) async fn finish_wif_billing_backfill(
         .bind(observed_ms)
         .bind(now)
         .bind(stop.billing_kind.as_deref())
-        .bind(next_second_ms)
+        .bind(candidate.list_event_key)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?

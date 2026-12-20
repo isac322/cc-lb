@@ -857,6 +857,7 @@ mod tests {
                 upstream_error_code: Some(code.to_owned()),
                 upstream_error_message: Some(message.to_owned()),
                 observed_at_unix_ms: 1,
+                list_event_key: "request-event".to_owned(),
             };
         for (kind, outcome, expected) in [
             (
