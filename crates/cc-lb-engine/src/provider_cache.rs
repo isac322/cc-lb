@@ -154,6 +154,13 @@ fn analyze_openai(
     if requested_mode || count > 0 {
         return Some(unknown_openai(scope, "unsupported_older_explicit"));
     }
+    legacy_implicit_cache(body, scope)
+}
+
+pub(crate) fn legacy_implicit_cache(
+    body: &Value,
+    scope: Option<String>,
+) -> Option<RequestNativeCacheObservation> {
     let retention_secs = crate::cache_keepalive::openai::legacy_retention_secs(body)?;
     Some(RequestNativeCacheObservation {
         provider: "openai".to_owned(),
