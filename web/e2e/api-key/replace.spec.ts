@@ -2,6 +2,7 @@
 // (UI-R-01, UI-R-02) and its save-time outcomes (UI-D-33, UI-D-34).
 
 import type { ApiKeyAccess, Upstream } from '../../src/lib/api';
+import { uiSdkFor } from '../ui-sdk';
 import {
   apiKey,
   currentRailStep,
@@ -178,6 +179,11 @@ test('UI-R-02: Replace from the bound-key usage nudge (FX-PW)', async ({
   await expect(dialog.locator('ol[aria-label="Steps"] li')).toHaveCount(3);
   // A bound key has no chosen workspace to carry over: pick one explicitly.
   await expect(dialog.getByRole('button', { name: 'Continue' })).toBeDisabled();
+  const sdk = uiSdkFor(page);
+  const next = { component: 'button', label: 'Continue' };
+  await expect.poll(() => sdk.read(next)).toMatchObject([{ disabled: true }]);
+  expect(await sdk.act({ target: next, action: 'press' })).toEqual({ ok: false, reason: 'action-refused' });
+  await expect(dialog.getByRole('heading', { name: 'Pick a workspace' })).toBeVisible();
   await dialog.getByRole('combobox', { name: 'Workspace' }).click();
   await page.getByRole('option', { name: /Production/ }).click();
   await routeEnvelope(PREFLIGHT, 200, orgSelected('ok'), 'POST');

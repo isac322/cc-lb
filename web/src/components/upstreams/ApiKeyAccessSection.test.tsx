@@ -7,7 +7,6 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
@@ -33,6 +32,7 @@ import {
   pendingQuery,
   successQuery,
 } from '../../lib/test-utils/hook-results';
+import { createSdkTestAgent, createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { ApiKeyAccessSection } from './ApiKeyAccessSection';
 import { ApiUsageCard } from './ApiUsageCard';
 
@@ -485,6 +485,7 @@ describe('UI-AC-07 Workspace row states', () => {
 
 describe('UI-AC-08 Change workspace from the list', () => {
   test('pick another, Save re-probes, toast with Undo re-PUTs the previous id', async () => {
+    const user = createSdkUser();
     const success = vi.spyOn(toast, 'success');
     const mutate = vi.fn(
       succeedWith({ ...upstreamWith(FULL), spec_revision: 8 }),
@@ -496,6 +497,7 @@ describe('UI-AC-08 Change workspace from the list', () => {
         workspaces: [
           { id: 'wrkspc_01PreviewProd7c1e', name: 'Production' },
           { id: 'wrkspc_01Staging0b0b', name: 'Staging' },
+          { id: 'wrkspc_01Sandbox0c0c', name: 'Sandbox' },
         ],
       }),
     );
@@ -503,10 +505,13 @@ describe('UI-AC-08 Change workspace from the list', () => {
     fireEvent.click(
       within(section).getByRole('button', { name: 'Change workspace' }),
     );
-    const user = userEvent.setup();
-    await user.click(
-      within(section).getByRole('combobox', { name: 'Workspace' }),
-    );
+    const picker = within(section).getByRole('combobox', { name: 'Workspace' });
+    await user.sdk.act([
+      { ref: 'Workspace', action: 'setValue', args: ['wrkspc_01Sandbox0c0c'] },
+    ]);
+    expect(picker.textContent).toContain('Sandbox');
+    expect(mutate).not.toHaveBeenCalled();
+    await user.click(picker);
     await user.click(await screen.findByRole('option', { name: /Staging/ }));
     fireEvent.click(within(section).getByRole('button', { name: 'Save' }));
 
@@ -818,7 +823,8 @@ describe('UI-AC-12 / UI-AC-13 Usage data modes and tones', () => {
     }
   });
 
-  test('the error nudge hides its Re-check link while a re-check is pending', () => {
+  test('the error nudge hides its Re-check link while a re-check is pending', async () => {
+    const agent = createSdkTestAgent();
     vi.mocked(queries.useRecheckApiKey).mockReturnValue(
       pendingMutation('upstream-api-key', { mutate: recheckMutate }),
     );
@@ -828,6 +834,17 @@ describe('UI-AC-12 / UI-AC-13 Usage data modes and tones', () => {
     expect(
       within(usage).queryByRole('button', { name: 'Re-check' }),
     ).toBeNull();
+    expect(agent.snapshot()).toContainEqual(
+      expect.objectContaining({
+        component: 'button',
+        label: 'Checking…',
+        disabled: true,
+      }),
+    );
+
+    await agent.act([{ ref: 'Replace key', action: 'press' }]);
+    expect(onReplace).toHaveBeenCalledTimes(1);
+    expect(recheckMutate).not.toHaveBeenCalled();
   });
 
   test('every degraded mode has exactly one "→" nudge', () => {

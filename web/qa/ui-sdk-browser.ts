@@ -1,5 +1,6 @@
 import type { BrowserContext, Page } from '@playwright/test';
 import { type AgentComponent, createAgent } from '@ui-sdk/core/agent';
+import type { ObservedChange } from '@ui-sdk/core/observe';
 
 export const UI_SDK_QA_OUT_DIR = 'node_modules/.cache/cc-lb-ui-sdk-qa';
 
@@ -36,8 +37,11 @@ export type UiSdkActionResult =
   | { ok: true }
   | { ok: false; reason: 'unavailable' | 'ambiguous-target' | 'action-refused' };
 
+type UiSdkChange = Pick<ObservedChange, 'ref' | 'component' | 'key' | 'source' | 'reason'>;
+
 type BrowserBridge = {
   observe(): UiSdkObservation;
+  changes(): UiSdkChange[];
   read(target: UiSdkTarget): Promise<UiSdkControl[]>;
   act(input: UiSdkAction): Promise<UiSdkActionResult>;
 };
@@ -79,7 +83,15 @@ export function startUiSdkBrowser() {
       Object.entries(state ?? {}).every(([name, value]) => Object.is(control[name], value)),
     );
   };
+  // Keep only SDK metadata for this document. Labels, values and row text may
+  // contain credentials and must never reach a test report.
+  const changes: UiSdkChange[] = [];
+  agent.subscribe(({ ref, component, key, source, reason }) => {
+    if (changes.length === 100) changes.shift();
+    changes.push({ ref, component, key, source, reason });
+  });
   const bridge: BrowserBridge = {
+    changes: () => changes.slice(),
     observe() {
       const counts: UiSdkObservation = Object.create(null);
       for (const control of agent.snapshot()) {
@@ -176,6 +188,7 @@ export function installUiSdkBrowser(context: BrowserContext) {
 export function uiSdkFor(page: Page) {
   return {
     available: () => page.evaluate(() => Boolean((window as BridgeWindow).__ccLbQaUiSdk)),
+    changes: () => page.evaluate(() => (window as BridgeWindow).__ccLbQaUiSdk?.changes() ?? []),
     observe: () => page.evaluate(() => (window as BridgeWindow).__ccLbQaUiSdk?.observe() ?? {}),
     read: (target: UiSdkTarget) => page.evaluate((selector) => {
       return (window as BridgeWindow).__ccLbQaUiSdk?.read(selector) ?? [];

@@ -191,6 +191,13 @@ for (const theme of ['light', 'dark']) {
       await page.getByRole('button', { name: 'Remove harness filter' }).click();
       await expect(legacyRow).toBeVisible();
       if (width === 1440 && theme === 'dark') {
+        const harness = { component: 'select', label: 'Harness' };
+        expect(await sdk.act({ target: harness, action: 'setValue', args: ['codex'] })).toEqual({ ok: true });
+        await expect(legacyRow).toHaveCount(0);
+        await expect(codexRow).toBeVisible();
+        await expect.poll(() => hasLogsFilters(page, `${logsFilters}&harness=codex`)).toBe(true);
+        await page.getByRole('button', { name: 'Remove harness filter' }).click();
+        await expect(legacyRow).toBeVisible();
         await page.getByRole('combobox', { name: 'Session', exact: true }).click();
         await Promise.all([
           page.waitForRequest((request) => {

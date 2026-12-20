@@ -114,12 +114,13 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
     await page.goto('/upstreams');
     await page.getByRole('button', { name: 'Add upstream' }).first().click();
     const dialog = page.getByRole('dialog', { name: 'New upstream' });
-    const readWizard = () =>
-      uiSdkFor(page).read({
-        component: 'dialog',
-        label: 'New upstream',
-        state: { open: true },
-      });
+    const sdk = uiSdkFor(page);
+    const wizard = {
+      component: 'dialog',
+      label: 'New upstream',
+      state: { open: true },
+    };
+    const readWizard = () => sdk.read(wizard);
     await expect(
       dialog.getByRole('heading', { name: 'Choose provider' }),
     ).toBeVisible();
@@ -127,6 +128,28 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
     await expect(
       dialog.getByRole('heading', { name: 'How to connect' }),
     ).toBeVisible();
+
+    if (width === 1440) {
+      // Cancel a draft before entering a credential, then start fresh.
+      const controls = await readWizard();
+      expect(controls).toMatchObject([{ open: true }]);
+      const ref = controls[0]!.ref;
+      expect(await sdk.act({
+        target: { ...wizard, ref },
+        action: 'setOpen',
+        args: [false],
+      })).toEqual({ ok: true });
+      await expect(dialog).toBeHidden();
+      await expect.poll(readWizard).toHaveLength(0);
+      expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+        ref, component: 'dialog', key: 'open', source: 'agent',
+      }));
+      expect(created).toHaveLength(2);
+      expect(installs).toHaveLength(2);
+      await page.getByRole('button', { name: 'Add upstream' }).first().click();
+      await expect(dialog.getByRole('heading', { name: 'Choose provider' })).toBeVisible();
+      await dialog.getByRole('button', { name: /OpenAI/ }).click();
+    }
     await dialog.getByRole('button', { name: /API key.*OpenAI Platform/ }).click();
     await expect(dialog).toContainText('https://api.openai.com');
     await dialog

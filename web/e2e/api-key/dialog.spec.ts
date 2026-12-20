@@ -497,9 +497,28 @@ test.describe('workspace step and Finish', () => {
     const sdk = uiSdkFor(page);
     const workspaceSelect = { component: 'select', label: 'Workspace' };
     await dialog.getByRole('combobox', { name: 'Workspace' }).click();
-    await expect
-      .poll(() => sdk.read({ ...workspaceSelect, state: { open: true } }))
-      .toHaveLength(1);
+    const readOpenWorkspace = () =>
+      sdk.read({ ...workspaceSelect, state: { open: true } });
+    await expect.poll(readOpenWorkspace).toHaveLength(1);
+    const controls = await readOpenWorkspace();
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...workspaceSelect, ref },
+      action: 'setOpen',
+      args: [false],
+    })).toEqual({ ok: true });
+    await expect(page.getByRole('option', { name: /Production/ })).toBeHidden();
+    await expect(continueButton).toBeDisabled();
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'select', key: 'open', source: 'agent',
+    }));
+
+    expect(await sdk.act({
+      target: { ...workspaceSelect, ref },
+      action: 'setOpen',
+      args: [true],
+    })).toEqual({ ok: true });
+    await expect.poll(readOpenWorkspace).toHaveLength(1);
     await page.getByRole('option', { name: /Production/ }).click();
     await expect
       .poll(() =>

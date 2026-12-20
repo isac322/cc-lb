@@ -40,9 +40,10 @@ test('browser recorder exports SDK counts without widening the request window', 
   await page.goto('/plugins');
 
   const sdk = uiSdkFor(page);
-  expect(await sdk.available(), 'UI SDK QA bridge was not installed').toBe(true);
   const retry = { component: 'button', label: 'Retry' };
   await expect(page.getByRole('alert')).toContainText('Could not load plugin library');
+  // The QA module loads asynchronously before React mounts.
+  expect(await sdk.available(), 'UI SDK QA bridge was not installed').toBe(true);
   await expect.poll(() => sdk.read(tabs)).toHaveLength(1);
   await expect.poll(() => sdk.read(retry)).toHaveLength(1);
   expect(await page.evaluate(async (url) => (await fetch(url)).status, registryRoute)).toBe(503);

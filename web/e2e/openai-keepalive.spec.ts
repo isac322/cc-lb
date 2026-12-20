@@ -213,16 +213,21 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await expect(
       page.getByRole('dialog', { name: /Cache keepalive settings/i }),
     ).toBeVisible();
-    await expect(
-      page.getByRole('switch', {
-        name: 'OpenAI Responses GPT-5.6+ keepalive',
-      }),
-    ).toBeVisible();
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'switch',
-      label: 'OpenAI Responses GPT-5.6+ keepalive',
-      state: { checked: false },
-    })).toHaveLength(1);
+    const target = { component: 'switch', label: 'OpenAI Responses GPT-5.6+ keepalive' };
+    const openaiKeepalive = page.getByRole('switch', { name: target.label });
+    await expect(openaiKeepalive).toBeVisible();
+    const sdk = uiSdkFor(page);
+    await expect.poll(() => sdk.read({ ...target, state: { checked: false } })).toHaveLength(1);
+    if (viewport.width === 1440) {
+      const [control] = await sdk.read(target);
+      expect(await sdk.act({ target, action: 'setChecked', args: [true] })).toEqual({ ok: true });
+      await expect(openaiKeepalive).toBeChecked();
+      await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ ref: control.ref, component: 'switch', key: 'checked', source: 'agent' }),
+      ]));
+      expect(await sdk.act({ target, action: 'setChecked', args: [false] })).toEqual({ ok: true });
+      await expect(openaiKeepalive).not.toBeChecked();
+    }
     await page.keyboard.press('Escape');
 
     await page.getByRole('button', { name: 'Sessions' }).click();

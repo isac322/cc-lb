@@ -178,7 +178,8 @@ test('defaults to Federation when a working enabled issuer and rule exist', () =
   expect(screen.getByText('Federation Issuer')).toBeDefined();
 });
 
-test('supports inline Proxy Origin editing: allows LAN HTTP in Static mode, enforces HTTPS/loopback in Federation mode, and resets cleanly', () => {
+test('supports inline Proxy Origin editing: allows LAN HTTP in Static mode, enforces HTTPS/loopback in Federation mode, and resets cleanly', async () => {
+  const { sdk } = createSdkUser();
   vi.mocked(queries.useFederationIssuers).mockReturnValue({
     data: { issuers: [ISSUER] },
     isPending: false,
@@ -210,6 +211,17 @@ test('supports inline Proxy Origin editing: allows LAN HTTP in Static mode, enfo
   fireEvent.click(screen.getByRole('radio', { name: 'Static proxy key' }));
   expect(screen.queryByText('Fix invalid input before copying')).toBeNull();
   expect(screen.getByText('http://192.168.1.50:8080/anthropic')).toBeDefined();
+
+  const [auth] = await sdk.query({
+    kind: 'radio',
+    text: 'Authentication method',
+  });
+  expect(auth).toMatchObject({
+    value: 'static',
+    actions: expect.arrayContaining(['setValue']),
+  });
+  await sdk.act([{ ref: auth!.ref, action: 'setValue', args: ['federation'] }]);
+  expect(screen.getByText('Fix invalid input before copying')).toBeDefined();
 
   // Reset restores browser default origin.
   fireEvent.click(within(inline).getByRole('button', { name: 'Reset' }));

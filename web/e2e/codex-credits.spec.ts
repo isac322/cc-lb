@@ -120,6 +120,25 @@ for (const theme of ['dark', 'light'] as const) {
             fullPage: true,
           });
 
+          if (theme === 'dark' && width === 1440 && scenario.name === 'available') {
+            const sdk = uiSdkFor(page);
+            const range = { component: 'radio', label: 'Quota history range' };
+            const creditHistory = page.waitForResponse((response) => {
+              const url = new URL(response.url());
+              return url.pathname === '/admin/v1/subscription-quotas/credit-history' &&
+                url.searchParams.get('upstream_ids') === ID &&
+                url.searchParams.get('relative_range_secs') === '21600';
+            });
+            expect(await sdk.act({
+              target: range,
+              action: 'setValue',
+              args: ['6h'],
+            })).toEqual({ ok: true });
+            expect((await creditHistory).status()).toBe(200);
+            await expect(history.getByRole('radio', { name: '6h', exact: true })).toBeChecked();
+            await expect(facts).toHaveText(scenario.reading);
+          }
+
           await page.goto('/upstreams');
           const row = page.getByRole('list', { name: 'Upstreams', exact: true })
             .getByRole('button', { name: /Codex credit fixture/ });

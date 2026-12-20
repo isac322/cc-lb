@@ -921,6 +921,33 @@ for (const width of widths) {
               await screenshot('-command-palette');
               await page.keyboard.press('Escape');
               await expect(palette).toBeHidden();
+
+              if (isCandidate) {
+                // Exercise the same menu by SDK after the visual checkpoints,
+                // without changing the theme or any request parameters.
+                const sdk = uiSdkFor(page);
+                const target = { component: 'menu', label: `Theme: ${label}` };
+                const [menu] = await sdk.read({ ...target, state: { open: false } });
+                expect(menu.actions).toContain('setOpen');
+                const { ref } = menu;
+                expect(await sdk.act({ target: { ...target, ref }, action: 'setOpen', args: [true] }))
+                  .toEqual({ ok: true });
+                await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+                await expectSdkOpen(page, 'menu', target.label);
+                await expect(page.getByRole('menuitemradio', { name: label, exact: true }))
+                  .toHaveAttribute('aria-checked', 'true');
+                expect(await sdk.act({ target: { ...target, ref }, action: 'setOpen', args: [false] }))
+                  .toEqual({ ok: true });
+                await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+                await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+                const openChanges = (await sdk.changes()).filter((change) =>
+                  change.ref === ref && change.component === 'menu' && change.key === 'open');
+                expect(openChanges.slice(-3).map(({ source, reason }) => [source, reason])).toEqual([
+                  ['keyboard', 'escape-key'],
+                  ['agent', 'imperative'],
+                  ['agent', 'imperative'],
+                ]);
+              }
             });
           };
 

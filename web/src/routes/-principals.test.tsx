@@ -22,7 +22,11 @@ import {
   pendingQuery,
   successQuery,
 } from '../lib/test-utils/hook-results';
-import { createSdkUser, focusSdk } from '../lib/test-utils/ui-sdk';
+import {
+  createSdkTestAgent,
+  createSdkUser,
+  focusSdk,
+} from '../lib/test-utils/ui-sdk';
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
 import { ApiKeysCard, Route, RouterSlotEditor } from './principals';
 
@@ -487,6 +491,49 @@ test('principal detail follows thin identity record reading order and opens Poli
   // Policy drawer mounts Router & Shape on demand.
   fireEvent.click(screen.getByTestId('open-policy-drawer'));
   expect(cardNamed('Shape').getByText('None')).toBeDefined();
+});
+
+test('changing principal usage range through the SDK keeps the query scoped to that principal', async () => {
+  const sdk = createSdkTestAgent();
+  vi.mocked(previewControls.useProviderScope).mockReturnValue({
+    previewProviders: undefined,
+    scope: 'all',
+    providers: undefined,
+  });
+  window.localStorage.setItem('cclb.timeRange', '7d');
+  renderPrincipalDetail();
+
+  const [range] = await sdk.query({ kind: 'radio', text: 'Usage time range' });
+  expect(range).toMatchObject({
+    value: '7d',
+    actions: expect.arrayContaining(['setValue']),
+  });
+  expect(queries.useUsage).toHaveBeenCalledWith(
+    '7d',
+    'hour',
+    'provider',
+    undefined,
+    'totals',
+    { providers: undefined, principalId: 'p-1' },
+  );
+
+  await sdk.act([{ ref: range!.ref, action: 'setValue', args: ['1h'] }]);
+
+  const group = screen.getByRole('radiogroup', { name: 'Usage time range' });
+  expect(
+    within(group)
+      .getByRole('radio', { name: '1h' })
+      .getAttribute('aria-checked'),
+  ).toBe('true');
+  expect(window.localStorage.getItem('cclb.timeRange')).toBe('1h');
+  expect(queries.useUsage).toHaveBeenCalledWith(
+    '1h',
+    'minute',
+    'provider',
+    undefined,
+    'totals',
+    { providers: undefined, principalId: 'p-1' },
+  );
 });
 
 const subscriptionPlugin = {

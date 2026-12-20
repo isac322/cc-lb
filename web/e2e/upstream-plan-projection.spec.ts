@@ -177,6 +177,8 @@ for (const viewport of [
     await expect(row(LATE_ID).getByText('Subscription', { exact: true })).toBeVisible();
     expect(metadataGets).toEqual([]);
 
+    const sdk = uiSdkFor(page);
+    const searchTarget = { component: 'input', label: 'Search upstreams' };
     const search = page.getByPlaceholder('Search upstreams', { exact: true });
     await search.fill('ChatGPT Pro 200');
     await expect(list.getByRole('button')).toHaveCount(1);
@@ -194,13 +196,33 @@ for (const viewport of [
     await expect(search).toHaveValue(LATE_PLAN);
     expect(metadataGets).toEqual([]);
 
+    const searchControls = await sdk.read(searchTarget);
+    expect(searchControls).toMatchObject([
+      { actions: expect.arrayContaining(['setValue']) },
+    ]);
+    const ref = searchControls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...searchTarget, ref },
+      action: 'setValue',
+      args: ['ChatGPT Pro 200'],
+    })).toEqual({ ok: true });
+    await expect(search).toHaveValue('ChatGPT Pro 200');
+    await expect(row(REGULAR_ID)).toBeVisible();
+    await expect(row(LATE_ID)).toHaveCount(0);
+    await expect(list.getByRole('button')).toHaveCount(1);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'input', key: 'value', source: 'agent',
+    }));
+    await search.fill(LATE_PLAN);
+    await expect(row(LATE_ID).getByText(LATE_PLAN, { exact: true })).toBeVisible();
+    expect(metadataGets).toEqual([]);
+
     if (mobile) {
       await page.getByRole('button', { name: 'Open command palette' }).click();
     } else {
       await page.keyboard.press('Control+k');
     }
     const palette = page.getByRole('dialog', { name: 'Command palette' });
-    const sdk = uiSdkFor(page);
     const openPalette = {
       component: 'dialog',
       label: 'Command palette',

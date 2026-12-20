@@ -109,6 +109,15 @@ test('errors pages contain matching rows even behind newer successes', async ({
   await expect.poll(nextPage).toMatchObject([{ actions: [], disabled: true }]);
   await page.screenshot({ path: testInfo.outputPath('errors-second-page.png') });
 
+  const sdk = uiSdkFor(page);
+  const previous = { component: 'button', label: 'Previous page' };
+  await expect(pagination.getByRole('button', { name: previous.label })).toBeEnabled();
+  expect(await sdk.act({ target: previous, action: 'press' })).toEqual({ ok: true });
+  await expect(pagination).toContainText('Showing 1–50 of 51');
+  await expect(page.getByRole('row')).toHaveCount(51);
+  await expect.poll(() => sdk.read(previous)).toMatchObject([{ actions: [], disabled: true }]);
+  await expect.poll(nextPage).toMatchObject([{ actions: expect.arrayContaining(['press']) }]);
+
   errors.unshift({
     event_id: 'new-error',
     request_id: 'new-error',

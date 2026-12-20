@@ -1,6 +1,8 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, render, screen } from '@testing-library/react';
+import { type ObservedChange, observe } from '@ui-sdk/core/observe';
+import { checkPattern } from '@ui-sdk/core/testing';
 import { useState } from 'react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { createSdkTestAgent, createSdkUser } from '../../lib/test-utils/ui-sdk';
 import { ToggleSwitch } from './primitives';
 
@@ -31,6 +33,19 @@ function assertOnlyCheckbox(container: HTMLElement, form: HTMLFormElement) {
   const inputs = container.querySelectorAll('input[type="checkbox"]');
   expect(inputs).toHaveLength(1);
   expect(inputs.item(0)).toBe(control);
+}
+
+function watchCheckedChanges() {
+  const changes: Array<Pick<ObservedChange, 'reason' | 'source' | 'value'>> =
+    [];
+  onTestFinished(
+    observe(({ component, key, reason, source, value }) => {
+      if (component === 'switch' && key === 'checked') {
+        changes.push({ reason, source, value });
+      }
+    }),
+  );
+  return changes;
 }
 
 describe('ToggleSwitch', () => {
@@ -102,6 +117,25 @@ describe('ToggleSwitch', () => {
     expect(changes.mock.calls).toEqual([[true], [false]]);
   });
 
+  it('follows the native checkbox keyboard pattern and identifies its source', async () => {
+    const observed = watchCheckedChanges();
+    render(<ToggleSwitch label={label} />);
+    const control = checkbox();
+
+    await checkPattern(control, 'checkbox');
+    expect(control.checked).toBe(false);
+    expect(observed).toEqual([
+      { reason: 'press', source: 'keyboard', value: true },
+      { reason: 'press', source: 'keyboard', value: false },
+    ]);
+
+    act(() => control.click());
+    expect(control.checked).toBe(true);
+    expect(observed.slice(2)).toEqual([
+      { reason: 'press', source: 'programmatic', value: true },
+    ]);
+  });
+
   it('emits only one native change from the named checkbox per activation', async () => {
     const user = createSdkUser();
     const changeTargets: (EventTarget | null)[] = [];
@@ -151,6 +185,11 @@ describe('ToggleSwitch', () => {
     expect(control.checked).toBe(true);
     expect([...new FormData(form)]).toEqual([['digest', 'on']]);
 
+    await act(async () => form.reset());
+    expect(control.checked).toBe(true);
+    expect([...new FormData(form)]).toEqual([['digest', 'on']]);
+    expect(changes.mock.calls).toEqual([[true]]);
+
     rerender(formWithSwitch(true, true));
     expect(control.disabled).toBe(true);
     await user.click(screen.getByText(label));
@@ -171,6 +210,112 @@ describe('ToggleSwitch', () => {
     await user.keyboard(' ');
     expect(control.checked).toBe(true);
     expect(changes.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it('honors cancellation before mirroring an external form reset to the SDK', async () => {
+    const observed = watchCheckedChanges();
+    const user = createSdkUser();
+    const onChange = vi.fn();
+    const onNativeChange = vi.fn();
+    const onNativeInput = vi.fn();
+    const fixture = (defaultChecked?: boolean) => (
+      <>
+        <form aria-label="Notifications" id="notifications" />
+        <ToggleSwitch
+          form="notifications"
+          label={label}
+          name="digest"
+          defaultChecked={defaultChecked}
+          onChange={onChange}
+        />
+      </>
+    );
+    const { rerender } = render(fixture(true));
+    const form = notificationForm();
+    const control = checkbox();
+    form.addEventListener('reset', (event) => event.preventDefault(), {
+      once: true,
+    });
+    control.addEventListener('change', onNativeChange);
+    control.addEventListener('input', onNativeInput);
+
+    await user.click(screen.getByText(label));
+    expect(control.checked).toBe(false);
+    expect(observed).toHaveLength(1);
+    await act(async () => form.reset());
+    expect([...new FormData(form)]).toEqual([]);
+    expect(await user.sdk.query({ kind: 'switch', text: label })).toEqual([
+      expect.objectContaining({ checked: false }),
+    ]);
+    expect(observed).toHaveLength(1);
+
+    await act(async () => form.reset());
+    expect(control.checked).toBe(true);
+    expect([...new FormData(form)]).toEqual([['digest', 'on']]);
+    expect(await user.sdk.query({ kind: 'switch', text: label })).toEqual([
+      expect.objectContaining({ checked: true }),
+    ]);
+
+    rerender(fixture());
+    await act(async () => form.reset());
+    expect(control.checked).toBe(false);
+    expect([...new FormData(form)]).toEqual([]);
+    expect(await user.sdk.query({ kind: 'switch', text: label })).toEqual([
+      expect.objectContaining({ checked: false }),
+    ]);
+    expect(observed.slice(1)).toEqual([
+      { reason: 'reset', source: 'programmatic', value: true },
+      { reason: 'reset', source: 'programmatic', value: false },
+    ]);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onNativeChange).toHaveBeenCalledTimes(1);
+    expect(onNativeInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks native and SDK activation inside a disabled fieldset', async () => {
+    const observed = watchCheckedChanges();
+    const user = createSdkUser();
+    const onChange = vi.fn();
+    const fixture = (disabled: boolean) => (
+      <form aria-label="Notifications">
+        <button type="button">Previous setting</button>
+        <fieldset disabled={disabled}>
+          <ToggleSwitch label={label} name="digest" onChange={onChange} />
+        </fieldset>
+        <button type="button">Next setting</button>
+      </form>
+    );
+    const { rerender } = render(fixture(true));
+    const form = notificationForm();
+    const control = checkbox();
+    const previous = screen.getByRole('button', { name: 'Previous setting' });
+    const next = screen.getByRole('button', { name: 'Next setting' });
+    const steps = [{ ref: label, action: 'setChecked', args: [true] }];
+
+    expect(control.matches(':disabled')).toBe(true);
+    await user.click(screen.getByText(label));
+    await user.click(previous);
+    await user.tab();
+    expect(document.activeElement).toBe(next);
+    const [disabled] = await user.sdk.query({ kind: 'switch', text: label });
+    expect(disabled.actions).not.toContain('setChecked');
+    await expect(user.sdk.act(steps)).rejects.toThrow(/takes no setChecked/);
+    expect(control.checked).toBe(false);
+    expect([...new FormData(form)]).toEqual([]);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(observed).toEqual([]);
+
+    rerender(fixture(false));
+    await user.click(previous);
+    await user.tab();
+    expect(document.activeElement).toBe(control);
+    await user.sdk.act(steps);
+    expect(control.checked).toBe(true);
+    expect([...new FormData(form)]).toEqual([['digest', 'on']]);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(observed).toEqual([
+      { reason: 'imperative', source: 'agent', value: true },
+    ]);
   });
 
   it('keeps the help button independent while the visible label still works', async () => {
@@ -209,6 +354,7 @@ describe('ToggleSwitch', () => {
   });
 
   it('reports an SDK setChecked outcome that agrees with the controlled checkbox and form', async () => {
+    const observed = watchCheckedChanges();
     const changes = vi.fn<(checked: boolean) => void>();
     const agent = createSdkTestAgent();
 
@@ -257,5 +403,8 @@ describe('ToggleSwitch', () => {
     expect(repeated.steps[0]?.changes ?? []).toEqual([]);
     expect(control.checked).toBe(true);
     expect(changes.mock.calls).toEqual([[true]]);
+    expect(observed).toEqual([
+      { reason: 'imperative', source: 'agent', value: true },
+    ]);
   });
 });

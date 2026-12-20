@@ -98,7 +98,7 @@ async function mockSettingsApi(page: Page) {
   });
 }
 
-for (const activation of ['first mouse click', 'keyboard activation'] as const) {
+for (const activation of ['first mouse click', 'keyboard activation', 'SDK activation'] as const) {
   test(`Settings downloads the validated draft on ${activation}`, async ({ page }) => {
     await mockSettingsApi(page);
     await page.goto('/settings?field=timeouts.upstream_total_secs');
@@ -130,9 +130,11 @@ for (const activation of ['first mouse click', 'keyboard activation'] as const) 
     const [request, file] = await Promise.all([
       page.waitForRequest((req) => new URL(req.url()).pathname === DOWNLOAD_PATH, { timeout: 5_000 }),
       page.waitForEvent('download', { timeout: 5_000 }),
-      activation === 'first mouse click'
-        ? page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
-        : download.press('Enter'),
+      activation === 'SDK activation'
+        ? sdk.act({ target: downloadButton, action: 'press' }).then(result => expect(result).toEqual({ ok: true }))
+        : activation === 'first mouse click'
+          ? page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+          : download.press('Enter'),
     ]);
     expect(request.method()).toBe('POST');
     expect(request.postDataJSON()).toEqual({ expected_revision: 2 });

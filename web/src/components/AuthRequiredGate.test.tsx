@@ -1,7 +1,16 @@
 // @vitest-environment jsdom
 import { QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, within } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { observe } from '@ui-sdk/core/observe';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
 import { qk } from '../lib/queries';
@@ -329,6 +338,16 @@ describe('AuthRequiredGate', () => {
 
   it('shows feedback when a submitted token is rejected', async () => {
     const user = createSdkUser();
+    const redactions: boolean[] = [];
+    onTestFinished(
+      observe((change) => {
+        if (change.component === 'input' && change.key === 'value') {
+          redactions.push(
+            change.value === '[redacted]' && change.previous === '[redacted]',
+          );
+        }
+      }),
+    );
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation(() => unauthorizedResponse('static_token')),
@@ -348,6 +367,13 @@ describe('AuthRequiredGate', () => {
     expect(signIn.disabled).toBe(true);
     await user.type(input, 'wrong-token');
     expect(signIn.disabled).toBe(false);
+    const [token] = await user.sdk.query({
+      kind: 'input',
+      text: 'Bearer token',
+    });
+    expect(token?.value === '[redacted]').toBe(true);
+    expect(redactions.length).toBeGreaterThan(0);
+    expect(redactions.every(Boolean)).toBe(true);
     await user.click(signIn);
 
     // The SDK also announces errors in a live region outside the gate.

@@ -15,6 +15,7 @@ import {
   type OrganizationMetadataInner,
   type Upstream,
 } from '../../../lib/api';
+import { createSdkTestAgent } from '../../../lib/test-utils/ui-sdk';
 import {
   AccountCard,
   DeviceCodePanel,
@@ -198,8 +199,10 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  // Flush jsdom's pending render before discarding its fake timer handle.
+  if (vi.isFakeTimers()) await vi.runOnlyPendingTimersAsync();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -477,6 +480,27 @@ describe('provider subscription OAuth flows', () => {
         /Configure oauth\.antigravity\.client_id and oauth\.antigravity\.client_secret/,
       ),
     ).toBeDefined();
+  });
+
+  test('SDK Back returns from credential choice without starting sign-in', async () => {
+    const agent = createSdkTestAgent();
+    const { dialog } = renderDialog({ mode: 'create' });
+    fireEvent.click(within(dialog()).getByRole('button', { name: /^OpenAI/ }));
+    expect(
+      within(dialog()).getByRole('button', { name: /Subscription/ }),
+    ).toBeDefined();
+
+    const [back] = await agent.query({ kind: 'button', text: 'Back' });
+    if (!back) throw new Error('Expected the SDK Back button');
+    await agent.act([{ ref: back.ref, action: 'press' }]);
+
+    expect(within(dialog()).getByText('Choose provider')).toBeDefined();
+    expect(
+      within(dialog()).queryByRole('button', { name: /Subscription/ }),
+    ).toBeNull();
+    expect(
+      calls.some(({ path }) => path === '/admin/v1/oauth/draft/start'),
+    ).toBe(false);
   });
 
   test('OpenAI browser sign-in accepts the pasted localhost callback URL', async () => {

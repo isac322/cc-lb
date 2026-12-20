@@ -720,5 +720,23 @@ test.describe('Router Pipeline', () => {
         .getByRole('radio', { name: /First eligible/ }),
     ).toBeChecked();
     await expect.poll(firstEligibleSelected).toHaveLength(1);
+
+    const terminal = { component: 'radio', label: 'When multiple upstreams qualify, pick' };
+    const [control] = await firstEligibleSelected();
+    const [agentResponse, result] = await Promise.all([
+      page.waitForResponse(
+        (response) => response.url().endsWith('/admin/v1/principals/principal-admin/router-terminal') &&
+          response.request().method() === 'PUT',
+      ),
+      sdk.act({ target: terminal, action: 'setValue', args: ['random'] }),
+    ]);
+    expect(result).toEqual({ ok: true });
+    expect(agentResponse.status()).toBe(200);
+    expect(await agentResponse.json()).toEqual({ strategy: 'random', revision: 3 });
+    await expect(termGroup.getByRole('radio', { name: /Random/ })).toBeChecked();
+    await expect.poll(() => sdk.read({ ...terminal, state: { value: 'random' } })).toHaveLength(1);
+    await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ref: control.ref, component: 'radio', key: 'value', source: 'agent' }),
+    ]));
   });
 });

@@ -424,10 +424,27 @@ test.describe('OAuth long-lived credential display', () => {
     ).toBeVisible();
     await expect(dialog.getByRole('button', { name: 'Connect' })).toBeVisible();
     await expect(dialog.getByText('mock-state-token')).toHaveCount(0);
-    await expect.poll(() => uiSdkFor(page).read({
+    const sdk = uiSdkFor(page);
+    const openWizard = {
       component: 'dialog',
       label: 'New upstream',
       state: { open: true },
-    })).toHaveLength(1);
+    };
+    await expect.poll(() => sdk.read(openWizard)).toHaveLength(1);
+    const controls = await sdk.read(openWizard);
+    const ref = controls[0]!.ref;
+    expect(await sdk.act({
+      target: { ...openWizard, ref },
+      action: 'setOpen',
+      args: [false],
+    })).toEqual({ ok: true });
+    await expect(dialog).toBeHidden();
+    await expect.poll(() => sdk.read(openWizard)).toHaveLength(0);
+    expect(await sdk.changes()).toContainEqual(expect.objectContaining({
+      ref, component: 'dialog', key: 'open', source: 'agent',
+    }));
+    await page.getByRole('button', { name: 'Add upstream' }).first().click();
+    await expect(dialog.getByRole('heading', { name: 'Choose provider' })).toBeVisible();
+    expect(draftStartRequests).toEqual([{ provider: 'anthropic' }]);
   });
 });

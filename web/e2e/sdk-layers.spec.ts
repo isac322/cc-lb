@@ -62,6 +62,19 @@ test('a Select stays usable above its drawer on a short phone viewport', async (
   await expect(drawer).toBeVisible();
   await expect(select).toHaveText('Reject the request');
 
+  const sdk = uiSdkFor(page);
+  const target = { component: 'select', label: 'Sampling controls' };
+  const [control] = await sdk.read(target);
+  expect(await sdk.act({ target, action: 'setOpen', args: [true] })).toEqual({ ok: true });
+  await expect(listbox).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(listbox).toBeHidden();
+  await expect(drawer).toBeVisible();
+  const changes = (await sdk.changes()).filter(change =>
+    change.ref === control.ref && change.key === 'open',
+  );
+  expect(changes.slice(-2).map(change => change.source)).toEqual(['agent', 'keyboard']);
+
   await select.click();
   await ignore.click();
   await expect(listbox).toBeHidden();

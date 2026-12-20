@@ -779,11 +779,15 @@ for (const route of [
     await page
       .getByRole('row', { name: 'View request evt-review', exact: true })
       .press('Enter');
-    await expect(page.getByRole('dialog', { name: 'Request detail' })).toBeVisible();
-    await expect.poll(() => uiSdkFor(page).read({
-      component: 'dialog',
-      label: 'Request detail',
-      state: { open: true },
-    })).toHaveLength(1);
+    const detail = page.getByRole('dialog', { name: 'Request detail' });
+    await expect(detail).toBeVisible();
+    const sdk = uiSdkFor(page);
+    const dialog = { component: 'dialog', label: 'Request detail', state: { open: true } };
+    await expect.poll(() => sdk.read(dialog)).toHaveLength(1);
+    const url = page.url();
+    expect(await sdk.act({ target: dialog, action: 'setOpen', args: [false] })).toEqual({ ok: true });
+    await expect(detail).toBeHidden();
+    await expect.poll(() => sdk.read(dialog)).toHaveLength(0);
+    await expect(page).toHaveURL(url);
   });
 }

@@ -1,7 +1,6 @@
 import { act } from '@testing-library/react';
 import userEvent, { type Options } from '@testing-library/user-event';
 import { type AgentStep, createAgent } from '@ui-sdk/core/agent';
-import { settle } from '@ui-sdk/core/testing';
 
 // Directed gestures use user-event; semantic actions share the test's agent.
 export function createSdkUser(options?: Options) {
@@ -16,22 +15,6 @@ export function focusSdk(element: HTMLElement): void {
   }
 }
 
-// SDK settling waits for a timer and animation frames. Use real timers or
-// advance the fake clock while the returned promise is pending.
-export async function settleSdk(): Promise<void> {
-  await act(settle);
-}
-
-// Open popups first; the menu check activates an item.
-export { checkPattern as checkSdkPattern } from '@ui-sdk/core/testing';
-
-type ReadQuery = {
-  text?: string;
-  within?: string;
-  kind?: string;
-  from?: number;
-};
-
 let currentSession: SdkTestSession | undefined;
 
 export function startSdkTestSession(): () => void {
@@ -42,7 +25,18 @@ export function startSdkTestSession(): () => void {
   currentSession = session;
   return () => {
     try {
-      session.finish();
+      let kinds: Set<string> | undefined;
+      for (const { component, offPage } of session.snapshot()) {
+        if (!offPage && component !== 'closed' && component !== 'more') {
+          kinds ??= new Set();
+          kinds.add(component);
+        }
+      }
+      if (kinds) {
+        throw new Error(
+          `UI SDK controls remain after cleanup: ${[...kinds].sort().join(', ')}`,
+        );
+      }
     } finally {
       currentSession = undefined;
     }
@@ -54,47 +48,31 @@ export function createSdkTestAgent() {
   if (!currentSession) {
     throw new Error('No active UI SDK test session');
   }
-  return currentSession.sdk;
+  return currentSession;
 }
 
 class SdkTestSession {
-  // Without allow, actions requiring confirmation stay blocked.
+  // The default policy rejects actions requiring confirmation.
   private readonly agent = createAgent();
+  readonly snapshot = this.agent.snapshot;
 
-  readonly sdk = {
-    snapshot: this.agent.snapshot,
-    query: async (input: ReadQuery) => {
-      // Do not open closed sections just to read them.
-      const result = await this.agent.query({ ...input, closed: false });
-      if ('error' in result) throw new Error(`UI SDK query: ${result.error}`);
-      return result;
-    },
-    act: async (steps: AgentStep[]) => {
-      // A React act scope can defer the controlled commits the SDK awaits.
-      const result = await this.agent.act({ steps });
-      if (!result.ok) {
-        throw new Error(
-          result.error
-            ? `UI SDK step ${result.error.step}: ${result.error.message}`
-            : 'UI SDK action failed',
-        );
-      }
-      return result;
-    },
-  };
+  async query(input: Omit<Parameters<typeof this.agent.query>[0], 'closed'>) {
+    // SDK discovery of closed sections would open them during a read.
+    const result = await this.agent.query({ ...input, closed: false });
+    if ('error' in result) throw new Error(`UI SDK query: ${result.error}`);
+    return result;
+  }
 
-  finish(): void {
-    let kinds: Set<string> | undefined;
-    for (const { component, offPage } of this.agent.snapshot()) {
-      if (!offPage && component !== 'closed' && component !== 'more') {
-        kinds ??= new Set();
-        kinds.add(component);
-      }
-    }
-    if (kinds) {
+  async act(steps: AgentStep[]) {
+    // React act can defer the controlled commits the SDK awaits.
+    const result = await this.agent.act({ steps });
+    if (!result.ok) {
       throw new Error(
-        `UI SDK controls remain after cleanup: ${[...kinds].sort().join(', ')}`,
+        result.error
+          ? `UI SDK step ${result.error.step}: ${result.error.message}`
+          : 'UI SDK action failed',
       );
     }
+    return result;
   }
 }

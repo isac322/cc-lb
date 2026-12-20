@@ -5,8 +5,19 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Button, ConfirmDialog, Modal, Section, Skeleton } from './primitives';
+import { observe } from '@ui-sdk/core/observe';
+import { checkPattern } from '@ui-sdk/core/testing';
+import { useState } from 'react';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { createSdkUser } from '../../lib/test-utils/ui-sdk';
+import {
+  Button,
+  ConfirmDialog,
+  Modal,
+  Section,
+  SegmentedControl,
+  Skeleton,
+} from './primitives';
 
 afterEach(cleanup);
 
@@ -14,6 +25,74 @@ function renderSkeleton(className?: string, as?: 'div' | 'span') {
   const { container } = render(<Skeleton as={as} className={className} />);
   return container.firstElementChild as HTMLElement;
 }
+
+describe('SegmentedControl', () => {
+  it('keeps keyboard, agent, and accessible selection in sync', async () => {
+    function Ranges() {
+      const [value, setValue] = useState(6);
+      return (
+        <>
+          <SegmentedControl
+            ariaLabel="Chart range"
+            options={[
+              { value: 1, label: '1 hour' },
+              { value: 6, label: '6 hours' },
+              { value: 24, label: '24 hours' },
+            ]}
+            value={value}
+            onChange={setValue}
+          />
+          <button type="button">Next control</button>
+        </>
+      );
+    }
+
+    const user = createSdkUser();
+    const changes = vi.fn();
+    onTestFinished(
+      observe((change) => {
+        if (change.component === 'radio' && change.key === 'value') {
+          changes(change.ref, change.previous, change.value, change.source);
+        }
+      }),
+    );
+    render(<Ranges />);
+    const group = screen.getByRole('radiogroup', { name: 'Chart range' });
+    const checked = () => screen.getByRole('radio', { checked: true });
+
+    await checkPattern(group, 'radio-group');
+    expect(checked()).toBe(screen.getByRole('radio', { name: '6 hours' }));
+    await user.keyboard('{Home}');
+    expect(checked()).toBe(screen.getByRole('radio', { name: '1 hour' }));
+    expect(document.activeElement).toBe(checked());
+    await user.keyboard('{End}');
+    expect(checked()).toBe(screen.getByRole('radio', { name: '24 hours' }));
+    expect(document.activeElement).toBe(checked());
+
+    const [range] = await user.sdk.query({
+      kind: 'radio',
+      text: 'Chart range',
+    });
+    expect(range).toMatchObject({ value: '24' });
+    expect(changes).toHaveBeenCalledWith(range!.ref, '1', '24', 'keyboard');
+    await user.sdk.act([{ ref: range!.ref, action: 'setValue', args: ['6'] }]);
+    const selected = screen.getByRole('radio', { name: '6 hours' });
+    const last = screen.getByRole('radio', { name: '24 hours' });
+    expect(checked()).toBe(selected);
+    expect(document.activeElement).toBe(last);
+    expect(last.tabIndex).toBe(0);
+    expect(changes).toHaveBeenLastCalledWith(range!.ref, '24', '6', 'agent');
+
+    await user.tab();
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Next control' }),
+    );
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(selected);
+    expect(selected.tabIndex).toBe(0);
+    expect(last.tabIndex).toBe(-1);
+  });
+});
 
 describe('Skeleton element semantics', () => {
   it('renders an aria-hidden div by default', () => {

@@ -178,4 +178,15 @@ test('All kinds includes history, streamed, and resumed renewals without changin
   await expect(page.getByLabel('View request delta-renewal')).toHaveCount(0);
   await expect(page).not.toHaveURL(/event_kind=/);
   await expect.poll(() => kind('generation')).toHaveLength(1);
+
+  const target = { component: 'select', label: 'Kind' };
+  const [control] = await kind('generation');
+  expect(await sdk.act({ target, action: 'setValue', args: ['messages'] })).toEqual({ ok: true });
+  await expect(page).toHaveURL(/event_kind=messages/);
+  await expect.poll(() => kind('messages')).toHaveLength(1);
+  await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+    expect.objectContaining({ ref: control.ref, component: 'select', key: 'value', source: 'agent' }),
+  ]));
+  await expect(page.getByLabel('View request history-message')).toBeVisible();
+  await expect(page.getByLabel('View request history-renewal')).toHaveCount(0);
 });

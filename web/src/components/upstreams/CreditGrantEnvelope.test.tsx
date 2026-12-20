@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { CreditGrantUsage, KeyUsageMonth } from '../../lib/api';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { ApiUsageCard } from './ApiUsageCard';
 import { CreditStrip } from './CreditStrip';
 
@@ -86,6 +87,7 @@ test('CreditStrip shows est. remaining without % left when creditGrant is set an
 });
 
 test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor (PUT/DELETE)', async () => {
+  const agent = createSdkTestAgent();
   const calls: Array<{ method: string; url: string; body?: unknown }> = [];
   vi.stubGlobal(
     'fetch',
@@ -162,7 +164,7 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
   expect(screen.getByTestId('credit-grant-meter')).toBeTruthy();
 
   // Clear expiry date -> sends expires_at_unix_secs: null
-  fireEvent.click(screen.getByTestId('edit-credit-budget-btn'));
+  fireEvent.click(await screen.findByTestId('edit-credit-budget-btn'));
   fireEvent.change(screen.getByLabelText('Expires (UTC)'), {
     target: { value: '' },
   });
@@ -179,6 +181,23 @@ test('ApiUsageCard renders Vertex Est. remaining and inline credit budget editor
         ?.expires_at_unix_secs,
     ).toBeNull();
   });
+
+  await screen.findByTestId('edit-credit-budget-btn');
+  await agent.act([{ ref: 'Edit budget', action: 'press' }]);
+  fireEvent.change(screen.getByLabelText('Expires (UTC)'), {
+    target: { value: '' },
+  });
+  // With no expiry, Clear can only remove the grant.
+  await agent.act([{ ref: 'Clear', action: 'press' }]);
+  await screen.findByTestId('edit-credit-budget-btn');
+  expect(screen.queryByTestId('credit-budget-editor')).toBeNull();
+  expect(calls.filter((c) => c.method === 'DELETE')).toEqual([
+    expect.objectContaining({
+      url: expect.stringMatching(
+        /\/admin\/v1\/upstreams\/u-vertex-1\/credit-grant$/,
+      ),
+    }),
+  ]);
 });
 
 test('ApiUsageCard hides Get reported usage when not_applicable and opens OpenAI org key drawer when estimated', async () => {

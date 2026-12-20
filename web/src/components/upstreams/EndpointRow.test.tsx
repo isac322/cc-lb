@@ -18,6 +18,7 @@ import {
   mutationContext,
   pendingMutation,
 } from '../../lib/test-utils/hook-results';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import { EndpointRow } from './EndpointRow';
 
 vi.mock('../../lib/queries', async () => {
@@ -213,7 +214,8 @@ describe('EndpointRow default', () => {
     },
   );
 
-  test('Change opens an empty, focused editor; Cancel refocuses Change', () => {
+  test('Change opens an empty, focused editor; Cancel refocuses Change', async () => {
+    const agent = createSdkTestAgent();
     render(
       <EndpointRow upstream={{ ...upstream, base_url: null }} kind="oauth" />,
     );
@@ -230,6 +232,25 @@ describe('EndpointRow default', () => {
     ).toBe(true);
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Change endpoint' }),
+    );
+    expect(mutate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
+    fireEvent.change(input(), {
+      target: { value: 'https://other.example.com' },
+    });
+    expect(await agent.query({ kind: 'button', text: 'Save' })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          label: 'Save',
+          actions: expect.arrayContaining(['press']),
+        }),
+      ]),
+    );
+    await agent.act([{ ref: 'Cancel', action: 'press' }]);
+    expect(screen.queryByRole('textbox', { name: 'Base URL' })).toBeNull();
     expect(document.activeElement).toBe(
       screen.getByRole('button', { name: 'Change endpoint' }),
     );

@@ -942,6 +942,18 @@ test.describe('Overview KPI hover', () => {
     await hoverChartCenter(page, 'tokens');
     await expectSynchronizedTooltips(page);
     await expectTooltipsDismissed(page);
+
+    const sdk = uiSdkFor(page);
+    const target = { component: 'radio', label: 'Usage range' };
+    const [rangeControl] = await sdk.read({ ...target, selectedLabel: '7d' });
+    const fetchesBefore = fixtures.summaryRanges().length;
+    expect(await sdk.act({ target, action: 'setValue', args: ['24h'] })).toEqual({ ok: true });
+    await expect(page.getByRole('radiogroup', { name: 'Usage range', exact: true })
+      .getByRole('radio', { checked: true })).toHaveText('24h');
+    await expect.poll(() => fixtures.summaryRanges().slice(fetchesBefore)).toContain('24h');
+    await expect.poll(() => sdk.changes()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ ref: rangeControl.ref, component: 'radio', key: 'value', source: 'agent' }),
+    ]));
   });
 
   test('refreshes the cache metrics on its own polling cycle', async ({

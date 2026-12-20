@@ -1,11 +1,13 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { observe } from '@ui-sdk/core/observe';
 import { useState } from 'react';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, onTestFinished, test } from 'vitest';
 import type {
   UpstreamCatalog,
   UpstreamKind,
   WifDeploymentIdentity,
 } from '../../lib/api';
+import { createSdkTestAgent } from '../../lib/test-utils/ui-sdk';
 import {
   buildWifConfig,
   compatibleIdentitiesFor,
@@ -150,6 +152,61 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
         'google_direct_metadata',
       ).map((i) => i.id),
     ).toEqual(['gke-main']);
+  });
+
+  test('SDK exchange selection replaces an incompatible workload identity', async () => {
+    const agent = createSdkTestAgent();
+    const sources: string[] = [];
+    const stop = observe((change) => {
+      if (change.component === 'select' && change.key === 'value') {
+        sources.push(change.source);
+      }
+    });
+    onTestFinished(() => stop());
+    render(<Harness kind="vertex_credential" />);
+
+    const identity = 'Workload identity';
+    await agent.act([
+      { ref: identity, action: 'setValue', args: ['azure-mi'] },
+    ]);
+    expect(
+      screen.getByRole('textbox', { name: 'Audience override' }),
+    ).toHaveProperty('placeholder', 'api://<AZURE_APP_ID>');
+
+    const exchange = 'Google exchange';
+    await agent.act([
+      { ref: exchange, action: 'setValue', args: ['google_direct_metadata'] },
+    ]);
+    expect(screen.queryByRole('combobox', { name: identity })).toBeNull();
+    expect(screen.getByText('gke-main')).toBeTruthy();
+    expect(screen.queryByLabelText('Workload Identity Provider')).toBeNull();
+
+    await agent.act([
+      { ref: exchange, action: 'setValue', args: ['google_sts'] },
+    ]);
+    expect(await agent.query({ kind: 'select', text: identity })).toEqual([
+      expect.objectContaining({ value: 'gke-main' }),
+    ]);
+    expect(screen.getByLabelText('Workload Identity Provider')).toBeTruthy();
+    expect(sources.filter((source) => source === 'agent')).toHaveLength(3);
+
+    fireEvent.click(screen.getByRole('button', { name: /Advanced options/i }));
+    const skip = 'Skip live token preflight';
+    const control = screen.getByRole<HTMLInputElement>('checkbox', {
+      name: new RegExp(skip),
+    });
+    const toggle = agent
+      .snapshot()
+      .find(
+        ({ component, label, offPage }) =>
+          component === 'switch' && label?.includes(skip) && !offPage,
+      );
+    if (!toggle) throw new Error('Expected the SDK preflight toggle');
+    expect(control.checked).toBe(false);
+    await agent.act([{ ref: toggle.ref, action: 'setChecked', args: [true] }]);
+    expect(control.checked).toBe(true);
+    await agent.act([{ ref: toggle.ref, action: 'setChecked', args: [false] }]);
+    expect(control.checked).toBe(false);
   });
 
   test('builds identity_id WifConfig with auto-derived audience for Anthropic and OpenAI', () => {
@@ -318,5 +375,14 @@ describe('WifConfigForm (2-stage deployment identity model)', () => {
     }) as HTMLInputElement;
     expect(skipToggle.checked).toBe(true);
     expect(skipToggle.disabled).toBe(true);
+    expect(createSdkTestAgent().snapshot()).toContainEqual(
+      expect.objectContaining({
+        component: 'switch',
+        label: expect.stringContaining('Skip live token preflight'),
+        checked: true,
+        disabled: true,
+        actions: [],
+      }),
+    );
   });
 });

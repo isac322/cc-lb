@@ -843,6 +843,12 @@ for (const vp of VIEWPORTS) {
       .first()
       .evaluate((el) => Math.round(el.getBoundingClientRect().top));
     expect(Math.abs(afterSwitchTop - fedBar.barTop), `T5 tab switch @ ${vp.width}`).toBeLessThanOrEqual(1);
+    expect(await sdk.act({ target: federationTabs, action: 'setValue', args: ['config'] })).toEqual({ ok: true });
+    await expect(page.getByRole('tab', { name: /^Configuration/ })).toHaveAttribute('aria-selected', 'true');
+    const selections = (await sdk.changes()).filter(change =>
+      change.component === federationTabs.component && change.key === 'value',
+    );
+    expect(selections.slice(-2).map(change => change.source)).toEqual(['mouse', 'agent']);
   });
 }
 
