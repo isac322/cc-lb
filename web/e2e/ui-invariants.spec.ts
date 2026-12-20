@@ -96,7 +96,8 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     routeKey: '/providers/$provider',
     url: '/providers/anthropic',
     expectedPath: '/providers/anthropic',
-    readySelector: '[data-testid="overview-top-cluster"]',
+    readySelector:
+      '[data-frame="document"]:has(h1:text-is("Anthropic")) [data-testid="overview-top-cluster"]',
     expectedScrollPolicy: 'page',
   },
   {

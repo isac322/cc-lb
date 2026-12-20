@@ -226,9 +226,11 @@ pub(crate) async fn finish(
     .await
     .map_err(map_sqlx_error)?;
     let Some(mode) = mode else {
+        tx.rollback().await.map_err(map_sqlx_error)?;
         return Ok(false);
     };
     if outcome == ApiKeyProbeOutcome::Invalid && mode != "stored_secret" {
+        tx.rollback().await.map_err(map_sqlx_error)?;
         return Ok(false);
     }
     let query = match outcome {

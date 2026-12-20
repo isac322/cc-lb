@@ -1415,7 +1415,22 @@ async fn set_split_status(
     patch: UpstreamStatusUpdate,
 ) -> StorageResult<()> {
     let mut tx = pool.begin().await.map_err(map_sqlx_error)?;
-    ensure_split_spec_active_in_tx(&mut tx, id).await?;
+    // Roll back explicitly before returning so row locks acquired in this
+    // transaction are released before the caller observes the failure.
+    if let Err(err) = set_split_status_in_tx(&mut tx, id, patch).await {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
+    tx.commit().await.map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn set_split_status_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    patch: UpstreamStatusUpdate,
+) -> StorageResult<()> {
+    ensure_split_spec_active_in_tx(tx, id).await?;
     // Every OAuth token writer also locks the spec row above, so generation
     // cannot advance between this predicate and the status write.
     if let Some(expected_generation) = patch.expected_oauth_token_generation {
@@ -1423,7 +1438,7 @@ async fn set_split_status(
             "SELECT oauth_token_generation FROM upstream_oauth_token_v1 WHERE upstream_id = $1",
         )
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
         if i64_to_u64(generation.unwrap_or_default(), "oauth token generation")?
@@ -1433,7 +1448,7 @@ async fn set_split_status(
         }
     }
     if let Some(expected_revision) = patch.expected_spec_revision {
-        ensure_split_spec_revision_in_tx(&mut tx, id, expected_revision).await?;
+        ensure_split_spec_revision_in_tx(tx, id, expected_revision).await?;
     }
     let row = sqlx::query(
         "SELECT spec.kind, spec.credential_mode, spec.enabled, status.last_apply_error, status.last_apply_at, status.last_warmup_at
@@ -1442,7 +1457,7 @@ async fn set_split_status(
           WHERE spec.id = $1",
     )
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
 
@@ -1536,20 +1551,19 @@ async fn set_split_status(
             .map(|value| u64_to_i64(value, "last_warmup_at"))
             .transpose()?,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
     if apply_error_changed {
         if reports_wif_terminal {
             sqlx::query("UPDATE upstream_spec_v1 SET spec_revision = spec_revision + 1, updated_at = NOW() WHERE id = $1")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(map_sqlx_error)?;
         }
-        notify(&mut tx, id).await?;
+        notify(tx, id).await?;
     }
-    tx.commit().await.map_err(map_sqlx_error)?;
     Ok(())
 }
 
