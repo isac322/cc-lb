@@ -315,7 +315,9 @@ test('success waits for an observed report, however slow', async () => {
   });
   // The scope is in: no more re-checks, and no premature success.
   expect(mutateAsync).toHaveBeenCalledTimes(1);
-  expect(status()).toContain('Re-check in the Workload identity section');
+  expect(status()).toContain(
+    'Re-check in the Upstream workload identity section',
+  );
   expect(screen.queryByRole('button', { name: 'Done' })).toBeNull();
 
   rerender(guide({ onOpenChange, upstream: granted, provenance: reported }));

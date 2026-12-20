@@ -15,8 +15,14 @@ describe('apiKeyCopy', () => {
       'workspace_bound',
       'Replace it with an All workspaces key → get reported usage.',
     ],
-    ['org_scoped', "Raise the linked account's org role → get reported usage."],
-    ['unknown', "Raise the linked account's org role → get reported usage."],
+    [
+      'org_scoped',
+      'Set the linked account’s org role to Admin in Console → get reported usage.',
+    ],
+    [
+      'unknown',
+      'Set the linked account’s org role to Admin in Console → get reported usage.',
+    ],
   ] as ReadonlyArray<[ApiKeyClass, string]>)(
     'usageFixLine(%s)',
     (keyClass, line) => {
