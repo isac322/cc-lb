@@ -469,6 +469,51 @@ pub fn subscription_hard_blocked(
         .is_none()
 }
 
+/// Returns the earliest positive number of seconds until at least one
+/// candidate in `candidates` has all of its hard-blocked base quota windows
+/// reset, or `None` when no candidate has a known future reset timestamp for
+/// all of its blocking windows.
+pub fn subscription_pool_retry_after_secs(
+    canonical_model: &str,
+    candidates: &[UpstreamCandidate],
+    now_unix_millis: u64,
+) -> Option<u64> {
+    let now_secs = now_unix_millis / 1_000;
+    let config = FilterConfig::default();
+
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            candidate_unblock_reset_unix_secs(canonical_model, candidate, now_secs, &config)
+        })
+        .min()
+        .map(|reset| reset - now_secs)
+}
+
+fn candidate_unblock_reset_unix_secs(
+    canonical_model: &str,
+    candidate: &UpstreamCandidate,
+    now_secs: u64,
+    config: &FilterConfig,
+) -> Option<u64> {
+    let mut candidate_max_reset: Option<u64> = None;
+
+    for window in subscription_base_windows(candidate.kind, canonical_model) {
+        let snapshot = find_snapshot(candidate, window);
+        if classify_base_snapshot(candidate.kind, snapshot, now_secs, config)
+            == BaseSignal::HardNegative
+        {
+            let reset = snapshot
+                .and_then(|snapshot| snapshot.resets_at_unix_secs)
+                .filter(|&reset| reset > now_secs)?;
+            candidate_max_reset =
+                Some(candidate_max_reset.map_or(reset, |current| current.max(reset)));
+        }
+    }
+
+    candidate_max_reset
+}
+
 /// A full xAI meter lowers routing priority but the provider decides whether
 /// the account can still spend credits. Use the same signals as the filter.
 pub fn xai_subscription_depleted(candidate: &UpstreamCandidate, now_unix_millis: u64) -> bool {

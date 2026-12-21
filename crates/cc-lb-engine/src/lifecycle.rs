@@ -178,7 +178,7 @@ use crate::body_io_timing::{
     BodyIoPhase, BodyIoTiming, BodyIoTimingObserverGuard, TimedResponseStream, timed_body_frame,
 };
 use crate::builtin_filters::subscription_preference::{
-    subscription_hard_blocked, xai_subscription_depleted,
+    subscription_hard_blocked, subscription_pool_retry_after_secs, xai_subscription_depleted,
 };
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
@@ -189,6 +189,7 @@ use crate::error_format::anthropic_error_body;
 use crate::error_format::{
     anthropic_error_response, provider_error_body, provider_error_body_with_retry_after,
     provider_error_response, provider_error_response_with_retry_after,
+    subscription_pool_exhausted_response,
 };
 use crate::hop_by_hop::{strip_hop_by_hop, strip_ingress_proxy_headers_with_extra};
 use crate::lifecycle::compat_request::{
@@ -6415,6 +6416,23 @@ impl Lifecycle {
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
+        let exhausted_pool_retry_after = (has_sub_pref
+            && request_affinity.is_none()
+            && !candidates.is_empty()
+            && candidates.iter().all(|candidate| {
+                subscription_hard_blocked(
+                    ctx.canonical_model_id.as_str(),
+                    candidate,
+                    now_unix_millis,
+                )
+            }))
+        .then(|| {
+            subscription_pool_retry_after_secs(
+                ctx.canonical_model_id.as_str(),
+                &candidates,
+                now_unix_millis,
+            )
+        });
         let mut http_in_panic_mode = false;
         let mut pipeline_result = if let Some(precomputed) = precomputed_pipeline_result.take() {
             precomputed
@@ -6822,11 +6840,22 @@ impl Lifecycle {
             route_span.record("cc_lb.route.outcome", "error");
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
+            let routing_trace = Some(pipeline_result.routing_trace(terminal_decision.clone()));
+            if let Some(retry_after_secs) = exhausted_pool_retry_after {
+                self.emit_routing_failure_event(
+                    observer.as_ref(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                    routing_trace,
+                );
+                let response =
+                    subscription_pool_exhausted_response(request_capability, retry_after_secs);
+                return Ok(response);
+            }
             let message = "no upstream candidates remain after routing filters";
             self.emit_routing_failure_event(
                 observer.as_ref(),
                 StatusCode::SERVICE_UNAVAILABLE,
-                Some(pipeline_result.routing_trace(terminal_decision.clone())),
+                routing_trace,
             );
             let response = provider_error_response(
                 request_capability,

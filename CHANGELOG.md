@@ -104,6 +104,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- When every eligible subscription (OAuth) upstream for a request is known-exhausted and no API-key fallback exists, cc-lb now returns HTTP `429` (`rate_limit_error`) with `x-should-retry: false` instead of `503`. When a future quota reset time is known, the response also includes `Retry-After`, `error.retry_after_seconds`, and `(reset after ...)` in the error message for the earliest expected pool reset. Request events continue to record `route_no_upstream_after_filter`. Other empty-candidate routing failures remain `503`.
 - Admin forms now associate field labels, hints and validation errors with their controls for screen readers. UI SDK agents can also operate the remaining form fields and buttons in QA builds. ([#1579](https://github.com/isac322/cc-lb/pull/1579))
 - OpenAI subscription cost estimates now use Codex's included-use speed multipliers and the API catalog rates for credit-funded overage. ChatGPT-subscription requests are exempt from API long-context surcharges, including the 272K input threshold, and separate cache-write surcharges. ([#1435](https://github.com/isac322/cc-lb/pull/1435))
 - Gemini OAuth operations, including `loadCodeAssist`, now honor an explicit upstream base URL and preserve custom prefixes while normalizing root, version, and known-action paths. Operation-specific defaults and profile-configured userinfo endpoints remain unchanged. ([#1306](https://github.com/isac322/cc-lb/issues/1306))

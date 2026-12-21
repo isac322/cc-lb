@@ -138,3 +138,76 @@ pub(crate) fn provider_error_body_with_retry_after(
     }
     body
 }
+
+fn format_reset_after_duration(secs: u64) -> String {
+    use std::fmt::Write as _;
+
+    let hours = secs / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_secs = secs % 60;
+    let mut out = String::with_capacity(12);
+    for (value, unit) in [(hours, 'h'), (mins, 'm'), (rem_secs, 's')] {
+        if value > 0 {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let _ = write!(out, "{value}{unit}");
+        }
+    }
+    if out.is_empty() {
+        out.push_str("0s");
+    }
+    out
+}
+
+pub(crate) fn subscription_pool_exhausted_response(
+    capability: ProviderCapability,
+    retry_after_secs: Option<u64>,
+) -> Response<Body> {
+    let message = match retry_after_secs {
+        Some(secs) => format!(
+            "all subscription upstreams are quota-exhausted (reset after {})",
+            format_reset_after_duration(secs)
+        ),
+        None => "all subscription upstreams are quota-exhausted".to_owned(),
+    };
+    let mut response = Response::new(Body::from(provider_error_body_with_retry_after(
+        capability,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_error",
+        &message,
+        None,
+        retry_after_secs,
+    )));
+    *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert("x-should-retry", HeaderValue::from_static("false"));
+    if let Some(value) =
+        retry_after_secs.and_then(|secs| HeaderValue::from_str(&secs.to_string()).ok())
+    {
+        response.headers_mut().insert(RETRY_AFTER, value);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_reset_after_duration_without_days() {
+        for (secs, expected) in [
+            (0, "0s"),
+            (125, "2m 5s"),
+            (3_600, "1h"),
+            (90_061, "25h 1m 1s"),
+        ] {
+            assert_eq!(format_reset_after_duration(secs), expected, "{secs}s");
+        }
+    }
+}
