@@ -104,6 +104,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Overview waits for the account list before requesting usage. The multi-provider view skips per-account spending it doesn't display. Clients can send `If-None-Match` with the previous principal totals `ETag` to skip recalculation and receive `304` when nothing changed.
 - Admin forms now associate field labels, hints and validation errors with their controls for screen readers. UI SDK agents can also operate the remaining form fields and buttons in QA builds. ([#1579](https://github.com/isac322/cc-lb/pull/1579))
 - OpenAI subscription cost estimates now use Codex's included-use speed multipliers and the API catalog rates for credit-funded overage. ChatGPT-subscription requests are exempt from API long-context surcharges, including the 272K input threshold, and separate cache-write surcharges. ([#1435](https://github.com/isac322/cc-lb/pull/1435))
 - Gemini OAuth operations, including `loadCodeAssist`, now honor an explicit upstream base URL and preserve custom prefixes while normalizing root, version, and known-action paths. Operation-specific defaults and profile-configured userinfo endpoints remain unchanged. ([#1306](https://github.com/isac322/cc-lb/issues/1306))

@@ -106,7 +106,19 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
             let (status, headers, batch, _) =
                 authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
             assert_eq!(status, StatusCode::OK);
-            assert!(!headers.contains_key(header::ETAG));
+            let etag = headers[header::ETAG].to_str().unwrap();
+            let equivalent =
+                format!("{base}&by_provider=true&providers=anthropic,openai,gemini,openai");
+            let (status, _, body) = authed_bytes_with_headers(
+                admin_app.clone(),
+                "GET",
+                &equivalent,
+                None,
+                &[(header::IF_NONE_MATCH.as_str(), etag)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_MODIFIED);
+            assert!(body.is_empty());
             for provider in ["anthropic", "openai", "gemini"] {
                 let uri = format!("{base}&providers={provider}");
                 let (legacy_status, _, legacy, _) =
@@ -193,8 +205,12 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
     let batch_uri = format!(
         "/admin/v1/dashboard/usage?range=6h&step=hour&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai,gemini,xai&principal_id={principal_a}"
     );
-    let (status, _, batch, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
+    let (status, headers, batch, _) = authed_json(admin_app.clone(), "GET", &batch_uri, None).await;
     assert_eq!(status, StatusCode::OK);
+    assert!(
+        !headers.contains_key(header::ETAG),
+        "partial responses must be retried"
+    );
     assert_eq!(
         batch["providers"]["anthropic"],
         serde_json::json!({ "status": 500, "error": "storage_error" }),
@@ -239,6 +255,95 @@ async fn usage_principal_filter_precedes_every_grouping_and_intersects_provider_
     assert_eq!(summary.0, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(usage.0, StatusCode::OK);
     assert!(usage.2["observed"].as_bool().unwrap());
+}
+
+#[tokio::test]
+async fn principal_validator_tracks_inventory_time_and_retention_without_new_events() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let (_dir, storage) = temp_storage_with_clock(clock.clone()).await;
+    let id = Uuid::from_u128(55);
+    storage
+        .append_request_event(&usage_event(
+            TEST_NOW_UNIX_SECS - 60,
+            "inventory",
+            id,
+            "a",
+            3,
+        ))
+        .await
+        .unwrap();
+    storage.rollup_usage_once().await.unwrap();
+    let app = app(test_state_with_clock(
+        Config::default(),
+        Some(storage.clone()),
+        clock.clone(),
+    ));
+    let uri = "/admin/v1/dashboard/usage?range=1h&step=minute&group_by=principal&projection=totals&by_provider=true&providers=anthropic,openai";
+    let (_, headers, data, _) = authed_json(app.clone(), "GET", uri, None).await;
+    assert_eq!(data["providers"]["anthropic"]["data"]["observed"], false);
+    let mut tag = headers[header::ETAG].clone();
+    UpstreamStore::create(
+        storage.as_ref(),
+        UpstreamCreate {
+            id,
+            name: "a".into(),
+            kind: UpstreamKind::AnthropicOauth,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .unwrap();
+    for transition in ["inventory", "window", "prune"] {
+        match transition {
+            "window" => clock.advance_secs(60),
+            "prune" => {
+                storage
+                    .prune_usage_rollups_before(TEST_NOW_UNIX_SECS, 0, 100)
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        let (status, headers, bytes) = authed_bytes_with_headers(
+            app.clone(),
+            "GET",
+            uri,
+            None,
+            &[(header::IF_NONE_MATCH.as_str(), tag.to_str().unwrap())],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{transition}");
+        assert_ne!(headers[header::ETAG], tag);
+        tag = headers[header::ETAG].clone();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            result["providers"]["anthropic"]["data"]["observed"],
+            transition != "prune"
+        );
+        for other in [
+            "&principal_id=missing",
+            "&upstream_id=00000000-0000-0000-0000-000000000001",
+        ] {
+            let (status, _, _) = authed_bytes_with_headers(
+                app.clone(),
+                "GET",
+                &format!("{uri}{other}"),
+                None,
+                &[(header::IF_NONE_MATCH.as_str(), tag.to_str().unwrap())],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
 }
 
 async fn usage_etag_isolated_by_principal_filter() {
@@ -332,10 +437,17 @@ async fn dashboard_etags_short_circuit_rollup_scans_before_response_building() {
     assert_eq!(usage_status, StatusCode::OK);
     assert_eq!(summary_status, StatusCode::OK);
     assert_eq!(principal_status, StatusCode::OK);
-    assert!(
-        !principal_headers.contains_key(header::ETAG),
-        "principal cost responses depend on unrolled request events"
-    );
+    let principal_tag = principal_headers[header::ETAG].to_str().unwrap();
+    let (status, _, body) = authed_bytes_with_headers(
+        admin_app.clone(),
+        "GET",
+        principal_uri,
+        None,
+        &[(header::IF_NONE_MATCH.as_str(), principal_tag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
     let usage_etag = usage_headers
         .get(header::ETAG)
         .and_then(|value| value.to_str().ok())
@@ -394,6 +506,15 @@ async fn dashboard_etags_short_circuit_rollup_scans_before_response_building() {
         .await
         .unwrap();
     storage.rollup_usage_once().await.unwrap();
+    let (status, _, _) = authed_bytes_with_headers(
+        admin_app.clone(),
+        "GET",
+        principal_uri,
+        None,
+        &[(header::IF_NONE_MATCH.as_str(), principal_tag)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let (usage_status, refreshed_usage_headers, _) = authed_bytes_with_headers(
         admin_app.clone(),
         "GET",

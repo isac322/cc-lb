@@ -182,10 +182,17 @@ async fn auxiliary_pruners_share_batch_budget_and_pool_ranges_keep_left_anchors(
         insert_rollup(&fixture.pool, upstream, 20, [1;4]).await?;
         sqlx::query("INSERT INTO overview_excluded_error_rollups_v1 (resolution, bucket_start_unix_secs, upstream_id, error_count, updated_at) VALUES ('minute', 10, '00000000-0000-0000-0000-000000000000', 1, NOW()), ('hour', 10, '00000000-0000-0000-0000-000000000000', 1, NOW())")
             .execute(&fixture.pool).await?;
+        let before = storage.usage_rollup_revision().await?;
         assert_eq!(storage.prune_usage_rollups_before(15, 5, 0).await?, 0);
+        assert_eq!(storage.usage_rollup_revision().await?, before);
         assert_eq!(storage.prune_usage_rollups_before(15, 5, 1).await?, 1);
+        let after_usage = storage.usage_rollup_revision().await?;
+        assert_ne!(after_usage, before);
         assert_eq!(storage.prune_usage_rollups_before(15, 5, 1).await?, 1);
+        let after_excluded = storage.usage_rollup_revision().await?;
+        assert_ne!(after_excluded, after_usage);
         assert_eq!(storage.prune_usage_rollups_before(15, 5, 1).await?, 0);
+        assert_eq!(storage.usage_rollup_revision().await?, after_excluded);
         assert_eq!(storage.prune_usage_rollups_before(15, 15, 10).await?, 1);
         sqlx::query("INSERT INTO cache_keepalive_decisions (source_ref_id, decision, reason, generation, ts, last_message_at_ms) VALUES ('old-1', 'skip', 'test', 1, 10, 10000), ('old-2', 'skip', 'test', 1, 10, 10000), ('boundary', 'skip', 'test', 1, 20, 20000)")
             .execute(&fixture.pool).await?;
@@ -231,6 +238,78 @@ async fn auxiliary_pruners_share_batch_budget_and_pool_ranges_keep_left_anchors(
         }
         Ok(())
     }.await;
+    let teardown = fixture.drop_schema().await;
+    result?;
+    teardown
+}
+
+#[tokio::test]
+async fn gemini_rollup_revision_changes_before_reconciliation_finishes() -> Result<()> {
+    let Some(url) = std::env::var("CI_POSTGRES_URL").ok() else {
+        eprintln!("skip: CI_POSTGRES_URL not set; requires isolated local/test postgres DSN");
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    let result: Result<()> = async {
+        storage.initialize().await?;
+        // Finish the initial empty reconciliation and initialize the backfill
+        // cursor so only the subsequent model changes affect the revision.
+        storage.rollup_usage_once().await?;
+        storage.rollup_usage_once().await?;
+        let upstream = Uuid::from_u128(801);
+        sqlx::query(
+            "INSERT INTO upstream_spec_v1
+             (id, name, kind, enabled, warmup_enabled, spec_revision, created_at, updated_at, owner_epoch)
+             VALUES ($1, 'gemini', 'gemini_api_key', TRUE, FALSE, 1, NOW(), NOW(), 0)",
+        )
+        .bind(upstream)
+        .execute(&fixture.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO usage_rollups_v2
+             (resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name,
+              model, request_count, updated_at)
+             VALUES ('minute', 60, 'principal', $1, 'gemini', 'models_gemini-one', 2, NOW()),
+                    ('minute', 60, 'principal', $1, 'gemini', 'models_models_gemini-two', 3, NOW())",
+        )
+        .bind(upstream)
+        .execute(&fixture.pool)
+        .await?;
+        sqlx::query(
+            "UPDATE usage_rollup_reconciliations_v1
+             SET status = 'pending', cursor = 0, event_upper_bound = 0, rollup_upper_bound = 0
+             WHERE id = 'canonicalize_gemini_model_identity'",
+        )
+        .execute(&fixture.pool)
+        .await?;
+
+        let before = storage.usage_rollup_revision().await?;
+        storage.rollup_usage_once().await?;
+        let partial = storage.usage_rollup_revision().await?;
+        assert_ne!(partial, before);
+
+        // The non-nested phase only advances reconciliation state this time.
+        storage.rollup_usage_once().await?;
+        assert_eq!(storage.usage_rollup_revision().await?, partial);
+
+        storage.rollup_usage_once().await?;
+        let nested = storage.usage_rollup_revision().await?;
+        assert_ne!(nested, partial);
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT model, request_count FROM usage_rollups_v2 ORDER BY model",
+        )
+        .fetch_all(&fixture.pool)
+        .await?;
+        assert_eq!(
+            rows,
+            vec![("gemini-one".to_owned(), 2), ("models_gemini-two".to_owned(), 3)]
+        );
+        storage.rollup_usage_once().await?;
+        assert_eq!(storage.usage_rollup_revision().await?, nested);
+        Ok(())
+    }
+    .await;
     let teardown = fixture.drop_schema().await;
     result?;
     teardown

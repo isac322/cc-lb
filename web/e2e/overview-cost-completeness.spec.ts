@@ -1,9 +1,25 @@
 import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
-import type { PricingCompleteness, UsageBucket } from '../src/lib/api';
+import type {
+  DashboardUsageResponse,
+  PricingCompleteness,
+  PrincipalTotalsByProviderResponse,
+  UsageBucket,
+} from '../src/lib/api';
 import { expect, type Locator, type Page, test, uiSdkFor } from './ui-sdk';
 
 const NOW = Date.parse('2026-11-14T12:00:00Z') / 1000;
 const PRINCIPAL = 'pricing-principal';
+const PRICING_SESSION = {
+  ...ENROLLED_SESSION_POLICY,
+  authority: 'e2e',
+  subject: 'operator',
+  kind: 'human',
+  provider_id: 'static',
+  email: null,
+  display_name: 'Pricing QA',
+  expires_at_unix_secs: null,
+  auth_mode: 'static_token',
+};
 const STATES: readonly PricingCompleteness[] = ['priced', 'known_zero', 'partial', 'unpriced', 'unmetered', 'unknown'];
 const CAPTION: Partial<Record<PricingCompleteness, string>> = {
   unpriced: 'List price unavailable', unknown: 'Price unknown', partial: '1 unpriced',
@@ -63,7 +79,7 @@ async function installPricingFixtures(
     const url = new URL(route.request().url());
     const path = url.pathname;
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (path === '/admin/v1/auth/session') return json({ ...ENROLLED_SESSION_POLICY, authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static', email: null, display_name: 'Pricing QA', expires_at_unix_secs: null, auth_mode: 'static_token' });
+    if (path === '/admin/v1/auth/session') return json(PRICING_SESSION);
     if (path === '/admin/health') return json({ status: 'ok', version: 'fixture', git_sha: 'fixture', uptime_secs: 1 });
     if (path === '/admin/v1/upstreams') return json({ upstreams });
     if (path === '/admin/v1/principals') return json({ principals: [{ id: PRINCIPAL, name: 'Pricing principal', kind: 'machine', enabled: true, revision: 1, allowed_models: [], allowed_upstreams: [], default_limits: [] }] });
@@ -99,6 +115,143 @@ async function installPricingFixtures(
   });
   return amount;
 }
+
+test('a direct provider visit waits for inventory before fetching usage', async ({ page }) => {
+  await installPricingFixtures(page, 'priced', 'dark');
+  const inventory = Promise.withResolvers<void>();
+  await page.route('**/admin/v1/upstreams', async (route) => {
+    await inventory.promise;
+    await route.fallback();
+  });
+  const usage: URL[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.pathname === '/admin/v1/dashboard/usage') usage.push(url);
+  });
+  try {
+    await page.goto('/providers/anthropic');
+    await expect(page.getByRole('status', { name: 'Loading upstreams' })).toBeAttached();
+    expect(usage).toEqual([]);
+  } finally {
+    inventory.resolve();
+  }
+  await expect.poll(() => usage.map((url) => url.searchParams.get('group_by'))).toContain('principal');
+  expect(usage.map((url) => url.searchParams.get('providers'))).toEqual(
+    usage.map(() => 'anthropic'),
+  );
+});
+
+test('cold Overview waits for inventory, then keeps principal usage scoped as the range changes', async ({ page }) => {
+  await page.clock.install({ time: new Date(NOW * 1000) });
+  await installPricingFixtures(page, 'priced', 'dark');
+  const inventory = Promise.withResolvers<void>();
+  await page.route('**/admin/v1/upstreams', async (route) => {
+    await inventory.promise;
+    await route.fallback();
+  });
+
+  const dashboardRequests: URL[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (request.method() === 'GET' && url.pathname.startsWith('/admin/v1/dashboard/')) {
+      dashboardRequests.push(url);
+    }
+  });
+  let shortRangeHasUsage = false;
+  await page.route('**/admin/v1/dashboard/usage?**', (route) => {
+    const search = new URL(route.request().url()).searchParams;
+    if (search.get('range') !== '6h' || search.get('by_provider') !== 'true') {
+      return route.fallback();
+    }
+    const data: DashboardUsageResponse = {
+      range: '6h',
+      step: 'minute',
+      group_by: 'principal',
+      window_start_unix_secs: NOW - 6 * 3600,
+      window_end_unix_secs: NOW,
+      observed: true,
+      series: shortRangeHasUsage
+        ? [{ key: PRINCIPAL, buckets: scenarioBuckets('priced').slice(0, 1) }]
+        : [],
+    };
+    return route.fulfill({
+      json: {
+        providers: { anthropic: { data }, openai: { data } },
+      } satisfies PrincipalTotalsByProviderResponse,
+    });
+  });
+
+  const inventoryRequested = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/admin/v1/upstreams',
+  );
+  const title = page.getByRole('heading', { name: 'Overview', level: 1, exact: true });
+  try {
+    await page.goto('/?range=24h');
+    await inventoryRequested;
+    await expect(title).toBeAttached();
+    // Let a polling interval pass while the inventory response is still held.
+    await page.clock.runFor(5_000);
+    expect(dashboardRequests.map((url) => url.pathname + url.search)).toEqual([]);
+  } finally {
+    inventory.resolve();
+  }
+
+  const principalUsage = page.getByRole('region', { name: 'Principal usage', exact: true });
+  const row = principalUsage.getByTestId('multi-provider-principal-row');
+  await expect(row).toContainText('Pricing principal');
+  await expect(row).toContainText('$5.00');
+
+  const rangeControl = { component: 'radio', label: 'Usage range' };
+  const sdk = uiSdkFor(page);
+  expect(await sdk.act({ target: rangeControl, action: 'setValue', args: ['6h'] }))
+    .toEqual({ ok: true });
+  await expect.poll(() => sdk.read({ ...rangeControl, selectedLabel: '6h' })).toHaveLength(1);
+  await expect(principalUsage.getByText('No principals in this range')).toBeVisible();
+  await expect(row).toHaveCount(0);
+
+  // Playwright routing disables the browser HTTP cache. The live-server test
+  // exercises conditional requests; this one verifies the visible poll update.
+  shortRangeHasUsage = true;
+  await page.clock.runFor(5_000);
+  await expect(row).toContainText('Pricing principal');
+  await expect(row).toContainText('$1.00');
+  await expect(title).toBeAttached();
+
+  const usageRequests = dashboardRequests.filter(
+    (url) => url.pathname === '/admin/v1/dashboard/usage',
+  );
+  expect(usageRequests.map((url) => url.searchParams.get('range'))).toEqual(
+    expect.arrayContaining(['24h', '6h']),
+  );
+  for (const url of usageRequests) {
+    expect(url.searchParams.get('group_by')).toBe('principal');
+    expect(url.searchParams.get('projection')).toBe('totals');
+    expect(url.searchParams.get('by_provider')).toBe('true');
+    expect(url.searchParams.get('providers')?.split(',').sort()).toEqual(['anthropic', 'openai']);
+  }
+  expect(dashboardRequests.filter((url) => !url.searchParams.get('providers'))).toEqual([]);
+});
+
+test('non-Gemini Overview keeps quota permission denial separate from principal usage', async ({ page }) => {
+  await installPricingFixtures(page, 'priced', 'dark');
+  await page.route('**/admin/v1/auth/session', (route) =>
+    route.fulfill({
+      json: {
+        ...PRICING_SESSION,
+        mode: 'enforce',
+        permissions: ['upstreams:read', 'principals:read', 'usage:read', 'status:read'],
+      },
+    }),
+  );
+
+  await page.goto('/?range=24h');
+  await expect(page.getByRole('heading', { name: 'Overview', level: 1, exact: true })).toBeAttached();
+  const pool = page.getByRole('region', { name: 'Pool quota usage', exact: true });
+  const principalUsage = page.getByRole('region', { name: 'Principal usage', exact: true });
+  await expect(pool.getByRole('heading', { name: 'Permission required' })).toBeVisible();
+  await expect(principalUsage.getByRole('heading', { name: 'Permission required' })).toHaveCount(0);
+  await expect(principalUsage.getByTestId('multi-provider-principal-row')).toContainText('Pricing principal');
+});
 
 test('batches enabled providers and recovers from partial and total usage failures', async ({ page }) => {
   await page.clock.install({ time: new Date(NOW * 1000) });

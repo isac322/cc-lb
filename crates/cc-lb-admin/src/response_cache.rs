@@ -12,8 +12,7 @@ use axum::{
 };
 use tokio::sync::watch;
 
-// Principal totals include unrolled live-tail events, so keep this shorter than
-// the dashboard's minute bucket width.
+// Share bursts across tabs even when the store cannot supply a revision.
 pub(crate) const PRINCIPAL_TOTALS_CACHE_TTL: Duration = Duration::from_secs(2);
 
 pub(crate) type SharedBuildResult<V, E> = Result<Arc<V>, Arc<E>>;

@@ -10,6 +10,11 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 
 ## Core resources
 
+For principal totals, `GET /admin/v1/dashboard/usage` supports conditional
+reads with `If-None-Match`. Send the last successful response's `ETag` for
+the same query. A `304` means the totals still apply. Retry partial provider
+failures without a validator.
+
 `GET /admin/v1/upstreams` includes `subscription_plan` for subscription
 accounts when the caller has `upstreams:read_account`. A `null` plan means
 the information is unavailable. For account details, use
