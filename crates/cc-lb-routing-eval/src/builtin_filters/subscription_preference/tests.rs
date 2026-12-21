@@ -470,6 +470,63 @@ fn stale_rejected_no_resets_at_is_hard_negative() {
     assert_eq!(output.kept_upstream_ids, vec![key.upstream_id]);
 }
 
+#[test]
+fn exhausted_pool_retry_after_picks_earliest_candidate_unblock_and_handles_unknowns() {
+    let a = oauth_at_t0(
+        "a",
+        1,
+        vec![
+            fresh(WINDOW_FIVE_HOUR)
+                .status("rejected")
+                .reset_at(T0_SECS + 3_600)
+                .build(),
+            fresh(WINDOW_SEVEN_DAY)
+                .status("rejected")
+                .reset_at(T0_SECS + 7 * 86_400)
+                .build(),
+        ],
+    );
+    let b = oauth_at_t0(
+        "b",
+        2,
+        vec![
+            fresh(WINDOW_SEVEN_DAY)
+                .status("rejected")
+                .reset_at(T0_SECS + 3 * 86_400)
+                .build(),
+        ],
+    );
+    // Candidate `a` needs its 7d window to reset (7d), so `b` (3d) unblocks first.
+    assert_eq!(
+        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[a, b.clone()], T0_MILLIS),
+        Some(3 * 86_400)
+    );
+
+    let missing_reset = oauth_at_t0(
+        "missing-reset",
+        3,
+        vec![fresh(WINDOW_SEVEN_DAY).status("rejected").build()],
+    );
+    let past_reset = oauth_at_t0(
+        "past-reset",
+        4,
+        vec![
+            fresh(WINDOW_SEVEN_DAY)
+                .status("rejected")
+                .reset_at(T0_SECS - 1)
+                .build(),
+        ],
+    );
+    assert_eq!(
+        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[missing_reset.clone(), b], T0_MILLIS),
+        Some(3 * 86_400)
+    );
+    assert_eq!(
+        subscription_pool_retry_after_secs(MODEL_AGNOSTIC, &[missing_reset, past_reset], T0_MILLIS),
+        None
+    );
+}
+
 // =============================================================================
 // Section D — Overage / extra_usage assessment
 // =============================================================================

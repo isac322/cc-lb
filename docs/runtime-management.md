@@ -12,6 +12,8 @@ Temporary window exhaustion returns `429` with `x-should-retry: true`, `Retry-Af
 
 A reduced cold allowance below a positive configured cap remains temporary and retryable if the request fits the configured cap. A configured Requests cap of zero cannot admit a request requiring one. These rules require no database migration.
 
+When every eligible subscription (OAuth) upstream for a request is known-exhausted and no API-key fallback exists, cc-lb returns HTTP `429` (`rate_limit_error`) with `x-should-retry: false` instead of `503`. When the earliest expected quota reset is known, the response also includes `Retry-After` and `error.retry_after_seconds`, and the error message includes `(reset after ...)`; request events continue to record `route_no_upstream_after_filter`. Other empty-candidate routing failures remain `503`.
+
 ## Architecture
 
 The runtime architecture relies on a lock-free `DynamicView` snapshot managed via an `ArcSwap` primitive. When configuration changes occur in the database, the server builds a new immutable `DynamicView` snapshot and swaps it atomically. This design ensures that active request-handling threads never block on configuration updates.

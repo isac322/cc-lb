@@ -129,6 +129,13 @@ impl PreviewFixture {
     }
 
     pub async fn handle_model(&self, model: &str) -> StatusCode {
+        self.handle_model_response(model).await.0
+    }
+
+    pub async fn handle_model_response(
+        &self,
+        model: &str,
+    ) -> (StatusCode, http::HeaderMap, serde_json::Value) {
         let body = format!(r#"{{"model":"{model}","messages":[]}}"#);
         let request = messages_request(Bytes::from(body));
         let auth = self
@@ -141,7 +148,9 @@ impl PreviewFixture {
             .handle(request, &auth)
             .await
             .expect("handle succeeds");
-        collect_body(response).await.0
+        let (status, headers, bytes) = collect_body(response).await;
+        let json = serde_json::from_slice(&bytes).expect("response body is valid JSON");
+        (status, headers, json)
     }
 
     pub fn dispatch_hosts(&self) -> Vec<String> {

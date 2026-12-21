@@ -168,16 +168,61 @@ async fn handle_base_warning_preserves_selection_until_rejected() {
 }
 
 #[tokio::test]
-async fn handle_shared_7d_exhaustion_without_api_key_returns_503_without_dispatch() {
+async fn handle_shared_7d_exhaustion_without_api_key_returns_429_without_dispatch() {
     // Given: both OAuth upstreams have healthy 5h quota but exhausted shared
     // weekly quota, and there is no API-key fallback.
     let fixture = PreviewFixture::new(exhausted_shared_quota(), exhausted_shared_quota());
 
     // When: the real proxy lifecycle handles a model request.
-    let status = fixture.handle_model("claude-sonnet-4-5").await;
+    let (status, headers, body) = fixture.handle_model_response("claude-sonnet-4-5").await;
 
-    // Then: the proxy fails locally instead of dispatching known-exhausted quota.
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    // Then: the proxy fails locally with 429 and pool reset metadata instead of
+    // dispatching known-exhausted quota.
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers.get("x-should-retry").and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert_eq!(
+        headers
+            .get(http::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("60480")
+    );
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert_eq!(body["error"]["retry_after_seconds"], 60_480);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("(reset after 16h 48m)")),
+        "unexpected error message: {body}"
+    );
+    assert!(fixture.dispatch_hosts().is_empty());
+}
+
+#[tokio::test]
+async fn handle_exhausted_pool_without_known_reset_omits_retry_after() {
+    let mut unknown = exhausted_shared_quota();
+    unknown
+        .iter_mut()
+        .find(|snapshot| snapshot.window == "7d")
+        .expect("fixture has shared weekly quota")
+        .resets_at_unix_secs = None;
+    let fixture = PreviewFixture::new(unknown.clone(), unknown);
+
+    let (status, headers, body) = fixture.handle_model_response("claude-sonnet-4-5").await;
+
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        headers.get("x-should-retry").and_then(|v| v.to_str().ok()),
+        Some("false")
+    );
+    assert!(headers.get(http::header::RETRY_AFTER).is_none());
+    assert!(body["error"].get("retry_after_seconds").is_none());
+    assert_eq!(
+        body["error"]["message"],
+        "all subscription upstreams are quota-exhausted"
+    );
     assert!(fixture.dispatch_hosts().is_empty());
 }
 
@@ -207,7 +252,7 @@ async fn handle_sonnet_missing_scoped_window_is_noop() {
 }
 
 #[tokio::test]
-async fn handle_stale_exhausted_shared_quota_returns_503_without_dispatch() {
+async fn handle_stale_exhausted_shared_quota_returns_429_without_dispatch() {
     let fixture = PreviewFixture::new(
         stale_exhausted_shared_quota(),
         stale_exhausted_shared_quota(),
@@ -215,12 +260,12 @@ async fn handle_stale_exhausted_shared_quota_returns_503_without_dispatch() {
 
     let status = fixture.handle_model("claude-sonnet-4-5").await;
 
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(fixture.dispatch_hosts().is_empty());
 }
 
 #[tokio::test]
-async fn handle_stale_overage_positive_returns_503_without_dispatch() {
+async fn handle_stale_overage_positive_returns_429_without_dispatch() {
     let fixture = PreviewFixture::new(
         stale_overage_positive_quota(),
         stale_overage_positive_quota(),
@@ -228,7 +273,7 @@ async fn handle_stale_overage_positive_returns_503_without_dispatch() {
 
     let status = fixture.handle_model("claude-sonnet-4-5").await;
 
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(fixture.dispatch_hosts().is_empty());
 }
 
