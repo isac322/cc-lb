@@ -17,6 +17,7 @@ use cc_lb_storage_api::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -208,6 +209,55 @@ type PrincipalTotalsCache = ShortTtlSingleFlightCache<
 static PRINCIPAL_TOTALS_CACHE: LazyLock<PrincipalTotalsCache> =
     LazyLock::new(|| ShortTtlSingleFlightCache::new(PRINCIPAL_TOTALS_CACHE_TTL));
 
+// A provider is a mutable set of accounts. A checkpoint alone cannot
+// distinguish a deletion or a move between two selected families.
+fn principal_etag(
+    range: DashboardRange,
+    step: UsageRollupResolution,
+    window: (u64, u64),
+    revision: &str,
+    filter: &UsageFilter,
+    families: Option<&[ProviderFamily]>,
+    grouped: bool,
+) -> String {
+    let mut scope = Sha256::new();
+    if let Some(families) = families {
+        // The parser canonicalizes family order and removes duplicates.
+        for family in families {
+            scope.update([*family as u8]);
+        }
+        scope.update([0xff]);
+        let mut members = filter
+            .provider_scope
+            .family_by_upstream
+            .iter()
+            .collect::<Vec<_>>();
+        members.sort_unstable_by_key(|(id, _)| **id);
+        for (id, family) in members {
+            scope.update(id.as_bytes());
+            scope.update([*family as u8]);
+        }
+    }
+    format!(
+        "W/\"dashboard:principal:v1:{}:{}:{}:{}:{}:{}:{}:{revision}:{}\"",
+        range.as_str(),
+        step.as_str(),
+        window.0,
+        window.1,
+        grouped,
+        filter
+            .upstream_id
+            .map(|id| id.to_string())
+            .unwrap_or_default(),
+        filter
+            .principal_id
+            .as_deref()
+            .map(hex::encode)
+            .unwrap_or_else(|| "all".into()),
+        hex::encode(scope.finalize()),
+    )
+}
+
 pub(crate) async fn handle_dashboard_usage(
     State(state): State<AdminState>,
     headers: HeaderMap,
@@ -288,24 +338,25 @@ pub(crate) async fn handle_dashboard_usage(
     let window_end_unix_secs = window.1;
     let revision = dashboard_revision(storage.as_ref()).await;
     let storage: RollupStore = storage.clone();
-    if let Some(families) = grouped_families {
-        return principal_totals_by_provider(
-            &storage,
-            range,
-            step,
-            window,
-            revision,
-            usage_filter,
-            families,
-        )
-        .await;
-    }
     let projection_name = match projection {
         UsageProjection::Full => "full",
         UsageProjection::Totals => "totals",
     };
     let etag = if group_by == UsageGroupBy::Principal {
-        None
+        revision
+            .as_deref()
+            .filter(|_| projection == UsageProjection::Totals)
+            .map(|revision| {
+                principal_etag(
+                    range,
+                    step,
+                    window,
+                    revision,
+                    &usage_filter,
+                    provider_families.as_deref(),
+                    query.by_provider,
+                )
+            })
     } else {
         revision.as_deref().map(|revision| {
                 format!(
@@ -330,6 +381,17 @@ pub(crate) async fn handle_dashboard_usage(
     {
         return not_modified_response(etag);
     }
+    if let Some(families) = grouped_families {
+        return principal_totals_by_provider(
+            &storage,
+            range,
+            read_for_usage(step, window, revision, &usage_filter),
+            usage_filter,
+            families,
+            etag.as_deref(),
+        )
+        .await;
+    }
     if group_by == UsageGroupBy::Principal && projection == UsageProjection::Totals {
         return match principal_totals(
             &storage,
@@ -342,7 +404,7 @@ pub(crate) async fn handle_dashboard_usage(
         .await
         {
             Ok(response) => {
-                apply_private_revalidation(Json(response.as_ref()).into_response(), None)
+                apply_private_revalidation(Json(response.as_ref()).into_response(), etag.as_deref())
             }
             Err(error) => internal_error(error.as_ref()),
         };
@@ -600,13 +662,12 @@ enum ProviderOutcome<'a> {
 async fn principal_totals_by_provider(
     storage: &RollupStore,
     range: DashboardRange,
-    step: UsageRollupResolution,
-    window: (u64, u64),
-    revision: Option<Arc<str>>,
+    read: Arc<RollupRead>,
     filter: UsageFilter,
     families: &[ProviderFamily],
+    etag: Option<&str>,
 ) -> Response {
-    let read = read_for_usage(step, window, revision.clone(), &filter);
+    let (step, window, revision) = (read.step, read.window, read.revision.clone());
     let family_by_upstream = filter.provider_scope.family_by_upstream;
     let mut ids_by_family = HashMap::<_, Vec<_>>::new();
     for (&id, &family) in &family_by_upstream {
@@ -669,7 +730,9 @@ async fn principal_totals_by_provider(
             (name, outcome)
         })
         .collect();
-    apply_private_revalidation(Json(ResponseBody { providers }).into_response(), None)
+    // A transient error for one family must never validate a partial batch.
+    let etag = etag.filter(|_| results.values().all(Result::is_ok));
+    apply_private_revalidation(Json(ResponseBody { providers }).into_response(), etag)
 }
 
 async fn dashboard_revision(storage: &dyn Storage) -> Option<Arc<str>> {
@@ -818,11 +881,15 @@ mod tests {
         let response = principal_totals_by_provider(
             storage,
             DashboardRange::SevenDays,
-            UsageRollupResolution::Hour,
-            window,
-            None,
+            read_for_usage(
+                UsageRollupResolution::Hour,
+                window,
+                None,
+                &provider_filter(ids),
+            ),
             provider_filter(ids),
             families,
+            None,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
