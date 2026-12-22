@@ -8,7 +8,7 @@ mod traits;
 mod types;
 
 pub use context::RoutingContext;
-pub use traits::{FilterError, FilterOutput, FilterPlugin};
+pub use traits::{FilterError, FilterOutput, FilterPlugin, PreferenceContext};
 pub use types::{PerCandidateReason, RouteDecision};
 
 #[cfg(test)]

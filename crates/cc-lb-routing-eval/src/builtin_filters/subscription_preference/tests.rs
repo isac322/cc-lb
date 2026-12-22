@@ -2545,6 +2545,7 @@ fn ctx(canonical_model: &str) -> RoutingContext {
 
 fn ctx_with_request_id(canonical_model: &str, request_id: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: request_id.to_owned(),
         thread_id: None,
         requested_service_tier: None,
@@ -2560,6 +2561,7 @@ fn ctx_with_request_id(canonical_model: &str, request_id: &str) -> RoutingContex
 
 fn ctx_with_thread_id(canonical_model: &str, request_id: &str, thread_id: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: request_id.to_owned(),
         thread_id: Some(thread_id.to_owned()),
         requested_service_tier: None,
@@ -2704,6 +2706,45 @@ fn with_live_cache(mut candidate: UpstreamCandidate, read_tokens: u32) -> Upstre
         token_estimate_source: Some("test".to_owned()),
     });
     candidate
+}
+
+#[test]
+fn only_gemini_estimates_and_sessionless_random_templates_rank_survivors() {
+    use cc_lb_domain::TerminalStrategy::{FirstPick, Random};
+    let filter = filter_at_t0();
+    let mut candidate = with_live_cache(healthy_oauth_candidate("warm", 1), 8000);
+    let rank = |candidate: &UpstreamCandidate,
+                strategy: &cc_lb_domain::TerminalStrategy,
+                has_session_key,
+                placed_at_ms| {
+        filter.preference_rank(&cc_lb_routing::PreferenceContext {
+            candidate,
+            strategy,
+            has_session_key,
+            placed_at_ms,
+        })
+    };
+    for kind in [
+        UpstreamKind::AnthropicApiKey,
+        UpstreamKind::OpenaiApiKey,
+        UpstreamKind::XaiApiKey,
+    ] {
+        candidate.kind = kind;
+        assert_eq!(rank(&candidate, &Random, false, None), None);
+        candidate.cache_score.as_mut().unwrap().ambiguity_reason =
+            Some("provider_native_observation".into());
+        assert_eq!(rank(&candidate, &FirstPick, false, None), None);
+    }
+    candidate.kind = UpstreamKind::GeminiApiKey;
+    candidate.cache_score = None;
+    assert_eq!(rank(&candidate, &Random, false, Some(777)), Some((0, 777)));
+    assert_eq!(rank(&candidate, &Random, true, Some(777)), None);
+    assert_eq!(rank(&candidate, &FirstPick, false, Some(777)), None);
+    candidate = with_live_cache(candidate, 8000);
+    candidate.cache_score.as_mut().unwrap().ambiguity_reason =
+        Some("gemini_implicit_prefix_estimate".into());
+    assert_eq!(rank(&candidate, &FirstPick, false, None), Some((8000, 0)));
+    assert_eq!(rank(&candidate, &Random, false, Some(777)), Some((8000, 0)));
 }
 
 #[derive(Clone, Debug)]

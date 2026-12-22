@@ -3931,6 +3931,7 @@ mod tests {
                 .expect("attached filter");
             let context = cc_lb_routing::RoutingContext {
                 request_id: "dual-role-filter-request".to_owned(),
+                now_unix_millis: 1_700_000_000_123,
                 thread_id: None,
                 requested_service_tier: None,
                 downstream_headers: http::HeaderMap::new(),
@@ -4429,6 +4430,7 @@ mod tests {
         ] {
             let context = cc_lb_routing::RoutingContext {
                 request_id: "provider-chain-request".to_owned(),
+                now_unix_millis: 1_700_000_000_123,
                 thread_id: None,
                 requested_service_tier: None,
                 downstream_headers: http::HeaderMap::new(),

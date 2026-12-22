@@ -313,12 +313,15 @@ impl Lifecycle {
             };
             let started = Instant::now();
             let filters = pipeline.filters_for(kind.provider());
-            let mut filtered = execute_filter_pipeline(filters, &ctx, &principal, candidates);
+            let now_unix_millis = unix_now_ms(&*self.clock);
+            let mut filtered =
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates);
             if filtered.failure.is_none()
                 && filtered.candidates.is_empty()
                 && let Some(pool) = fallback
             {
-                filtered = execute_filter_pipeline(filters, &ctx, &principal, pool);
+                filtered =
+                    execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, pool);
             }
             if let Some(observer) = observer.as_ref() {
                 for error in filtered.internal_errors.drain(..) {

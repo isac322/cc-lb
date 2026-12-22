@@ -395,6 +395,7 @@ struct OpenaiReasoningReplacement {
 #[allow(clippy::too_many_arguments)]
 fn probe_openai_reasoning_replacement(
     filters: &[Arc<dyn FilterPlugin>],
+    now_unix_millis: u64,
     ctx: &RequestContext,
     principal: &Principal,
     body: &Value,
@@ -415,7 +416,8 @@ fn probe_openai_reasoning_replacement(
         if !oauth_pool.is_empty() {
             let pre_filter_pool =
                 (retain_pre_filter_pool && oauth_pool.len() > 1).then(|| oauth_pool.clone());
-            let result = execute_filter_pipeline(filters, ctx, principal, oauth_pool);
+            let result =
+                execute_filter_pipeline(filters, now_unix_millis, ctx, principal, oauth_pool);
             if result.failure.is_none() && !result.candidates.is_empty() {
                 return Some(OpenaiReasoningReplacement {
                     result,
@@ -435,7 +437,8 @@ fn probe_openai_reasoning_replacement(
         && let Some((rewritten, stripped)) = stripped_reasoning_context(ctx, body, None)
     {
         let pre_filter_pool = (retain_pre_filter_pool && pool.len() > 1).then(|| pool.clone());
-        let mut result = execute_filter_pipeline(filters, &rewritten, principal, pool);
+        let mut result =
+            execute_filter_pipeline(filters, now_unix_millis, &rewritten, principal, pool);
         if let Some(prior) = unsuccessful_verbatim {
             let mut errors = prior.result.internal_errors;
             errors.append(&mut result.internal_errors);
@@ -955,52 +958,48 @@ impl Lifecycle {
 
     fn select_http_terminal(
         &self,
+        filters: &[Arc<dyn FilterPlugin>],
         strategy: TerminalStrategy,
         candidates: &mut [UpstreamCandidate],
         gemini: &gemini_cache::Matches,
         has_session_key: bool,
         now_ms: u64,
     ) -> TerminalDecision {
-        if candidates.len() < 2
-            || (gemini.scores.is_empty() && (has_session_key || gemini.templates.is_empty()))
-        {
-            return self.select_terminal_upstream(strategy, candidates);
-        }
-
-        // Compact the best healthy ties in pipeline order, without allocating a
-        // second candidate list. The terminal still decides among equal reads.
-        let mut best = None;
-        let mut tied = 0;
-        for i in 0..candidates.len() {
-            let id = candidates[i].upstream_id;
-            let rank = if let Some(score) = gemini.scores.get(&id) {
-                (score.predicted_cache_read_tokens, 0)
-            } else if !has_session_key
-                && strategy == TerminalStrategy::Random
-                && let Some(&at) = gemini.templates.get(&id)
-            {
-                (0, at)
-            } else {
-                continue;
-            };
-            if Some(rank) < best
-                || self.is_upstream_degraded_or_rate_limited(id, now_ms / 1000, now_ms)
-            {
-                continue;
+        if candidates.len() > 1 && (!gemini.scores.is_empty() || !gemini.templates.is_empty()) {
+            // Each plugin ranks only the final survivors. Never mix unrelated
+            // rank scales or let a preference remove another filter's fallback.
+            for filter in filters {
+                let mut best = None;
+                let mut tied = 0;
+                for i in 0..candidates.len() {
+                    let candidate = &candidates[i];
+                    let id = candidate.upstream_id;
+                    let Some(rank) = filter.preference_rank(&cc_lb_routing::PreferenceContext {
+                        candidate,
+                        strategy: &strategy,
+                        has_session_key,
+                        placed_at_ms: gemini.templates.get(&id).copied(),
+                    }) else {
+                        continue;
+                    };
+                    if Some(rank) < best
+                        || self.is_upstream_degraded_or_rate_limited(id, now_ms / 1000, now_ms)
+                    {
+                        continue;
+                    }
+                    if Some(rank) > best {
+                        best = Some(rank);
+                        tied = 0;
+                    }
+                    candidates.swap(tied, i);
+                    tied += 1;
+                }
+                if tied > 0 {
+                    return self.select_terminal_upstream(strategy, &candidates[..tied]);
+                }
             }
-            if Some(rank) > best {
-                best = Some(rank);
-                tied = 0;
-            }
-            candidates.swap(tied, i);
-            tied += 1;
         }
-        let finalists = if tied == 0 {
-            candidates
-        } else {
-            &mut candidates[..tied]
-        };
-        self.select_terminal_upstream(strategy, finalists)
+        self.select_terminal_upstream(strategy, candidates)
     }
 
     fn filter_pipeline_failure_response(
@@ -2410,9 +2409,11 @@ impl Lifecycle {
                 },
             );
             let narrowed = remaining.len() < before_len;
-            let mut next_result = execute_filter_pipeline(filters, ctx, principal, remaining);
+            let mut next_result =
+                execute_filter_pipeline(filters, now_unix_millis, ctx, principal, remaining);
             if narrowed && next_result.failure.is_none() && next_result.candidates.is_empty() {
-                next_result = execute_filter_pipeline(filters, ctx, principal, pre_narrow);
+                next_result =
+                    execute_filter_pipeline(filters, now_unix_millis, ctx, principal, pre_narrow);
             }
             if let Some(failure) = next_result.failure {
                 return Err(failure);
@@ -2459,8 +2460,13 @@ impl Lifecycle {
                 if remaining_api_keys.is_empty() {
                     break;
                 }
-                let next_result =
-                    execute_filter_pipeline(filters, ctx, principal, remaining_api_keys);
+                let next_result = execute_filter_pipeline(
+                    filters,
+                    now_unix_millis,
+                    ctx,
+                    principal,
+                    remaining_api_keys,
+                );
                 if let Some(failure) = next_result.failure {
                     return Err(failure);
                 }
@@ -2624,7 +2630,8 @@ impl Lifecycle {
         if candidates.is_empty() {
             return false;
         }
-        let filtered = execute_filter_pipeline(filters, &ctx, &principal, candidates);
+        let filtered =
+            execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates);
         filtered.failure.is_none() && !filtered.candidates.is_empty()
     }
 
@@ -3531,6 +3538,7 @@ impl Lifecycle {
                 };
                 let mut probe_result = execute_filter_pipeline(
                     filters,
+                    now_unix_millis,
                     rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                     &principal,
                     vec![owner_candidate.clone()],
@@ -3637,6 +3645,7 @@ impl Lifecycle {
                     pre_filter_pool,
                 }) = probe_openai_reasoning_replacement(
                     filters,
+                    now_unix_millis,
                     &ctx,
                     &principal,
                     body,
@@ -3711,6 +3720,7 @@ impl Lifecycle {
                             probe_ctx.body_bytes = stripped_frame.clone();
                             let mut probe_result = execute_filter_pipeline(
                                 filters,
+                                now_unix_millis,
                                 &probe_ctx,
                                 &principal,
                                 vec![prewarm_candidate.clone()],
@@ -3799,6 +3809,7 @@ impl Lifecycle {
                         };
                         let mut probe_result = execute_filter_pipeline(
                             filters,
+                            now_unix_millis,
                             rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                             &principal,
                             vec![owner_candidate.clone()],
@@ -4125,7 +4136,8 @@ impl Lifecycle {
                 .filter(|candidate| candidate.upstream_id == hint_id)
                 .cloned()
                 .collect();
-            let hinted_result = execute_filter_pipeline(filters, &ctx, &principal, hinted);
+            let hinted_result =
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, hinted);
             if let Some(ref failure) = hinted_result.failure {
                 return Err(websocket_filter_error(failure));
             }
@@ -4134,16 +4146,16 @@ impl Lifecycle {
             {
                 hinted_result
             } else {
-                execute_filter_pipeline(filters, &ctx, &principal, candidates)
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
             }
         } else {
-            execute_filter_pipeline(filters, &ctx, &principal, candidates)
+            execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
         };
         if result.failure.is_none()
             && result.candidates.is_empty()
             && let Some(full_pool) = ws_soft_prefer_fallback
         {
-            result = execute_filter_pipeline(filters, &ctx, &principal, full_pool);
+            result = execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool);
         }
         if let Some(ref failure) = result.failure {
             return Err(websocket_filter_error(failure));
@@ -4182,6 +4194,7 @@ impl Lifecycle {
                 pre_filter_pool,
             }) = probe_openai_reasoning_replacement(
                 filters,
+                now_unix_millis,
                 &ctx,
                 &principal,
                 active_body,
@@ -5903,6 +5916,7 @@ impl Lifecycle {
                 };
                 let mut probe_result = execute_filter_pipeline(
                     filters,
+                    now_unix_millis,
                     rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                     &principal,
                     vec![owner_candidate.clone()],
@@ -5979,6 +5993,7 @@ impl Lifecycle {
                     ..
                 }) = probe_openai_reasoning_replacement(
                     filters,
+                    now_unix_millis,
                     &ctx,
                     &principal,
                     &original_body,
@@ -6041,6 +6056,7 @@ impl Lifecycle {
                     };
                     let mut probe_result = execute_filter_pipeline(
                         filters,
+                        now_unix_millis,
                         rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                         &principal,
                         vec![owner_candidate.clone()],
@@ -6577,18 +6593,18 @@ impl Lifecycle {
                 }
             }
             let mut result = if http_in_panic_mode {
-                run_panic_filter_pipeline(filters, &ctx, &principal, candidates)
+                run_panic_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
             } else {
-                execute_filter_pipeline(filters, &ctx, &principal, candidates)
+                execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, candidates)
             };
             if result.failure.is_none()
                 && result.candidates.is_empty()
                 && let Some(full_pool) = soft_prefer_fallback
             {
                 result = if http_in_panic_mode {
-                    run_panic_filter_pipeline(filters, &ctx, &principal, full_pool)
+                    run_panic_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool)
                 } else {
-                    execute_filter_pipeline(filters, &ctx, &principal, full_pool)
+                    execute_filter_pipeline(filters, now_unix_millis, &ctx, &principal, full_pool)
                 };
             }
             if !http_in_panic_mode
@@ -6602,7 +6618,13 @@ impl Lifecycle {
                     counts_for_health_recovery,
                 );
                 http_in_panic_mode = panic_part.panic_mode;
-                result = run_panic_filter_pipeline(filters, &ctx, &principal, panic_part.selected);
+                result = run_panic_filter_pipeline(
+                    filters,
+                    now_unix_millis,
+                    &ctx,
+                    &principal,
+                    panic_part.selected,
+                );
             }
             if let Some(failure) = result.failure.take() {
                 return Ok(self.filter_pipeline_failure_response(
@@ -6664,6 +6686,7 @@ impl Lifecycle {
                     ..
                 }) = probe_openai_reasoning_replacement(
                     filters,
+                    now_unix_millis,
                     &ctx,
                     &principal,
                     body,
@@ -6799,6 +6822,7 @@ impl Lifecycle {
                 std::slice::from_ref(hinted),
             ),
             None => self.select_http_terminal(
+                filters,
                 router_pipeline.terminal.clone(),
                 &mut pipeline_result.candidates,
                 &gemini_matches,
@@ -14635,19 +14659,23 @@ fn finish_stream_success(
 /// narrowing filters (such as subscription preference) preserve the least-degraded winner.
 fn run_panic_filter_pipeline(
     filters: &[Arc<dyn FilterPlugin>],
+    now_unix_millis: u64,
     ctx: &RequestContext,
     principal: &cc_lb_domain::Principal,
     ranked_candidates: Vec<cc_lb_domain::UpstreamCandidate>,
 ) -> crate::lifecycle::routing::FilterPipelineResult {
     let mut last_result: Option<crate::lifecycle::routing::FilterPipelineResult> = None;
     for candidate in ranked_candidates {
-        let res = execute_filter_pipeline(filters, ctx, principal, vec![candidate]);
+        let res =
+            execute_filter_pipeline(filters, now_unix_millis, ctx, principal, vec![candidate]);
         if res.failure.is_none() && !res.candidates.is_empty() {
             return res;
         }
         last_result = Some(res);
     }
-    last_result.unwrap_or_else(|| execute_filter_pipeline(filters, ctx, principal, Vec::new()))
+    last_result.unwrap_or_else(|| {
+        execute_filter_pipeline(filters, now_unix_millis, ctx, principal, Vec::new())
+    })
 }
 
 fn collect_provider_session_hint_keys(

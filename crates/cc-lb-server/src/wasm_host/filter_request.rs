@@ -212,6 +212,7 @@ impl FilterWireRequest<'_> {
                 serialize_with_input_scratch(
                     &v4::FilterRequestRef {
                         request_id: self.ctx.request_id.as_str(),
+                        now_unix_millis: self.ctx.now_unix_millis,
                         thread_id,
                         service_tier,
                         canonical_model_id: self.ctx.canonical_model_id.as_str(),
@@ -419,6 +420,7 @@ mod security_tests {
         headers.insert("x-request-id", http::HeaderValue::from_static("request"));
         let context = RoutingContext {
             request_id: "req-filter".to_owned(),
+            now_unix_millis: 1_700_000_000_123,
             thread_id: None,
             requested_service_tier: None,
             downstream_headers: headers,
@@ -489,6 +491,7 @@ mod security_tests {
         ] {
             let context = RoutingContext {
                 request_id: "req-filter-query-shape".to_owned(),
+                now_unix_millis: 1_700_000_000_123,
                 thread_id: None,
                 requested_service_tier: None,
                 downstream_headers: http::HeaderMap::new(),
@@ -534,6 +537,7 @@ mod security_tests {
         );
         let context = RoutingContext {
             request_id: "req-filter-cookie".to_owned(),
+            now_unix_millis: 1_700_000_000_123,
             thread_id: None,
             requested_service_tier: None,
             downstream_headers: headers,

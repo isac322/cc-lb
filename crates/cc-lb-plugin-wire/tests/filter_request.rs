@@ -238,12 +238,14 @@ fn v4_wire_version_is_parseable_and_host_supported_for_filter_only() {
 }
 
 #[test]
-fn v4_filter_fingerprints_inline_xai_and_differ_from_v3() {
+fn v4_filter_fingerprints_include_xai_and_host_time_and_differ_from_v3() {
     let provider_enum_desc = "NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai]";
     assert!(<v4::NativeCachePricing as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::NativeCachePricingRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains(",now_unix_millis:u64,"));
+    assert!(<v4::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(",now_unix_millis:u64,"));
 
     assert_ne!(
         <v4::NativeCachePricing as WireSchema>::FINGERPRINT,
@@ -267,6 +269,7 @@ fn v4_filter_fingerprints_inline_xai_and_differ_from_v3() {
 fn v4_filter_round_trips_xai_native_pricing_context() {
     let request = v4::FilterRequest {
         request_id: Box::from("v4-filter-request"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(Box::from("default")),
         canonical_model_id: Box::from("grok-4"),
@@ -306,6 +309,7 @@ fn v4_filter_round_trips_xai_native_pricing_context() {
     let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4");
     let owned: v4::FilterRequest =
         rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai
@@ -339,6 +343,7 @@ fn v4_filter_borrowed_request_uses_owned_archived_layout() {
     ];
     let request = v4::FilterRequestRef {
         request_id: "v4-filter-request",
+        now_unix_millis: 1_700_000_000_456,
         thread_id: None,
         service_tier: Some(v4::OptionalStrRef { value: "default" }),
         canonical_model_id: "grok-4",
@@ -370,6 +375,7 @@ fn v4_filter_borrowed_request_uses_owned_archived_layout() {
     let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4 ref");
     let owned: v4::FilterRequest =
         rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4 ref");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_456);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai

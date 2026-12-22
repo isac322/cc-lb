@@ -1920,6 +1920,7 @@ async fn xai_poll_publishes_to_cache_and_drives_subscription_preference_routing(
     let filter = SubscriptionPreferenceFilter::with_clock(fixture.dispatch.clock.clone());
     let ctx = RoutingContext {
         request_id: "req-1".to_owned(),
+        now_unix_millis: now_millis,
         thread_id: None,
         requested_service_tier: None,
         downstream_headers: http::HeaderMap::new(),

@@ -605,7 +605,28 @@ for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
       expect(toggle.checked).toBe(true);
     },
   );
+}
 
+test.each(['gemini_api_key', 'vertex_api_key', 'vertex_credential'] as const)(
+  '%s alone exposes Basic subscription preference',
+  (kind) => {
+    subscriptionChain(true);
+    mockProviderScope(['gemini']);
+    vi.mocked(queries.useUpstreams).mockReturnValue(
+      successQuery({ upstreams: [{ ...keepaliveUpstream, kind }] }),
+    );
+    renderPrincipalDetail(
+      principalFixture({ allowed_upstreams: [keepaliveUpstream.id] }),
+    );
+    fireEvent.click(screen.getByTestId('open-policy-drawer'));
+    const toggle = cardNamed('Router').getByRole('switch', {
+      name: 'Prefer Gemini cache reuse',
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+  },
+);
+
+for (const provider of ['anthropic', 'openai', 'xai'] as const) {
   test.each([{ providers: undefined }, { providers: [provider] }])(
     `${provider} API key hides subscription preference in scope %j`,
     ({ providers }) => {
@@ -650,39 +671,57 @@ test('xAI OAuth exposes the Router subscription preference even with other provi
 test.each<{
   scope: readonly ProviderFamily[] | undefined;
   allowed: string[];
-  visible: boolean;
+  label: string | null;
 }>([
-  { scope: undefined, allowed: [], visible: true },
-  { scope: ['openai'], allowed: ['openai-oauth'], visible: true },
-  { scope: ['gemini'], allowed: [], visible: false },
-  { scope: ['openai'], allowed: ['anthropic-oauth'], visible: false },
-  { scope: undefined, allowed: ['gemini-key'], visible: false },
+  { scope: undefined, allowed: [], label: 'Prefer subscription upstreams' },
+  {
+    scope: ['openai'],
+    allowed: ['openai-oauth'],
+    label: 'Prefer subscription upstreams',
+  },
+  { scope: ['gemini'], allowed: [], label: 'Prefer subscription upstreams' },
+  {
+    scope: ['gemini'],
+    allowed: ['gemini-key'],
+    label: 'Prefer Gemini cache reuse',
+  },
+  { scope: ['gemini'], allowed: ['anthropic-oauth'], label: null },
+  { scope: ['openai'], allowed: ['anthropic-oauth'], label: null },
+  { scope: ['openai'], allowed: ['gemini-key'], label: null },
+  {
+    scope: undefined,
+    allowed: ['gemini-key'],
+    label: 'Prefer Gemini cache reuse',
+  },
 ])(
-  'subscription visibility intersects scope and allowlist: %j',
-  ({ scope, allowed, visible }) => {
+  'router preference reflects provider scope and allowlist: %j',
+  ({ scope, allowed, label }) => {
     subscriptionChain();
     mockProviderScope(scope);
     vi.mocked(queries.useUpstreams).mockReturnValue(
       successQuery({
         upstreams: [
+          { ...keepaliveUpstream, id: 'gemini-key', kind: 'gemini_api_key' },
           { ...keepaliveUpstream, id: 'anthropic-oauth' },
           { ...keepaliveUpstream, id: 'openai-oauth', kind: 'openai_oauth' },
-          { ...keepaliveUpstream, id: 'gemini-key', kind: 'gemini_api_key' },
         ] satisfies queries.Upstream[],
       }),
     );
     renderPrincipalDetail(principalFixture({ allowed_upstreams: allowed }));
     fireEvent.click(screen.getByTestId('open-policy-drawer'));
-    expect(cardNamed('Router').queryByRole('switch') !== null).toBe(visible);
+    expect(
+      cardNamed('Router').queryByRole('switch')?.getAttribute('aria-label') ??
+        null,
+    ).toBe(label);
   },
 );
 
 test.each<{ kinds: queries.Upstream['kind'][] | undefined }>([
   { kinds: undefined },
   { kinds: [] },
-  { kinds: ['anthropic_api_key', 'openai_api_key', 'gemini_api_key'] },
+  { kinds: ['anthropic_api_key', 'openai_api_key', 'xai_api_key'] },
 ])(
-  'subscription preference stays hidden with no OAuth inventory: %j',
+  'subscription preference stays hidden without quota or Gemini upstreams: %j',
   ({ kinds }) => {
     subscriptionChain();
     vi.mocked(queries.useUpstreams).mockReturnValue(

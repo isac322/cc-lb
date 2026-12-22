@@ -2991,6 +2991,7 @@ mod cache_score_tests {
             seat_tier: None,
         }];
         let routing_ctx = cc_lb_routing::RoutingContext {
+            now_unix_millis: 0,
             request_id: "req-haiku-band".to_owned(),
             thread_id: None,
             requested_service_tier: None,

@@ -260,12 +260,12 @@ fn main() {
         SchemaEntry {
             impl_generics: "",
             ty: "v4::FilterRequest",
-            descriptor: "FilterRequest{body:Box<[u8]>,cache_pricing:CachePricingSummary,candidates:Box<[UpstreamCandidate]>,canonical_model_id:Box<str>,headers:Box<[Header]>,method:Box<str>,native_pricing:NativeCachePricing{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai],rates:Box<[NativeCachePricingRate]>,version:u8},path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,service_tier:Option<Box<str>>,thread_id:Option<Box<str>>}",
+            descriptor: "FilterRequest{body:Box<[u8]>,cache_pricing:CachePricingSummary,candidates:Box<[UpstreamCandidate]>,canonical_model_id:Box<str>,headers:Box<[Header]>,method:Box<str>,native_pricing:NativeCachePricing{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai],rates:Box<[NativeCachePricingRate]>,version:u8},now_unix_millis:u64,path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,service_tier:Option<Box<str>>,thread_id:Option<Box<str>>}",
         },
         SchemaEntry {
             impl_generics: "<'a>",
             ty: "v4::FilterRequestRef<'a>",
-            descriptor: "FilterRequestRef{body:&[u8],cache_pricing:CachePricingSummaryRef,candidates:&[UpstreamCandidateRef],canonical_model_id:&str,headers:&[HeaderRef],method:&str,native_pricing:NativeCachePricingRef{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai],rates:&[NativeCachePricingRateRef],version:u8},path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,service_tier:Option<OptionalStrRef>,thread_id:Option<OptionalStrRef>}",
+            descriptor: "FilterRequestRef{body:&[u8],cache_pricing:CachePricingSummaryRef,candidates:&[UpstreamCandidateRef],canonical_model_id:&str,headers:&[HeaderRef],method:&str,native_pricing:NativeCachePricingRef{provider:NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai],rates:&[NativeCachePricingRateRef],version:u8},now_unix_millis:u64,path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,service_tier:Option<OptionalStrRef>,thread_id:Option<OptionalStrRef>}",
         },
     ];
 
