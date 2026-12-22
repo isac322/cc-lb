@@ -36,6 +36,9 @@ const GEMINI_OAUTH_CLIENT_SECRET: &str = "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";
 /// provider keeps reporting `extra_usage`.
 const USAGE_PATH: &str = "api/oauth/usage?cedar_ember=1";
 const SCHEDULER_RESPONSE_BODY_CAP_BYTES: usize = 1 << 20;
+/// `/codex/models` embeds each model's full instructions, so one account's
+/// catalog can exceed the general cap.
+const CODEX_MODELS_RESPONSE_BODY_CAP_BYTES: usize = 8 << 20;
 
 pub(super) type JsonHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
@@ -128,6 +131,7 @@ impl std::fmt::Debug for RefreshRequestError {
 }
 async fn read_bounded_response_body<B>(
     body: B,
+    max_bytes: usize,
     cancel: &CancellationToken,
     timeout_message: &'static str,
 ) -> SchedulerResult<Bytes>
@@ -145,7 +149,7 @@ where
                 continue;
             };
             let data = data.as_ref();
-            if output.len().saturating_add(data.len()) > SCHEDULER_RESPONSE_BODY_CAP_BYTES {
+            if output.len().saturating_add(data.len()) > max_bytes {
                 return Err(SchedulerError::Job(
                     "scheduler response body exceeded the configured cap".to_owned(),
                 ));
@@ -261,6 +265,7 @@ pub(super) async fn send_refresh_request(
         let body = if status == StatusCode::BAD_REQUEST {
             read_bounded_response_body(
                 response.into_body(),
+                SCHEDULER_RESPONSE_BODY_CAP_BYTES,
                 cancel,
                 "oauth refresh response body timed out",
             )
@@ -272,6 +277,7 @@ pub(super) async fn send_refresh_request(
     }
     let body = read_bounded_response_body(
         response.into_body(),
+        SCHEDULER_RESPONSE_BODY_CAP_BYTES,
         cancel,
         "oauth refresh response body timed out",
     )
@@ -548,6 +554,14 @@ async fn fetch_json_request(
     http: &JsonHttpClient,
     request: JsonRequest<'_>,
 ) -> SchedulerResult<UsageFetchResponse> {
+    fetch_json_request_capped(http, request, SCHEDULER_RESPONSE_BODY_CAP_BYTES).await
+}
+
+async fn fetch_json_request_capped(
+    http: &JsonHttpClient,
+    request: JsonRequest<'_>,
+    max_bytes: usize,
+) -> SchedulerResult<UsageFetchResponse> {
     let cancel = request.cancel;
     let request = build_json_request(request)?;
     let response = tokio::select! {
@@ -559,6 +573,7 @@ async fn fetch_json_request(
     let status = response.status();
     let body = read_bounded_response_body(
         response.into_body(),
+        max_bytes,
         cancel,
         "oauth usage response body timed out",
     )
@@ -615,6 +630,7 @@ pub(super) async fn fetch_model_evidence(
         let body = if status.is_success() {
             read_bounded_response_body(
                 response.into_body(),
+                SCHEDULER_RESPONSE_BODY_CAP_BYTES,
                 cancel,
                 "model metadata response body timed out",
             )
@@ -641,7 +657,7 @@ pub(super) async fn fetch_codex_models(
     cancel: &CancellationToken,
 ) -> SchedulerResult<UsageFetchResponse> {
     let url = codex_models_url(base_url);
-    fetch_json_request(
+    fetch_json_request_capped(
         http,
         JsonRequest {
             url,
@@ -655,6 +671,7 @@ pub(super) async fn fetch_codex_models(
             anthropic: false,
             cancel,
         },
+        CODEX_MODELS_RESPONSE_BODY_CAP_BYTES,
     )
     .await
 }
@@ -1051,15 +1068,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn codex_catalog_may_exceed_the_general_cap_but_stays_bounded() {
+        use super::CODEX_MODELS_RESPONSE_BODY_CAP_BYTES;
+
+        let app = axum::Router::new()
+            .route(
+                "/large/models",
+                axum::routing::get(|| async { vec![b' '; SCHEDULER_RESPONSE_BODY_CAP_BYTES + 1] }),
+            )
+            .route(
+                "/oversized/models",
+                axum::routing::get(|| async {
+                    vec![b' '; CODEX_MODELS_RESPONSE_BODY_CAP_BYTES + 1]
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+        let http = super::json_http_client();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let fetch = async |path: &str| {
+            let base = url::Url::parse(&format!("http://{addr}/{path}")).expect("URL");
+            super::fetch_codex_models(&http, &base, "synthetic", None, "test", &cancel).await
+        };
+
+        let response = fetch("large").await.expect("catalog above the general cap");
+        assert_eq!(response.body.len(), SCHEDULER_RESPONSE_BODY_CAP_BYTES + 1);
+        assert!(fetch("oversized").await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn scheduler_body_collector_rejects_oversized_responses() {
         let cancel = tokio_util::sync::CancellationToken::new();
         let body = Full::new(Bytes::from(vec![
             b'x';
             SCHEDULER_RESPONSE_BODY_CAP_BYTES + 1
         ]));
-        let error = super::read_bounded_response_body(body, &cancel, "scheduler body timed out")
-            .await
-            .expect_err("oversized scheduler body must be rejected");
+        let error = super::read_bounded_response_body(
+            body,
+            SCHEDULER_RESPONSE_BODY_CAP_BYTES,
+            &cancel,
+            "scheduler body timed out",
+        )
+        .await
+        .expect_err("oversized scheduler body must be rejected");
         assert!(
             error
                 .to_string()
