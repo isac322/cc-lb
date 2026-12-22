@@ -59,6 +59,9 @@ async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = '
             logprobs: 'drop',
             truncation_auto: 'emulate',
             prompt_cache_in_memory: 'drop',
+            prompt_cache_breakpoint: 'drop',
+            prompt_cache_options: 'drop',
+            system_message_type: 'drop',
             service_tier: 'coerce',
             web_search_preview: 'coerce',
             metadata: 'drop_echo',
@@ -285,7 +288,7 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     // 3. No 500-row Recent requests section
     await expect(page.getByRole('heading', { name: /^Recent requests/ })).toHaveCount(0);
 
-    // 4. Policy drawer & 16-field OpenAI OAuth compat drawer
+    // 4. Policy drawer & 19-field OpenAI OAuth compat drawer
     await page.getByTestId('open-policy-drawer').click();
     await expect(page.getByTestId('principal-policy-drawer')).toBeVisible();
     await page.getByRole('dialog', { name: 'Routing & shaping policy' }).getByRole('button', { name: 'Close' }).click();

@@ -13,6 +13,7 @@ use crate::{SqliteStorage, map_sqlx_error};
 const CHECKPOINT_ID: &str = "high_water";
 const COST_BACKFILL_UPPER_ID: &str = "cost_components_backfill_upper";
 const COST_BACKFILL_CURSOR_ID: &str = "cost_components_backfill_cursor";
+const MAINTENANCE_GENERATION_ID: &str = "maintenance_generation";
 const GEMINI_RECONCILIATION_ID: &str = "canonicalize_gemini_model_identity";
 const ROLLUP_BATCH_LIMIT: i64 = 10_000;
 const MINUTE_SECS: u64 = 60;
@@ -256,8 +257,12 @@ impl UsageRollupStore for SqliteStorage {
         } else {
             0
         };
+        let removed = removed + excluded_removed;
+        if removed != 0 {
+            advance_maintenance_generation(&mut tx).await?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(removed + excluded_removed)
+        Ok(removed)
     }
 
     async fn rollup_usage_once(&self) -> StorageResult<UsageRollupRun> {
@@ -404,10 +409,12 @@ impl UsageRollupStore for SqliteStorage {
 
     async fn usage_rollup_revision(&self) -> StorageResult<Option<String>> {
         let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT id, CAST(value AS TEXT) FROM usage_rollup_checkpoints_v1 WHERE id IN (?, ?) ORDER BY id ASC",
+            "SELECT id, CAST(value AS TEXT) FROM usage_rollup_checkpoints_v1 \
+             WHERE id IN (?, ?, ?) ORDER BY id ASC",
         )
         .bind(CHECKPOINT_ID)
         .bind(COST_BACKFILL_CURSOR_ID)
+        .bind(MAINTENANCE_GENERATION_ID)
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;
@@ -421,6 +428,19 @@ impl UsageRollupStore for SqliteStorage {
                 .join(":"),
         ))
     }
+}
+
+// Retention and Gemini reconciliation can change rollups without advancing their event cursors.
+async fn advance_maintenance_generation(tx: &mut Transaction<'_, Sqlite>) -> StorageResult<()> {
+    sqlx::query(
+        "INSERT INTO usage_rollup_checkpoints_v1 (id, value) VALUES (?, 1) \
+         ON CONFLICT (id) DO UPDATE SET value = usage_rollup_checkpoints_v1.value + 1",
+    )
+    .bind(MAINTENANCE_GENERATION_ID)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
 }
 
 async fn merge_stale_gemini_rollups(
@@ -485,6 +505,7 @@ async fn merge_stale_gemini_rollups(
     .fetch_all(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
+    let mut changed = false;
     for source in source_rows {
         let resolution: String = source.try_get("resolution").map_err(map_sqlx_error)?;
         let bucket_start: i64 = source
@@ -494,7 +515,7 @@ async fn merge_stale_gemini_rollups(
         let upstream_id: String = source.try_get("upstream_id").map_err(map_sqlx_error)?;
         let model: String = source.try_get("model").map_err(map_sqlx_error)?;
 
-        sqlx::query(
+        let upserted = sqlx::query(
             "INSERT INTO usage_rollups_v2 \
              (resolution, bucket_start_unix_secs, principal_id, upstream_id, upstream_name, model, \
               request_count, input_tokens, output_tokens, cache_creation_input_tokens, \
@@ -588,7 +609,8 @@ async fn merge_stale_gemini_rollups(
         .bind(&model)
         .execute(&mut **tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sqlx_error)?
+        .rows_affected();
 
         sqlx::query(
             "INSERT INTO usage_rollup_reconciliation_markers_v1 \
@@ -605,7 +627,7 @@ async fn merge_stale_gemini_rollups(
         .await
         .map_err(map_sqlx_error)?;
 
-        sqlx::query(
+        let deleted = sqlx::query(
             "DELETE FROM usage_rollups_v2 \
              WHERE resolution = ? AND bucket_start_unix_secs = ? AND principal_id = ? \
                AND upstream_id = ? AND model = ?",
@@ -617,7 +639,12 @@ async fn merge_stale_gemini_rollups(
         .bind(&model)
         .execute(&mut **tx)
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sqlx_error)?
+        .rows_affected();
+        changed |= upserted != 0 || deleted != 0;
+    }
+    if changed {
+        advance_maintenance_generation(tx).await?;
     }
     Ok(())
 }

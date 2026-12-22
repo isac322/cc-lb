@@ -99,10 +99,13 @@
         "logprobs": "drop",
         "max_tool_calls": "drop",
         "metadata": "drop_echo",
+        "prompt_cache_breakpoint": "drop",
         "prompt_cache_in_memory": "drop",
+        "prompt_cache_options": "drop",
         "sampling": "drop",
         "service_tier": "coerce",
         "store_true": "coerce",
+        "system_message_type": "drop",
         "transcription": "disabled",
         "truncation_auto": "emulate",
         "web_search_preview": "coerce"
@@ -1213,9 +1216,19 @@
           "$ref": "#/$defs/MetadataHandling",
           "default": "drop_echo"
         },
+        "prompt_cache_breakpoint": {
+          "description": "Plain `prompt_cache_breakpoint` markers under automatic caching.",
+          "$ref": "#/$defs/OptionalFieldHandling",
+          "default": "drop"
+        },
         "prompt_cache_in_memory": {
           "description": "`prompt_cache_retention: \"in_memory\"` (the backend retains up to 24h).",
           "$ref": "#/$defs/DropOrReject",
+          "default": "drop"
+        },
+        "prompt_cache_options": {
+          "description": "Empty `prompt_cache_options` or an explicit selection of the default implicit mode.",
+          "$ref": "#/$defs/OptionalFieldHandling",
           "default": "drop"
         },
         "sampling": {
@@ -1232,6 +1245,11 @@
           "description": "`store: true`: coerce to `false`, or reject.",
           "$ref": "#/$defs/CoerceOrReject",
           "default": "coerce"
+        },
+        "system_message_type": {
+          "description": "Optional `type: \"message\"` on system messages in Responses input.",
+          "$ref": "#/$defs/OptionalFieldHandling",
+          "default": "drop"
         },
         "transcription": {
           "description": "`POST /v1/audio/transcriptions` through the subscription dictation\nendpoint. The upstream retains submitted audio for 30 days.",
@@ -1261,6 +1279,26 @@
         }
       },
       "additionalProperties": false
+    },
+    "OptionalFieldHandling": {
+      "description": "Handling of an optional field that can be omitted without changing the requested mode.",
+      "oneOf": [
+        {
+          "description": "Omit the field when sending the request to Codex.",
+          "type": "string",
+          "const": "drop"
+        },
+        {
+          "description": "Return an invalid request error identifying the field.",
+          "type": "string",
+          "const": "reject"
+        },
+        {
+          "description": "Leave the field for Codex to validate.",
+          "type": "string",
+          "const": "passthrough"
+        }
+      ]
     },
     "PluginWireBounds": {
       "description": "Upper bounds enforced on plugin wire I/O. Defaults match current\nunbounded-ish behaviour by tracking the request body cap already\nenforced at the HTTP layer, so enabling this struct with defaults\nis a no-op. Tightening any field is opt-in.",

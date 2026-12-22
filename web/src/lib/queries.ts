@@ -164,6 +164,9 @@ export type OpenaiOauthCompatPolicy = {
   logprobs: 'drop' | 'reject';
   truncation_auto: 'emulate' | 'drop' | 'reject';
   prompt_cache_in_memory: 'drop' | 'reject';
+  prompt_cache_breakpoint: 'drop' | 'reject' | 'passthrough';
+  prompt_cache_options: 'drop' | 'reject' | 'passthrough';
+  system_message_type: 'drop' | 'reject' | 'passthrough';
   service_tier: 'coerce' | 'reject';
   web_search_preview: 'coerce' | 'reject';
   metadata: 'drop_echo' | 'drop' | 'reject';

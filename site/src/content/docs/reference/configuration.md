@@ -177,6 +177,9 @@ sampling = "drop"
 logprobs = "drop"
 truncation_auto = "emulate"
 prompt_cache_in_memory = "drop"
+prompt_cache_breakpoint = "drop"
+prompt_cache_options = "drop"
+system_message_type = "drop"
 service_tier = "coerce"
 web_search_preview = "coerce"
 metadata = "drop_echo"
@@ -189,6 +192,8 @@ chat_stop = "emulate"
 chat_seed_penalties = "drop"
 transcription = "disabled"
 ```
+
+For `prompt_cache_breakpoint`, `prompt_cache_options` and `system_message_type`, choose `drop` to omit the field, `reject` to return a local 400, or `passthrough` to send it to Codex for validation. These settings apply independently. The cache settings cover only plain breakpoints under automatic caching and empty or implicit-only options. Explicit mode, custom lifetimes and unknown options keep their original meaning.
 
 The alternatives are `coerce`/`reject` for `store_true`, `service_tier`, and `web_search_preview`; `drop`/`reject` for `sampling`, `logprobs`, `prompt_cache_in_memory`, `max_tool_calls`, `background`, and `chat_seed_penalties`; `emulate`/`drop`/`reject` for `truncation_auto` and `chat_stop`; `drop_echo`/`drop`/`reject` for `metadata`; `drop_tool`/`reject` for `hosted_tools`; `emulate`/`reject` for `compact` and `chat_n`; and `enabled`/`disabled` for `transcription`. Transcription is disabled by default because the upstream retains submitted audio for 30 days.
 

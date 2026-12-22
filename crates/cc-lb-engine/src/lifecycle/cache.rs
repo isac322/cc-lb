@@ -1716,6 +1716,12 @@ fn apply_codex_boundary(
     effective
 }
 
+pub(super) fn drops_codex_breakpoints(ctx: &RequestContext) -> bool {
+    ctx.openai_oauth_compat.as_ref().is_none_or(|policy| {
+        policy.prompt_cache_breakpoint == cc_lb_domain::OptionalFieldHandling::Drop
+    })
+}
+
 pub(super) fn websocket_cache_observation(
     capability: ProviderCapability,
     body: &Value,
@@ -1724,7 +1730,10 @@ pub(super) fn websocket_cache_observation(
     kind: StorageUpstreamKind,
 ) -> Option<cc_lb_request_log::RequestNativeCacheObservation> {
     let mut native = provider_cache::analyze(capability, body, &ctx.canonical_model_id, headers);
-    if kind == StorageUpstreamKind::OpenaiOauth && !ctx.codex_backend {
+    if kind == StorageUpstreamKind::OpenaiOauth
+        && !ctx.codex_backend
+        && drops_codex_breakpoints(ctx)
+    {
         apply_codex_boundary(&mut native, body, headers, &ctx.canonical_model_id);
     }
     native

@@ -285,6 +285,13 @@ Once the insert commits, the assembler publishes `RequestEventUpdate::Final` on 
 
 `GET /admin/v1/dashboard/usage` reads the same rollups. Per-principal category costs come directly from `usage_rollups_v2`; principal totals use a 2 s in-process coalescing cache (`PRINCIPAL_TOTALS_CACHE_TTL`).
 
+For `group_by=principal&projection=totals`, clients can send the previous
+`ETag` in `If-None-Match`. The server checks authorization, provider membership,
+filters, time window and rollup revision before returning `304`. A partial
+provider failure or unavailable revision leaves the response without an
+`ETag` so the next request retries the read. Retention and Gemini model
+reconciliation advance the revision in the transaction that changes rollups.
+
 Overview loads the newest 50 requests and fetches earlier pages as the
 operator scrolls, retaining up to 500. The history cursor also seeds the live
 stream. A page boundary uses both the timestamp and event ID, so requests

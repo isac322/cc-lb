@@ -12,11 +12,19 @@ import {
   FeedLiveStatus,
   RequestEventsFeed,
 } from '../components/ui/RequestEventsFeed';
-import { useUpstreamUsageData } from '../components/upstreams/UpstreamUsageTable';
+import type {
+  PoolRetentionRow,
+  PoolRetentionSource,
+} from '../components/upstreams/quotaWindowVisibility';
+import { UPSTREAM_LATEST_WINDOWS_BY_PROVIDER } from '../components/upstreams/UpstreamUsageTable';
 import { PoolWeightingHelp, UsageBlock } from '../designs/default/OverviewPage';
 import { isPermissionDenied } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { GENERATION_REQUEST_EVENT_KINDS } from '../lib/logRows';
-import { useEffectiveProviders } from '../lib/previewControls';
+import {
+  useEffectiveProviders,
+  useProviderScope,
+} from '../lib/previewControls';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -24,8 +32,10 @@ import {
   useInstallation,
 } from '../lib/providers';
 import {
+  type Upstream,
   usePrincipalNameMap,
   usePrincipalTotalsByProvider,
+  useSubscriptionQuotaLatest,
   useUpstreams,
 } from '../lib/queries';
 import {
@@ -177,20 +187,70 @@ function PoolWeightingSummary({
   );
 }
 
+/** Only the Gemini card annotates its pool history from per-account readings. */
+function useGeminiPoolRetention(
+  upstreams: readonly Upstream[] | undefined,
+  inScope: boolean,
+) {
+  const { subscriptions, upstreamIds } = useMemo(() => {
+    const subscriptions = new Map<string, Upstream>();
+    if (inScope) {
+      for (const upstream of upstreams ?? []) {
+        if (upstream.kind === 'gemini_oauth') {
+          subscriptions.set(upstream.id, upstream);
+        }
+      }
+    }
+    return { subscriptions, upstreamIds: [...subscriptions.keys()].join(',') };
+  }, [inScope, upstreams]);
+  const enabled = upstreamIds !== '';
+  const latest = useSubscriptionQuotaLatest({
+    upstreamIds,
+    windows: UPSTREAM_LATEST_WINDOWS_BY_PROVIDER.gemini,
+    source: 'merged',
+    enabled,
+    refetchInterval: 5_000,
+  });
+  const allowed = useOrdinaryPermission()('quotas:read');
+  const retention = useMemo<PoolRetentionSource | undefined>(() => {
+    if (!enabled || !allowed) return undefined;
+    const rows: PoolRetentionRow[] = [];
+    if (!latest.isError) {
+      for (const row of latest.data?.upstreams ?? []) {
+        const upstream = subscriptions.get(row.upstream_id);
+        if (upstream !== undefined) {
+          rows.push({
+            upstream,
+            windows: row.windows,
+            periodUnknownMeters: row.period_unknown_meters ?? [],
+          });
+        }
+      }
+    }
+    return { rows, pending: latest.isLoading, error: latest.isError };
+  }, [
+    allowed,
+    enabled,
+    latest.data,
+    latest.isError,
+    latest.isLoading,
+    subscriptions,
+  ]);
+  return {
+    retention,
+    denied: !allowed || (enabled && isPermissionDenied(latest.error)),
+  };
+}
+
 export function MultiProviderOverview() {
-  const installation = useInstallation();
+  const { providers } = useInstallation();
   const upstreams = useUpstreams();
-  const upstreamUsage = useUpstreamUsageData();
-  // The Upstreams table's `/latest` rows double as the pool cards' provenance.
-  const poolRetention = useMemo(
-    () => ({
-      rows: upstreamUsage.rows,
-      pending: upstreamUsage.quotaPending,
-      error: upstreamUsage.quotaError,
-    }),
-    [upstreamUsage.rows, upstreamUsage.quotaPending, upstreamUsage.quotaError],
+  const { providers: scopedProviders } = useProviderScope();
+  const { retention, denied: quotaDenied } = useGeminiPoolRetention(
+    upstreams.data?.upstreams,
+    providers.includes('gemini') &&
+      (scopedProviders === undefined || scopedProviders.includes('gemini')),
   );
-  const providers = installation.providers;
   const search = useSearch({ from: '/' }) as {
     range?: TimePreset;
   };
@@ -261,7 +321,7 @@ export function MultiProviderOverview() {
                 />
               }
             >
-              {upstreamUsage.quotaDenied ? (
+              {quotaDenied ? (
                 <PermissionState headingLevel={3} />
               ) : (
                 <div className={poolGridClass}>
@@ -272,7 +332,7 @@ export function MultiProviderOverview() {
                       key={provider}
                       provider={provider}
                       rangeSecs={TIME_PRESET_SECONDS[range]}
-                      retention={poolRetention}
+                      retention={provider === 'gemini' ? retention : undefined}
                     />
                   ))}
                 </div>

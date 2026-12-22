@@ -3338,6 +3338,10 @@ impl Lifecycle {
             capability,
             view.principal_view.strip_proxy_headers(),
         );
+        ctx.openai_oauth_compat = Some(effective_policy(
+            &self.config.openai_oauth_compat,
+            cached.openai_oauth_compat(),
+        ));
         let principal = Principal {
             id: auth.principal_id().to_owned(),
             kind: PrincipalKind::InternalKey,
@@ -8618,6 +8622,7 @@ impl Lifecycle {
         if routed.record.kind == StorageUpstreamKind::OpenaiOauth
             && request_capability == ProviderCapability::OpenaiResponses
             && !ctx.codex_backend
+            && cache::drops_codex_breakpoints(&ctx)
             && let Some(value) = body_view.value()
         {
             cache_metadata.apply_codex_cache_policy(

@@ -620,11 +620,16 @@ async fn canonicalize_gemini_model_identity_migration_preserves_historical_rollu
         9
     );
 
+    let revision_before = storage.usage_rollup_revision().await.unwrap();
     let first_reconciliation_run = storage
         .rollup_usage_once()
         .await
         .expect("start historical reconciliation");
     assert_eq!(first_reconciliation_run.processed_events, 0);
+    assert_eq!(
+        storage.usage_rollup_revision().await.unwrap(),
+        revision_before
+    );
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM usage_rollups_v2 WHERE resolution = 'minute'",
@@ -639,16 +644,24 @@ async fn canonicalize_gemini_model_identity_migration_preserves_historical_rollu
         .await
         .expect("rewrite and merge one reconciliation batch");
     assert_eq!(second_reconciliation_run.processed_events, 0);
+    let revision_after_simple = storage.usage_rollup_revision().await.unwrap();
+    assert_ne!(revision_after_simple, revision_before);
     let nested_reconciliation_run = storage
         .rollup_usage_once()
         .await
         .expect("finish nested reconciliation batch");
     assert_eq!(nested_reconciliation_run.processed_events, 0);
+    let revision_after_nested = storage.usage_rollup_revision().await.unwrap();
+    assert_ne!(revision_after_nested, revision_after_simple);
     let deep_reconciliation_run = storage
         .rollup_usage_once()
         .await
         .expect("finish deeper nested reconciliation batch");
     assert_eq!(deep_reconciliation_run.processed_events, 0);
+    assert_ne!(
+        storage.usage_rollup_revision().await.unwrap(),
+        revision_after_nested
+    );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT status FROM usage_rollup_reconciliations_v1 \
@@ -896,10 +909,13 @@ async fn canonicalize_gemini_rollup_only_history_merges_prefixed_rows() {
     .await
     .expect("reset reconciliation");
 
+    let revision_before = storage.usage_rollup_revision().await.unwrap();
     storage
         .rollup_usage_once()
         .await
         .expect("merge stale rollup-only history");
+    let revision_after_merge = storage.usage_rollup_revision().await.unwrap();
+    assert_ne!(revision_after_merge, revision_before);
     assert_eq!(
         sqlx::query_scalar::<_, String>(
             "SELECT marker_model FROM usage_rollup_reconciliation_markers_v1
@@ -915,6 +931,10 @@ async fn canonicalize_gemini_rollup_only_history_merges_prefixed_rows() {
         .rollup_usage_once()
         .await
         .expect("finish nested stale rollup-only history");
+    assert_eq!(
+        storage.usage_rollup_revision().await.unwrap(),
+        revision_after_merge
+    );
 
     let merged = sqlx::query_as::<
         _,
@@ -1205,6 +1225,7 @@ async fn rollup_and_keepalive_pruners_bound_total_rows_across_both_tables() {
         sqlx::query("INSERT INTO overview_excluded_error_rollups_v1 (resolution, bucket_start_unix_secs, upstream_id, error_count, updated_at) VALUES (?, ?, '00000000-0000-0000-0000-000000000000', 1, 0)")
             .bind(resolution).bind(at).execute(storage.pool()).await.expect("seed excluded rollup");
     }
+    let before = storage.usage_rollup_revision().await.unwrap();
     assert_eq!(
         storage
             .prune_usage_rollups_before(20, 20, 0)
@@ -1212,6 +1233,7 @@ async fn rollup_and_keepalive_pruners_bound_total_rows_across_both_tables() {
             .expect("zero batch"),
         0
     );
+    assert_eq!(storage.usage_rollup_revision().await.unwrap(), before);
     assert_eq!(
         storage
             .prune_usage_rollups_before(20, 20, 3)
@@ -1219,19 +1241,27 @@ async fn rollup_and_keepalive_pruners_bound_total_rows_across_both_tables() {
             .expect("bounded cross-table batch"),
         3
     );
+    let after_first = storage.usage_rollup_revision().await.unwrap();
+    assert_ne!(after_first, before);
     assert_eq!(
         storage
             .prune_usage_rollups_before(20, 20, 3)
             .await
-            .expect("remaining row"),
+            .expect("remaining excluded-error row"),
         1
     );
+    let after_excluded = storage.usage_rollup_revision().await.unwrap();
+    assert_ne!(after_excluded, after_first);
     assert_eq!(
         storage
             .prune_usage_rollups_before(20, 20, 3)
             .await
             .expect("cutoff rows retained"),
         0
+    );
+    assert_eq!(
+        storage.usage_rollup_revision().await.unwrap(),
+        after_excluded
     );
     for at in [10_i64, 20] {
         sqlx::query("INSERT INTO cache_keepalive_decisions (source_ref_id, decision, reason, generation, ts, last_message_at_ms) VALUES (?, 'skip', 'test', 1, ?, ?)")
