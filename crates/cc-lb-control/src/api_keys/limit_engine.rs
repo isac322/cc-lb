@@ -1983,6 +1983,19 @@ fn durable_usage_amount(usage: ApiKeyUsage, kind: LimitKind) -> i64 {
     }
 }
 
+/// Whether this tick has usage to write or a lease to renew.
+fn durable_flush_due(
+    state: &DurableApiKeyUsage,
+    last_flush_sec: Option<u64>,
+    now_sec: u64,
+) -> bool {
+    state.in_flight.lock().is_some()
+        || !state.pending.lock().is_empty()
+        || last_flush_sec
+            .and_then(|last| now_sec.checked_sub(last))
+            .is_none_or(|elapsed| elapsed >= API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS)
+}
+
 async fn flush_durable_api_key_usage(
     engine: &Arc<LimitEngine>,
     state: &Arc<DurableApiKeyUsage>,
@@ -3961,6 +3974,10 @@ mod tests {
         let renew_at = now_sec + API_KEY_USAGE_LEASE_RENEW_INTERVAL_SECS;
         assert!(!durable_flush_due(&state_a, Some(now_sec), renew_at - 1));
         assert!(durable_flush_due(&state_a, Some(now_sec), renew_at));
+        assert!(
+            durable_flush_due(&state_a, None, now_sec),
+            "failed flush retries"
+        );
         assert!(
             durable_flush_due(&state_a, Some(now_sec), now_sec - 1),
             "a clock step back renews immediately",
