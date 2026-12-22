@@ -1788,29 +1788,23 @@ async fn wait_for_request_event(
     }
 }
 
-// Multi-request tests must poll until the row with the *expected* status
-// is the latest one — the async request_event writer commits after the
-// downstream response returns, so a naive `wait_for_request_event` right
-// after the second request can race and pick up the FIRST request's row.
-// Callers that only ever fire one request should keep using
-// `wait_for_request_event`.
+// Rows commit in finalization order, not request order: a success row waits for
+// its price while a rejection commits at once. Tests that send more than one
+// request must therefore look for the expected row among all of them.
 async fn wait_for_request_event_status(
     sqlite_path: &Path,
     expected_status: u16,
 ) -> Result<RequestEvent, Box<dyn std::error::Error>> {
+    let storage = sqlite_storage(sqlite_path).await?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    let mut last_seen: Option<RequestEvent> = None;
     loop {
-        if let Some(row) = query_latest_request_event(sqlite_path).await?
-            && row.status == expected_status
-        {
-            return Ok(row);
-        } else if let Some(row) = query_latest_request_event(sqlite_path).await? {
-            last_seen = Some(row);
+        let mut rows = all_request_events(storage.as_ref()).await?;
+        if let Some(index) = rows.iter().position(|row| row.status == expected_status) {
+            return Ok(rows.swap_remove(index));
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "no request_event row with status={expected_status} within 10s (last_seen={last_seen:?})",
+                "no request_event row with status={expected_status} within 10s (rows={rows:?})",
             )
             .into());
         }
