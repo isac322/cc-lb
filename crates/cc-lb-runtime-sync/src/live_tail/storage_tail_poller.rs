@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cc_lb_request_log::StorageTailUpdate;
@@ -9,6 +9,8 @@ use tokio::task::JoinHandle;
 
 const STORAGE_TAIL_PAGE_LIMIT: usize = 500;
 const MAX_EMPTY_RANGE_BACKOFF: Duration = Duration::from_secs(5);
+/// Cursor refresh cadence while no live-tail client is connected.
+const UNWATCHED_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PollOutcome {
@@ -34,6 +36,7 @@ pub struct StorageTailPoller<S: RequestEventStore + ?Sized> {
     tx: broadcast::Sender<Arc<StorageTailUpdate>>,
     poll_interval: Duration,
     last_seen: AtomicU64,
+    unwatched: AtomicBool,
 }
 
 impl<S> StorageTailPoller<S>
@@ -52,12 +55,14 @@ where
             tx,
             poll_interval,
             last_seen: AtomicU64::new(initial_cursor),
+            unwatched: AtomicBool::new(false),
         };
         tokio::spawn(poller.run(shutdown_rx))
     }
 
     async fn run(self, mut shutdown_rx: watch::Receiver<bool>) {
         let mut consecutive_empty_ranges = 0u32;
+        let mut last_poll = tokio::time::Instant::now();
         loop {
             let delay = next_poll_delay(self.poll_interval, consecutive_empty_ranges);
             tokio::select! {
@@ -67,6 +72,12 @@ where
                     }
                 }
                 _ = tokio::time::sleep(delay) => {
+                    if self.tx.receiver_count() == 0
+                        && last_poll.elapsed() < UNWATCHED_POLL_INTERVAL
+                    {
+                        continue;
+                    }
+                    last_poll = tokio::time::Instant::now();
                     match self.poll_once().await {
                         PollOutcome::Idle | PollOutcome::Delivered => {
                             consecutive_empty_ranges = 0;
@@ -90,7 +101,13 @@ where
                 return PollOutcome::Error;
             }
         };
-        if current <= last_seen {
+        // Subscribers read their own cursor after subscribing and backfill up to it.
+        // With none even after our cursor read, later ones start at or past `current`,
+        // so the rows in between need no delivery.
+        let unwatched = self.tx.receiver_count() == 0;
+        let was_unwatched = self.unwatched.swap(unwatched, Ordering::SeqCst);
+        if current <= last_seen || unwatched {
+            self.last_seen.fetch_max(current, Ordering::SeqCst);
             metrics::gauge!("sse_storage_tail_backlog_rows").set(0.0);
             return PollOutcome::Idle;
         }
@@ -117,13 +134,13 @@ where
         if rows.is_empty() {
             return PollOutcome::EmptyRange;
         }
-        // Advance the tail even without listeners; reconnects backfill from storage.
         let last_delivered = rows.last().map(|(cursor, _)| *cursor);
         for (cursor, event) in rows {
-            record_lag(&event);
-            if self.tx.receiver_count() > 0 {
-                let _ = self.tx.send(Arc::new(StorageTailUpdate { cursor, event }));
+            // Rows that waited for the first subscriber do not measure tail lag.
+            if !was_unwatched {
+                record_lag(&event);
             }
+            let _ = self.tx.send(Arc::new(StorageTailUpdate { cursor, event }));
         }
         if let Some(cursor) = last_delivered {
             self.last_seen.store(cursor, Ordering::SeqCst);
@@ -238,6 +255,7 @@ mod tests {
             tx,
             poll_interval: Duration::from_millis(100),
             last_seen: AtomicU64::new(10),
+            unwatched: AtomicBool::new(false),
         };
 
         let outcome = poller.poll_once().await;
@@ -271,6 +289,7 @@ mod tests {
             tx,
             poll_interval: Duration::from_millis(50),
             last_seen: AtomicU64::new(10),
+            unwatched: AtomicBool::new(false),
         };
 
         let outcome = poller.poll_once().await;
@@ -297,9 +316,12 @@ mod tests {
             tx,
             poll_interval: Duration::from_millis(50),
             last_seen: AtomicU64::new(10),
+            unwatched: AtomicBool::new(false),
         };
 
-        assert_eq!(poller.poll_once().await, PollOutcome::Delivered);
+        assert_eq!(poller.poll_once().await, PollOutcome::Idle);
+        assert_eq!(poller.last_seen.load(Ordering::SeqCst), 11);
+        assert!(store.queries.lock().unwrap().is_empty());
 
         let mut rx = poller.tx.subscribe();
         store.current_cursor.store(12, Ordering::SeqCst);
@@ -321,6 +343,7 @@ mod tests {
             tx,
             poll_interval: Duration::from_millis(50),
             last_seen: AtomicU64::new(10),
+            unwatched: AtomicBool::new(false),
         };
 
         let outcome = poller.poll_once().await;

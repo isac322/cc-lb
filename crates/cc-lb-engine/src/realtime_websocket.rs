@@ -2336,9 +2336,9 @@ mod tests {
                     started_ttfb = Some(upstream_ttfb_ms);
                 }
                 LifecycleEvent::RequestTerminated {
-                    upstream_ttfb_ms, ..
+                    attempt_timings, ..
                 } => {
-                    terminated_ttfb = Some(upstream_ttfb_ms);
+                    terminated_ttfb = Some(attempt_timings.upstream_ttfb_ms);
                 }
                 _ => {}
             }

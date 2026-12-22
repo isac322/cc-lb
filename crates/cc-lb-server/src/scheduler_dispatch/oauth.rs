@@ -1539,7 +1539,10 @@ impl SchedulerDispatch {
                 let Ok(usage) = serde_json::from_slice::<serde_json::Value>(usage_body) else {
                     return;
                 };
-                merge_openai_usage_identity(&mut identity, bundle, &usage)
+                // An unchanged write would still notify every replica to rebuild
+                // its routing view on each usage poll.
+                let stored = identity.clone();
+                merge_openai_usage_identity(&mut identity, bundle, &usage) && identity != stored
             }
             UpstreamKind::GeminiOauth => {
                 let missing = identity.plan.is_none()

@@ -312,6 +312,7 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
   if (e._phase === 'final' && e.source_kind === 'renewal') {
     pushRecorded('renewal_cycle', 'Renewal cycle', 'renewal', e.duration_ms);
   } else {
+    push('auth', 'Auth', 'internal_pre', e.auth_ms);
     const requestBodyDetail =
       e.request_body_bytes != null
         ? `Ingress body: ${fmtBytes(e.request_body_bytes)}`
@@ -328,7 +329,6 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
       for (const [field, label] of CACHE_SETUP_TIMING_STAGES) {
         pushMeasured(field, label, 'internal_pre', e[field]);
       }
-      push('auth', 'Auth', 'internal_pre', e.auth_ms);
       push('route', 'Route', 'internal_pre', e.route_ms);
       push(
         'limit_reserve',
@@ -351,7 +351,6 @@ export function buildStageDetails(e: RequestEventWithPhase): StageDetail[] {
         );
       }
     } else {
-      push('auth', 'Auth', 'internal_pre', e.auth_ms);
       push('route', 'Route', 'internal_pre', e.route_ms);
       push(
         'limit_reserve',

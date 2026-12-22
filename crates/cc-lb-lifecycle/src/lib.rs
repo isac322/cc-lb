@@ -10,7 +10,7 @@ mod termination;
 
 pub use cc_lb_request_log::MediaUsage;
 pub use event::{
-    DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL,
+    AttemptStageTimings, DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL,
     DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL, EventId, LifecycleEvent, RequestIoTimings,
     RequestSetupTimings, UpstreamBodyEnd, UpstreamStreamDiagnostics,
 };

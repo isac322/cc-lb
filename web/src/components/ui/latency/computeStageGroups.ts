@@ -43,25 +43,21 @@ export function deriveOtherSetup(e: RequestEventWithPhase): number {
   return Math.max(
     0,
     e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
       (e.route_ms ?? 0) -
       (e.limit_reserve_ms ?? 0) -
       setupTimingTotal(e),
   );
 }
 
-// `proxy_setup_ms` wraps handle-entry → attempt-entry and includes auth,
-// route, limit reservation, the measured setup stages, and an unmeasured
-// residual. This helper returns the whole residual so group totals and SSE
-// marker offsets retain their existing meaning.
+// `proxy_setup_ms` covers request handling up to the dispatch, except shape and
+// sign: route, limit reservation, the measured setup stages, and an unmeasured
+// residual. Authentication runs earlier and is a stage of its own. This helper
+// returns the whole residual so group totals and SSE marker offsets agree.
 export function deriveSetupOverhead(e: RequestEventWithPhase): number {
   if (e._phase === 'partial' || e.proxy_setup_ms == null) return 0;
   return Math.max(
     0,
-    e.proxy_setup_ms -
-      (e.auth_ms ?? 0) -
-      (e.route_ms ?? 0) -
-      (e.limit_reserve_ms ?? 0),
+    e.proxy_setup_ms - (e.route_ms ?? 0) - (e.limit_reserve_ms ?? 0),
   );
 }
 export function deriveProxyTimelineDuration(e: RequestEventWithPhase): number {
@@ -249,8 +245,7 @@ export function computeLatencyAttribution(
   const hasSetupBreakdown = hasSetupTimingBreakdown(event);
   const proxySetupMs =
     proxySetupValue ??
-    (event.auth_ms ?? 0) +
-      (event.route_ms ?? 0) +
+    (event.route_ms ?? 0) +
       (event.limit_reserve_ms ?? 0) +
       (hasSetupBreakdown
         ? setupTimingTotal(event)
@@ -290,6 +285,7 @@ export function computeLatencyAttribution(
     : 0;
   const downstreamMs = requestBodyWaitMs + downstreamPollGapMs;
   const ccLbMs =
+    (event.auth_ms ?? 0) +
     requestBodyProcessMs +
     proxySetupMs +
     (event.shape_ms ?? 0) +
@@ -305,10 +301,7 @@ export function computeLatencyAttribution(
       ? 0
       : Math.max(
           0,
-          proxySetupMs -
-            (event.auth_ms ?? 0) -
-            (event.route_ms ?? 0) -
-            (event.limit_reserve_ms ?? 0),
+          proxySetupMs - (event.route_ms ?? 0) - (event.limit_reserve_ms ?? 0),
         );
   const requestBodyTimingOutsideParent =
     timingField(event, 'request_body_read_ms') == null

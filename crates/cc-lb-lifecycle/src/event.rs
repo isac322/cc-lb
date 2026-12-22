@@ -48,6 +48,28 @@ pub struct RequestSetupTimings {
     pub prepare_signer_ms: Option<f64>,
 }
 
+/// Timings of one upstream dispatch attempt. `serde(flatten)` keeps the fields
+/// at the top level of the terminal lifecycle event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptStageTimings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_ms: Option<u64>,
+    /// Dispatch start through response headers. When the attempt ended without
+    /// headers, the time spent waiting for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_ttfb_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulkhead_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_reused: Option<bool>,
+}
+
 /// Optional request/response I/O observations collected across the request
 /// lifecycle. Producers record only finite, nonnegative values. These are
 /// nested under `io_timings` on the terminal lifecycle event; persisted
@@ -164,6 +186,8 @@ pub enum LifecycleEvent {
         event_id: EventId,
         principal_id: String,
         principal_kind: cc_lb_domain::PrincipalKindLite,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_ms: Option<u64>,
     },
     /// Router selection completed.
     RouteCompleted {
@@ -283,20 +307,13 @@ pub enum LifecycleEvent {
         setup_timings: RequestSetupTimings,
         #[serde(default)]
         io_timings: RequestIoTimings,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        upstream_ttfb_ms: Option<u64>,
+        /// Timings of the last dispatch attempt. The terminal snapshot carries
+        /// them so that a request ending before `UpstreamResponseStarted`
+        /// still persists what was measured.
+        #[serde(default, flatten)]
+        attempt_timings: AttemptStageTimings,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_body_ms: Option<u64>,
-        /// Connection timings measured for the last dispatch attempt.
-        /// Carried on the terminal snapshot so dispatch failures (which never
-        /// produce `UpstreamResponseStarted`) still persist `dns_ms` /
-        /// `connect_ms` / `connection_reused`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dns_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        connect_ms: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        connection_reused: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         first_content_delta_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

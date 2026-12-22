@@ -310,9 +310,6 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             duration_ms: profile.token_base(),
             first_body_chunk_ms: Some(profile.token_base() + 6),
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: Some(profile.token_base() + 9),
             request_body_read_ms: None,
@@ -328,7 +325,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         },
     }

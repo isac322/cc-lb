@@ -2252,7 +2252,7 @@ async fn dashboard_scoped_usage_rollups_postgres() {
 
 #[tokio::test]
 async fn dashboard_principal_totals_postgres_matches_raw_projection() {
-    use cc_lb_storage_api::{MetaStore, PrincipalUsageScope};
+    use cc_lb_storage_api::{MetaStore, PrincipalUsageScope, UsageRollupGrouping};
 
     let Ok(url) = std::env::var("CI_POSTGRES_URL") else {
         eprintln!("skip: CI_POSTGRES_URL not set");
@@ -2371,6 +2371,77 @@ async fn dashboard_principal_totals_postgres_matches_raw_projection() {
             assert!(zero_requests.get("cost_input_micros").is_none());
         }
     }
+    let collapsed = |grouping| {
+        storage.query_collapsed_usage_rollups(
+            UsageRollupResolution::Hour,
+            (start, end),
+            None,
+            None,
+            grouping,
+        )
+    };
+    let buckets = collapsed(UsageRollupGrouping::Bucket)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(buckets.len(), 1);
+    assert_eq!(buckets[0].bucket_start, start);
+    let upstreams = collapsed(UsageRollupGrouping::Upstream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(upstreams.len(), 3);
+    // Raw rows back the full projection, so it is the reference for both groupings.
+    for group in ["upstream", "provider"] {
+        for suffix in [
+            "",
+            "&providers=gemini",
+            "&providers=xai",
+            "&principal_id=Case",
+            "&principal_id=missing",
+        ] {
+            let base =
+                format!("/admin/v1/dashboard/usage?range=1h&step=hour&group_by={group}{suffix}");
+            let (raw_status, _, raw, _) = authed_json(
+                admin_app.clone(),
+                "GET",
+                &format!("{base}&projection=full"),
+                None,
+            )
+            .await;
+            let (status, _, total, _) = authed_json(
+                admin_app.clone(),
+                "GET",
+                &format!("{base}&projection=totals"),
+                None,
+            )
+            .await;
+            assert_eq!((raw_status, status), (StatusCode::OK, StatusCode::OK));
+            assert_eq!(total, raw, "{group}{suffix}");
+        }
+    }
+    let (status, _, summary, _) = authed_json(
+        admin_app.clone(),
+        "GET",
+        "/admin/v1/dashboard/summary?range=24h",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    assert_eq!(summary["totals"]["request_count"], 4);
+    assert_eq!(summary["totals"]["input_tokens"], 21);
+    assert_eq!(summary["totals"]["virtual_cost_micros"], 13);
+    assert_eq!(summary["totals"]["avg_latency_ms"], 35.0);
+    let last = summary["sparkline"]["buckets"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap();
+    assert_eq!(last["bucket_start_unix_secs"], start);
+    assert_eq!(last["latency_ms_min"], 20);
+    assert_eq!(last["latency_ms_max"], 50);
+    assert_eq!(last["pricing_completeness"], "partial");
+
     // Use a fresh owner so provider cache entries from the single-family reads cannot
     // satisfy the union request.
     let union_storage = Arc::new(cc_lb_storage_postgres::PostgresStorage::new(

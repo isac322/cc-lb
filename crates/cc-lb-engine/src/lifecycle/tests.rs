@@ -6399,9 +6399,7 @@ fn terminal_snapshot(events: &[cc_lb_lifecycle::LifecycleEvent]) -> TerminalSnap
             reason,
             client_status,
             internal_errors,
-            dns_ms,
-            connect_ms,
-            connection_reused,
+            attempt_timings,
             ..
         } = event
         {
@@ -6409,9 +6407,9 @@ fn terminal_snapshot(events: &[cc_lb_lifecycle::LifecycleEvent]) -> TerminalSnap
                 reason: reason.clone(),
                 client_status: *client_status,
                 internal_errors: internal_errors.clone(),
-                dns_ms: *dns_ms,
-                connect_ms: *connect_ms,
-                connection_reused: *connection_reused,
+                dns_ms: attempt_timings.dns_ms,
+                connect_ms: attempt_timings.connect_ms,
+                connection_reused: attempt_timings.connection_reused,
             };
         }
     }

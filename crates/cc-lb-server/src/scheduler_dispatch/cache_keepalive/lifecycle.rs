@@ -173,9 +173,6 @@ pub(super) fn publish_renewal_lifecycle(
         upstream_body_ms: None,
         first_body_chunk_ms: None,
         first_content_delta_ms: None,
-        dns_ms: None,
-        connect_ms: None,
-        connection_reused: None,
         internal_errors: Vec::new(),
         io_timings: Default::default(),
         ingress_provider: None,
@@ -185,7 +182,7 @@ pub(super) fn publish_renewal_lifecycle(
         funding: input.usage.funding,
         funding_response_id: None,
         upstream_kind: Some(upstream_kind_label(input.upstream.kind).to_owned()),
-        upstream_ttfb_ms: None,
+        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
     });
 }

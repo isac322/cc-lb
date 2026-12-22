@@ -209,6 +209,14 @@ impl Authenticated {
         self.auth_ms
     }
 
+    /// Clock origin of a request whose own work began at `began`, right after
+    /// this authentication: the measured duration includes it.
+    pub(crate) fn request_started(&self, began: std::time::Instant) -> std::time::Instant {
+        began
+            .checked_sub(std::time::Duration::from_millis(self.auth_ms))
+            .unwrap_or(began)
+    }
+
     /// The full authentication result.
     pub fn success(&self) -> &AuthnSuccess {
         &self.success

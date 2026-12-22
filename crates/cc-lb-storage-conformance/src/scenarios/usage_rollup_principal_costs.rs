@@ -28,22 +28,30 @@ where
         let unrecorded_principal = Uuid::from_u128(0x59).to_string();
 
         for event in [
-            cost_event(
+            RequestEvent {
+                upstream_ttfb_ms: Some(40),
+                upstream_body_ms: Some(5),
+                ..cost_event(
                 range_start + 5,
                 "principal-cost-modern",
                 Some(&team_principal),
                 upstream_id,
                 Some(15),
                 Some([1, 2, 3, 4, 5]),
-            ),
-            cost_event(
+            )
+            },
+            RequestEvent {
+                // The client left before the headers arrived.
+                upstream_ttfb_ms: Some(9_000),
+                ..cost_event(
                 range_start + 10,
                 "principal-cost-unrecorded",
                 Some(&team_principal),
                 upstream_id,
                 Some(10),
                 None,
-            ),
+            )
+            },
             cost_event(
                 range_start + 12,
                 "principal-cost-unrecorded-only",
@@ -130,6 +138,10 @@ where
             "team components mismatch: {team:?}"
         );
 
+        ensure!(
+            (team.upstream_ttfb_ms_count, team.upstream_ttfb_ms_sum) == (1, 40),
+            "a header wait without a response is not a TTFB sample: {team:?}"
+        );
         let other_team = find_rollup(&rollups, &team_principal, other_upstream_id, range_start)?;
         ensure!(other_team.virtual_cost_micros == 20, "other-upstream total mismatch");
         ensure!(other_team.cost_components_event_count == 1);
