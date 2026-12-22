@@ -62,6 +62,22 @@ pub enum ExecuteError {
     Dispatch(#[from] DispatchError),
 }
 
+/// Records the capacity wait when dropped, so that a rejected or cancelled wait
+/// counts as much as an admitted one.
+struct BulkheadWait(Instant);
+
+impl BulkheadWait {
+    fn start() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Drop for BulkheadWait {
+    fn drop(&mut self) {
+        crate::request_timing::record_bulkhead_wait(self.0.elapsed());
+    }
+}
+
 pub struct Bulkhead {
     pub upstream_name: String,
     pub semaphore: Arc<Semaphore>,
@@ -89,11 +105,11 @@ impl Bulkhead {
     }
 
     pub async fn execute(&self, signed: SignedRequest) -> Result<Response<Body>, ExecuteError> {
-        let wait_start = Instant::now();
+        let wait = BulkheadWait::start();
         let _guard = self.acquire().await.map_err(|source| match source {
             BulkheadError::QueueFull { retry_after } => ExecuteError::BulkheadFull(retry_after),
         })?;
-        crate::request_timing::record_bulkhead_wait(wait_start.elapsed());
+        drop(wait);
         self.client
             .dispatch(signed)
             .await
@@ -107,13 +123,13 @@ impl Bulkhead {
         signed: SignedRequest,
         deadline: &DispatchDeadline,
     ) -> Result<Response<Body>, DispatchBeforeError> {
-        let wait_start = Instant::now();
+        let wait = BulkheadWait::start();
         let _guard = self.acquire().await.map_err(|source| match source {
             BulkheadError::QueueFull { retry_after } => {
                 DispatchBeforeError::Dispatch(DispatchError::BulkheadFull { retry_after })
             }
         })?;
-        crate::request_timing::record_bulkhead_wait(wait_start.elapsed());
+        drop(wait);
         deadline.check()?;
         self.client.dispatch_before(signed, deadline).await
     }
@@ -722,6 +738,24 @@ mod tests {
             .await;
         let snapshot = ctx.lock().unwrap().clone();
         (value, snapshot)
+    }
+
+    #[tokio::test]
+    async fn cancelled_bulkhead_wait_is_recorded() {
+        let wait = async {
+            let _wait = BulkheadWait::start();
+            std::future::pending::<()>().await;
+        };
+        let ctx = Arc::new(std::sync::Mutex::new(
+            cc_lb_proxy_telemetry::request_timing::RequestStageTimings::default(),
+        ));
+        let scoped = cc_lb_proxy_telemetry::request_timing::REQUEST_STAGE_TIMINGS
+            .scope(Arc::clone(&ctx), wait);
+        tokio::time::timeout(Duration::from_millis(30), scoped)
+            .await
+            .expect_err("the wait never completes");
+        let waited = ctx.lock().unwrap().bulkhead_wait_ms;
+        assert!(waited >= Some(25), "waited={waited:?}");
     }
 
     #[tokio::test]

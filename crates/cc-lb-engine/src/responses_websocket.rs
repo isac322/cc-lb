@@ -1653,7 +1653,9 @@ impl ResponsesWebSocketGateway {
             });
         let is_interrupt = !self.is_xai() && kind_str == Some("response.interrupt");
         let control_without_turn = repeated_steer || is_interrupt;
-        let (observer, request_id) = self.lifecycle.websocket_observer(self.request_path());
+        let (observer, request_id) = self
+            .lifecycle
+            .websocket_observer_started_at(self.request_path(), auth.request_started(turn_started));
         let mut auth_info = observer
             .as_ref()
             .map(|_| self.lifecycle.websocket_auth_info(&auth));

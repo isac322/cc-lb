@@ -115,7 +115,7 @@ describe('computeStageGroups', () => {
     expect(r.unaccounted).toBe(10);
   });
 
-  it('derives setup_overhead as proxy_setup_ms minus auth+route+limit_reserve', () => {
+  it('derives setup_overhead as proxy_setup_ms minus route+limit_reserve', () => {
     expect(
       deriveSetupOverhead(
         ev({
@@ -131,14 +131,26 @@ describe('computeStageGroups', () => {
   it('clamps setup_overhead to zero when named sub-stages exceed proxy_setup_ms', () => {
     expect(
       deriveSetupOverhead(
-        ev({
-          proxy_setup_ms: 10,
-          auth_ms: 40,
-          route_ms: 0,
-          limit_reserve_ms: 0,
-        }),
+        ev({ proxy_setup_ms: 10, route_ms: 40, limit_reserve_ms: 0 }),
       ),
     ).toBe(0);
+  });
+
+  it('counts authentication next to proxy setup, not inside it', () => {
+    const groups = computeStageGroups(
+      ev({
+        auth_ms: 16,
+        request_body_read_ms: 5,
+        route_ms: 2,
+        proxy_setup_ms: 7,
+        upstream_ttfb_ms: 600,
+        upstream_body_ms: 1000,
+        duration_ms: 1630,
+      }),
+    );
+    expect(groups.setupOverhead).toBe(5);
+    expect(groups.internalPre).toBe(28);
+    expect(groups.unaccounted).toBe(2);
   });
 
   it('returns zero setup_overhead when proxy_setup_ms is undefined', () => {
@@ -183,9 +195,9 @@ describe('computeStageGroups', () => {
 
     expect(hasSetupTimingBreakdown(event)).toBe(true);
     expect(setupTimingTotal(event)).toBe(12);
-    expect(deriveOtherSetup(event)).toBe(4);
-    expect(deriveSetupOverhead(event)).toBe(16);
-    expect(computeStageGroups(event).internalPre).toBe(20);
+    expect(deriveOtherSetup(event)).toBe(6);
+    expect(deriveSetupOverhead(event)).toBe(18);
+    expect(computeStageGroups(event).internalPre).toBe(22);
   });
 
   it('distinguishes a measured zero from a missing setup timing', () => {
@@ -209,7 +221,7 @@ describe('computeStageGroups', () => {
       json_parse_ms: 4,
     });
     expect(deriveOtherSetup(event)).toBe(0);
-    expect(deriveSetupOverhead(event)).toBe(1);
+    expect(deriveSetupOverhead(event)).toBe(2);
   });
 
   it('does not derive Other setup for an in-flight partial row', () => {
@@ -365,7 +377,7 @@ describe('computeLatencyAttribution', () => {
         request_body_read_ms: 100,
         request_body_wait_ms: 30,
         request_body_process_ms: 20,
-        proxy_setup_ms: 200,
+        proxy_setup_ms: 150,
         auth_ms: 50,
         route_ms: 20,
         limit_reserve_ms: 10,

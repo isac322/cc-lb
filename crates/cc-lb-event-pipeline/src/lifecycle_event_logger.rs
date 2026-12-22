@@ -103,6 +103,7 @@ impl RequestOutcome {
 #[derive(Debug, Default)]
 struct RequestTiming {
     source_kind: SourceKind,
+    auth_ms: Option<u64>,
     request_body_read_ms: Option<u64>,
     request_body_bytes: Option<u64>,
     io_timings: RequestIoTimings,
@@ -137,6 +138,7 @@ impl RequestTiming {
 
     fn proxy_accounted_ms(&self, response_body_ms: Option<u64>) -> u64 {
         [
+            self.auth_ms,
             self.request_body_read_ms,
             self.proxy_setup_ms,
             self.shape_ms,
@@ -152,7 +154,8 @@ impl RequestTiming {
     }
 
     fn has_complete_proxy_timing(&self, response_body_ms: Option<u64>) -> bool {
-        self.request_body_read_ms.is_some()
+        self.auth_ms.is_some()
+            && self.request_body_read_ms.is_some()
             && self.proxy_setup_ms.is_some()
             && self.shape_ms.is_some()
             && self.sign_ms.is_some()
@@ -211,6 +214,7 @@ impl RequestTimingAggregator {
                     return;
                 };
                 active.timing.principal = Some(info.principal_id.clone());
+                active.timing.auth_ms = info.auth_ms;
             }
             // `AuthenticationCompleted` is emitted at handler entry, before the
             // body is read, so on the HTTP path it precedes `RequestStarted`.
@@ -341,8 +345,7 @@ impl RequestTimingAggregator {
                 first_content_delta_ms,
                 first_body_chunk_ms,
                 finalize_ms,
-                dns_ms,
-                connect_ms,
+                attempt_timings,
                 io_timings,
                 ..
             } => {
@@ -360,8 +363,14 @@ impl RequestTimingAggregator {
                     (*first_content_delta_ms).or(timing.first_content_delta_ms);
                 timing.first_body_chunk_ms = *first_body_chunk_ms;
                 timing.finalize_ms = *finalize_ms;
-                timing.dns_ms = (*dns_ms).or(timing.dns_ms);
-                timing.connect_ms = (*connect_ms).or(timing.connect_ms);
+                // `upstream_ttfb_ms` is left out: without response headers it holds
+                // a partial wait, which would skew the TTFB distribution.
+                timing.shape_ms = attempt_timings.shape_ms.or(timing.shape_ms);
+                timing.sign_ms = attempt_timings.sign_ms.or(timing.sign_ms);
+                timing.bulkhead_wait_ms =
+                    attempt_timings.bulkhead_wait_ms.or(timing.bulkhead_wait_ms);
+                timing.dns_ms = attempt_timings.dns_ms.or(timing.dns_ms);
+                timing.connect_ms = attempt_timings.connect_ms.or(timing.connect_ms);
                 timing.io_timings = *io_timings;
                 emit_terminal_metrics(
                     &mut timing,
@@ -492,6 +501,7 @@ fn emit_terminal_metrics(
     }
 
     let response_body_ms = timing.response_body_ms(outcome);
+    record_optional_stage(source_kind, outcome_label, "auth", timing.auth_ms);
     record_optional_stage(
         source_kind,
         outcome_label,
@@ -875,9 +885,6 @@ mod tests {
             first_content_delta_ms: timing.first_content_delta_ms,
             first_body_chunk_ms: None,
             finalize_ms: timing.finalize_ms,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -885,8 +892,20 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
+        }
+    }
+
+    fn authenticated(event_id: &str, auth_ms: u64) -> LifecycleEvent {
+        LifecycleEvent::AuthCompleted {
+            event_id: event_id.to_owned(),
+            result: Ok(AuthInfo {
+                principal_id: "principal-timing".to_owned(),
+                key_id: None,
+                principal_kind: None,
+                auth_ms: Some(auth_ms),
+            }),
         }
     }
 
@@ -898,6 +917,7 @@ mod tests {
     ) -> Vec<LifecycleEvent> {
         vec![
             started(event_id, Some("proxy")),
+            authenticated(event_id, 2),
             upstream_started(event_id, Some(5), Some(6), Some(7)),
             stream_completed(event_id, 8),
             terminated(
@@ -1030,7 +1050,7 @@ mod tests {
             .collect::<Vec<_>>();
         events.push(started("overflow", Some("proxy")));
         events.extend(
-            complete_proxy_events("active-1", TerminationReason::Success, 200, 50)
+            complete_proxy_events("active-1", TerminationReason::Success, 200, 52)
                 .into_iter()
                 .skip(1),
         );
@@ -1097,7 +1117,7 @@ mod tests {
             TerminationReason::Success,
             200,
             TerminalTiming {
-                duration_ms: 50,
+                duration_ms: 52,
                 request_body_read_ms: Some(3),
                 request_body_bytes: Some(1_024),
                 proxy_setup_ms: Some(4),
@@ -1109,6 +1129,7 @@ mod tests {
         );
         let (timings, samples) = capture_metrics([
             started(event_id, Some("proxy")),
+            authenticated(event_id, 2),
             upstream_started(event_id, Some(5), Some(6), Some(7)),
             stream_completed(event_id, 8),
             terminal.clone(),
@@ -1121,6 +1142,7 @@ mod tests {
         );
         let stage_samples = named(&samples, "cc_lb_request_stage_duration_seconds");
         let expected_stages = [
+            ("auth", 2),
             ("request_body_read", 3),
             ("proxy_setup", 4),
             ("shape", 5),
@@ -1225,6 +1247,7 @@ mod tests {
             retry_overhead_ms: None,
         };
         let parent_timing = RequestTiming {
+            auth_ms: Some(2),
             request_body_read_ms: Some(3),
             proxy_setup_ms: Some(4),
             shape_ms: Some(5),
@@ -1235,17 +1258,18 @@ mod tests {
             io_timings,
             ..RequestTiming::default()
         };
-        assert_eq!(parent_timing.proxy_accounted_ms(Some(8)), 42);
+        assert_eq!(parent_timing.proxy_accounted_ms(Some(8)), 44);
 
         io_timings.retry_overhead_ms = Some(8.625);
         let retry_timing = RequestTiming {
             io_timings,
             ..parent_timing
         };
-        assert_eq!(retry_timing.proxy_accounted_ms(Some(8)), 50);
+        assert_eq!(retry_timing.proxy_accounted_ms(Some(8)), 52);
 
         let (_, samples) = capture_metrics([
             started(event_id, Some("proxy")),
+            authenticated(event_id, 2),
             upstream_started(event_id, Some(5), Some(6), Some(7)),
             stream_completed(event_id, 8),
             terminated(
@@ -1253,7 +1277,7 @@ mod tests {
                 TerminationReason::Success,
                 200,
                 TerminalTiming {
-                    duration_ms: 50,
+                    duration_ms: 52,
                     request_body_read_ms: Some(3),
                     request_body_bytes: Some(1_024),
                     proxy_setup_ms: Some(4),
@@ -1266,7 +1290,7 @@ mod tests {
         ]);
 
         let stage_samples = named(&samples, "cc_lb_request_stage_duration_seconds");
-        assert_eq!(stage_samples.len(), 15);
+        assert_eq!(stage_samples.len(), 16);
         let expected = [
             ("request_body_first_chunk_marker", 0.125),
             ("request_body_receive_marker", 2.5),
@@ -1346,6 +1370,44 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].value, MetricValue::Histogram(vec![0.008_625]));
+    }
+
+    #[test]
+    fn terminal_attempt_stages_are_recorded_without_a_partial_ttfb() {
+        let mut terminal = terminated(
+            "no-headers",
+            TerminationReason::Dropped,
+            499,
+            TerminalTiming::default(),
+        );
+        if let LifecycleEvent::RequestTerminated {
+            attempt_timings, ..
+        } = &mut terminal
+        {
+            *attempt_timings = cc_lb_lifecycle::AttemptStageTimings {
+                shape_ms: Some(5),
+                sign_ms: Some(6),
+                upstream_ttfb_ms: Some(700),
+                bulkhead_wait_ms: Some(7),
+                ..Default::default()
+            };
+        }
+        let (_, samples) = capture_metrics([started("no-headers", Some("proxy")), terminal]);
+
+        let stages = named(&samples, "cc_lb_request_stage_duration_seconds");
+        for (stage, expected_ms) in [("shape", 5), ("sign", 6), ("bulkhead_wait", 7)] {
+            let sample = stages
+                .iter()
+                .find(|sample| sample.labels.get("stage").map(String::as_str) == Some(stage))
+                .unwrap_or_else(|| panic!("missing {stage}"));
+            assert_histogram(sample, &[expected_ms]);
+        }
+        assert!(
+            stages
+                .iter()
+                .all(|sample| sample.labels.get("stage").map(String::as_str)
+                    != Some("upstream_ttfb"))
+        );
     }
 
     #[test]
@@ -1457,9 +1519,6 @@ mod tests {
                 io_timings: RequestIoTimings::default(),
                 upstream_body_ms: Some(100),
                 first_content_delta_ms: None,
-                dns_ms: Some(3),
-                connect_ms: Some(5),
-                connection_reused: None,
                 first_body_chunk_ms: Some(90),
                 finalize_ms: None,
                 internal_errors: Vec::new(),
@@ -1469,7 +1528,11 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings {
+                    dns_ms: Some(3),
+                    connect_ms: Some(5),
+                    ..Default::default()
+                },
                 protocol: None,
             },
         ]);
@@ -1858,12 +1921,12 @@ mod tests {
 
     #[test]
     fn over_budget_counter_requires_complete_success_and_residual_above_ten_ms() {
-        let mut events = complete_proxy_events("over-budget", TerminationReason::Success, 200, 53);
+        let mut events = complete_proxy_events("over-budget", TerminationReason::Success, 200, 55);
         events.extend(complete_proxy_events(
             "at-budget",
             TerminationReason::Success,
             200,
-            52,
+            54,
         ));
         events.extend(complete_proxy_events(
             "failed",

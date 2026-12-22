@@ -1371,9 +1371,22 @@ impl Lifecycle {
 
     /// Allocate observation state without recording a successful upgrade as a turn.
     pub fn websocket_observer(&self, path: &str) -> (Option<LifecycleContext>, String) {
+        self.websocket_observer_started_at(path, Instant::now())
+    }
+
+    pub(crate) fn websocket_observer_started_at(
+        &self,
+        path: &str,
+        started: Instant,
+    ) -> (Option<LifecycleContext>, String) {
         let request_id = next_request_id();
         let observer = self.event_bus.as_ref().map(|bus| {
-            let observer = LifecycleContext::new(request_id.clone(), Arc::clone(bus), &self.clock);
+            let observer = LifecycleContext::started_at(
+                request_id.clone(),
+                Arc::clone(bus),
+                &self.clock,
+                started,
+            );
             observer.set_event_kind(cc_lb_request_log::RequestEventKind::from_path(path));
             observer
         });
@@ -5006,9 +5019,14 @@ impl Lifecycle {
             handle_span.record("gen_ai.request.stream", true);
         }
         let observer: Option<LifecycleContext> = observer_from_ext.or_else(|| {
-            self.event_bus
-                .as_ref()
-                .map(|bus| LifecycleContext::new(ctx.request_id.clone(), bus.clone(), &self.clock))
+            self.event_bus.as_ref().map(|bus| {
+                LifecycleContext::started_at(
+                    ctx.request_id.clone(),
+                    bus.clone(),
+                    &self.clock,
+                    auth.request_started(started),
+                )
+            })
         });
         if let Some(o) = observer.as_ref() {
             // Holding `auth` is proof that authentication already succeeded, so
@@ -7202,7 +7220,12 @@ impl Lifecycle {
                     Err(LimitRejectionErr { response, info }) => {
                         let status = response.status();
                         if let Some(o) = observer.as_ref() {
-                            let proxy_setup_ms = duration_to_ms(started.elapsed());
+                            // After a failover, retry overhead covers the time
+                            // since the first dispatch.
+                            let setup_ended = first_dispatch
+                                .map_or_else(Instant::now, |(dispatched, _)| dispatched);
+                            let proxy_setup_ms =
+                                duration_to_ms(setup_ended.saturating_duration_since(started));
                             o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
                                 event_id: o.event_id().to_owned(),
                                 decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
@@ -10934,6 +10957,9 @@ impl Lifecycle {
             tracing::field::display(route.upstream_id),
         );
         let shape_start = Instant::now();
+        if let Some(o) = observer {
+            o.begin_attempt(shape_start);
+        }
         *shaped_body_out = None;
         let mut shaped_ctx = ctx.clone();
         let mut compat_response_plan = None;
@@ -11127,6 +11153,9 @@ impl Lifecycle {
             });
 
         let sign_start = Instant::now();
+        if let Some(o) = observer {
+            o.begin_signing(sign_start);
+        }
         timings.oauth_token_generation = None;
         let signed = attempt_scope
             .sign(signer.as_ref(), shaped)
@@ -11171,6 +11200,9 @@ impl Lifecycle {
             );
         }
 
+        if let Some(o) = observer {
+            o.begin_registration(Instant::now());
+        }
         let _ = keepalive_request_started
             .get_or_init(|| async {
                 let order = self
@@ -11179,10 +11211,14 @@ impl Lifecycle {
                     .await;
                 (Instant::now(), order)
             })
+            .instrument(tracing::info_span!("proxy.register_keepalive"))
             .await;
 
         let dispatch_start = Instant::now();
         let stage_timings_carrier = Arc::new(Mutex::new(RequestStageTimings::default()));
+        if let Some(o) = observer {
+            o.begin_header_wait(dispatch_start, Arc::clone(&stage_timings_carrier));
+        }
         let dispatch_result = drive_with_activity_heartbeat(
             REQUEST_STAGE_TIMINGS.scope(stage_timings_carrier.clone(), signed.dispatch(dispatcher)),
             observer,

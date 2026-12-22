@@ -308,7 +308,7 @@ sum by (upstream, cause) (rate(cc_lb_stream_terminations_total{outcome="upstream
 
 - `source_kind` ∈ `{proxy, renewal, unknown}`
 - `outcome` ∈ `{success, client_cancelled, error, timeout}`
-- Parent `stage` ∈ `{request_body_read, proxy_setup, shape, sign, upstream_ttfb, response_body, finalize, renewal_cycle}`
+- Parent `stage` ∈ `{auth, request_body_read, proxy_setup, shape, sign, upstream_ttfb, response_body, finalize, renewal_cycle}`
 - Overlapping diagnostic components `stage` ∈ `{bulkhead_wait, dns, connect}`
 - Elapsed markers inside `response_body`, `stage` ∈ `{first_body_chunk, first_content_delta}`
 - Diagnostic I/O `stage` ∈ `{request_body_first_chunk_marker, request_body_receive_marker, request_body_wait_mixed, request_body_process, response_body_wait_mixed, response_body_process, downstream_poll_gap_mixed, retry_overhead_mixed}`
@@ -319,8 +319,9 @@ The logger emits only stages available in its bounded per-request aggregate when
 
 The parent intervals preserve request chronology. Diagnostic components and elapsed markers overlap these intervals; do not sum all stage values to estimate request duration.
 
+- `auth` covers authentication, which finishes before the request body is read.
 - `request_body_read` covers handler-side request-body collection.
-- `proxy_setup`, `shape`, and `sign` cover the local pre-dispatch parent intervals.
+- `proxy_setup`, `shape`, and `sign` cover the local pre-dispatch parent intervals. `proxy_setup` includes cache keep-alive registration.
 - `response_body` selects one parent: completed `stream_total_ms`, buffered `upstream_body_ms`, or partial `upstream_body_ms` for `client_cancelled`.
 - `finalize` covers the final local parent interval.
 - `retry_overhead_mixed` covers the earlier attempt path only when a retry starts. The final attempt's stage values are reset, so parent accounting includes retry overhead once.

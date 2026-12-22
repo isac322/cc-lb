@@ -70,9 +70,6 @@ async fn renewal_is_priced_only_after_terminal() {
             duration_ms: 12,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -87,7 +84,7 @@ async fn renewal_is_priced_only_after_terminal() {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await

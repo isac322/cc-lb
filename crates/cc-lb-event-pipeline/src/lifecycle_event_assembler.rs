@@ -1200,6 +1200,20 @@ async fn force_flush_terminations(
     }
 }
 
+/// Fills only what `UpstreamResponseStarted` did not already record.
+fn apply_terminal_attempt_timings(
+    partial: &mut Partial,
+    timings: &cc_lb_lifecycle::AttemptStageTimings,
+) {
+    partial.shape_ms = partial.shape_ms.or(timings.shape_ms);
+    partial.sign_ms = partial.sign_ms.or(timings.sign_ms);
+    partial.upstream_ttfb_ms = partial.upstream_ttfb_ms.or(timings.upstream_ttfb_ms);
+    partial.bulkhead_wait_ms = partial.bulkhead_wait_ms.or(timings.bulkhead_wait_ms);
+    partial.dns_ms = partial.dns_ms.or(timings.dns_ms);
+    partial.connect_ms = partial.connect_ms.or(timings.connect_ms);
+    partial.connection_reused = partial.connection_reused.or(timings.connection_reused);
+}
+
 fn apply_setup_timings(partial: &mut Partial, timings: &cc_lb_lifecycle::RequestSetupTimings) {
     partial.json_parse_ms = partial.json_parse_ms.or(timings.json_parse_ms);
     partial.cache_structure_ms = partial.cache_structure_ms.or(timings.cache_structure_ms);
@@ -1275,11 +1289,8 @@ async fn handle_event(
         finalize_ms,
         proxy_setup_ms,
         setup_timings,
-        upstream_ttfb_ms,
+        attempt_timings,
         upstream_body_ms,
-        dns_ms,
-        connect_ms,
-        connection_reused,
         io_timings,
         internal_errors,
         event_kind,
@@ -1306,13 +1317,10 @@ async fn handle_event(
             partial.finalize_ms = *finalize_ms;
             partial.proxy_setup_ms = *proxy_setup_ms;
             apply_setup_timings(&mut partial, setup_timings);
-            partial.upstream_ttfb_ms = *upstream_ttfb_ms;
             partial.upstream_body_ms = *upstream_body_ms;
             // Orphan rows have no prior `UpstreamResponseStarted`, so the
             // terminal snapshot is the only carrier of connection timings.
-            partial.dns_ms = *dns_ms;
-            partial.connect_ms = *connect_ms;
-            partial.connection_reused = *connection_reused;
+            apply_terminal_attempt_timings(&mut partial, attempt_timings);
             partial.internal_errors = internal_errors.clone();
             if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
                 partial.funding_attempt = terminal_attempt;
@@ -1352,13 +1360,10 @@ async fn handle_event(
         partial.finalize_ms = partial.finalize_ms.or(*finalize_ms);
         partial.proxy_setup_ms = partial.proxy_setup_ms.or(*proxy_setup_ms);
         apply_setup_timings(&mut partial, setup_timings);
-        partial.upstream_ttfb_ms = partial.upstream_ttfb_ms.or(*upstream_ttfb_ms);
         partial.upstream_body_ms = partial.upstream_body_ms.or(*upstream_body_ms);
         // Terminal-carried connection timings fill gaps only: a successful
         // `UpstreamResponseStarted` already recorded the authoritative values.
-        partial.dns_ms = partial.dns_ms.or(*dns_ms);
-        partial.connect_ms = partial.connect_ms.or(*connect_ms);
-        partial.connection_reused = partial.connection_reused.or(*connection_reused);
+        apply_terminal_attempt_timings(&mut partial, attempt_timings);
         merge_io_timings(&mut partial.io_timings, *io_timings);
         partial.internal_errors = internal_errors.clone();
         // Terminal kind is a fallback only: a classification already merged
@@ -2917,9 +2922,6 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
@@ -2931,7 +2933,7 @@ mod tests {
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
                     },
                 )
@@ -3014,9 +3016,6 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
@@ -3028,7 +3027,7 @@ mod tests {
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_key".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: None,
                     },
                 )
@@ -3131,9 +3130,6 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -3145,7 +3141,7 @@ mod tests {
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: Some("resp_ws_1".to_owned()),
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -3355,9 +3351,6 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -3369,7 +3362,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3439,9 +3432,6 @@ mod tests {
                 upstream_body_ms: Some(41),
                 first_body_chunk_ms: Some(0),
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_attempt: None,
@@ -3449,7 +3439,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3476,9 +3466,6 @@ mod tests {
                 upstream_body_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_attempt: None,
@@ -3486,7 +3473,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -3567,9 +3554,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -3581,7 +3565,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3647,9 +3631,6 @@ mod tests {
                 upstream_body_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_attempt: None,
@@ -3657,7 +3638,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -3713,9 +3694,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -3723,7 +3701,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3770,9 +3748,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -3780,7 +3755,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3827,9 +3802,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -3837,7 +3809,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3873,9 +3845,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
@@ -3883,7 +3852,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3922,9 +3891,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -3932,7 +3898,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -3975,9 +3941,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
@@ -3985,7 +3948,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4033,9 +3996,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_attempt: None,
@@ -4043,7 +4003,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4094,9 +4054,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -4108,7 +4065,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4167,9 +4124,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -4177,7 +4131,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4221,9 +4175,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -4231,7 +4182,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }
@@ -4527,9 +4478,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -4541,7 +4489,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4571,9 +4519,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -4585,7 +4530,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4624,9 +4569,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: Some(5),
-            connect_ms: Some(18),
-            connection_reused: Some(false),
             internal_errors: vec![InternalError {
                 stage: cc_lb_domain::InternalErrorStage::Relay,
                 kind: cc_lb_domain::InternalErrorKind::Unavailable,
@@ -4642,7 +4584,12 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings {
+                dns_ms: Some(5),
+                connect_ms: Some(18),
+                connection_reused: Some(false),
+                ..Default::default()
+            },
             protocol: None,
         })
         .await
@@ -4709,9 +4656,6 @@ mod tests {
             first_content_delta_ms: None,
             // Terminal snapshot carries nothing for this attempt — the
             // response-started values must survive.
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -4723,7 +4667,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -4760,9 +4704,6 @@ mod tests {
             finalize_ms: Some(1),
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: Some(3),
             setup_timings: Default::default(),
@@ -4774,7 +4715,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -5007,9 +4948,6 @@ mod tests {
                 duration_ms: 360_000,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -5024,7 +4962,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -5325,9 +5263,6 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -5339,7 +5274,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         )
@@ -5402,9 +5337,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -5416,7 +5348,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -5631,9 +5563,6 @@ mod tests {
                 finalize_ms: None,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -5645,7 +5574,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             })
             .await
@@ -5756,9 +5685,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -5770,7 +5696,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -6012,9 +5938,6 @@ mod tests {
             finalize_ms: Some(3),
             first_body_chunk_ms: Some(11),
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -6036,7 +5959,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -6225,9 +6148,6 @@ mod tests {
             upstream_body_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
             funding_attempt: None,
@@ -6235,7 +6155,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -6356,9 +6276,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -6370,7 +6287,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         });
 
@@ -6738,9 +6655,6 @@ mod tests {
             finalize_ms: None,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -6752,7 +6666,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }
@@ -7830,9 +7744,6 @@ mod tests {
                     finalize_ms: None,
                     first_body_chunk_ms: None,
                     first_content_delta_ms: None,
-                    dns_ms: None,
-                    connect_ms: None,
-                    connection_reused: None,
                     internal_errors: Vec::new(),
                     proxy_setup_ms: None,
                     setup_timings: Default::default(),
@@ -7844,7 +7755,7 @@ mod tests {
                     funding: None,
                     funding_response_id: None,
                     upstream_kind: None,
-                    upstream_ttfb_ms: None,
+                    attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                     protocol,
                 },
             )
@@ -7892,14 +7803,17 @@ mod tests {
                     finalize_ms: Some(1),
                     first_body_chunk_ms: Some(0),
                     first_content_delta_ms: None,
-                    dns_ms: Some(7),
-                    connect_ms: Some(19),
-                    connection_reused: Some(false),
                     internal_errors: Vec::new(),
                     proxy_setup_ms: Some(2),
                     setup_timings: Default::default(),
                     io_timings: Default::default(),
-                    upstream_ttfb_ms: terminal_ttfb,
+                    attempt_timings: cc_lb_lifecycle::AttemptStageTimings {
+                        upstream_ttfb_ms: terminal_ttfb,
+                        dns_ms: Some(7),
+                        connect_ms: Some(19),
+                        connection_reused: Some(false),
+                        ..Default::default()
+                    },
                     upstream_body_ms: Some(50),
                     event_kind: None,
                     funding_attempt: None,
@@ -7982,11 +7896,8 @@ mod tests {
             proxy_setup_ms: None,
             setup_timings: cc_lb_lifecycle::RequestSetupTimings::default(),
             io_timings: cc_lb_lifecycle::RequestIoTimings::default(),
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             upstream_body_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             first_content_delta_ms: None,
             first_body_chunk_ms: None,
             finalize_ms: None,
@@ -8169,9 +8080,6 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
@@ -8183,7 +8091,7 @@ mod tests {
                         funding: Some(RequestFunding::CreditsEstimated),
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
                     },
                 ] {
@@ -8249,9 +8157,6 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
@@ -8263,7 +8168,7 @@ mod tests {
                         funding: Some(RequestFunding::CreditsEstimated),
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                 ] {
@@ -8314,9 +8219,6 @@ mod tests {
                         finalize_ms: None,
                         first_body_chunk_ms: None,
                         first_content_delta_ms: None,
-                        dns_ms: None,
-                        connect_ms: None,
-                        connection_reused: None,
                         internal_errors: Vec::new(),
                         proxy_setup_ms: None,
                         setup_timings: Default::default(),
@@ -8328,7 +8230,7 @@ mod tests {
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: Some("openai_oauth".to_owned()),
-                        upstream_ttfb_ms: None,
+                        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                         protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
                     },
                 ] {
@@ -8437,9 +8339,6 @@ mod tests {
             duration_ms: 120,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8454,7 +8353,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: Some("xai_oauth".into()),
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -8538,9 +8437,6 @@ mod tests {
             duration_ms: 10,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8555,7 +8451,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -8604,9 +8500,6 @@ mod tests {
             duration_ms: 10,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8621,7 +8514,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await

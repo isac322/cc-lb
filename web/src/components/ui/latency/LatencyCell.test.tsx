@@ -80,6 +80,7 @@ describe('LatencyCell timing breakdown', () => {
     });
 
     const chronology = [
+      'Auth',
       'JSON parse',
       'Tokenizer queue',
       'Cache structure',
@@ -87,7 +88,6 @@ describe('LatencyCell timing breakdown', () => {
       'Cache token key',
       'Cache count lookup',
       'Cache tokenize',
-      'Auth',
       'Route',
       'Limit reserve',
       'Prepare signer',
@@ -117,7 +117,7 @@ describe('LatencyCell timing breakdown', () => {
       request_body_read_ms: 100,
       request_body_wait_ms: 30,
       request_body_process_ms: 20,
-      proxy_setup_ms: 200,
+      proxy_setup_ms: 150,
       auth_ms: 50,
       route_ms: 20,
       limit_reserve_ms: 10,

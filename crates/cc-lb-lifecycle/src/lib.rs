@@ -9,7 +9,7 @@ mod stage_usage_stream;
 mod termination;
 
 pub use event::{
-    DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL,
+    AttemptStageTimings, DEFAULT_LIFECYCLE_IDLE_TTL, DEFAULT_LIFECYCLE_MAX_TTL,
     DEFAULT_STREAM_ACTIVITY_HEARTBEAT_INTERVAL, EventId, LifecycleEvent, RequestIoTimings,
     RequestSetupTimings, UpstreamBodyEnd, UpstreamStreamDiagnostics,
 };
