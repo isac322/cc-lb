@@ -54,6 +54,7 @@ pub(super) fn observe(
     context: &PromptCacheObservationContext,
     usage: PromptCacheUsage,
     template: Option<&str>,
+    prediction: Option<Prediction>,
     now_ms: u64,
 ) {
     let Some(native) = &context.native_cache else {
@@ -86,6 +87,9 @@ pub(super) fn observe(
         RequestCacheEvidence::Zero => Some(0),
         _ => return,
     };
+    if let (Some(prediction), Some(actual)) = (prediction, read_tokens) {
+        index.record_reuse(scope, prediction.previous, prediction.capacity, actual);
+    }
     // A shared system prompt has no separately reported token count. Give it
     // only a placement hint even when a longer input recorded a positive hit.
     for (key, read) in std::iter::once((prefix.as_str(), read_tokens))
@@ -105,20 +109,39 @@ pub(super) fn observe(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Prediction {
+    previous: Option<u64>,
+    capacity: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Matches {
     pub(super) scores: HashMap<Uuid, CacheScore>,
-    pub(super) placements: HashMap<Uuid, (usize, u64)>,
+    predictions: Vec<(Uuid, Prediction)>,
+    pub(super) templates: HashMap<Uuid, u64>,
 }
 
-// Google documents a 2,050-token uncached suffix for Gemini 4. The size of
-// the added turn is estimated, never used for billing or quota accounting.
+impl Matches {
+    pub(super) fn prediction(&self, id: Uuid) -> Option<Prediction> {
+        self.predictions
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map(|entry| entry.1)
+    }
+}
+
+// Google documents the suffix for Gemini 4. Vertex 3.8 Flash also showed
+// this window in repeat and append probes. Do not generalize to Flash Lite.
 fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 {
-    let Some(read) = hint.read_tokens.filter(|&t| t > 0) else {
+    let read = hint.read_tokens.filter(|&t| t > 0);
+    if read.is_none() && hint.prompt_tokens < provider_cache::gemini_minimum_tokens(model) {
         return 0;
     };
     let family = model.rsplit('/').next().unwrap_or(model);
-    if family == "gemini-helium" || family == "gemini-4" || family.starts_with("gemini-4-") {
+    if matches!(family, "gemini-helium" | "gemini-4" | "gemini-3.8-flash")
+        || family.starts_with("gemini-4-")
+    {
         const WINDOW: u64 = 2050;
         if added_bytes / 4 >= WINDOW {
             hint.prompt_tokens
@@ -126,7 +149,9 @@ fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 
             hint.prompt_tokens.saturating_sub(WINDOW)
         }
     } else {
-        read
+        // For models without a documented suffix, the same input has the
+        // same ceiling regardless of how much a previous turn reused.
+        hint.prompt_tokens
     }
 }
 
@@ -165,24 +190,45 @@ pub(super) fn lookup(
         .filter(|u| cache::upstream_credentials_routable(view, u))
     {
         let scope = scope(principal, model, u);
-        // Longest matching complete input first. Never sum overlapping reads.
-        for (depth, key) in keys.iter().enumerate().rev() {
-            let Some(hint) = index.get(&scope, &key.hash, now_ms) else {
+        // For the same model and rate, maximizing expected reads maximizes
+        // savings. The price-aware filter consumes this same weighted count.
+        let mut best = None;
+        let mut max_read = 0;
+        for key in keys.iter().rev() {
+            let Some(hint) = index.completed_input(&scope, &key.hash, now_ms) else {
                 continue;
             };
-            let read = predicted_read(model, &hint, last.text_bytes.saturating_sub(key.text_bytes));
-            if read > 0 && !key.template {
-                let mut score = cache::native_read_score(read, Some(expires_at_ms(&hint) / 1000));
-                score.ambiguity_reason = Some("gemini_implicit_prefix_estimate".to_owned());
-                result.scores.insert(u.id, score);
-                break;
+            if key.template {
+                if best.is_none() && hint.upstream_id == u.id && hint.read_tokens != Some(0) {
+                    result.templates.insert(u.id, hint.observed_at_ms);
+                }
+                continue;
             }
-            if hint.upstream_id == u.id {
-                result
-                    .placements
-                    .entry(u.id)
-                    .or_insert((depth, hint.observed_at_ms));
+            let capacity =
+                predicted_read(model, &hint, last.text_bytes.saturating_sub(key.text_bytes));
+            if capacity <= max_read {
+                continue;
             }
+            let fraction = index.expected_fraction(&hint, now_ms);
+            let expected = (capacity as f64 * fraction).round() as u64;
+            if expected > max_read {
+                max_read = expected;
+                best = Some((
+                    Prediction {
+                        previous: hint.read_tokens,
+                        capacity,
+                    },
+                    fraction,
+                    expires_at_ms(&hint),
+                ));
+            }
+        }
+        if let Some((prediction, fraction, expiry)) = best {
+            let mut score = cache::native_read_score(max_read, Some(expiry / 1000));
+            score.confidence = fraction as f32;
+            score.ambiguity_reason = Some("gemini_implicit_prefix_estimate".to_owned());
+            result.scores.insert(u.id, score);
+            result.predictions.push((u.id, prediction));
         }
     }
     result
@@ -247,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_four_window_changes_estimate_only_for_reported_hits() {
+    fn gemini_window_limits_capacity_for_both_hits_and_possible_new_entries() {
         let mut h = GeminiCacheHint {
             upstream_id: Uuid::from_u128(1),
             scope: String::new(),
@@ -256,14 +302,26 @@ mod tests {
             read_tokens: Some(8100),
             observed_at_ms: 10,
         };
-        for model in ["gemini-helium", "gemini-4-hydrogen"] {
+        for model in [
+            "gemini-helium",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "models/gemini-3.8-flash",
+        ] {
             assert_eq!(predicted_read(model, &h, 8199), 7950);
             assert_eq!(predicted_read(model, &h, 8200), 10000);
         }
-        assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 8100);
-        h.read_tokens = None;
-        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
-        h.read_tokens = Some(0);
-        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
+        assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 10_000);
+        assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 10_000);
+        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 10_000);
+        for prior in [None, Some(0)] {
+            h.read_tokens = prior;
+            h.prompt_tokens = 10_000;
+            assert_eq!(predicted_read("gemini-helium", &h, 12000), 10_000);
+            assert_eq!(predicted_read("gemini-3.8-flash", &h, 400), 7950);
+            assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 400), 10_000);
+            h.prompt_tokens = 4095;
+            assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
+        }
     }
 }

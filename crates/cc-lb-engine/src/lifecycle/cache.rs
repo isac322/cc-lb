@@ -1385,6 +1385,7 @@ pub(super) fn publish_native_completion(
     context: &PromptCacheObservationContext,
     usage: PromptCacheUsage,
     template: Option<&str>,
+    prediction: Option<gemini_cache::Prediction>,
     now: std::time::SystemTime,
 ) {
     if gemini_cache::is_implicit(context) {
@@ -1392,6 +1393,7 @@ pub(super) fn publish_native_completion(
             context,
             usage,
             template,
+            prediction,
             u64::try_from(cc_lb_clock::unix_millis(now)).unwrap_or(u64::MAX),
         );
     } else {

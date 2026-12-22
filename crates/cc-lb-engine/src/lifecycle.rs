@@ -23,12 +23,14 @@ mod streaming;
 mod tests;
 mod types;
 
+#[cfg(test)]
+use self::cache::build_candidates_with_matches_for_bundles;
 pub(crate) use self::cache::{
     KeepaliveScope, PromptCacheBundle, PromptCacheBundles, PromptCacheUsage, RequestCacheMetadata,
-    SelectedCacheMatch, build_candidates_with_matches_for_bundles,
-    build_candidates_with_native_cache_for_bundles, decode_prompt_cache_observations_pure,
-    prompt_cache_observation_context, prompt_cache_policy_for_upstream,
-    publish_prompt_cache_observations, publish_prompt_cache_observations_with_usage,
+    SelectedCacheMatch, build_candidates_with_native_cache_for_bundles,
+    decode_prompt_cache_observations_pure, prompt_cache_observation_context,
+    prompt_cache_policy_for_upstream, publish_prompt_cache_observations,
+    publish_prompt_cache_observations_with_usage,
 };
 pub use self::cache::{PromptCacheObservationContext, build_candidates};
 use self::cache::{
@@ -951,6 +953,56 @@ impl Lifecycle {
             upstream_id,
             strategy,
         }
+    }
+
+    fn select_http_terminal(
+        &self,
+        strategy: TerminalStrategy,
+        candidates: &mut [UpstreamCandidate],
+        gemini: &gemini_cache::Matches,
+        has_session_key: bool,
+        now_ms: u64,
+    ) -> TerminalDecision {
+        if candidates.len() < 2
+            || (gemini.scores.is_empty() && (has_session_key || gemini.templates.is_empty()))
+        {
+            return self.select_terminal_upstream(strategy, candidates);
+        }
+
+        // Compact the best healthy ties in pipeline order, without allocating a
+        // second candidate list. The terminal still decides among equal reads.
+        let mut best = None;
+        let mut tied = 0;
+        for i in 0..candidates.len() {
+            let id = candidates[i].upstream_id;
+            let rank = if let Some(score) = gemini.scores.get(&id) {
+                (score.predicted_cache_read_tokens, 0)
+            } else if !has_session_key
+                && strategy == TerminalStrategy::Random
+                && let Some(&at) = gemini.templates.get(&id)
+            {
+                (0, at)
+            } else {
+                continue;
+            };
+            if Some(rank) < best
+                || self.is_upstream_degraded_or_rate_limited(id, now_ms / 1000, now_ms)
+            {
+                continue;
+            }
+            if Some(rank) > best {
+                best = Some(rank);
+                tied = 0;
+            }
+            candidates.swap(tied, i);
+            tied += 1;
+        }
+        let finalists = if tied == 0 {
+            candidates
+        } else {
+            &mut candidates[..tied]
+        };
+        self.select_terminal_upstream(strategy, finalists)
     }
 
     fn filter_pipeline_failure_response(
@@ -4769,6 +4821,7 @@ impl Lifecycle {
         let context = ResponseAffinityContext {
             capability,
             gemini_template: None,
+            gemini_prediction: None,
             usage_shape: None,
             precomputed_usage: None,
             openai_oauth_sent_service_tier: None,
@@ -5627,9 +5680,9 @@ impl Lifecycle {
                 gemini_cache::Matches::default()
             };
         let native_cache_scores = if request_kind == RequestKind::GeminiGenerateContent {
-            gemini_matches.scores
+            &gemini_matches.scores
         } else {
-            fetch_provider_native_cache_scores(
+            &fetch_provider_native_cache_scores(
                 &view,
                 &principal.id,
                 request_kind,
@@ -5657,7 +5710,7 @@ impl Lifecycle {
                 &ctx.cache_breakpoints,
                 &warm_entries,
                 Some(&cache_metadata.bundles),
-                &native_cache_scores,
+                native_cache_scores,
                 &*self.clock,
             );
         if ctx.codex_backend {
@@ -6707,83 +6760,29 @@ impl Lifecycle {
                     )
                 })
                 .and_then(|hinted_id| {
-                    pipeline_result
-                        .candidates
-                        .iter()
-                        .find(|candidate| {
-                            candidate.upstream_id == hinted_id
-                                && !self.is_upstream_degraded_or_rate_limited(
-                                    candidate.upstream_id,
-                                    now_unix_secs,
-                                    now_unix_millis,
-                                )
-                        })
-                        .cloned()
+                    pipeline_result.candidates.iter().find(|candidate| {
+                        candidate.upstream_id == hinted_id
+                            && !self.is_upstream_degraded_or_rate_limited(
+                                candidate.upstream_id,
+                                now_unix_secs,
+                                now_unix_millis,
+                            )
+                    })
                 })
         } else {
             None
         };
-        let hinted_candidate = hinted_candidate.or_else(|| {
-            if !matches!(
-                request_capability,
-                ProviderCapability::GeminiGenerateContent
-            ) || request_affinity.is_some()
-                || pipeline_result.candidates.len() < 2
-                || native_cache_scores.is_empty()
-            {
-                return None;
-            }
-            pipeline_result
-                .candidates
-                .iter()
-                .filter_map(|candidate| {
-                    let score = native_cache_scores.get(&candidate.upstream_id)?;
-                    (!self.is_upstream_degraded_or_rate_limited(
-                        candidate.upstream_id,
-                        now_unix_secs,
-                        now_unix_millis,
-                    ))
-                    .then_some((candidate, score.predicted_cache_read_tokens))
-                })
-                .max_by_key(|(candidate, tokens)| {
-                    (*tokens, std::cmp::Reverse(candidate.upstream_id))
-                })
-                .map(|(candidate, _)| candidate.clone())
-        });
-        let hinted_candidate = hinted_candidate.or_else(|| {
-            // A successful placement is only a tie-breaker among eligible random
-            // finalists. Preserve explicit ordering and all retry candidates.
-            if gemini_matches.placements.is_empty()
-                || !session_hint_keys.is_empty()
-                || request_affinity.is_some()
-                || !matches!(router_pipeline.terminal, TerminalStrategy::Random)
-                || pipeline_result.candidates.len() < 2
-            {
-                return None;
-            }
-            pipeline_result
-                .candidates
-                .iter()
-                .filter_map(|candidate| {
-                    let rank = gemini_matches.placements.get(&candidate.upstream_id)?;
-                    (!self.is_upstream_degraded_or_rate_limited(
-                        candidate.upstream_id,
-                        now_unix_secs,
-                        now_unix_millis,
-                    ))
-                    .then_some((rank, candidate))
-                })
-                .max_by_key(|(rank, _)| *rank)
-                .map(|(_, candidate)| candidate.clone())
-        });
         let terminal_decision = match hinted_candidate {
             Some(hinted) => self.select_terminal_upstream(
                 router_pipeline.terminal.clone(),
-                std::slice::from_ref(&hinted),
+                std::slice::from_ref(hinted),
             ),
-            None => self.select_terminal_upstream(
+            None => self.select_http_terminal(
                 router_pipeline.terminal.clone(),
-                &pipeline_result.candidates,
+                &mut pipeline_result.candidates,
+                &gemini_matches,
+                !session_hint_keys.is_empty(),
+                now_unix_millis,
             ),
         };
         route_span.record(
@@ -6934,6 +6933,7 @@ impl Lifecycle {
             route_ms,
         )
         .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone());
+        routed.gemini_prediction = gemini_matches.prediction(resolved_upstream_id);
 
         emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
         let chat_fanout_n = (request_capability == ProviderCapability::OpenaiChatCompletions)
@@ -6979,6 +6979,8 @@ impl Lifecycle {
             principal: &principal,
             warm_entries: &warm_entries,
             cache_bundles: &cache_metadata.bundles,
+            gemini_prefixes: &cache_metadata.gemini_prefixes,
+            has_session_key: !session_hint_keys.is_empty(),
             request_kind,
             feature_pinned_api_key: (!ctx.compat_api_key_only_features.is_empty()
                 && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
@@ -8693,6 +8695,7 @@ impl Lifecycle {
             });
         let response_affinity_context = ResponseAffinityContext {
             capability: request_capability,
+            gemini_prediction: routed.gemini_prediction,
             gemini_template: cache_metadata
                 .gemini_prefixes
                 .first()
@@ -10299,6 +10302,7 @@ impl Lifecycle {
                     context,
                     prompt_cache_usage,
                     response_affinity_context.gemini_template.as_deref(),
+                    response_affinity_context.gemini_prediction,
                     now,
                 );
             }
@@ -14288,6 +14292,7 @@ impl Lifecycle {
                     context,
                     PromptCacheUsage::from(&usage),
                     response_affinity_context.gemini_template.as_deref(),
+                    response_affinity_context.gemini_prediction,
                     affinity_clock.now(),
                 );
             }

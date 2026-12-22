@@ -490,6 +490,7 @@ pub(super) struct RoutedUpstream<'v> {
     pub(super) raw_passthrough_base_url: Option<Url>,
     pub(super) routing_trace: RoutingTrace,
     pub(super) selected_cache_score: Option<CacheScore>,
+    pub(super) gemini_prediction: Option<gemini_cache::Prediction>,
     pub(super) selected_cache_match: Option<SelectedCacheMatch>,
     pub(super) cache_bundle: PromptCacheBundle,
     pub(super) route_ms: u64,
@@ -516,6 +517,7 @@ impl<'v> RoutedUpstream<'v> {
             raw_passthrough_base_url,
             routing_trace: pipeline_result.routing_trace(terminal_decision),
             selected_cache_score,
+            gemini_prediction: None,
             selected_cache_match,
             cache_bundle: PromptCacheBundle::default(),
             route_ms,
@@ -828,6 +830,8 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) principal: &'a Principal,
     pub(super) warm_entries: &'a HashMap<Uuid, Vec<WarmCacheEntry>>,
     pub(super) cache_bundles: &'a PromptCacheBundles,
+    pub(super) gemini_prefixes: &'a [provider_cache::GeminiPrefix],
+    pub(super) has_session_key: bool,
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
     pub(super) xai_require_api_host: bool,
@@ -867,14 +871,24 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             self.excluded.push(failed_id);
         }
         let route_start = Instant::now();
+        // A slow failed attempt can outlive a placement or receive a peer miss.
+        // Refresh the bounded local index before rebuilding the filter inputs.
+        let gemini_matches = gemini_cache::lookup(
+            self.view,
+            &self.principal.id,
+            &ctx.canonical_model_id,
+            self.gemini_prefixes,
+            unix_now_ms(&*lifecycle.clock),
+        );
         let (mut candidates, mut selected_cache_matches) =
-            build_candidates_with_matches_for_bundles(
+            build_candidates_with_native_cache_for_bundles(
                 self.view,
                 &self.principal.id,
                 self.request_kind,
                 &ctx.cache_breakpoints,
                 self.warm_entries,
                 Some(self.cache_bundles),
+                &gemini_matches.scores,
                 &*lifecycle.clock,
             );
         candidates.retain(|candidate| {
@@ -1019,9 +1033,12 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 o.record_internal_error(error);
             }
         }
-        let terminal_decision = lifecycle.select_terminal_upstream(
+        let terminal_decision = lifecycle.select_http_terminal(
             self.router_pipeline.terminal.clone(),
-            &pipeline_result.candidates,
+            &mut pipeline_result.candidates,
+            &gemini_matches,
+            self.has_session_key,
+            now_ms,
         );
         let selected = terminal_decision.upstream_id.and_then(|upstream_id| {
             pipeline_result
@@ -1061,7 +1078,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             }
         };
         self.upstream_attempts += 1;
-        let routed = RoutedUpstream::new(
+        let mut routed = RoutedUpstream::new(
             record,
             route,
             raw_passthrough_base_url,
@@ -1071,6 +1088,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             duration_to_ms(route_start.elapsed()),
         )
         .with_cache_bundle(self.cache_bundles.for_upstream(record).clone());
+        routed.gemini_prediction = gemini_matches.prediction(upstream_id);
         tracing::warn!(
             from_upstream = %failed.record.name,
             from_upstream_id = %failed_id,
