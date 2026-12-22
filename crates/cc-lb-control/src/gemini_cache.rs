@@ -18,6 +18,9 @@ type Set = [Option<Arc<GeminiCacheHint>>; WAYS];
 pub struct GeminiIndex {
     hash: RandomState,
     sets: Box<[RwLock<Set>]>,
+    // One bounded calibration table per process. A collision evicts old
+    // statistics, never borrows another principal's observations.
+    calibration: Box<[RwLock<Option<Calibration>>]>,
 }
 
 impl Default for GeminiIndex {
@@ -26,11 +29,25 @@ impl Default for GeminiIndex {
     }
 }
 
+#[derive(Debug)]
+struct Calibration {
+    scope: String,
+    // Fractional successes and trials by previous read / unknown / zero.
+    samples: [(f64, u32); 3],
+}
+
+fn evidence_class(previous: Option<u64>) -> usize {
+    match previous {
+        Some(0) => 2,
+        None => 1,
+        Some(_) => 0,
+    }
+}
+
 pub fn expires_at_ms(hint: &GeminiCacheHint) -> u64 {
     let ttl = match hint.read_tokens {
-        Some(0) => 0,
+        Some(0) | None => PLACEMENT_MS,
         Some(_) => READ_MS,
-        None => PLACEMENT_MS,
     };
     hint.observed_at_ms.saturating_add(ttl)
 }
@@ -40,6 +57,7 @@ impl GeminiIndex {
         Self {
             hash: RandomState::new(),
             sets: (0..count).map(|_| RwLock::default()).collect(),
+            calibration: (0..count).map(|_| RwLock::default()).collect(),
         }
     }
 

@@ -225,9 +225,10 @@ async fn random_breaks_equal_positive_ties_only_among_warm_finalists() {
         }));
         4
     ]);
-    let mut proxy = gemini_replica(
+    let sink = Arc::new(GeminiSink::default());
+    let proxy = gemini_replica(
         clock.clone(),
-        Arc::default(),
+        sink.clone(),
         dispatch.clone(),
         cc_lb_domain::TerminalStrategy::Random,
     );

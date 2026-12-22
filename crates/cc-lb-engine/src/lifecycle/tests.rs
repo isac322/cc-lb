@@ -3041,6 +3041,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
     let affinity_ctx = ResponseAffinityContext {
         capability: ProviderCapability::AnthropicMessages,
         gemini_template: None,
+        gemini_prediction: None,
         usage_shape: None,
         precomputed_usage: None,
         openai_oauth_sent_service_tier: None,

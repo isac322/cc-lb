@@ -964,7 +964,7 @@ impl Lifecycle {
         now_ms: u64,
     ) -> TerminalDecision {
         if candidates.len() < 2
-            || (gemini.scores.is_empty() && (has_session_key || gemini.placements.is_empty()))
+            || (gemini.scores.is_empty() && (has_session_key || gemini.templates.is_empty()))
         {
             return self.select_terminal_upstream(strategy, candidates);
         }
@@ -976,13 +976,12 @@ impl Lifecycle {
         for i in 0..candidates.len() {
             let id = candidates[i].upstream_id;
             let rank = if let Some(score) = gemini.scores.get(&id) {
-                (score.predicted_cache_read_tokens, 0, 0)
+                (score.predicted_cache_read_tokens, 0)
             } else if !has_session_key
                 && let Some(&(depth, at)) = gemini.placements.get(&id)
                 && (depth > 0 || strategy == TerminalStrategy::Random)
             {
-                // A template alone never displaces explicit FirstPick order.
-                (0, depth, at)
+                (0, at)
             } else {
                 continue;
             };
@@ -4822,6 +4821,7 @@ impl Lifecycle {
         let context = ResponseAffinityContext {
             capability,
             gemini_template: None,
+            gemini_prediction: None,
             usage_shape: None,
             precomputed_usage: None,
             openai_oauth_sent_service_tier: None,
@@ -6933,6 +6933,7 @@ impl Lifecycle {
             route_ms,
         )
         .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone());
+        routed.gemini_prediction = gemini_matches.prediction(resolved_upstream_id);
 
         emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
         let chat_fanout_n = (request_capability == ProviderCapability::OpenaiChatCompletions)
@@ -8694,6 +8695,7 @@ impl Lifecycle {
             });
         let response_affinity_context = ResponseAffinityContext {
             capability: request_capability,
+            gemini_prediction: routed.gemini_prediction,
             gemini_template: cache_metadata
                 .gemini_prefixes
                 .first()
@@ -10300,6 +10302,7 @@ impl Lifecycle {
                     context,
                     prompt_cache_usage,
                     response_affinity_context.gemini_template.as_deref(),
+                    response_affinity_context.gemini_prediction,
                     now,
                 );
             }
@@ -14289,6 +14292,7 @@ impl Lifecycle {
                     context,
                     PromptCacheUsage::from(&usage),
                     response_affinity_context.gemini_template.as_deref(),
+                    response_affinity_context.gemini_prediction,
                     affinity_clock.now(),
                 );
             }

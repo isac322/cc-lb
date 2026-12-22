@@ -923,6 +923,7 @@ impl RequestAffinityFailure {
 #[derive(Clone)]
 pub(super) struct ResponseAffinityContext {
     pub(super) gemini_template: Option<String>,
+    pub(super) gemini_prediction: Option<super::gemini_cache::Prediction>,
     /// Provider protocol of the routed request; selects which response
     /// shapes create provider-owned state.
     pub(super) capability: ProviderCapability,

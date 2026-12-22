@@ -490,6 +490,7 @@ pub(super) struct RoutedUpstream<'v> {
     pub(super) raw_passthrough_base_url: Option<Url>,
     pub(super) routing_trace: RoutingTrace,
     pub(super) selected_cache_score: Option<CacheScore>,
+    pub(super) gemini_prediction: Option<gemini_cache::Prediction>,
     pub(super) selected_cache_match: Option<SelectedCacheMatch>,
     pub(super) cache_bundle: PromptCacheBundle,
     pub(super) route_ms: u64,
@@ -516,6 +517,7 @@ impl<'v> RoutedUpstream<'v> {
             raw_passthrough_base_url,
             routing_trace: pipeline_result.routing_trace(terminal_decision),
             selected_cache_score,
+            gemini_prediction: None,
             selected_cache_match,
             cache_bundle: PromptCacheBundle::default(),
             route_ms,
@@ -1076,7 +1078,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             }
         };
         self.upstream_attempts += 1;
-        let routed = RoutedUpstream::new(
+        let mut routed = RoutedUpstream::new(
             record,
             route,
             raw_passthrough_base_url,
@@ -1086,6 +1088,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             duration_to_ms(route_start.elapsed()),
         )
         .with_cache_bundle(self.cache_bundles.for_upstream(record).clone());
+        routed.gemini_prediction = gemini_matches.prediction(upstream_id);
         tracing::warn!(
             from_upstream = %failed.record.name,
             from_upstream_id = %failed_id,

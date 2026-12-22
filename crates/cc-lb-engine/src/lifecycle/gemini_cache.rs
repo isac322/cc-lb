@@ -54,6 +54,7 @@ pub(super) fn observe(
     context: &PromptCacheObservationContext,
     usage: PromptCacheUsage,
     template: Option<&str>,
+    prediction: Option<Prediction>,
     now_ms: u64,
 ) {
     let Some(native) = &context.native_cache else {
@@ -86,6 +87,9 @@ pub(super) fn observe(
         RequestCacheEvidence::Zero => Some(0),
         _ => return,
     };
+    if let (Some(prediction), Some(actual)) = (prediction, read_tokens) {
+        index.record_reuse(scope, prediction.previous, prediction.capacity, actual);
+    }
     // A shared system prompt has no separately reported token count. Give it
     // only a placement hint even when a longer input recorded a positive hit.
     for (key, read) in std::iter::once((prefix.as_str(), read_tokens))
@@ -105,6 +109,12 @@ pub(super) fn observe(
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Prediction {
+    previous: Option<u64>,
+    capacity: u64,
+}
+
 #[derive(Default)]
 pub(super) struct Matches {
     pub(super) scores: HashMap<Uuid, CacheScore>,
@@ -114,7 +124,8 @@ pub(super) struct Matches {
 // Google documents the suffix for Gemini 4. Vertex 3.8 Flash also showed
 // this window in repeat and append probes. Do not generalize to Flash Lite.
 fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 {
-    let Some(read) = hint.read_tokens.filter(|&t| t > 0) else {
+    let read = hint.read_tokens.filter(|&t| t > 0);
+    if read.is_none() && hint.prompt_tokens < provider_cache::gemini_minimum_tokens(model) {
         return 0;
     };
     let family = model.rsplit('/').next().unwrap_or(model);
@@ -128,7 +139,9 @@ fn predicted_read(model: &str, hint: &GeminiCacheHint, added_bytes: u64) -> u64 
             hint.prompt_tokens.saturating_sub(WINDOW)
         }
     } else {
-        read
+        // For models without a documented suffix, the same input has the
+        // same ceiling regardless of how much a previous turn reused.
+        hint.prompt_tokens
     }
 }
 
@@ -171,13 +184,6 @@ pub(super) fn lookup(
         for (depth, key) in keys.iter().enumerate().rev() {
             let Some(hint) = index.get(&scope, &key.hash, now_ms) else {
                 continue;
-            };
-            let read = predicted_read(model, &hint, last.text_bytes.saturating_sub(key.text_bytes));
-            if read > 0 && !key.template {
-                let mut score = cache::native_read_score(read, Some(expires_at_ms(&hint) / 1000));
-                score.ambiguity_reason = Some("gemini_implicit_prefix_estimate".to_owned());
-                result.scores.insert(u.id, score);
-                break;
             }
             if hint.upstream_id == u.id {
                 result.placements.entry(u.id).or_insert((
@@ -249,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_window_changes_estimate_only_for_supported_models_with_reported_hits() {
+    fn gemini_window_limits_capacity_for_both_hits_and_possible_new_entries() {
         let mut h = GeminiCacheHint {
             upstream_id: Uuid::from_u128(1),
             scope: String::new(),
