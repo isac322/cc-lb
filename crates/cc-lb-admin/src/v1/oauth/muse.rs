@@ -21,9 +21,9 @@ use serde_json::json;
 use super::{
     DevicePollError, DeviceState, InFlightPkce, METADATA_REFRESH_TIMEOUT, OAuthProvider,
     complete_device_grant, consume_device_flow, device_pending, device_reconnect_bundle,
-    http_client, now_observation_millis, poll_device_grant, provider_flow_error,
-    publish_onboarding_quota, reconnect_account_id, replace_device_flow, seal_pkce_payload,
-    start_device, store_onboarding_metadata,
+    now_observation_millis, poll_device_grant, provider_flow_error, publish_onboarding_quota,
+    reconnect_account_id, replace_device_flow, seal_pkce_payload, start_device,
+    store_onboarding_metadata,
 };
 use crate::AdminState;
 
@@ -88,9 +88,18 @@ pub(super) fn minted_key(exchange: &MuseKeyExchange, now_unix_secs: u64) -> Opti
     })
 }
 
+/// Meta answers a request without a `User-Agent` with a redirect, not JSON.
+fn device_client() -> reqwest::Client {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::Client::builder()
+        .user_agent(concat!("cc-lb/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("static reqwest configuration is valid")
+}
+
 pub(super) async fn start_muse_device(now: u64) -> Option<(DeviceState, String)> {
     start_device(
-        &http_client(),
+        &device_client(),
         &MuseEndpoints::current().device_authorization,
         &[("client_id", MUSE_OAUTH_CLIENT_ID)],
         1,
@@ -105,7 +114,7 @@ async fn poll_muse_device(
     now: u64,
 ) -> Result<MuseImportedGrant, DevicePollError> {
     let body = poll_device_grant(
-        &http_client(),
+        &device_client(),
         endpoint,
         (MUSE_DEVICE_GRANT, MUSE_OAUTH_CLIENT_ID),
         device,

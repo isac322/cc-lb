@@ -126,30 +126,47 @@ fn granted() -> (u16, Value) {
 async fn fixture() -> Fixture {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let meta = Arc::new(Meta::default());
-    let app =
-        Router::new()
-            .route(
-                "/device",
-                post(|State(meta): State<Arc<Meta>>, body: String| async move {
+    let app = Router::new()
+        .route(
+            "/device",
+            post(
+                |State(meta): State<Arc<Meta>>, headers: HeaderMap, body: String| async move {
+                    // Meta redirects device calls that carry no user agent.
+                    assert!(
+                        headers["user-agent"]
+                            .to_str()
+                            .unwrap()
+                            .starts_with("cc-lb/")
+                    );
                     meta.reply("device", body)
-                }),
-            )
-            .route(
-                "/token",
-                post(|State(meta): State<Arc<Meta>>, body: String| async move {
+                },
+            ),
+        )
+        .route(
+            "/token",
+            post(
+                |State(meta): State<Arc<Meta>>, headers: HeaderMap, body: String| async move {
+                    // Meta redirects device calls that carry no user agent.
+                    assert!(
+                        headers["user-agent"]
+                            .to_str()
+                            .unwrap()
+                            .starts_with("cc-lb/")
+                    );
                     meta.reply("token", body)
-                }),
-            )
-            .route(
-                "/key",
-                post(
-                    |State(meta): State<Arc<Meta>>, headers: HeaderMap, body: String| async move {
-                        assert_eq!(headers["authorization"], format!("Bearer {OAUTH_TOKEN}"));
-                        meta.reply("key", body)
-                    },
-                ),
-            )
-            .with_state(meta.clone());
+                },
+            ),
+        )
+        .route(
+            "/key",
+            post(
+                |State(meta): State<Arc<Meta>>, headers: HeaderMap, body: String| async move {
+                    assert_eq!(headers["authorization"], format!("Bearer {OAUTH_TOKEN}"));
+                    meta.reply("key", body)
+                },
+            ),
+        )
+        .with_state(meta.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
