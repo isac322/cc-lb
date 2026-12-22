@@ -91,6 +91,149 @@ async fn generate_at(proxy: &Lifecycle, path: &str, body: &Value) {
 }
 
 #[tokio::test]
+async fn gemini_recovery_compares_expected_reuse_across_unequal_prefixes() {
+    for (old, new, expected) in [(30_000, 50_000, "b"), (48_000, 50_000, "a")] {
+        let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+        let reply = |usage: Value| {
+            ResponseSpec::Json(
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":usage}),
+            )
+        };
+        let dispatch = RecordingDispatch::with_responses(vec![
+            reply(json!({"promptTokenCount":old,"cachedContentTokenCount":old-2050})),
+            reply(json!({"promptTokenCount":new})),
+            reply(
+                json!({"promptTokenCount":new+3000,"cachedContentTokenCount":if expected=="b" {new} else {old}}),
+            ),
+        ]);
+        let proxy = gemini_replica(
+            clock.clone(),
+            Arc::default(),
+            dispatch.clone(),
+            cc_lb_domain::TerminalStrategy::FirstPick,
+        );
+        let path = "/v1beta/models/gemini-3.8-flash:generateContent";
+        let mut body =
+            json!({"contents":[{"role":"user","parts":[{"text":" abc".repeat(old as usize)}]}]});
+        generate_at(&proxy, path, &body).await;
+        for id in [1, 2] {
+            proxy
+                .upstream_availability()
+                .record_rate_limit(Uuid::from_u128(id), Duration::from_secs(1));
+        }
+        body["contents"].as_array_mut().unwrap().extend([
+            json!({"role":"model","parts":[{"text":"OK"}]}),
+            json!({"role":"user","parts":[{"text":" xyz".repeat((new-old) as usize)}]}),
+        ]);
+        generate_at(&proxy, path, &body).await;
+        clock.advance_secs(2);
+        body["contents"].as_array_mut().unwrap().extend([
+            json!({"role":"model","parts":[{"text":"OK"}]}),
+            json!({"role":"user","parts":[{"text":" continue".repeat(3000)}]}),
+        ]);
+        generate_at(&proxy, path, &body).await;
+        assert_eq!(
+            *dispatch.urls.lock().unwrap(),
+            [
+                format!("http://a.local{path}"),
+                format!("http://b.local{path}"),
+                format!("http://{expected}.local{path}")
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn gemini_selected_completion_trains_only_its_own_evidence_class() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let sink = Arc::new(GeminiSink::default());
+    let reply = |usage: Value| {
+        ResponseSpec::Json(json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":usage}))
+    };
+    let dispatch = RecordingDispatch::with_responses(vec![
+        reply(json!({"promptTokenCount":10000})),
+        reply(json!({"promptTokenCount":10000})),
+        reply(json!({"promptTokenCount":10000,"cachedContentTokenCount":0})),
+        reply(json!({"promptTokenCount":10000,"cachedContentTokenCount":7950})),
+    ]);
+    let proxy = gemini_replica(
+        clock.clone(),
+        sink.clone(),
+        dispatch,
+        cc_lb_domain::TerminalStrategy::FirstPick,
+    );
+    let body = json!({"contents":[{"role":"user","parts":[{"text":" hello".repeat(10000)}]}]});
+    let path = "/v1beta/models/gemini-3.8-flash:generateContent";
+    generate_at(&proxy, path, &body).await;
+    let first = sink.hints.lock().unwrap()[0].clone();
+    let fraction = |hint: &GeminiCacheHint| sink.index.expected_fraction(hint, hint.observed_at_ms);
+    let before = fraction(&first);
+    clock.advance_secs(1);
+    generate_at(&proxy, path, &body).await;
+    assert_eq!(fraction(&first), before);
+    clock.advance_secs(1);
+    generate_at(&proxy, path, &body).await;
+    let miss = sink.hints.lock().unwrap()[2].clone();
+    assert_eq!(miss.read_tokens, Some(0));
+    assert!(fraction(&first) < before);
+    let miss_prior = fraction(&miss);
+    clock.advance_secs(1);
+    generate_at(&proxy, path, &body).await;
+    assert!(fraction(&miss) > miss_prior);
+}
+
+#[tokio::test]
+async fn gemini_split_stream_trains_only_final_destination_after_429() {
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let sink = Arc::new(GeminiSink::default());
+    let source = Arc::new(GeminiSink::default());
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10000,"cachedContentTokenCount":7950}})),
+        ResponseSpec::Json(json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10000}})),
+        ResponseSpec::StatusWithHeaders(StatusCode::TOO_MANY_REQUESTS,vec![("retry-after","2")],json!({"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}})),
+        ResponseSpec::SseChunks(vec![
+            Bytes::from_static(b"data: {\"usageMetadata\":{\"promptTokenCount\":10000,\"cachedContentTokenCount\":7950}}\n\n"),
+            Bytes::from_static(b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"),
+        ]),
+    ]);
+    let replica = |s| {
+        gemini_replica(
+            clock.clone(),
+            s,
+            dispatch.clone(),
+            cc_lb_domain::TerminalStrategy::FirstPick,
+        )
+    };
+    let a = replica(sink.clone());
+    let b = replica(source.clone());
+    for id in [1, 2] {
+        b.upstream_availability()
+            .record_rate_limit(Uuid::from_u128(id), Duration::from_secs(1));
+    }
+    let body = json!({"contents":[{"role":"user","parts":[{"text":" review".repeat(10000)}]}]});
+    generate_at(&a, PATH, &body).await;
+    generate_at(&b, PATH, &body).await;
+    let first = sink.hints.lock().unwrap()[0].clone();
+    let second = source.hints.lock().unwrap()[0].clone();
+    assert_ne!(first.scope, second.scope);
+    let now = first.observed_at_ms;
+    sink.index.insert(second.clone(), now);
+    let before = sink.index.expected_fraction(&first, now);
+    clock.advance_secs(1);
+    let path = "/v1beta/models/gemini-helium:streamGenerateContent?alt=sse";
+    let request = provider_request(cc_lb_domain::Provider::Gemini, path, body);
+    let (status, _, bytes) = collect_body(handle_authenticated(&a, request).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(dispatch.call_count(), 4);
+    assert_eq!(
+        sink.hints.lock().unwrap().last().unwrap().upstream_id,
+        second.upstream_id
+    );
+    assert_eq!(sink.index.expected_fraction(&first, now), before);
+    assert_eq!(sink.index.expected_fraction(&second, now), 2. / 3.);
+}
+
+#[tokio::test]
 async fn first_pick_retries_on_warm_peer_and_stays_there_for_48_turns() {
     for model in [
         "gemini-3.5-flash-lite",
@@ -245,7 +388,9 @@ async fn random_breaks_equal_positive_ties_only_among_warm_finalists() {
     generate_at(&proxy, path, &body).await;
     clock.advance_secs(3);
 
-    // The same index would pick cold C from the unrestricted three-way pool.
+    // Use two independent recipients so the first choice cannot train the
+    // second one. Deliver equally fresh evidence for both projects.
+    let now = (TEST_NOW_UNIX_SECS + 5) * 1000;
     let pick_second = (0..=u8::MAX)
         .map(|byte| [byte; 32])
         .find(|seed| {
@@ -254,8 +399,19 @@ async fn random_breaks_equal_positive_ties_only_among_warm_finalists() {
         })
         .unwrap();
     for seed in [seed_for_index(0), pick_second] {
-        proxy = proxy.with_terminal_rng_seed(seed);
-        generate_at(&proxy, path, &body).await;
+        let peer = Arc::new(GeminiSink::default());
+        for mut hint in sink.hints.lock().unwrap().iter().cloned() {
+            hint.observed_at_ms = now;
+            peer.index.insert(hint, now);
+        }
+        let replica = gemini_replica(
+            clock.clone(),
+            peer,
+            dispatch.clone(),
+            cc_lb_domain::TerminalStrategy::Random,
+        )
+        .with_terminal_rng_seed(seed);
+        generate_at(&replica, path, &body).await;
     }
     let a = format!("http://a.local{path}");
     let b = format!("http://b.local{path}");

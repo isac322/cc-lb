@@ -118,7 +118,17 @@ pub(super) struct Prediction {
 #[derive(Default)]
 pub(super) struct Matches {
     pub(super) scores: HashMap<Uuid, CacheScore>,
-    pub(super) placements: HashMap<Uuid, (usize, u64)>,
+    predictions: Vec<(Uuid, Prediction)>,
+    pub(super) templates: HashMap<Uuid, u64>,
+}
+
+impl Matches {
+    pub(super) fn prediction(&self, id: Uuid) -> Option<Prediction> {
+        self.predictions
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map(|entry| entry.1)
+    }
 }
 
 // Google documents the suffix for Gemini 4. Vertex 3.8 Flash also showed
@@ -180,17 +190,45 @@ pub(super) fn lookup(
         .filter(|u| cache::upstream_credentials_routable(view, u))
     {
         let scope = scope(principal, model, u);
-        // Longest matching complete input first. Never sum overlapping reads.
-        for (depth, key) in keys.iter().enumerate().rev() {
-            let Some(hint) = index.get(&scope, &key.hash, now_ms) else {
+        // For the same model and rate, maximizing expected reads maximizes
+        // savings. The price-aware filter consumes this same weighted count.
+        let mut best = None;
+        let mut max_read = 0;
+        for key in keys.iter().rev() {
+            let Some(hint) = index.completed_input(&scope, &key.hash, now_ms) else {
+                continue;
+            };
+            if key.template {
+                if best.is_none() && hint.upstream_id == u.id && hint.read_tokens != Some(0) {
+                    result.templates.insert(u.id, hint.observed_at_ms);
+                }
                 continue;
             }
-            if hint.upstream_id == u.id {
-                result.placements.entry(u.id).or_insert((
-                    if key.template { 0 } else { depth + 1 },
-                    hint.observed_at_ms,
+            let capacity =
+                predicted_read(model, &hint, last.text_bytes.saturating_sub(key.text_bytes));
+            if capacity <= max_read {
+                continue;
+            }
+            let fraction = index.expected_fraction(&hint, now_ms);
+            let expected = (capacity as f64 * fraction).round() as u64;
+            if expected > max_read {
+                max_read = expected;
+                best = Some((
+                    Prediction {
+                        previous: hint.read_tokens,
+                        capacity,
+                    },
+                    fraction,
+                    expires_at_ms(&hint),
                 ));
             }
+        }
+        if let Some((prediction, fraction, expiry)) = best {
+            let mut score = cache::native_read_score(max_read, Some(expiry / 1000));
+            score.confidence = fraction as f32;
+            score.ambiguity_reason = Some("gemini_implicit_prefix_estimate".to_owned());
+            result.scores.insert(u.id, score);
+            result.predictions.push((u.id, prediction));
         }
     }
     result
@@ -273,12 +311,17 @@ mod tests {
             assert_eq!(predicted_read(model, &h, 8199), 7950);
             assert_eq!(predicted_read(model, &h, 8200), 10000);
         }
-        assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 8100);
-        assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 8100);
-        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 8100);
-        h.read_tokens = None;
-        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
-        h.read_tokens = Some(0);
-        assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
+        assert_eq!(predicted_read("gemini-2.5-pro", &h, 0), 10_000);
+        assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 0), 10_000);
+        assert_eq!(predicted_read("gemini-3.8-flash-tts", &h, 0), 10_000);
+        for prior in [None, Some(0)] {
+            h.read_tokens = prior;
+            h.prompt_tokens = 10_000;
+            assert_eq!(predicted_read("gemini-helium", &h, 12000), 10_000);
+            assert_eq!(predicted_read("gemini-3.8-flash", &h, 400), 7950);
+            assert_eq!(predicted_read("gemini-3.5-flash-lite", &h, 400), 10_000);
+            h.prompt_tokens = 4095;
+            assert_eq!(predicted_read("gemini-helium", &h, 12000), 0);
+        }
     }
 }

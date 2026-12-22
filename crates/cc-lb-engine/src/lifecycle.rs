@@ -978,8 +978,8 @@ impl Lifecycle {
             let rank = if let Some(score) = gemini.scores.get(&id) {
                 (score.predicted_cache_read_tokens, 0)
             } else if !has_session_key
-                && let Some(&(depth, at)) = gemini.placements.get(&id)
-                && (depth > 0 || strategy == TerminalStrategy::Random)
+                && strategy == TerminalStrategy::Random
+                && let Some(&at) = gemini.templates.get(&id)
             {
                 (0, at)
             } else {

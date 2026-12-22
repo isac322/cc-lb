@@ -61,11 +61,75 @@ impl GeminiIndex {
         }
     }
 
+    /// Expected fraction of a reusable input. Start with a uniform prior,
+    /// counting a previous hit or explicit miss as one additional observation.
+    /// The age discount reaches zero at the local hint's hard expiry.
+    pub fn expected_fraction(&self, hint: &GeminiCacheHint, now_ms: u64) -> f64 {
+        let slot = self.hash.hash_one(&hint.scope) as usize % self.calibration.len();
+        let (reads, trials) = self.calibration[slot]
+            .try_read()
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|c| c.scope == hint.scope)
+                    .map(|c| c.samples[evidence_class(hint.read_tokens)])
+            })
+            .unwrap_or_default();
+        let prior = match hint.read_tokens {
+            Some(0) => (1., 3.),
+            None => (1., 2.),
+            Some(_) => (2., 3.),
+        };
+        let expires = expires_at_ms(hint);
+        let lifetime = expires.saturating_sub(hint.observed_at_ms).max(1);
+        let remaining = expires.saturating_sub(now_ms).min(lifetime);
+        (reads + prior.0) / (f64::from(trials) + prior.1) * remaining as f64 / lifetime as f64
+    }
+
+    /// Train only on the final selected attempt. Broadcast echoes and unchosen
+    /// destinations carry no independent evidence about a prediction.
+    pub fn record_reuse(&self, scope: &str, previous: Option<u64>, capacity: u64, actual: u64) {
+        if capacity == 0 {
+            return;
+        }
+        let slot = self.hash.hash_one(scope) as usize % self.calibration.len();
+        let Some(mut guard) = self.calibration[slot].try_write() else {
+            return;
+        };
+        if guard.as_ref().is_none_or(|c| c.scope != scope) {
+            *guard = Some(Calibration {
+                scope: scope.to_owned(),
+                samples: Default::default(),
+            });
+        }
+        if let Some(c) = guard.as_mut() {
+            let (reads, trials) = &mut c.samples[evidence_class(previous)];
+            // Keep the estimator responsive to changes in provider behavior.
+            if *trials >= 64 {
+                *reads *= 0.5;
+                *trials /= 2;
+            }
+            *reads += actual.min(capacity) as f64 / capacity as f64;
+            *trials += 1;
+        }
+    }
+
     fn set(&self, scope: &str, prefix: &str) -> &RwLock<Set> {
         &self.sets[self.hash.hash_one((scope, prefix)) as usize % self.sets.len()]
     }
 
     pub fn get(&self, scope: &str, prefix: &str, now_ms: u64) -> Option<Arc<GeminiCacheHint>> {
+        self.completed_input(scope, prefix, now_ms)
+            .filter(|hit| hit.read_tokens != Some(0))
+    }
+
+    /// A miss supersedes the old hit but its completed input may now be cached.
+    pub fn completed_input(
+        &self,
+        scope: &str,
+        prefix: &str,
+        now_ms: u64,
+    ) -> Option<Arc<GeminiCacheHint>> {
         self.set(scope, prefix)
             .try_read()?
             .iter()
@@ -164,6 +228,31 @@ mod tests {
         assert!(get(65002).is_none());
         index.insert(sample(u64::MAX, Some(1)), 65002);
         assert!(get(65002).is_none());
+    }
+
+    #[test]
+    fn calibration_is_scoped_bounded_and_counts_fractional_hits() {
+        let index = GeminiIndex::default();
+        let mut h = sample(5000, None);
+        let baseline = index.expected_fraction(&h, 5000);
+        index.record_reuse(&h.scope, None, 10_000, 5_000);
+        assert_eq!(index.expected_fraction(&h, 5000), baseline);
+        for _ in 0..100 {
+            index.record_reuse(&h.scope, None, 10_000, 0);
+        }
+        assert!(index.expected_fraction(&h, 5000) < baseline);
+        assert_eq!(index.expected_fraction(&h, 65000), 0.);
+        let mut other = h.clone();
+        other.scope = format!("sha256:{:064x}", 123);
+        assert_eq!(index.expected_fraction(&other, 5000), baseline);
+        h.read_tokens = Some(0);
+        let missed = index.expected_fraction(&h, 5000);
+        assert!(missed > 0. && missed < baseline);
+        index.record_reuse(&h.scope, Some(0), 10_000, 100_000);
+        assert_eq!(index.expected_fraction(&h, 5000), 0.5);
+        assert!(index.expected_fraction(&h, 35000) < 0.5);
+        h.read_tokens = Some(4000);
+        assert!(index.expected_fraction(&h, 5000) > baseline);
     }
 
     #[test]
