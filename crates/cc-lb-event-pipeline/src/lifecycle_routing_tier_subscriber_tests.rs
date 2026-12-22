@@ -19,6 +19,7 @@ fn authenticated(event_id: &str) -> LifecycleEvent {
         event_id: eid(event_id),
         principal_id: "principal-a".into(),
         principal_kind: PrincipalKindLite::Machine,
+        auth_ms: None,
     }
 }
 

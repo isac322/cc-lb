@@ -454,7 +454,7 @@ async fn disconnect_while_one_fanout_branch_waits_for_headers_is_accounted() {
     let fixture = fixture(
         1,
         vec![
-            reply(100, &[(0, CREATED), (0, DELTA), (0, COMPLETED)]),
+            reply(250, &[(0, CREATED), (0, DELTA), (0, COMPLETED)]),
             reply(HANG_MS, &[(0, COMPLETED)]),
         ],
     )
@@ -463,11 +463,15 @@ async fn disconnect_while_one_fanout_branch_waits_for_headers_is_accounted() {
         .send(
             "/v1/chat/completions",
             r#"{"model":"gpt-test","n":2,"messages":[{"role":"user","content":"hi"}]}"#,
-            Some(Duration::from_millis(250)),
+            Some(Duration::from_millis(500)),
         )
         .await;
     assert!(outcome.is_none(), "client leaves before the second branch");
-    assert_fully_accounted(&fixture.event().await);
+    let event = fixture.event().await;
+    assert_fully_accounted(&event);
+    // The first branch's headers end the header wait and open the body interval.
+    assert!(event.upstream_ttfb_ms >= Some(245), "{event:#?}");
+    assert!(event.upstream_body_ms >= Some(200), "{event:#?}");
 }
 
 const AUTH_DELAY: Duration = Duration::from_millis(250);
@@ -765,4 +769,24 @@ async fn disconnect_during_signing_keeps_the_partial_sign_time() {
     assert!(event.shape_ms.is_some(), "{event:#?}");
     assert!(event.sign_ms >= Some(245), "{event:#?}");
     assert_eq!(event.upstream_ttfb_ms, None);
+}
+
+#[tokio::test]
+async fn ending_before_the_body_is_read_keeps_the_authentication_time() {
+    let fixture = slow_setup_fixture(0, StepDelays::default()).await;
+    let auth = fixture
+        .lifecycle
+        .authenticate(cached_turn_request().headers())
+        .await
+        .expect("authenticates");
+    let (observer, _) = fixture.lifecycle.websocket_observer("/v1/messages");
+    let observer = observer.expect("event bus is configured");
+    observer.mark_authn_reached();
+    fixture
+        .lifecycle
+        .record_authentication_completed(&auth, &observer);
+    drop(observer);
+
+    let event = fixture.event().await;
+    assert!(event.auth_ms >= Some(245), "{event:#?}");
 }

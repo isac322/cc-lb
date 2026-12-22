@@ -1155,14 +1155,15 @@ impl LifecycleContext {
     /// Emitted once per request as early as the `Authenticated` proof exists —
     /// at the server handler right after `Lifecycle::authenticate`, before the
     /// body is read — so requests that terminate on body-read, size-cap, or
-    /// JSON-validation exits still carry their real principal in metrics. The
-    /// event is metrics-only: it never changes the persisted request row.
+    /// JSON-validation exits still carry their real principal in metrics and
+    /// their authentication time in the request row.
     /// Idempotent: exactly one `AuthenticationCompleted` per request, even when
     /// both the server handler entry and `Lifecycle::handle` emit.
     pub(crate) fn emit_authentication_completed(
         &self,
         principal_id: String,
         principal_kind: PrincipalKindLite,
+        auth_ms: u64,
     ) {
         // Idempotent: exactly one `AuthenticationCompleted` per request, even
         // when both the server handler entry and `Lifecycle::handle` emit.
@@ -1173,11 +1174,13 @@ impl LifecycleContext {
         {
             return;
         }
+        self.lock_state().auth_ms = Some(auth_ms);
         self.inner
             .emit_or_buffer(LifecycleEvent::AuthenticationCompleted {
                 event_id: self.inner.event_id.clone(),
                 principal_id,
                 principal_kind,
+                auth_ms: Some(auth_ms),
             });
     }
 
@@ -3036,9 +3039,16 @@ mod tests {
 
         // The HTTP handler emits at entry and `Lifecycle::handle` emits again;
         // only the first reaches the bus.
-        observer.emit_authentication_completed("principal-a".to_owned(), PrincipalKindLite::Human);
-        observer
-            .emit_authentication_completed("principal-b".to_owned(), PrincipalKindLite::Machine);
+        observer.emit_authentication_completed(
+            "principal-a".to_owned(),
+            PrincipalKindLite::Human,
+            3,
+        );
+        observer.emit_authentication_completed(
+            "principal-b".to_owned(),
+            PrincipalKindLite::Machine,
+            4,
+        );
 
         let mut seen = Vec::new();
         while let Ok(event) = rx.try_recv() {

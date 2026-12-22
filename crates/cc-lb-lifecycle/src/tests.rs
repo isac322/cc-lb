@@ -224,6 +224,7 @@ fn kind_labels_cover_every_variant() {
             event_id: sample_event_id(),
             principal_id: "principal".into(),
             principal_kind: PrincipalKindLite::Machine,
+            auth_ms: None,
         }
         .kind(),
         LifecycleEvent::RouteCompleted {

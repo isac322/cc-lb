@@ -204,6 +204,7 @@ struct Partial {
     stream: bool,
     parse: Option<ParseInfo>,
     auth: Option<AuthInfo>,
+    auth_ms: Option<u64>,
     route: Option<RouteInfo>,
     terminal_upstream_kind: Option<String>,
     upstream_response_status: Option<u16>,
@@ -454,7 +455,11 @@ impl Partial {
                 .io_timings
                 .response_body_downstream_poll_gap_ms,
             retry_overhead_ms: self.io_timings.retry_overhead_ms,
-            auth_ms: self.auth.as_ref().and_then(|auth| auth.auth_ms),
+            auth_ms: self
+                .auth
+                .as_ref()
+                .and_then(|auth| auth.auth_ms)
+                .or(self.auth_ms),
             route_ms,
             limit_reserve_ms: self.limit_reserve_ms,
             json_parse_ms: self.json_parse_ms,
@@ -601,7 +606,7 @@ impl Partial {
 /// - `ParseCompleted{Err}` / `AuthCompleted{Err}`: failure payloads are
 ///   committed as terminal causes by the producer; no partial update.
 /// - `AuthenticationCompleted`: principal identity is already carried by
-///   `AuthCompleted`; this variant is metrics-only.
+///   `AuthCompleted`; its timing is published with the final write.
 /// - `LimitDecision`: quota decisions do not change the published row shape.
 /// - `UpstreamAttempt`: attempt counters are internal bookkeeping.
 /// - `RequestLogUpstreamErrorObserved`: merged into `stream_error_*` fields
@@ -1486,8 +1491,6 @@ async fn handle_event(
 /// - `ParseCompleted{Err}` / `AuthCompleted{Err}`: the failure payload is
 ///   committed as the terminal cause by the producer (`terminate_failure` /
 ///   `terminate_body_too_large`); the assembler does not re-derive it.
-/// - `AuthenticationCompleted`: principal identity is already carried by
-///   `AuthCompleted`; this variant is metrics-only.
 /// - `LimitDecision{non-Reserved}`: `Rejected` reasons are committed as
 ///   terminal causes by the producer; only `Reserved.limit_reserve_ms` is a
 ///   row field.
@@ -1781,9 +1784,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         LifecycleEvent::Priced { cost, .. } => {
             partial.cost = Some(cost);
         }
-        // Intentional no-op: principal identity is already carried by
-        // `AuthCompleted`; this variant is metrics-only.
-        LifecycleEvent::AuthenticationCompleted { .. } => {}
+        // Principal identity is carried by `AuthCompleted`. A request that ends
+        // while its body is read has only this event to report its timing.
+        LifecycleEvent::AuthenticationCompleted { auth_ms, .. } => partial.auth_ms = auth_ms,
     }
 }
 
@@ -1877,7 +1880,11 @@ fn finalize_base(
         })
         .unwrap_or_default();
     let model = route_model.or_else(|| partial.parse.as_ref().and_then(|p| p.model.clone()));
-    let auth_ms = partial.auth.as_ref().and_then(|a| a.auth_ms);
+    let auth_ms = partial
+        .auth
+        .as_ref()
+        .and_then(|a| a.auth_ms)
+        .or(partial.auth_ms);
     let routing_trace = partial.routing_trace.clone().or(route_routing_trace);
     let identity = partial
         .parse

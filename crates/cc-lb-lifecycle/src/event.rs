@@ -183,6 +183,8 @@ pub enum LifecycleEvent {
         event_id: EventId,
         principal_id: String,
         principal_kind: cc_lb_domain::PrincipalKindLite,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_ms: Option<u64>,
     },
     /// Router selection completed.
     RouteCompleted {

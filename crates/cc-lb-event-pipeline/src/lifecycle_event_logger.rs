@@ -223,15 +223,18 @@ impl RequestTimingAggregator {
             LifecycleEvent::AuthenticationCompleted {
                 event_id,
                 principal_id,
+                auth_ms,
                 ..
             } => {
                 if let Some(active) = self.active.get_mut(event_id.as_str()) {
                     active.timing.principal = Some(principal_id.clone());
+                    active.timing.auth_ms = *auth_ms;
                 } else {
                     self.insert_active(
                         event_id,
                         RequestTiming {
                             principal: Some(principal_id.clone()),
+                            auth_ms: *auth_ms,
                             ..RequestTiming::default()
                         },
                     );
@@ -1706,6 +1709,7 @@ mod tests {
             event_id: event_id.to_owned(),
             principal_id: principal_id.to_owned(),
             principal_kind: cc_lb_domain::PrincipalKindLite::Human,
+            auth_ms: Some(2),
         }
     }
 
@@ -1727,6 +1731,14 @@ mod tests {
                 },
             ),
         ]);
+
+        let stages = named(&samples, "cc_lb_request_stage_duration_seconds");
+        assert_eq!(stages.len(), 1);
+        assert_eq!(
+            stages[0].labels.get("stage").map(String::as_str),
+            Some("auth")
+        );
+        assert_histogram(stages[0], &[2]);
 
         let completed = named(&samples, "cc_lb_requests_completed_total");
         assert_eq!(completed.len(), 1);

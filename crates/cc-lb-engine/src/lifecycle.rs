@@ -4898,7 +4898,7 @@ impl Lifecycle {
             return;
         };
         let kind = principal_kind_lite(cached.principal_kind());
-        observer.emit_authentication_completed(principal_id.to_owned(), kind);
+        observer.emit_authentication_completed(principal_id.to_owned(), kind, auth.auth_ms());
     }
 
     /// Handle a request that has already been authenticated. `auth` is the
@@ -5103,7 +5103,11 @@ impl Lifecycle {
             // emitted it at entry (before the body read), so this call no-ops
             // on the HTTP path; a caller that drives `handle` directly still
             // records exactly one event with the real principal kind.
-            o.emit_authentication_completed(principal_id.clone(), lifecycle_principal_kind);
+            o.emit_authentication_completed(
+                principal_id.clone(),
+                lifecycle_principal_kind,
+                auth_ms,
+            );
         }
         let principal = Principal {
             id: principal_id,
