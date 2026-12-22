@@ -88,11 +88,20 @@ pub(super) fn observe(
         _ => return,
     };
     if let Some(prediction) = prediction {
+        // Native Gemini usually omits the counter on full-price replies.
+        // This is evidence about a *reported discount*, not an assertion that
+        // no cache exists. Keep the original evidence in the hint and billing.
+        let discount = read_tokens.or_else(|| {
+            (usage.gemini_usage_reconciled
+                && prediction.previous.is_some_and(|read| read > 0)
+                && prediction.age_ms >= 60_000)
+                .then_some(0)
+        });
         index.record_outcome(
             scope,
             prediction.previous,
             prediction.capacity,
-            read_tokens,
+            discount,
             prediction.age_ms,
         );
     }

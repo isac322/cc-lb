@@ -1150,6 +1150,7 @@ pub struct PromptCacheObservationContext {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PromptCacheUsage {
     pub(crate) completed_gemini_tokens: Option<u64>,
+    pub(crate) gemini_usage_reconciled: bool,
     pub(crate) cache_creation_input_tokens: u64,
     pub(crate) cache_read_input_tokens: u64,
     pub(crate) cache_read_evidence: cc_lb_request_log::RequestCacheEvidence,
@@ -1164,6 +1165,7 @@ impl From<&UsageCounts> for PromptCacheUsage {
     fn from(usage: &UsageCounts) -> Self {
         Self {
             completed_gemini_tokens: usage.gross_input_tokens.filter(|_| usage.gemini_finished),
+            gemini_usage_reconciled: usage.gemini_usage_reconciled,
             cache_creation_input_tokens: usage.cache_creation_input_tokens,
             cache_read_input_tokens: usage.cache_read_input_tokens,
             cache_read_evidence: request_cache_evidence(usage.cache_read_evidence),
