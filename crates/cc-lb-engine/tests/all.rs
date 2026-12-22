@@ -124,6 +124,8 @@ mod request_context;
 mod request_context_proxy_parity;
 #[path = "resolves_anthropic_host.rs"]
 mod resolves_anthropic_host;
+#[path = "response_body_timing.rs"]
+mod response_body_timing;
 #[path = "response_observation_regressions.rs"]
 mod response_observation_regressions;
 #[path = "response_transform_paths.rs"]

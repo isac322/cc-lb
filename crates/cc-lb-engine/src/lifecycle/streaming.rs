@@ -43,9 +43,8 @@ pub(super) async fn drive_with_activity_heartbeat<F: Future>(
     }
 }
 
-pub(super) async fn timed_body_frame_with_heartbeat<B>(
+pub(super) async fn body_frame_with_heartbeat<B>(
     body: &mut B,
-    timing: &BodyIoTiming,
     observer: Option<&LifecycleContext>,
     last_heartbeat_at: &mut Instant,
     heartbeat: &mut tokio::time::Interval,
@@ -53,7 +52,7 @@ pub(super) async fn timed_body_frame_with_heartbeat<B>(
 where
     B: http_body::Body + Unpin,
 {
-    let frame_fut = timed_body_frame(body, timing);
+    let frame_fut = body.frame();
     tokio::pin!(frame_fut);
     loop {
         tokio::select! {

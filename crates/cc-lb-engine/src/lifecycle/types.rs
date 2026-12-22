@@ -11,52 +11,6 @@ pub type Body = AxumBody;
 /// The version filter cold-starts older persisted observations.
 pub use cc_lb_domain::HASH_SCHEMA_VERSION;
 
-pub(super) struct CompatBodyTimingGuard {
-    pub(super) observer: Option<LifecycleContext>,
-    pub(super) timing: compat_response::CompatBodyTiming,
-}
-
-impl CompatBodyTimingGuard {
-    pub(super) fn start(observer: LifecycleContext) -> Self {
-        Self {
-            observer: Some(observer),
-            timing: compat_response::CompatBodyTiming::start(),
-        }
-    }
-
-    pub(super) fn start_or_resume(
-        observer: LifecycleContext,
-        existing: Option<compat_response::CompatBodyTiming>,
-    ) -> Self {
-        match existing {
-            Some(timing) => Self {
-                observer: Some(observer),
-                timing,
-            },
-            None => Self::start(observer),
-        }
-    }
-
-    pub(super) fn publish(&mut self) {
-        let Some(observer) = self.observer.take() else {
-            return;
-        };
-        let now = Instant::now();
-        observer.set_io_timings(self.timing.snapshot(now));
-        let first_body_chunk_ms = self
-            .timing
-            .first_body_chunk_at
-            .map(|at| duration_to_ms(at.saturating_duration_since(self.timing.collect_started)));
-        observer.set_termination_timings(None, None, first_body_chunk_ms);
-    }
-}
-
-impl Drop for CompatBodyTimingGuard {
-    fn drop(&mut self) {
-        self.publish();
-    }
-}
-
 pub(super) fn push_buffered_data(
     data: &[u8],
     body: &Body,
@@ -1842,8 +1796,10 @@ pub(crate) struct RequestEventContext {
     pub(crate) stage_timings: AttemptTimings,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct AttemptTimings {
+    /// Response-body interval, opened when this attempt's headers arrive.
+    pub(super) response_body: BodyIoTiming,
     pub(super) bulkhead_wait_ms: Option<u64>,
     pub(super) dns_ms: Option<u64>,
     pub(super) connect_ms: Option<u64>,
@@ -1858,6 +1814,9 @@ pub(crate) struct AttemptTimings {
 
 impl AttemptTimings {
     pub(super) fn reset_attempt_stages(&mut self) {
+        // Replaced, not rewound: a body of the failed attempt that is still
+        // being drained keeps writing to its own interval.
+        self.response_body = BodyIoTiming::default();
         self.oauth_token_generation = None;
         self.bulkhead_wait_ms = None;
         self.dns_ms = None;
