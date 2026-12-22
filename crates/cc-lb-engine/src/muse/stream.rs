@@ -86,7 +86,7 @@ impl StreamAccounting {
                         AsyncJobRecord {
                             key: settlement::job_key(self.upstream_id, kind, id),
                             principal_id: std::mem::take(&mut creation.principal_id),
-                            model: creation.model.take(),
+                            model: creation.model.clone(),
                             create_request_id: std::mem::take(&mut creation.request_id),
                             created_at_unix_secs: now_unix_secs,
                         },
@@ -123,6 +123,13 @@ impl StreamAccounting {
             && let Some(store) = self.settlement_store.take()
             && let Some(observer) = observer.take()
         {
+            if let Some(limit) = self.limit.take() {
+                if let Some(creation) = self.creation.as_ref() {
+                    limit.charge_measured(creation.model.as_deref(), &usage);
+                } else {
+                    limit.refund();
+                }
+            }
             settlement::spawn_finish(
                 observer,
                 Settlement {
@@ -132,7 +139,6 @@ impl StreamAccounting {
                     usage,
                     parse: parse.cloned(),
                     settler,
-                    limit: self.limit.take(),
                 },
                 Completion {
                     failure: usage_parser::detect_mid_stream_error(event, signer).map(|error| {

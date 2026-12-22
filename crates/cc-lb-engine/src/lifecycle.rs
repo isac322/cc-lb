@@ -9845,15 +9845,27 @@ impl Lifecycle {
                 )
             })
             .flatten();
-        let created_muse_job = response_body_json
+        let finished_muse_creation = response_body_json
             .as_ref()
             .filter(|_| status.is_success())
+            .and_then(|body| {
+                crate::muse::settlement::finished_creation_usage(
+                    response_affinity_context.capability,
+                    body,
+                )
+            });
+        let created_muse_job = response_body_json
+            .as_ref()
+            .filter(|_| status.is_success() && finished_muse_creation.is_none())
             .and_then(|body| {
                 crate::muse::settlement::created_job(response_affinity_context.capability, body)
             })
             .map(|(kind, id)| {
                 crate::muse::settlement::job_key(response_affinity_context.upstream_id, kind, id)
             });
+        if let Some(finished) = finished_muse_creation {
+            usage = finished;
+        }
         if created_muse_job.is_some() {
             usage = UsageCounts::default();
             // Nothing else charges the creating key if nobody reads the job.
@@ -9886,7 +9898,6 @@ impl Lifecycle {
                         usage: observed,
                         parse: response_affinity_context.settlement_parse.take(),
                         settler: crate::muse::settlement::Settler::Poll,
-                        limit: muse_limit,
                     })
             } else {
                 None
@@ -10689,6 +10700,11 @@ impl Lifecycle {
             );
         }
 
+        if muse_settlement.is_some()
+            && let Some(limit) = muse_limit.as_ref()
+        {
+            limit.refund();
+        }
         if let Some(settlement) = muse_settlement
             && !affinity_bind_failed
             && buffered_transform_error.is_none()
@@ -12933,7 +12949,10 @@ impl Lifecycle {
                                     &parsed_event,
                                 );
                                 if semantic_content_frame {
+                                    // Leaving a job's stream early must not
+                                    // charge the reader for content.
                                     if status.is_success()
+                                        && !muse_usage_deferred
                                         && !upstream_error_status
                                         && !stream_provider_error_seen
                                     {
@@ -13588,6 +13607,7 @@ impl Lifecycle {
                                             stream_provider_error_forwarded = true;
                                         }
                                         if !upstream_is_sse
+                                            && !muse_usage_deferred
                                             && status.is_success()
                                             && !upstream_error_status
                                             && !provider_error_in_chunk

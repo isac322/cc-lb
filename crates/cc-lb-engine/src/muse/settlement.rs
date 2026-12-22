@@ -22,9 +22,9 @@ use uuid::Uuid;
 
 use crate::attempt_rail::ResponseAccountingGuard;
 use crate::lifecycle::to_usage_snapshot;
-use crate::provider_capability::ProviderCapability;
+use crate::provider_capability::{ProviderCapability, UsageShape};
 use crate::terminal_observer::{LifecycleContext, UpstreamErrorCode};
-use crate::usage_parser::UsageCounts;
+use crate::usage_parser::{self, UsageCounts};
 
 const RECORD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Recording starts before the client learns the job ID, so a poll that waits
@@ -46,8 +46,12 @@ pub(crate) fn created_job(
     capability: ProviderCapability,
     body: &Value,
 ) -> Option<(AsyncJobKind, &str)> {
+    let status = body.get("status").and_then(Value::as_str);
     let kind = match capability {
-        ProviderCapability::MuseVideos => AsyncJobKind::Video,
+        // A creation that already ended without a video costs nothing.
+        ProviderCapability::MuseVideos if !matches!(status, Some("failed" | "cancelled")) => {
+            AsyncJobKind::Video
+        }
         ProviderCapability::MuseResponses
             if body.get("background").and_then(Value::as_bool) == Some(true)
                 && matches!(
@@ -60,6 +64,22 @@ pub(crate) fn created_job(
         _ => return None,
     };
     job_id(body).map(|id| (kind, id))
+}
+
+/// The usage of a video that was already finished when its creation answered.
+/// Background responses report theirs like any other response.
+pub(crate) fn finished_creation_usage(
+    capability: ProviderCapability,
+    body: &Value,
+) -> Option<UsageCounts> {
+    if capability != ProviderCapability::MuseVideos
+        || body.get("status").and_then(Value::as_str) != Some("completed")
+    {
+        return None;
+    }
+    let usage =
+        usage_parser::observe_non_stream_json_value_for_shape(body, UsageShape::MuseVideo).usage;
+    usage.has_billable_usage().then_some(usage)
 }
 
 /// The job whose final state `body` describes.
@@ -190,6 +210,29 @@ impl LimitHold {
     pub(crate) fn keep_estimate(&self, keep: bool) {
         self.engine.keep_estimate_by_id(&self.id, keep);
     }
+
+    /// Charges the creating key for what its own stream measured. This does not
+    /// depend on which request wins the claim to log the cost.
+    pub(crate) fn charge_measured(&self, model: Option<&str>, usage: &UsageCounts) {
+        let usage = to_usage_snapshot(usage);
+        let cost = model.and_then(|model| {
+            let cost = cc_lb_pricing::compute_usage_snapshot_cost_with_context(
+                model,
+                &usage,
+                true,
+                cc_lb_pricing::PricingContext::Muse,
+            );
+            (cost.pricing_status == cc_lb_pricing::PricingStatus::Known)
+                .then_some(cost.total_micros)
+        });
+        self.engine
+            .reconcile_by_id(&self.id, usage.input_tokens, usage.output_tokens, cost);
+    }
+
+    /// The creating key already paid; reading a job is free.
+    pub(crate) fn refund(&self) {
+        self.engine.refund_by_id(&self.id);
+    }
 }
 
 /// Which request observed a job's final usage.
@@ -210,7 +253,6 @@ pub(crate) struct Settlement {
     /// settled event takes the model of the creating request.
     pub(crate) parse: Option<ParseInfo>,
     pub(crate) settler: Settler,
-    pub(crate) limit: Option<LimitHold>,
 }
 
 pub(crate) struct Completion {
@@ -246,16 +288,6 @@ pub(crate) fn spawn_finish(
         };
         let usage = match record {
             Some(model) => {
-                // Before the usage is published, so the limiter sees it in time.
-                if let Some(limit) = settlement.limit {
-                    match settlement.settler {
-                        Settler::Creation => limit.keep_estimate(false),
-                        // The creating key already paid; reading a job is free.
-                        Settler::Poll => {
-                            limit.engine.refund_by_id(&limit.id);
-                        }
-                    }
-                }
                 if let Some(mut parse) = settlement.parse {
                     parse.model = model.or(parse.model);
                     observer.emit_lifecycle(LifecycleEvent::ParseCompleted {
@@ -323,6 +355,11 @@ mod tests {
 
     #[test]
     fn only_unfinished_background_responses_defer_creation_cost() {
+        for (status, creates) in [("queued", true), ("failed", false), ("cancelled", false)] {
+            let video = json!({"id": "video_1", "status": status});
+            let created = created_job(ProviderCapability::MuseVideos, &video);
+            assert_eq!(created.is_some(), creates, "{status}");
+        }
         let queued = json!({"id": "resp_1", "background": true, "status": "queued"});
         assert_eq!(
             created_job(ProviderCapability::MuseResponses, &queued),

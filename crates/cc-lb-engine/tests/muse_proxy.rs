@@ -1490,6 +1490,35 @@ impl Limited {
         .await;
     }
 
+    /// Starts a request and leaves its response body unread.
+    async fn open(&self, method: Method, path: &str, body: Value) -> Body {
+        let body = if body.is_null() {
+            Bytes::new()
+        } else {
+            Bytes::from(body.to_string())
+        };
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-api-key", managed_api_key())
+            .body(body)
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ProviderScope(Provider::Muse));
+        let lifecycle = &self.fixture.lifecycle;
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("fixture key authenticates");
+        let response = lifecycle
+            .handle(request, &auth)
+            .await
+            .expect("lifecycle answers");
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body()
+    }
+
     async fn send(&mut self, method: Method, path: &str, body: Value) -> StatusCode {
         let mut events = self.fixture.bus.bus.subscribe_lifecycle();
         let (status, _) = self.fixture.send(method, path, body).await;
@@ -1618,25 +1647,9 @@ async fn a_background_creation_stream_and_a_later_read_count_once() {
             ],
         );
         let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("/v1/responses")
-            .header("x-api-key", managed_api_key())
-            .body(Bytes::from(create.to_string()))
-            .unwrap();
-        request
-            .extensions_mut()
-            .insert(ProviderScope(Provider::Muse));
-        let lifecycle = &limited.fixture.lifecycle;
-        let auth = lifecycle
-            .authenticate(request.headers())
-            .await
-            .expect("fixture key authenticates");
-        let mut body = lifecycle
-            .handle(request, &auth)
-            .await
-            .expect("lifecycle answers")
-            .into_body();
+        let mut body = limited
+            .open(Method::POST, "/v1/responses", create.clone())
+            .await;
         if disconnect {
             body.frame()
                 .await
@@ -1665,6 +1678,163 @@ async fn a_background_creation_stream_and_a_later_read_count_once() {
         again["stream"] = json!(false);
         let status = limited.send(Method::POST, "/v1/responses", again).await;
         assert_eq!(status, second_creation, "disconnect: {disconnect}");
+    }
+}
+
+fn event_stream(events: &[Value]) -> Reply {
+    let mut stream = reply(200, Value::Null);
+    stream.content_type = "text/event-stream";
+    stream.body = Bytes::from(
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>(),
+    );
+    stream
+}
+
+#[tokio::test]
+async fn a_creation_stream_that_loses_the_claim_is_charged_what_it_measured() {
+    use http_body_util::BodyExt;
+
+    // Segmented frames have a published price, so cost needs no catalog:
+    // 15,000 frames are reserved, 10 are measured.
+    for (kind, cap, create, usage) in [
+        (
+            LimitKind::OutputTokens,
+            150,
+            json!({"model": "muse-spark-1.3", "input": "hi", "max_output_tokens": 100}),
+            json!({"input_tokens": 10, "output_tokens": 40}),
+        ),
+        (
+            LimitKind::CostUsd,
+            3_500_000,
+            json!({
+                "model": "sam-3.1", "max_output_tokens": 100,
+                "input": [{"role": "user", "content": [
+                    {"type": "input_video", "video_url": "https://example.com/a.mp4"}
+                ]}]
+            }),
+            json!({"video_frames_processed": 10}),
+        ),
+    ] {
+        let mut create = create;
+        create["background"] = json!(true);
+        let response = |status: &str, usage: &Value| {
+            json!({
+                "id": "resp_bg", "object": "response", "status": status,
+                "background": true, "usage": usage
+            })
+        };
+        let done = response("completed", &usage);
+        let mut limited = Limited::new(kind, cap);
+        limited.fixture.meta.script(
+            "meta-1.test",
+            [
+                event_stream(&[
+                    json!({
+                        "type": "response.created",
+                        "response": response("in_progress", &Value::Null)
+                    }),
+                    json!({"type": "response.completed", "response": done}),
+                ]),
+                reply(200, done.clone()),
+                reply(200, response("queued", &Value::Null)),
+            ],
+        );
+        let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+        let mut streamed = create.clone();
+        streamed["stream"] = json!(true);
+        let mut creation = limited.open(Method::POST, "/v1/responses", streamed).await;
+        creation
+            .frame()
+            .await
+            .expect("first event arrives")
+            .expect("body stays readable");
+
+        // A read finishes, and claims the job, while the creation is still open.
+        let read = limited
+            .open(Method::GET, "/v1/responses/resp_bg", Value::Null)
+            .await;
+        read.collect().await.expect("read ends");
+        assert!(observed_usage(&mut events, &mut Vec::new()).await);
+        creation.collect().await.expect("creation ends");
+        assert!(!observed_usage(&mut events, &mut Vec::new()).await);
+        limited.settle().await;
+
+        let status = limited.send(Method::POST, "/v1/responses", create).await;
+        assert_eq!(status, StatusCode::OK, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_video_that_ended_at_creation_is_refunded_or_charged_at_once() {
+    let mut limited = Limited::new(LimitKind::CostUsd, 320_000);
+    let ended = |status: &str, seconds: u64| {
+        reply(
+            200,
+            json!({
+                "id": "video_1", "object": "video", "status": status,
+                "usage": {"output_video_seconds": seconds, "input_video_seconds": 0}
+            }),
+        )
+    };
+    limited.fixture.meta.script(
+        "meta-1.test",
+        [
+            ended("failed", 0),
+            ended("cancelled", 0),
+            ended("completed", 4),
+        ],
+    );
+    let create = json!({"model": "muse-video-2.0", "prompt": "a", "duration": 4});
+    for finished in [false, false, true] {
+        let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+        let status = limited
+            .send(Method::POST, "/v1/videos", create.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(observed_usage(&mut events, &mut Vec::new()).await, finished);
+    }
+    let status = limited.send(Method::POST, "/v1/videos", create).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.fixture.ledger.open.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn leaving_a_resumed_stream_early_charges_the_reader_nothing() {
+    use http_body_util::BodyExt;
+
+    let mut limited = Limited::new(LimitKind::Requests, 1);
+    limited.fixture.ownership.seed(
+        PRINCIPAL,
+        UpstreamAffinityKind::OpenaiResponseId,
+        "resp_bg",
+        FIRST,
+    );
+    let delta = json!({"type": "response.output_text.delta", "item_id": "msg_1", "delta": "hi"});
+    for _ in 0..2 {
+        limited.fixture.meta.script(
+            "meta-1.test",
+            [event_stream(&[delta.clone(), delta.clone(), delta.clone()])],
+        );
+        let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+        let mut body = limited
+            .open(
+                Method::GET,
+                "/v1/responses/resp_bg?stream=true",
+                Value::Null,
+            )
+            .await;
+        for _ in 0..2 {
+            body.frame()
+                .await
+                .expect("content arrives")
+                .expect("body stays readable");
+        }
+        drop(body);
+        assert!(!observed_usage(&mut events, &mut Vec::new()).await);
+        limited.settle().await;
     }
 }
 
