@@ -171,6 +171,6 @@ A video estimate uses the requested duration, or 30 seconds without one. A backg
 
 - Under a total-token, output-token or cost limit it needs `max_output_tokens`.
 - Stored history, stored items, and files, audio or video named by ID or URL count as a full context window of 1,048,576 input tokens, because the request body does not show their size. A key whose token or cost limit is smaller than that cannot create such a job.
-- Tools that Meta runs, such as `web_search`, are rejected under a cost limit. Under an input-token or total-token limit they need `max_tool_calls`, and each allowed call adds another context window.
+- Tools that Meta runs, such as `web_search`, are rejected under a cost limit. Under an input-token or total-token limit they need `max_tool_calls`, and each allowed call adds another context window. `tool_search` counts as such a tool unless it sets `"execution": "client"`, as does any tool type cc-lb does not know. A `namespace` is judged by the tools in it.
 
 Keys without token or cost limits are not affected, and foreground requests keep their existing estimates because their measured usage replaces them.

@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 
+use cc_lb_control::api_keys::limit_engine::JobInput;
+
 use super::cache::{gemini_generation_config, request_service_tier};
 use super::*;
 
@@ -126,7 +128,7 @@ pub(super) struct LimitRequest {
     pub(super) xai_image_size: Option<String>,
     pub(super) xai_unbounded_server_side_tools: bool,
     /// Set for a Muse background Response, whose estimate is its charge.
-    pub(super) muse_background: Option<cc_lb_control::api_keys::limit_engine::JobAdmission>,
+    pub(super) muse_background: Option<JobInput>,
     /// A Muse background Response that the request does not bound. Its creation
     /// is charged by estimate alone, so none is possible.
     pub(super) muse_unbounded_background: bool,
@@ -237,7 +239,7 @@ impl LimitRequest {
         });
         let muse_background = value
             .filter(|_| capability == Some(ProviderCapability::MuseResponses))
-            .and_then(crate::muse::admission::background_admission);
+            .and_then(crate::muse::admission::background_input);
         let muse_unbounded_background = capability == Some(ProviderCapability::MuseResponses)
             && value.is_some_and(crate::muse::admission::is_unbounded_background);
         let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
@@ -245,7 +247,7 @@ impl LimitRequest {
         });
         let can_cross_cache_cliff = (breakpoints.is_empty()
             && value.is_some_and(request_can_cross_cache_cliff))
-            || muse_background.is_some_and(|job| job.max_input.is_some());
+            || muse_background.is_some_and(|input| input != JobInput::Body);
         let body_bounded_cache_hint = breakpoints.is_empty()
             && !can_cross_cache_cliff
             && value.is_some_and(request_has_body_bounded_cache_hint);
@@ -671,6 +673,9 @@ pub(super) fn classify_limit_rejection(
         OutputCapRequired { cap } => output_cap(format!(
             "provider output limit is required for configured cap {cap}"
         )),
+        ToolCallCapRequired => output_cap(
+            "a valid max_tool_calls is required to bound input tokens for this key".to_owned(),
+        ),
         RequestsRateLimit => quota("requests/window cap exceeded", LimitKind::Requests, 60),
         TokenRateLimit { kind } => quota("token/window cap exceeded", *kind, 60),
         CostRateLimit => quota("cost/window cap exceeded", LimitKind::CostUsd, 60),

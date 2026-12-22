@@ -346,6 +346,8 @@ pub enum RejectReason {
     OutputCapRequired {
         cap: i64,
     },
+    /// Provider-run tools can add input without bound; see [`JobInput`].
+    ToolCallCapRequired,
     Unsatisfiable {
         kind: LimitKind,
         cap: i64,
@@ -353,12 +355,25 @@ pub enum RejectReason {
     },
 }
 
-/// Work that is charged by its admission estimate, because it is billed after
-/// its request ends. The estimate must not fall below what the work can use.
+/// Input of work that is charged by its admission estimate, because it is
+/// billed after its request ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct JobAdmission {
-    /// Most input tokens the job can use, when its body does not show them.
-    pub max_input: Option<i64>,
+pub enum JobInput {
+    /// The request body shows all of it.
+    Body,
+    /// The body does not show its size, but it cannot exceed this many tokens.
+    AtMost(i64),
+    /// Nothing limits how often the provider's own tools add to it.
+    Unbounded,
+}
+
+/// Whether a key has a limit of `kind`, its own or from its principal.
+pub fn has_limit_kind(record: &StoredApiKeyRecord, defaults: &[Limit], kind: LimitKind) -> bool {
+    defaults.iter().any(|limit| limit.kind == kind)
+        || record
+            .limit_overrides
+            .iter()
+            .any(|limit| limit.kind == kind)
 }
 
 pub struct RingCounter {
@@ -714,7 +729,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
-        job: JobAdmission,
+        job: JobInput,
     ) -> Result<Reservation, RejectReason> {
         self.reserve_async_inner(
             view,
@@ -741,7 +756,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
-        job: Option<JobAdmission>,
+        job: Option<JobInput>,
     ) -> Result<Reservation, RejectReason> {
         let plan = self.prepare_reservation_plan(
             view,
@@ -839,7 +854,7 @@ impl LimitEngine {
         max_tokens: Option<i64>,
         max_input_estimate: i64,
         cost_estimate_micros: Option<i64>,
-        job: Option<JobAdmission>,
+        job: Option<JobInput>,
     ) -> Result<ReservationPlan, RejectReason> {
         let now_sec = unix_secs(self.inner.clock.now());
         let key_id = key_id_for(record);
@@ -875,8 +890,8 @@ impl LimitEngine {
 
         let effective_limits = effective_limits(record, view.default_limits(principal_id));
         // Only a key that limits input is charged beyond the body estimate.
-        let max_input_estimate = match job.and_then(|job| job.max_input) {
-            Some(max_input)
+        let max_input_estimate = match job {
+            Some(JobInput::AtMost(max_input))
                 if effective_limits.iter().any(|limit| {
                     matches!(limit.kind, LimitKind::InputTokens | LimitKind::TotalTokens)
                 }) =>
@@ -917,11 +932,17 @@ impl LimitEngine {
                         });
                     }
                 },
+                LimitKind::InputTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
+                }
                 LimitKind::InputTokens => max_input_estimate,
                 LimitKind::TotalTokens if job.is_some() && max_tokens.is_none() => {
                     return Err(RejectReason::OutputCapRequired {
                         cap: limit.cap_micros,
                     });
+                }
+                LimitKind::TotalTokens if job == Some(JobInput::Unbounded) => {
+                    return Err(RejectReason::ToolCallCapRequired);
                 }
                 LimitKind::TotalTokens => {
                     max_input_estimate.saturating_add(max_tokens.unwrap_or(0))

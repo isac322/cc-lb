@@ -1720,6 +1720,132 @@ async fn background_input_held_by_meta_is_charged_as_a_full_window() {
 }
 
 #[tokio::test]
+async fn hosted_tools_need_a_call_limit_under_a_token_limit() {
+    let search = json!([{"type": "tool_search"}]);
+    let client_search = json!([
+        {"type": "tool_search", "execution": "client"},
+        {"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "f"}]}
+    ]);
+    for (tools, calls, admitted) in [
+        (&search, None, false),
+        (&search, Some(i64::MAX), false),
+        (&search, Some(1), true),
+        (&client_search, None, true),
+    ] {
+        // Even the largest possible limit does not admit unbounded work.
+        for kind in [LimitKind::InputTokens, LimitKind::TotalTokens] {
+            let limited = Limited::new(kind, i64::MAX);
+            limited.fixture.meta.script(
+                "meta-1.test",
+                [reply(
+                    200,
+                    json!({"id": "resp_1", "status": "queued", "background": true}),
+                )],
+            );
+            let create = json!({
+                "model": "muse-spark-1.3", "input": "hi", "background": true,
+                "max_output_tokens": 100, "tools": tools, "max_tool_calls": calls
+            });
+            let (status, body) = limited
+                .fixture
+                .send(Method::POST, "/v1/responses", create.clone())
+                .await;
+            assert_eq!(status.is_success(), admitted, "{create}: {body}");
+            if !admitted {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{create}");
+                assert_eq!(body["error"]["code"], "invalid_request_error");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("max_tool_calls"), "{message}");
+                assert!(limited.fixture.meta.hosts().is_empty());
+            }
+        }
+    }
+    // Functions in a namespace cost no more than functions outside one.
+    let mut limited = Limited::new(LimitKind::TotalTokens, 5_000);
+    limited.fixture.meta.script(
+        "meta-1.test",
+        [reply(
+            200,
+            json!({"id": "resp_1", "status": "queued", "background": true}),
+        )],
+    );
+    let create = json!({
+        "model": "muse-spark-1.3", "input": "hi", "background": true,
+        "max_output_tokens": 100, "tools": client_search
+    });
+    let status = limited.send(Method::POST, "/v1/responses", create).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn background_cost_is_recorded_at_the_worst_case_only_under_a_cost_limit() {
+    let window = i64::try_from(CONTEXT_WINDOW).unwrap();
+    // 4,000 input tokens is the smallest body estimate; 100 are output.
+    for (kind, cost) in [
+        (LimitKind::Requests, 4_100),
+        (LimitKind::CostUsd, window + 100),
+    ] {
+        for extra in [
+            json!({"previous_response_id": "resp_1"}),
+            json!({"input": [{"type": "item_reference", "id": "resp_1"}]}),
+        ] {
+            let mut limited = Limited::new(kind, 10 * window);
+            let storage = cc_lb_storage_sqlite::open_sqlite(
+                "sqlite::memory:",
+                Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW)),
+            )
+            .await
+            .expect("open sqlite");
+            let storage: Arc<dyn cc_lb_storage_api::Storage> = Arc::new(storage);
+            storage.initialize().await.expect("migrate sqlite");
+            let sync = limited
+                .engine
+                .start_durable_usage_sync(storage.clone())
+                .await
+                .expect("start durable usage");
+            limited.fixture.ownership.seed(
+                PRINCIPAL,
+                UpstreamAffinityKind::OpenaiResponseId,
+                "resp_1",
+                FIRST,
+            );
+            limited.fixture.meta.script(
+                "meta-1.test",
+                [reply(
+                    200,
+                    json!({"id": "resp_2", "status": "queued", "background": true}),
+                )],
+            );
+            let mut create = json!({
+                "model": "muse-spark-1.3", "input": "hi",
+                "background": true, "max_output_tokens": 100
+            });
+            create
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let status = limited.send(Method::POST, "/v1/responses", create).await;
+            assert_eq!(status, StatusCode::OK, "{kind:?}, {extra}");
+            sync.shutdown().await;
+            let buckets = storage
+                .query_api_key_usage_buckets(&cc_lb_storage_api::ApiKeyUsageBucketQuery {
+                    key_ids: vec!["key-test".to_owned()],
+                    since_unix_secs: NOW - 7_200,
+                    until_unix_secs: NOW + 7_200,
+                    exclude_writer_epoch: Uuid::now_v7(),
+                })
+                .await
+                .expect("query buckets");
+            let costs: Vec<_> = buckets
+                .iter()
+                .map(|bucket| bucket.usage.cost_usd_micros)
+                .collect();
+            assert_eq!(costs, [cost], "{kind:?}, {extra}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn unbounded_background_responses_fail_closed_under_a_cost_limit() {
     let mut limited = Limited::new(LimitKind::CostUsd, 1_000_000_000);
     for extra in [

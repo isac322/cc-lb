@@ -1,6 +1,6 @@
 //! Upper bounds for Muse operations billed per media unit instead of per token.
 
-use cc_lb_control::api_keys::limit_engine::JobAdmission;
+use cc_lb_control::api_keys::limit_engine::JobInput;
 use cc_lb_lifecycle::MediaUsage;
 use serde_json::Value;
 
@@ -123,30 +123,30 @@ impl MediaAdmission {
     }
 }
 
-/// How a background Response is admitted. `None` for any other request.
+/// The input a background Response is admitted for. `None` for other requests.
 ///
 /// The creating key is charged by this estimate alone, so input that Meta adds
 /// to the body counts as a full context window.
-pub(crate) fn background_admission(body: &Value) -> Option<JobAdmission> {
+pub(crate) fn background_input(body: &Value) -> Option<JobInput> {
+    const WINDOW: u64 = cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS;
     if body.get("background").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let window =
-        i64::try_from(cc_lb_pricing::OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS).unwrap_or(i64::MAX);
-    let max_input = if uses_hosted_tools(body) {
-        // The model reads its whole context again after each call. Without a
-        // call limit there is no bound, and no token limit can fit the job.
-        Some(
-            body.get("max_tool_calls")
-                .and_then(Value::as_i64)
-                .map_or(i64::MAX, |calls| {
-                    calls.max(0).saturating_add(1).saturating_mul(window)
-                }),
-        )
+    let windows = if uses_hosted_tools(body) {
+        // The model reads its whole context again after each call.
+        body.get("max_tool_calls")
+            .and_then(Value::as_u64)
+            .and_then(|calls| calls.checked_add(1))
+    } else if has_unsized_input(body) {
+        Some(1)
     } else {
-        has_unsized_input(body).then_some(window)
+        return Some(JobInput::Body);
     };
-    Some(JobAdmission { max_input })
+    Some(
+        windows
+            .and_then(|windows| i64::try_from(windows.checked_mul(WINDOW)?).ok())
+            .map_or(JobInput::Unbounded, JobInput::AtMost),
+    )
 }
 
 /// Whether a background Response can cost more than any estimate.
@@ -165,14 +165,22 @@ pub(crate) fn is_unbounded_background(body: &Value) -> bool {
 fn uses_hosted_tools(body: &Value) -> bool {
     body.get("tools")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|tool| {
-            !matches!(
-                tool.get("type").and_then(Value::as_str),
-                Some("function" | "custom" | "computer" | "tool_search")
-            )
-        })
+        .is_some_and(|tools| !tools.iter().all(runs_on_client))
+}
+
+/// Whether the client answers every call of `tool`. Meta answers the others
+/// itself and lets the model continue. An unknown tool counts as Meta's.
+fn runs_on_client(tool: &Value) -> bool {
+    match tool.get("type").and_then(Value::as_str) {
+        Some("function" | "custom" | "computer") => true,
+        // Hosted unless the request says otherwise.
+        Some("tool_search") => tool.get("execution").and_then(Value::as_str) == Some("client"),
+        Some("namespace") => tool
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().all(runs_on_client)),
+        _ => false,
+    }
 }
 
 /// Whether Meta adds input whose size the body does not show: stored history
@@ -244,58 +252,81 @@ mod tests {
 
     #[test]
     fn background_input_that_the_body_does_not_size_counts_as_a_full_window() {
-        const WINDOW: i64 = 1_048_576;
+        const WINDOW: JobInput = JobInput::AtMost(1_048_576);
         let content = |part: Value| json!({"input": [{"role": "user", "content": [part]}]});
-        for (extra, max_input) in [
-            (json!({"input": "hi"}), None),
-            (json!({"previous_response_id": null}), None),
-            (json!({"previous_response_id": "resp_1"}), Some(WINDOW)),
-            (json!({"conversation": {"id": "conv_1"}}), Some(WINDOW)),
+        for (extra, input) in [
+            (json!({"input": "hi"}), JobInput::Body),
+            (json!({"previous_response_id": null}), JobInput::Body),
+            (json!({"previous_response_id": "resp_1"}), WINDOW),
+            (json!({"conversation": {"id": "conv_1"}}), WINDOW),
             (
                 json!({"input": [{"type": "item_reference", "id": "msg_1"}]}),
-                Some(WINDOW),
+                WINDOW,
             ),
             (
                 content(json!({"type": "input_file", "file_id": "file-1"})),
-                Some(WINDOW),
+                WINDOW,
             ),
             (
                 content(json!({"type": "input_video", "video_url": "https://example.com/a"})),
-                Some(WINDOW),
+                WINDOW,
             ),
             (
                 content(json!({"type": "input_video", "video_url": "data:video/mp4;base64,AA"})),
-                None,
+                JobInput::Body,
             ),
             // The estimate already charges every image its ceiling.
             (
                 content(json!({"type": "input_image", "file_id": "file-1"})),
-                None,
+                JobInput::Body,
             ),
             (
                 json!({"input": [{"type": "computer_call_output", "output": {
                     "type": "computer_screenshot", "file_id": "file-1"
                 }}]}),
-                Some(WINDOW),
+                WINDOW,
             ),
-            (json!({"tools": [{"type": "function"}]}), None),
-            (json!({"tools": [{"type": "web_search"}]}), Some(i64::MAX)),
+            (json!({"tools": [{"type": "function"}]}), JobInput::Body),
+            (
+                json!({"tools": [{"type": "web_search"}]}),
+                JobInput::Unbounded,
+            ),
+            (
+                json!({"tools": [{"type": "web_search"}], "max_tool_calls": i64::MAX}),
+                JobInput::Unbounded,
+            ),
+            (
+                json!({"tools": [{"type": "tool_search"}]}),
+                JobInput::Unbounded,
+            ),
+            (
+                json!({"tools": [{"type": "tool_search", "execution": "client"}]}),
+                JobInput::Body,
+            ),
+            (
+                json!({"tools": [{"type": "namespace", "tools": [{"type": "function"}]}]}),
+                JobInput::Body,
+            ),
+            (
+                json!({"tools": [{"type": "namespace", "tools": [{"type": "web_search"}]}]}),
+                JobInput::Unbounded,
+            ),
+            (
+                json!({"tools": [{"type": "new_tool"}]}),
+                JobInput::Unbounded,
+            ),
             (
                 json!({"tools": [{"type": "web_search"}], "max_tool_calls": 2}),
-                Some(3 * WINDOW),
+                JobInput::AtMost(3 * 1_048_576),
             ),
         ] {
             let mut body = json!({"model": "muse-spark-1.3", "background": true});
             body.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            assert_eq!(
-                background_admission(&body),
-                Some(JobAdmission { max_input }),
-                "{body}"
-            );
+            assert_eq!(background_input(&body), Some(input), "{body}");
             body["background"] = json!(false);
-            assert_eq!(background_admission(&body), None, "{body}");
+            assert_eq!(background_input(&body), None, "{body}");
         }
     }
 

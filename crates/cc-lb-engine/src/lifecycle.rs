@@ -257,7 +257,7 @@ use cc_lb_clock::{Clock, ClockHandle, unix_millis, unix_secs};
 use cc_lb_control::RequestEventBus;
 use cc_lb_control::api_keys::builtin_authn::{AuthnSuccess, BuiltinAuthError, BuiltinAuthn};
 use cc_lb_control::api_keys::limit_engine::{
-    LimitEngine, RejectReason, Reservation as LimitReservation,
+    LimitEngine, RejectReason, Reservation as LimitReservation, has_limit_kind,
 };
 use cc_lb_control::api_keys::principal_view::{
     PrincipalSpecCached, PrincipalStatus, PrincipalView, RouterPipelineCache,
@@ -2974,6 +2974,7 @@ impl Lifecycle {
                 record,
                 &limit_request,
                 pricing_context,
+                true,
             );
         match limit_engine.resize_reservation_estimates_by_id(
             &view.principal_view,
@@ -9036,7 +9037,12 @@ impl Lifecycle {
         upstream_record: &UpstreamRecord,
         limit_request: &LimitRequest,
         pricing_context: cc_lb_pricing::PricingContext,
+        cost_limited: bool,
     ) -> (i64, Option<String>, i64, Option<i64>) {
+        // A background Response keeps this estimate as its recorded cost, so
+        // the worst case is for keys that limit cost.
+        let can_cross_cache_cliff = limit_request.can_cross_cache_cliff
+            && (cost_limited || limit_request.muse_background.is_none());
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
             upstream_record.kind,
@@ -9127,7 +9133,7 @@ impl Lifecycle {
                         max_input_estimate as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.estimated_cache_tokens,
-                        limit_request.can_cross_cache_cliff,
+                        can_cross_cache_cliff,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
                         pricing_context,
@@ -9258,6 +9264,11 @@ impl Lifecycle {
                 upstream_record,
                 &limit_request,
                 pricing_context,
+                has_limit_kind(
+                    &subject.record,
+                    view.default_limits(&subject.principal_id),
+                    LimitKind::CostUsd,
+                ),
             );
 
         // The HTTP caller supplies the same view snapshot used for the check.
