@@ -619,7 +619,9 @@ pub async fn request_event_unrouted_rows_follow_ingress_provider<B: ConformanceB
                 })
                 .await?;
         }
-        let hi = storage.current_request_event_cursor().await?;
+        let hi = storage
+            .request_event_stable_seq_ceiling(std::time::Duration::from_secs(30))
+            .await?;
 
         let messages = vec![RequestEventKind::Messages];
         // More upstreams than the ordered merge supports use another statement.
