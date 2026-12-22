@@ -1,5 +1,8 @@
 //! Subscription-preference router filter.
 //!
+//! For Gemini API-key survivors, prefer expected reads after all filters
+//! have run. A template alone can break a sessionless Random tie.
+//!
 //! Selects at most one OAuth upstream per request via:
 //!
 //! 1. OAuth candidates use a strict tier ordering (KnownBase > PartialBase > Overage >
@@ -194,6 +197,19 @@ impl FilterPlugin for SubscriptionPreferenceFilter {
         let config = FilterConfig::default();
         let now_unix_millis = u64::try_from(unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         Ok(evaluate(ctx, candidates, &config, now_unix_millis))
+    }
+
+    fn preference_rank(&self, ctx: &cc_lb_routing::PreferenceContext<'_>) -> Option<(u32, u64)> {
+        if let Some(score) = &ctx.candidate.cache_score
+            && score.ambiguity_reason.as_deref() == Some("gemini_implicit_prefix_estimate")
+            && score.predicted_cache_read_tokens > 0
+        {
+            return Some((score.predicted_cache_read_tokens, 0));
+        }
+        if !ctx.has_session_key && *ctx.strategy == cc_lb_domain::TerminalStrategy::Random {
+            return ctx.placed_at_ms.map(|at| (0, at));
+        }
+        None
     }
 
     fn plugin_id(&self) -> Uuid {

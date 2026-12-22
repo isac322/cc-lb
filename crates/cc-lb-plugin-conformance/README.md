@@ -57,7 +57,7 @@ This is the static gate to run in CI whenever the plugin or host crates change.
 `run()` builds a live wasmtime runtime, registers the plugin, and exercises each
 provider-qualified hook boundary with a canonical sample payload:
 
-- `filter` uses Filter Wire V3 (`v3::FilterRequest`, with `service_tier = Some("priority")` and `NativeCachePricing`), V4 (`v4::FilterRequest`, adding `NativeCachePricingProvider::Xai`), or V5 (`v5::FilterRequest`, adding `NativeCachePricingProvider::Muse`).
+- `filter` uses Filter Wire V3 (`v3::FilterRequest`, with `service_tier = Some("priority")` and `NativeCachePricing`), V4 (`v4::FilterRequest`, adding `NativeCachePricingProvider::Xai` and a fixed `now_unix_millis`), or V5 (`v5::FilterRequest`, adding `NativeCachePricingProvider::Muse`).
 - `shape` dispatches Shape Wire V2 (`v2::*`) and V3 (`v3::ShapeRequest` -> `v3::ShapeResponse` with `Passthrough` and `ResponseTransformDirective::Bypass`) with `UpstreamIdentity`; `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use Shape Wire V2 (`v2::*`).
 
 It verifies allocator exports, hook exports, and rkyv encode/decode round-trips.
@@ -123,7 +123,8 @@ response and SSE builders use the same provider-qualified names.
 Each hook uses its single active wire contract:
 
 - V3/V4/V5 filter requests (`v3::FilterRequest` / `v4::FilterRequest` / `v5::FilterRequest`) carry provider-appropriate candidates,
-  subscription quotas, and `NativeCachePricing`.
+  subscription quotas, and `NativeCachePricing`. Set `now_unix_millis` on a V4 or V5
+  request to test a deadline or freshness boundary.
 - V2 shape, buffered-response, and SSE requests include a synthetic principal,
   `Upstream`, and matching `UpstreamIdentity`.
 - V2 Realtime/Live frame requests include the provider's WebSocket path,

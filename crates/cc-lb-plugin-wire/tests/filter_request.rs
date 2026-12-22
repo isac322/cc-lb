@@ -238,12 +238,14 @@ fn v4_wire_version_is_parseable_and_host_supported_for_filter_only() {
 }
 
 #[test]
-fn v4_filter_fingerprints_inline_xai_and_differ_from_v3() {
+fn v4_filter_fingerprints_include_xai_and_host_time_and_differ_from_v3() {
     let provider_enum_desc = "NativeCachePricingProvider[Unknown,Anthropic,OpenAi,Gemini,Xai]";
     assert!(<v4::NativeCachePricing as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::NativeCachePricingRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
     assert!(<v4::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(provider_enum_desc));
+    assert!(<v4::FilterRequest as WireSchema>::DESCRIPTOR.contains(",now_unix_millis:u64,"));
+    assert!(<v4::FilterRequestRef<'_> as WireSchema>::DESCRIPTOR.contains(",now_unix_millis:u64,"));
 
     assert_ne!(
         <v4::NativeCachePricing as WireSchema>::FINGERPRINT,
@@ -267,6 +269,7 @@ fn v4_filter_fingerprints_inline_xai_and_differ_from_v3() {
 fn v4_filter_round_trips_xai_native_pricing_context() {
     let request = v4::FilterRequest {
         request_id: Box::from("v4-filter-request"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(Box::from("default")),
         canonical_model_id: Box::from("grok-4"),
@@ -306,6 +309,7 @@ fn v4_filter_round_trips_xai_native_pricing_context() {
     let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4");
     let owned: v4::FilterRequest =
         rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai
@@ -381,32 +385,32 @@ fn published_wire_fingerprints_are_pinned() {
             "v4::FilterRequest",
             <v4::FilterRequest as WireSchema>::FINGERPRINT,
             [
-                181, 200, 162, 31, 88, 76, 19, 250, 85, 49, 10, 51, 112, 86, 252, 209, 54, 145, 4,
-                118, 84, 209, 10, 40, 182, 17, 188, 95, 182, 115, 12, 111,
+                117, 22, 170, 255, 42, 146, 176, 94, 162, 4, 131, 64, 238, 129, 126, 84, 241, 148,
+                117, 15, 94, 221, 125, 93, 93, 25, 217, 225, 158, 126, 247, 195,
             ],
         ),
         (
             "v4::FilterRequestRef",
             <v4::FilterRequestRef<'_> as WireSchema>::FINGERPRINT,
             [
-                237, 175, 31, 56, 110, 183, 53, 25, 38, 133, 154, 160, 35, 181, 71, 180, 105, 252,
-                214, 213, 137, 44, 251, 152, 26, 158, 140, 137, 203, 163, 200, 246,
+                52, 241, 36, 95, 255, 196, 163, 253, 59, 116, 97, 168, 249, 206, 51, 210, 91, 174,
+                115, 42, 57, 46, 76, 113, 19, 145, 214, 25, 48, 184, 169, 228,
             ],
         ),
         (
             "v5::FilterRequest",
             <v5::FilterRequest as WireSchema>::FINGERPRINT,
             [
-                187, 100, 156, 83, 72, 213, 249, 254, 242, 53, 68, 141, 80, 10, 162, 139, 121, 192,
-                253, 15, 166, 215, 40, 109, 112, 48, 255, 125, 230, 104, 70, 53,
+                113, 67, 237, 241, 148, 131, 171, 10, 61, 202, 33, 168, 69, 3, 120, 77, 102, 77,
+                144, 72, 122, 39, 74, 163, 27, 89, 252, 140, 166, 79, 102, 121,
             ],
         ),
         (
             "v5::FilterRequestRef",
             <v5::FilterRequestRef<'_> as WireSchema>::FINGERPRINT,
             [
-                150, 127, 236, 75, 189, 69, 160, 104, 166, 24, 80, 246, 23, 76, 87, 144, 118, 30,
-                80, 204, 208, 51, 149, 78, 47, 123, 240, 77, 152, 93, 103, 77,
+                152, 159, 40, 210, 239, 19, 134, 165, 21, 23, 74, 73, 108, 45, 236, 134, 122, 225,
+                74, 4, 121, 105, 127, 6, 143, 45, 86, 97, 200, 105, 4, 161,
             ],
         ),
     ];
@@ -442,6 +446,7 @@ fn v5_filter_borrowed_request_uses_owned_archived_layout() {
     }];
     let request = v5::FilterRequestRef {
         request_id: "v5-filter-request",
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: Some(v5::OptionalStrRef { value: "default" }),
         canonical_model_id: "muse-spark-1.3",
@@ -471,6 +476,7 @@ fn v5_filter_borrowed_request_uses_owned_archived_layout() {
     };
     let bytes = rkyv::to_bytes::<Error>(&request).expect("encode v5 ref");
     let owned = rkyv::from_bytes::<v5::FilterRequest, Error>(&bytes).expect("decode v5 ref");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
     assert_eq!(owned.canonical_model_id.as_ref(), "muse-spark-1.3");
     assert_eq!(owned.principal.id.as_ref(), "tenant-muse");
     assert_eq!(
@@ -506,6 +512,7 @@ fn v4_filter_borrowed_request_uses_owned_archived_layout() {
     ];
     let request = v4::FilterRequestRef {
         request_id: "v4-filter-request",
+        now_unix_millis: 1_700_000_000_456,
         thread_id: None,
         service_tier: Some(v4::OptionalStrRef { value: "default" }),
         canonical_model_id: "grok-4",
@@ -537,6 +544,7 @@ fn v4_filter_borrowed_request_uses_owned_archived_layout() {
     let archived = rkyv::access::<v4::ArchivedFilterRequest, Error>(&bytes).expect("access v4 ref");
     let owned: v4::FilterRequest =
         rkyv::deserialize::<v4::FilterRequest, Error>(archived).expect("deserialize v4 ref");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_456);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai

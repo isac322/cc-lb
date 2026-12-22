@@ -19,6 +19,7 @@ fn context() -> RoutingContext {
     );
     RoutingContext {
         request_id: "req-123".to_owned(),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         requested_service_tier: Some("priority".to_owned()),
         downstream_headers: headers,
@@ -233,6 +234,7 @@ fn muse_native_pricing_downgrades_to_unknown_on_v3_and_v4_and_is_preserved_on_v5
         .encode(WireVersion::V5, |bytes| {
             let owned = rkyv::from_bytes::<cc_lb_plugin_wire::v5::FilterRequest, RkyvError>(bytes)
                 .expect("decode V5 Muse");
+            assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
             assert_eq!(
                 owned.native_pricing.provider,
                 cc_lb_plugin_wire::v5::NativeCachePricingProvider::Muse
@@ -342,6 +344,7 @@ fn xai_native_pricing_downgrades_to_unknown_on_v3_and_preserves_xai_on_v4() {
         let owned: cc_lb_plugin_wire::v4::FilterRequest =
             rkyv::deserialize::<cc_lb_plugin_wire::v4::FilterRequest, RkyvError>(archived)
                 .expect("deserialize V4 xAI");
+        assert_eq!(owned.now_unix_millis, xai_ctx.now_unix_millis);
         assert_eq!(
             owned.native_pricing.provider,
             cc_lb_plugin_wire::v4::NativeCachePricingProvider::Xai

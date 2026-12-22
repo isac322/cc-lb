@@ -613,6 +613,7 @@ fn clean_known_base(name: &str, id_seed: u8) -> UpstreamCandidate {
 
 fn ctx() -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: "req-regression".to_owned(),
         thread_id: None,
         requested_service_tier: None,
@@ -628,6 +629,7 @@ fn ctx() -> RoutingContext {
 
 fn ctx_with_thread_id(request_id: &str, thread_id: &str) -> RoutingContext {
     RoutingContext {
+        now_unix_millis: 0,
         request_id: request_id.to_owned(),
         thread_id: Some(thread_id.to_owned()),
         requested_service_tier: None,

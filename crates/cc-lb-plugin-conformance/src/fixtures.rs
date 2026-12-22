@@ -339,11 +339,12 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
     }
 }
 
-/// V4 filter fixture with provider-native pricing including `NativeCachePricingProvider::Xai`.
+/// V4 filter fixture with a fixed host timestamp and provider-native pricing.
 pub fn sample_filter_request_v4(provider: ProviderFamily) -> v4::FilterRequest {
     let v3_req = sample_filter_request_v3(provider);
     v4::FilterRequest {
         request_id: v3_req.request_id,
+        now_unix_millis: 1_700_000_000_123,
         thread_id: v3_req.thread_id,
         service_tier: v3_req.service_tier,
         canonical_model_id: v3_req.canonical_model_id,
@@ -391,6 +392,7 @@ pub fn sample_filter_request_v5(provider: ProviderFamily) -> v5::FilterRequest {
     let v4_req = sample_filter_request_v4(provider);
     v5::FilterRequest {
         request_id: v4_req.request_id,
+        now_unix_millis: v4_req.now_unix_millis,
         thread_id: v4_req.thread_id,
         service_tier: v4_req.service_tier,
         canonical_model_id: v4_req.canonical_model_id,

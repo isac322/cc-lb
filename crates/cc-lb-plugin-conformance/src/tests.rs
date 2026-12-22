@@ -105,7 +105,7 @@ fn run_sends_priority_service_tier_to_filter() {
     // Given
     let wasm = std::fs::read(wasm_fixture_path("wasmtime_filter_service_tier.wasm"))
         .expect("runtime build script produces filter service-tier fixture");
-    let suite = ConformanceSuite::for_filter(&wasm);
+    let suite = ConformanceSuite::for_filter_provider(&wasm, ProviderFamily::Anthropic);
 
     // When / Then
     suite.run();
@@ -530,6 +530,7 @@ fn v4_filter_fixture_uses_xai_native_pricing_provider_and_round_trips() {
         rkyv::access::<v4::ArchivedFilterRequest, RkyvError>(&bytes).expect("access V4 fixture");
     let owned: v4::FilterRequest = rkyv::deserialize::<v4::FilterRequest, RkyvError>(archived)
         .expect("deserialize V4 fixture");
+    assert_eq!(owned.now_unix_millis, 1_700_000_000_123);
     assert_eq!(
         owned.native_pricing.provider,
         v4::NativeCachePricingProvider::Xai

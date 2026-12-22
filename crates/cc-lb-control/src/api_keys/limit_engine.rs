@@ -313,6 +313,14 @@ impl ReservedAmount {
     }
 }
 
+/// Whether admitting `amount` passes the cap. A total too large to represent does.
+fn exceeds_cap(local: i64, remote: i64, amount: i64, cap: i64) -> bool {
+    local
+        .checked_add(remote)
+        .and_then(|total| total.checked_add(amount))
+        .is_none_or(|total| total > cap)
+}
+
 fn rolling_bucket_start(now_sec: u64, window_sec: u64) -> u64 {
     let bucket_width = durable_bucket_width(window_sec).unwrap_or(window_sec.max(1));
     now_sec - now_sec % bucket_width
@@ -391,15 +399,16 @@ impl RingCounter {
 
     pub fn current_total(&mut self, now_sec: u64) -> i64 {
         self.evict_old(now_sec);
-        self.buckets.iter().map(|(_, delta)| *delta).sum()
+        self.buckets
+            .iter()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     fn total_at(&self, now_sec: u64) -> i64 {
         self.buckets
             .iter()
             .filter(|(bucket_sec, _)| bucket_sec.saturating_add(self.window_sec) > now_sec)
-            .map(|(_, delta)| *delta)
-            .sum()
+            .fold(0, |total: i64, (_, delta)| total.saturating_add(*delta))
     }
 
     pub fn record(&mut self, now_sec: u64, delta: i64) {
@@ -1038,7 +1047,7 @@ impl LimitEngine {
             let key = (key_id.to_owned(), limit.kind, limit.window_secs);
             let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
             let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-            if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+            if exceeds_cap(local, remote_total, *amount, *cap) {
                 return Err(reject_reason_for_limit_kind(limit.kind));
             }
         }
@@ -1071,7 +1080,7 @@ impl LimitEngine {
                         let key = (key_id.to_owned(), limit.kind, limit.window_secs);
                         let local = rolling.get(&key).map_or(0, |c| c.total_at(now_sec));
                         let remote_total = remote.get(&key).map_or(0, |c| c.total_at(now_sec));
-                        if local.saturating_add(remote_total).saturating_add(*amount) > *cap {
+                        if exceeds_cap(local, remote_total, *amount, *cap) {
                             drop(remote);
                             drop(rolling);
                             drop(reservations);
@@ -1285,7 +1294,7 @@ impl LimitEngine {
                             let local = rolling.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
                             let remote_total =
                                 remote.get(&key).map_or(0, |c| c.total_at(plan.now_sec));
-                            if local.saturating_add(remote_total).saturating_add(delta) > *cap {
+                            if exceeds_cap(local, remote_total, delta, *cap) {
                                 return Err(reject_reason_for_limit_kind(limit.kind));
                             }
                         }
@@ -3790,6 +3799,18 @@ mod tests {
             engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec),
             12,
         );
+    }
+
+    #[test]
+    fn totals_too_large_to_represent_exceed_every_cap() {
+        let huge = 1_i64 << 62;
+        let mut counter = RingCounter::new(3_600);
+        counter.record(1_000, huge);
+        counter.record(2_000, huge);
+        assert_eq!(counter.total_at(2_000), i64::MAX);
+        assert_eq!(counter.current_total(2_000), i64::MAX);
+        assert!(exceeds_cap(huge, 0, huge, i64::MAX));
+        assert!(!exceeds_cap(huge, 0, huge - 1, i64::MAX));
     }
 
     #[test]

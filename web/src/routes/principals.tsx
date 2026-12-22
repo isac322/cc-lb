@@ -755,6 +755,8 @@ function PrincipalsPage() {
   );
 }
 
+type BasicRouterPreference = 'subscription' | 'gemini-cache' | 'hidden';
+
 function PrincipalDetail({
   principal,
   onBack,
@@ -768,16 +770,28 @@ function PrincipalDetail({
   const { PrincipalsActivity } = useDesign();
   const { providers: scopedProviders } = useProviderScope();
   const inventory = useUpstreams();
-  const supportsSubscriptionPreference =
-    inventory.data?.upstreams.some((upstream) => {
-      const inScope =
-        scopedProviders === undefined ||
-        scopedProviders.includes(providerOf(upstream.kind));
-      const allowed =
-        principal.allowed_upstreams.length === 0 ||
-        principal.allowed_upstreams.includes(upstream.id);
-      return inScope && allowed && capabilitiesOf(upstream.kind).routingQuota;
-    }) ?? false;
+  let showRouterPreference = false;
+  let hasAllowedQuota = false;
+  for (const upstream of inventory.data?.upstreams ?? []) {
+    if (
+      principal.allowed_upstreams.length > 0 &&
+      !principal.allowed_upstreams.includes(upstream.id)
+    ) {
+      continue;
+    }
+    const provider = providerOf(upstream.kind);
+    const hasRoutingQuota = capabilitiesOf(upstream.kind).routingQuota;
+    hasAllowedQuota ||= hasRoutingQuota;
+    showRouterPreference ||=
+      (hasRoutingQuota || provider === 'gemini') &&
+      (scopedProviders === undefined || scopedProviders.includes(provider));
+    if (showRouterPreference && hasAllowedQuota) break;
+  }
+  const routerPreference: BasicRouterPreference = !showRouterPreference
+    ? 'hidden'
+    : hasAllowedQuota
+      ? 'subscription'
+      : 'gemini-cache';
   const supportsKeepalive =
     inventory.data?.upstreams.some((upstream) => {
       const provider = providerOf(upstream.kind);
@@ -981,7 +995,7 @@ function PrincipalDetail({
         <AccessCard key={principal.id} principal={principal} />
         <PolicyAndOverridesCard
           principal={principal}
-          showSubscriptionPreference={supportsSubscriptionPreference}
+          routerPreference={routerPreference}
           supportsOpenaiOauthCompat={supportsOpenaiOauthCompat}
         />
         {supportsKeepalive ? (
@@ -997,11 +1011,11 @@ function PrincipalDetail({
 
 function PolicyAndOverridesCard({
   principal,
-  showSubscriptionPreference,
+  routerPreference,
   supportsOpenaiOauthCompat,
 }: {
   principal: Principal;
-  showSubscriptionPreference: boolean;
+  routerPreference: BasicRouterPreference;
   supportsOpenaiOauthCompat: boolean;
 }) {
   const can = useOrdinaryPermission();
@@ -1160,7 +1174,7 @@ function PolicyAndOverridesCard({
         >
           <RouterSlotEditor
             principal={principal}
-            showSubscriptionPreference={showSubscriptionPreference}
+            routerPreference={routerPreference}
           />
           <ShapeSlotEditor principalId={principal.id} />
         </div>
@@ -2051,10 +2065,10 @@ function TerminalStrategyRadioGroup({
 
 export function RouterSlotEditor({
   principal,
-  showSubscriptionPreference = true,
+  routerPreference = 'subscription',
 }: {
   principal: Principal;
-  showSubscriptionPreference?: boolean;
+  routerPreference?: BasicRouterPreference;
 }) {
   const can = useOrdinaryPermission();
   const { providers: scopedProviders } = useProviderScope();
@@ -2137,6 +2151,13 @@ export function RouterSlotEditor({
   }, [isComplex, activeTab]);
 
   const hasSubscriptionPreference = subscriptionPreferenceEntry !== undefined;
+  const isGeminiCacheOnly = routerPreference === 'gemini-cache';
+  const preferenceLabel = isGeminiCacheOnly
+    ? 'Prefer Gemini cache reuse'
+    : 'Prefer subscription upstreams';
+  const preferenceName = isGeminiCacheOnly
+    ? 'Gemini cache preference'
+    : 'Subscription preference';
 
   // The switch writes the chain through insert/delete, so it shares the chain
   // lock; only the write it started reports progress beside the control.
@@ -2158,7 +2179,7 @@ export function RouterSlotEditor({
         {
           onSuccess: () =>
             undoToast({
-              message: 'Subscription preference turned off',
+              message: `${preferenceName} turned off`,
               onUndo: () =>
                 insert.mutate(
                   {
@@ -2172,7 +2193,7 @@ export function RouterSlotEditor({
                   },
                   {
                     onSuccess: () =>
-                      toast.success('Subscription preference restored'),
+                      toast.success(`${preferenceName} restored`),
                   },
                 ),
             }),
@@ -2193,13 +2214,13 @@ export function RouterSlotEditor({
       {
         onSuccess: (created) =>
           undoToast({
-            message: 'Subscription preference turned on',
+            message: `${preferenceName} turned on`,
             onUndo: () =>
               del.mutate(
                 { id: created.id, revision: created.revision },
                 {
                   onSuccess: () =>
-                    toast.success('Subscription preference turned off'),
+                    toast.success(`${preferenceName} turned off`),
                 },
               ),
           }),
@@ -2405,14 +2426,18 @@ export function RouterSlotEditor({
         <div>
           {activeTab === 'basic' && (
             <TabsPanel value="basic" className="space-y-5">
-              {showSubscriptionPreference ? (
+              {routerPreference !== 'hidden' ? (
                 <div className="flex items-center justify-between gap-4">
                   <div>
                     <div className="flex items-center gap-1.5 text-label font-medium text-text">
-                      <span>Prefer subscription upstreams</span>
+                      <span>{preferenceLabel}</span>
                       <HelpIcon
-                        label="Prefer subscription upstreams info"
-                        text="Applies subscription-quota and cache-cost ranking for Anthropic, OpenAI, Gemini, xAI, and Muse upstreams, with API keys, Vertex credentials, and workload identities as fallback."
+                        label={`${preferenceLabel} info`}
+                        text={
+                          isGeminiCacheOnly
+                            ? 'Favors Gemini API-key and Vertex upstreams likely to reuse a matching prompt prefix, even without subscriptions. Turning this off skips cache ranking and uses the terminal strategy. Explicit cached content stays bound to its owner.'
+                            : 'Ranks subscription upstreams for Anthropic, OpenAI, Gemini, xAI, and Muse by quota and cache cost. For Gemini API keys and Vertex, it favors upstreams likely to reuse a matching prompt prefix. Turning this off skips both preferences and uses the terminal strategy. Explicit cached content stays bound to its owner.'
+                        }
                       />
                     </div>
                     {scopedProviders !== undefined ? (
@@ -2439,7 +2464,7 @@ export function RouterSlotEditor({
                     <ToggleSwitch
                       variant="compact"
                       role="switch"
-                      aria-label="Prefer subscription upstreams"
+                      aria-label={preferenceLabel}
                       checked={hasSubscriptionPreference}
                       onChange={toggleSubscriptionPreference}
                       aria-busy={subscriptionPreferencePending || undefined}

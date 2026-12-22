@@ -1133,6 +1133,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_filter_v4_fingerprint_from_before_host_time() {
+        let previous_descriptor = <cc_lb_plugin_wire::v4::FilterRequest as WireSchema>::DESCRIPTOR
+            .replace("now_unix_millis:u64,", "");
+        let previous_fingerprint = blake3::hash(previous_descriptor.as_bytes());
+        let bytes = wat_with_custom_sections(
+            &qualified_filter_v3_plugin_wat("xai"),
+            &[
+                (
+                    &schema_section_name(HookKind::Filter, WireVersion::V4),
+                    previous_fingerprint.as_bytes(),
+                ),
+                ("cc_lb.plugin.v2", &filter_v4_metadata_section("filter_xai")),
+            ],
+        );
+        let err = inspect_wasm(HookKind::Filter, &bytes).expect_err("stale V4 fingerprint");
+        assert!(format!("{err}").contains("hash mismatch"), "got: {err}");
+    }
+
+    #[test]
     fn mixed_v3_and_v4_filter_hooks_preserve_per_provider_versions() {
         let metadata = br#"{"name":"mixed-filter","version":"0.1.0","description":"mixed filter wire versions","usage":"filter test","hooks":{"filter_anthropic":{"wire_version":3,"description":"anthropic v3","usage":"use v3","mode":"active"},"filter_xai":{"wire_version":4,"description":"xai v4","usage":"use v4","mode":"active"}}}"#;
         let bytes = wat_with_custom_sections(

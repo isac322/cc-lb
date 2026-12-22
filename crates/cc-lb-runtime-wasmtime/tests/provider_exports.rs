@@ -510,6 +510,7 @@ fn qualified_filter_v4_xai_admits_probes_and_dispatches() {
 
     let req = FilterRequestV4 {
         request_id: Box::from("req-v4-xai"),
+        now_unix_millis: 1_700_000_000_123,
         thread_id: None,
         service_tier: None,
         canonical_model_id: Box::from("grok-4"),

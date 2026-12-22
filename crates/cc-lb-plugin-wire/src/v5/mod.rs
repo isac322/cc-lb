@@ -64,6 +64,8 @@ pub type NativePricingContext = NativeCachePricing;
 #[rkyv(derive(Debug))]
 pub struct FilterRequest {
     pub request_id: Box<str>,
+    /// Host time in Unix milliseconds, fixed for this filter pipeline decision.
+    pub now_unix_millis: u64,
     pub thread_id: Option<Box<str>>,
     pub service_tier: Option<Box<str>>,
     pub canonical_model_id: Box<str>,
@@ -82,6 +84,8 @@ pub struct FilterRequest {
 pub struct FilterRequestRef<'a> {
     #[rkyv(with = InlineAsBox)]
     pub request_id: &'a str,
+    /// Host time in Unix milliseconds, fixed for this filter pipeline decision.
+    pub now_unix_millis: u64,
     pub thread_id: Option<OptionalStrRef<'a>>,
     pub service_tier: Option<OptionalStrRef<'a>>,
     #[rkyv(with = InlineAsBox)]
