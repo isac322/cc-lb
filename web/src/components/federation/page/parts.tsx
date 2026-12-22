@@ -7,7 +7,6 @@ import { cx, IconButton } from '../../ui/primitives';
 /** A long address or subject breaks at a separator, not inside a word. */
 export function Breakable({ text }: { text: string }) {
   return text.split(/(?<=[:/@])(?!\/)|(?=\.)/).map((part, index) => (
-    // biome-ignore lint/suspicious/noArrayIndexKey: parts of one fixed string.
     <Fragment key={index}>
       {index > 0 ? <wbr /> : null}
       {part}

@@ -133,7 +133,7 @@ export function PageError({ error, reset }: ErrorComponentProps) {
             Technical details
           </summary>
           <pre className="mt-1 whitespace-pre-wrap wrap-anywhere rounded-md bg-raise p-3 font-mono text-data text-text-muted">
-            {error.message}
+            {error instanceof Error ? error.message : String(error)}
           </pre>
         </details>
       </StatePage>

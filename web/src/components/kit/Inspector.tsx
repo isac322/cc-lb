@@ -255,7 +255,6 @@ export function Inspector({
       </div>
       {/* The drawer renders elsewhere in the page, but its key presses still
           reach this wrapper, also from its title, where focus starts. */}
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: keyboard shortcuts of the panel; every action also has a button. */}
       <div className="contents" onKeyDown={onKeyDown}>
         <Drawer
           open={open && width > 0 && !fits}

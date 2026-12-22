@@ -329,7 +329,7 @@ export function HistoryStrips({
         Math.max(2, Math.floor(plotWidth / (72 * scale))),
         formats.timeZone,
       ),
-    [start, end, plotWidth, formats],
+    [start, end, plotWidth, scale, formats],
   );
 
   if (!strips.some((strip) => strip.points.some((p) => p.value !== null))) {
