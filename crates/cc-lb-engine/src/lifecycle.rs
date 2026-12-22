@@ -70,15 +70,15 @@ use self::streaming::{
     UpstreamBodyDiagnostics, XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE,
     XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE, XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE,
     XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE, affinity_stream_error, append_bounded_upstream_error_body,
-    classify_error_body, collect_error_response, decompression_output_budget_bytes,
-    drive_with_activity_heartbeat, has_json_content_type, held_error_body_is_json,
-    incomplete_sse_event_budget_bytes, is_semantic_content_frame, is_sse_response,
-    is_upstream_response_decode_error, keepalive_http_end_is_terminal, make_stream_error_frame,
-    maybe_emit_chunk_heartbeat, new_activity_heartbeat_interval, observe_sse_lifecycle_markers,
-    observe_sse_terminal_event, response_from_collected, scrubbed_upstream_error_body,
-    semantic_body_bytes, semantic_terminal_event_type,
-    sse_bytes_may_carry_anthropic_provider_state, timed_body_frame_with_heartbeat,
-    unsolicited_anthropic_sse_affinity_keys, upstream_end_after_message_stop_is_acceptable,
+    body_frame_with_heartbeat, classify_error_body, collect_error_response,
+    decompression_output_budget_bytes, drive_with_activity_heartbeat, has_json_content_type,
+    held_error_body_is_json, incomplete_sse_event_budget_bytes, is_semantic_content_frame,
+    is_sse_response, is_upstream_response_decode_error, keepalive_http_end_is_terminal,
+    make_stream_error_frame, maybe_emit_chunk_heartbeat, new_activity_heartbeat_interval,
+    observe_sse_lifecycle_markers, observe_sse_terminal_event, response_from_collected,
+    scrubbed_upstream_error_body, semantic_body_bytes, semantic_terminal_event_type,
+    sse_bytes_may_carry_anthropic_provider_state, unsolicited_anthropic_sse_affinity_keys,
+    upstream_end_after_message_stop_is_acceptable,
 };
 pub(crate) use self::streaming::{
     abnormal_stop_error_message, keepalive_event_reaches_upstream_terminal,
@@ -86,9 +86,9 @@ pub(crate) use self::streaming::{
 };
 pub(crate) use self::types::to_usage_snapshot;
 use self::types::{
-    AttemptFailure, AttemptResponse, CompatBodyTimingGuard, ConcurrentAttemptFuture,
-    ConcurrentAttemptInputs, FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo,
-    MultiOwnerAffinityMatch, RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
+    AttemptFailure, AttemptResponse, ConcurrentAttemptFuture, ConcurrentAttemptInputs,
+    FanoutAttemptResponse, LimitRejectionErr, LimitRejectionInfo, MultiOwnerAffinityMatch,
+    RawPassthroughDialect, RequestAffinityFailure, RequestAffinityOutcome,
     RequestAffinityResolution, RequestBodyView, ResponseAffinityContext, ResponseBodyFuture,
     aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
     body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
@@ -176,9 +176,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scoped};
-use crate::body_io_timing::{
-    BodyIoPhase, BodyIoTiming, BodyIoTimingObserverGuard, TimedResponseStream, timed_body_frame,
-};
+use crate::body_io_timing::{BodyIoTiming, TimedBody, TimedResponseStream};
 use crate::builtin_filters::subscription_preference::{
     subscription_hard_blocked, xai_subscription_depleted,
 };
@@ -7035,11 +7033,9 @@ impl Lifecycle {
             signer,
             attempt_probe_guard,
             attempt_rl_epoch,
-            pre_output_timing,
         ) = 'attempts: loop {
             fanout_responses = None;
             overload_already_recorded = false;
-            let mut pre_output_timing: Option<compat_response::CompatBodyTiming> = None;
             let mut attempt_probe_guard = counts_for_health_recovery
                 .then(|| self.availability.try_begin_probe(routed.route.upstream_id))
                 .flatten();
@@ -7330,6 +7326,17 @@ impl Lifecycle {
 
             let (dispatch_started, dispatch_unix_secs) = *first_dispatch
                 .get_or_insert_with(|| (Instant::now(), unix_now_ms(&*self.clock) / 1000));
+            if let Some(o) = observer.as_ref() {
+                // Published before the dispatch so that a request that ends
+                // without reaching the relay keeps it.
+                o.set_termination_timings(
+                    Some(duration_to_ms(
+                        dispatch_started.saturating_duration_since(started),
+                    )),
+                    None,
+                    None,
+                );
+            }
             if !failover_entry {
                 announce_attempt(
                     observer.as_ref(),
@@ -7532,7 +7539,6 @@ impl Lifecycle {
                         signer,
                         attempt_probe_guard,
                         attempt_rl_epoch,
-                        None,
                     );
                 };
                 announce_attempt(
@@ -7814,7 +7820,6 @@ impl Lifecycle {
                     signer,
                     attempt_probe_guard,
                     attempt_rl_epoch,
-                    None,
                 );
             }
 
@@ -8454,24 +8459,7 @@ impl Lifecycle {
                     }
                     _ => decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
                 };
-                if observer.is_some()
-                    && compat_response_plan.as_ref().is_some_and(|plan| {
-                        matches!(
-                            plan.kind,
-                            CompatResponseKind::ResponsesAggregate { .. }
-                                | CompatResponseKind::Compact
-                        )
-                    })
-                {
-                    pre_output_timing = Some(compat_response::CompatBodyTiming::start());
-                }
-                match compat_response::inspect_pre_output_overload(
-                    response,
-                    scan_cap,
-                    pre_output_timing.as_mut(),
-                )
-                .await
-                {
+                match compat_response::inspect_pre_output_overload(response, scan_cap).await {
                     Ok(compat_response::PreOutputInspection::Ready(reconstructed)) => {
                         response = reconstructed;
                     }
@@ -8526,7 +8514,6 @@ impl Lifecycle {
                 signer,
                 attempt_probe_guard,
                 attempt_rl_epoch,
-                pre_output_timing,
             );
         };
         if compat_response_plan
@@ -8570,6 +8557,13 @@ impl Lifecycle {
                 };
                 let mut retry_ctx = ctx.clone();
                 retry_ctx.body_bytes = body;
+                // The retry's headers reopen the response-body interval, so
+                // everything up to this re-dispatch becomes retry overhead. If
+                // no headers arrive, the overflow response's interval goes on
+                // and the failed retry, mixed local and upstream work, stays
+                // unattributed inside it.
+                let retry_overhead_ms = dispatch_started.elapsed().as_secs_f64() * 1_000.0;
+                attempt_timings.response_body.pause();
                 let retry_attempt = match self
                     .run_upstream_attempt(
                         auth,
@@ -8590,6 +8584,12 @@ impl Lifecycle {
                     Ok(attempt) => attempt,
                     Err(_) => break,
                 };
+                if let Some(o) = observer.as_ref() {
+                    o.set_io_timings(cc_lb_lifecycle::RequestIoTimings {
+                        retry_overhead_ms: Some(retry_overhead_ms),
+                        ..Default::default()
+                    });
+                }
                 let retry_compat_response_plan = retry_attempt.compat_response_plan;
                 let retry_openai_oauth_sent_service_tier =
                     retry_attempt.openai_oauth_sent_service_tier;
@@ -8786,7 +8786,6 @@ impl Lifecycle {
                 dispatch_unix_secs,
                 attempt_probe_guard,
                 attempt_rl_epoch,
-                pre_output_timing,
                 overload_already_recorded,
             )
             .await;
@@ -9109,11 +9108,9 @@ impl Lifecycle {
         dispatch_unix_secs: u64,
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
         attempt_rl_epoch: u64,
-        mut pre_output_timing: Option<compat_response::CompatBodyTiming>,
         overload_already_recorded: bool,
     ) -> Response<Body> {
         let mut compat_compact_pending = false;
-        let mut compat_body_timing: Option<CompatBodyTimingGuard> = None;
         let compat_tier_policy = if response_affinity_context
             .openai_oauth_sent_service_tier
             .is_some()
@@ -9125,18 +9122,13 @@ impl Lifecycle {
         if let Some(plan) = compat_response_plan.as_ref() {
             match &plan.kind {
                 CompatResponseKind::ResponsesAggregate { echo_metadata } => {
-                    let mut guard = observer.clone().map(|obs| {
-                        CompatBodyTimingGuard::start_or_resume(obs, pre_output_timing.take())
-                    });
                     let aggregated = compat_response::aggregate_response(
                         response,
                         echo_metadata.clone(),
                         decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
-                        guard.as_mut().map(|g| &mut g.timing),
                         compat_tier_policy,
                     )
                     .await;
-                    compat_body_timing = guard;
                     response = match aggregated {
                         Ok(compat_response::AggregatedResponse {
                             response,
@@ -9168,18 +9160,13 @@ impl Lifecycle {
                     };
                 }
                 CompatResponseKind::Compact => {
-                    let mut guard = observer.clone().map(|obs| {
-                        CompatBodyTimingGuard::start_or_resume(obs, pre_output_timing.take())
-                    });
                     let aggregated = compat_response::aggregate_response(
                         response,
                         None,
                         decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
-                        guard.as_mut().map(|g| &mut g.timing),
                         compat_tier_policy,
                     )
                     .await;
-                    compat_body_timing = guard;
                     response = match aggregated {
                         Ok(compat_response::AggregatedResponse {
                             response,
@@ -9339,23 +9326,36 @@ impl Lifecycle {
         };
         let mut body_collect_failed = false;
         let mut body_limit_terminal = false;
-        let body_collect_started;
-        let first_body_chunk_at;
-        let body_chunk_count;
-        if let Some(mut guard) = compat_body_timing.take() {
-            while !unexpected_catalog_sse && let Some(frame) = body.frame().await {
-                match frame {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data()
-                            && !push_buffered_data(
-                                &data,
-                                &body,
-                                body_cap,
-                                &mut body_buf,
-                                &mut body_collect_failed,
-                                &mut body_limit_terminal,
-                            )
-                        {
+        let response_body_timing = event_ctx.stage_timings.response_body.clone();
+        let body_collect_started = response_body_timing.opened_at();
+        let mut last_activity_heartbeat_at = body_collect_started;
+        let mut activity_heartbeat = new_activity_heartbeat_interval();
+        while !unexpected_catalog_sse
+            && let Some(frame) = body_frame_with_heartbeat(
+                &mut body,
+                observer.as_ref(),
+                &mut last_activity_heartbeat_at,
+                &mut activity_heartbeat,
+            )
+            .await
+        {
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        maybe_emit_chunk_heartbeat(
+                            Instant::now(),
+                            &mut last_activity_heartbeat_at,
+                            &mut activity_heartbeat,
+                            observer.as_ref(),
+                        );
+                        if !push_buffered_data(
+                            &data,
+                            &body,
+                            body_cap,
+                            &mut body_buf,
+                            &mut body_collect_failed,
+                            &mut body_limit_terminal,
+                        ) {
                             tracing::warn!(
                                 request_id = %event_ctx.request_id,
                                 path = %transform_ctx.request_path,
@@ -9367,91 +9367,19 @@ impl Lifecycle {
                             break;
                         }
                     }
-                    Err(_source) => {
-                        body_collect_failed = true;
-                        break;
-                    }
+                }
+                Err(_source) => {
+                    body_collect_failed = true;
+                    break;
                 }
             }
-            body_collect_started = guard.timing.collect_started;
-            first_body_chunk_at = guard.timing.first_body_chunk_at;
-            body_chunk_count = guard.timing.body_chunk_count;
-            guard.publish();
-        } else {
-            body_collect_started = Instant::now();
-            let mut last_activity_heartbeat_at = body_collect_started;
-            let mut activity_heartbeat = new_activity_heartbeat_interval();
-            let response_body_timing = BodyIoTiming::default();
-            let mut response_body_timing_guard =
-                BodyIoTimingObserverGuard::new(observer.clone(), response_body_timing.clone());
-            response_body_timing.transition(Some(BodyIoPhase::Process));
-            let mut first_chunk_at: Option<Instant> = None;
-            let mut chunk_count: u64 = 0;
-            while !unexpected_catalog_sse
-                && let Some(frame) = timed_body_frame_with_heartbeat(
-                    &mut body,
-                    &response_body_timing,
-                    observer.as_ref(),
-                    &mut last_activity_heartbeat_at,
-                    &mut activity_heartbeat,
-                )
-                .await
-            {
-                match frame {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data() {
-                            let chunk_now = Instant::now();
-                            maybe_emit_chunk_heartbeat(
-                                chunk_now,
-                                &mut last_activity_heartbeat_at,
-                                &mut activity_heartbeat,
-                                observer.as_ref(),
-                            );
-                            if first_chunk_at.is_none() {
-                                first_chunk_at = Some(chunk_now);
-                                if let Some(o) = observer.as_ref() {
-                                    o.set_termination_timings(
-                                        None,
-                                        None,
-                                        Some(duration_to_ms(
-                                            chunk_now
-                                                .saturating_duration_since(body_collect_started),
-                                        )),
-                                    );
-                                }
-                            }
-                            chunk_count = chunk_count.saturating_add(1);
-                            if !push_buffered_data(
-                                &data,
-                                &body,
-                                body_cap,
-                                &mut body_buf,
-                                &mut body_collect_failed,
-                                &mut body_limit_terminal,
-                            ) {
-                                tracing::warn!(
-                                    request_id = %event_ctx.request_id,
-                                    path = %transform_ctx.request_path,
-                                    body_cap,
-                                    buffered_bytes = body_buf.len(),
-                                    chunk_bytes = data.len(),
-                                    "buffered upstream response exceeded body cap"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                    Err(_source) => {
-                        body_collect_failed = true;
-                        break;
-                    }
-                }
-            }
-            response_body_timing.stop();
-            response_body_timing_guard.record();
-            first_body_chunk_at = first_chunk_at;
-            body_chunk_count = chunk_count;
         }
+        response_body_timing.stop();
+        if let Some(o) = observer.as_ref() {
+            o.set_io_timings(response_body_timing.snapshot());
+        }
+        let first_body_chunk_at = response_body_timing.first_chunk_at();
+        let body_chunk_count = response_body_timing.chunk_count();
         let finalize_started = Instant::now();
         let body = if body_collect_failed {
             Bytes::new()
@@ -10630,10 +10558,17 @@ impl Lifecycle {
             cache_metadata,
             shared_request_started,
         } = inputs;
+        // One response-body interval for the whole fan-out: it reopens at each
+        // branch's headers, so it starts at the last ones, which are also the
+        // ones the observer keeps as the TTFB.
+        let response_body = BodyIoTiming::default();
         let mut states = (0..count)
             .map(|_| {
                 (
-                    AttemptTimings::default(),
+                    AttemptTimings {
+                        response_body: response_body.clone(),
+                        ..AttemptTimings::default()
+                    },
                     None::<Bytes>,
                     shared_request_started.clone(),
                 )
@@ -11290,7 +11225,16 @@ impl Lifecycle {
             AttemptFailure::Dispatch(source)
         })?;
         // hyper dispatch().await resolves at response HEADERS, not full body, so this is real TTFB.
-        timings.upstream_ttfb_ms = Some(duration_to_ms(dispatch_start.elapsed()));
+        // The response-body interval opens at the same instant: whatever reads
+        // the body from here on, before or during the relay, is inside it.
+        let headers_at = Instant::now();
+        timings.upstream_ttfb_ms = Some(duration_to_ms(
+            headers_at.saturating_duration_since(dispatch_start),
+        ));
+        timings.response_body.open(headers_at);
+        if let Some(o) = observer {
+            o.set_response_body(timings.response_body.clone());
+        }
         if let Some(ttfb_ms) = timings.upstream_ttfb_ms {
             attempt_span.record(
                 "cc_lb.upstream.ttfb_ms",
@@ -11312,7 +11256,8 @@ impl Lifecycle {
                 },
             );
         }
-        let mut response = response;
+        let mut response =
+            response.map(|body| Body::new(TimedBody::new(body, timings.response_body.clone())));
         // The Codex backend streams every Responses-backed call as SSE but may
         // omit Content-Type. Converted plans always requested a stream upstream,
         // so label the body once here for every buffered and streamed converter.
@@ -11448,7 +11393,8 @@ impl Lifecycle {
                 "skipping streaming usage extraction: unsupported content-encoding"
             );
         }
-        let relay_start = Instant::now();
+        let response_body_timing = event_ctx.stage_timings.response_body.clone();
+        let relay_start = response_body_timing.opened_at();
         let keepalive = self.cache_keepalive.clone();
         let affinity_clock = self.clock.clone();
         let session_hint_cache = self.openai_session_hint.clone();
@@ -11515,7 +11461,6 @@ impl Lifecycle {
             tracing::Level::DEBUG
         )
         .then(|| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
-        let response_body_timing = BodyIoTiming::default();
         let downstream_drop_guard = DownstreamStreamDropGuard::armed(
             observer.clone(),
             stream_span.clone(),
@@ -11702,9 +11647,8 @@ impl Lifecycle {
                     // Reject known framing mismatches before polling; only a held-body replay runs after EOF.
                     break;
                 }
-                let frame = match timed_body_frame_with_heartbeat(
+                let frame = match body_frame_with_heartbeat(
                     &mut body,
-                    &stream_body_io_timing,
                     observer.as_ref(),
                     &mut last_activity_heartbeat_at,
                     &mut activity_heartbeat,
@@ -11782,12 +11726,14 @@ impl Lifecycle {
                                 observer.as_ref(),
                             );
                             if first_chunk_at.is_none() {
-                                first_chunk_at = Some(now);
+                                // A held prefix reached cc-lb before this replay.
+                                let arrived_at = stream_body_io_timing.first_chunk_at().unwrap_or(now);
+                                first_chunk_at = Some(arrived_at);
                                 if let Some(o) = observer.as_ref() {
                                     o.set_termination_timings(
                                         None,
                                         None,
-                                        Some(duration_to_ms(now.saturating_duration_since(relay_start))),
+                                        Some(duration_to_ms(arrived_at.saturating_duration_since(relay_start))),
                                     );
                                 }
                             }
