@@ -47,6 +47,8 @@ use cc_lb_storage_api::PrincipalKindLite;
 use http::StatusCode;
 use uuid::Uuid;
 
+use crate::body_io_timing::BodyIoTiming;
+
 use cc_lb_clock::{ClockHandle, unix_millis};
 
 const STREAM_ERROR_CHAIN_MAX_DEPTH: usize = 8;
@@ -538,6 +540,9 @@ struct TerminalState {
     connection_reused: Option<bool>,
     upstream_body_ms: Option<u64>,
     first_body_chunk_ms: Option<u64>,
+    /// Response-body interval of the current attempt. Termination closes it
+    /// when the request ends before the relay reports `upstream_body_ms`.
+    response_body: Option<BodyIoTiming>,
     finalize_ms: Option<u64>,
     request_started_emitted: bool,
     funding: Option<cc_lb_request_log::RequestFunding>,
@@ -777,6 +782,11 @@ impl LifecycleContext {
         state.connect_ms = None;
         state.connection_reused = None;
         state.bulkhead_wait_ms = None;
+        state.response_body = None;
+    }
+
+    pub(crate) fn set_response_body(&self, timing: BodyIoTiming) {
+        self.lock_state().response_body = Some(timing);
     }
 
     pub(crate) fn set_attempt_bulkhead_wait_ms(&self, elapsed_ms: Option<u64>) {
@@ -1225,6 +1235,25 @@ fn merge_io_timings(current: &mut RequestIoTimings, update: RequestIoTimings) {
     }
 }
 
+fn close_response_body(state: &mut TerminalState) {
+    let Some(timing) = state.response_body.take() else {
+        return;
+    };
+    if state.upstream_body_ms.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    let opened_at = timing.opened_at();
+    let since_open = |at: Instant| {
+        at.saturating_duration_since(opened_at)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    };
+    state.upstream_body_ms = Some(since_open(now));
+    state.first_body_chunk_ms = timing.first_chunk_at().map(since_open);
+    merge_io_timings(&mut state.io_timings, timing.snapshot_at(now));
+}
+
 fn retry_overhead_ms_for_accounting(retry_overhead_ms: Option<f64>) -> Option<u64> {
     retry_overhead_ms
         .filter(|value| value.is_finite() && *value >= 0.0)
@@ -1383,6 +1412,7 @@ impl Inner {
             Some(code) if code == error_codes::TERMINAL_DROPPED => TerminationReason::Dropped,
             Some(code) => TerminationReason::ErrorCode(code.to_owned()),
         };
+        close_response_body(&mut state);
         let duration_ms = self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         // I/O child intervals and diagnostic markers overlap their parent stages.
         // Retry overhead is a disjoint parent interval and is accounted once.

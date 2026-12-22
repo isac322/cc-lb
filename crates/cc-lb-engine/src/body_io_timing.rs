@@ -1,15 +1,13 @@
-use std::future::poll_fn;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use cc_lb_lifecycle::RequestIoTimings;
 use futures_core::Stream;
 use http_body::Body;
-use hyper::body::Frame;
-
-use crate::terminal_observer::LifecycleContext;
+use hyper::body::{Frame, SizeHint};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BodyIoPhase {
@@ -18,27 +16,105 @@ pub(crate) enum BodyIoPhase {
     DownstreamPollGap,
 }
 
+/// The response-body interval of one upstream attempt and its I/O split.
+///
+/// For HTTP, the interval opens when response headers arrive (the instant that
+/// ends `upstream_ttfb_ms`) and the [`TimedBody`] around the upstream body
+/// records every read. A step that reads the body before the relay starts is
+/// therefore timed without having to opt in.
+///
+/// Recording is lock-free: it runs on every body poll of the request path.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BodyIoTiming {
-    inner: Arc<Mutex<BodyIoTimingState>>,
+    inner: Arc<BodyIoTimingState>,
+}
+
+/// Instants are nanoseconds since `base`. The request's own task is the only
+/// writer, so the fields need no ordering between each other.
+#[derive(Debug)]
+struct BodyIoTimingState {
+    base: Instant,
+    /// Indexed by [`BodyIoPhase`].
+    totals: [PhaseTotal; 3],
+    /// The running phase and its start, packed by [`pack_active`].
+    active: AtomicU64,
+    opened_at: AtomicU64,
+    /// Bodies sharing this interval whose next frame is still pending.
+    pending_reads: AtomicUsize,
+    first_chunk_at: AtomicU64,
+    chunk_count: AtomicU64,
 }
 
 #[derive(Debug, Default)]
-struct BodyIoTimingState {
-    wait: PhaseTotal,
-    process: PhaseTotal,
-    downstream_poll_gap: PhaseTotal,
-    active: Option<(BodyIoPhase, Instant)>,
-    stopped: bool,
+struct PhaseTotal {
+    elapsed_nanos: AtomicU64,
+    started: AtomicBool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct PhaseTotal {
-    elapsed: Duration,
-    started: bool,
+impl Default for BodyIoTimingState {
+    fn default() -> Self {
+        Self {
+            base: Instant::now(),
+            totals: Default::default(),
+            active: AtomicU64::new(IDLE),
+            opened_at: AtomicU64::new(UNSET),
+            pending_reads: AtomicUsize::new(0),
+            first_chunk_at: AtomicU64::new(UNSET),
+            chunk_count: AtomicU64::new(0),
+        }
+    }
+}
+
+const UNSET: u64 = u64::MAX;
+/// No phase is running; time passes unattributed.
+const IDLE: u64 = u64::MAX;
+/// The interval has ended and ignores further transitions.
+const STOPPED: u64 = u64::MAX - 1;
+
+fn pack_active(phase: BodyIoPhase, started_nanos: u64) -> u64 {
+    (started_nanos << 2) | phase as u64
+}
+
+fn unpack_active(active: u64) -> Option<(usize, u64)> {
+    (active != IDLE && active != STOPPED).then_some(((active & 0b11) as usize, active >> 2))
 }
 
 impl BodyIoTiming {
+    /// Open the interval at `now`, discarding anything recorded before it.
+    pub(crate) fn open(&self, now: Instant) {
+        let state = &*self.inner;
+        for total in &state.totals {
+            total.elapsed_nanos.store(0, Relaxed);
+            total.started.store(false, Relaxed);
+        }
+        state.active.store(IDLE, Relaxed);
+        state.opened_at.store(state.nanos(now), Relaxed);
+        state.first_chunk_at.store(UNSET, Relaxed);
+        state.chunk_count.store(0, Relaxed);
+        self.transition_at(Some(BodyIoPhase::Process), now);
+    }
+
+    /// Start of the interval, opening it now if no upstream response has.
+    pub(crate) fn opened_at(&self) -> Instant {
+        self.inner
+            .instant(&self.inner.opened_at)
+            .unwrap_or_else(|| {
+                let now = Instant::now();
+                self.open(now);
+                now
+            })
+    }
+
+    /// Arrival of the first upstream DATA frame.
+    pub(crate) fn first_chunk_at(&self) -> Option<Instant> {
+        self.inner.instant(&self.inner.first_chunk_at)
+    }
+
+    /// Number of upstream DATA frames read.
+    pub(crate) fn chunk_count(&self) -> u64 {
+        self.inner.chunk_count.load(Relaxed)
+    }
+
     pub(crate) fn transition(&self, phase: Option<BodyIoPhase>) {
         self.transition_at(phase, Instant::now());
     }
@@ -47,21 +123,25 @@ impl BodyIoTiming {
         self.transition(None);
     }
 
+    /// Leave the time until the next transition unattributed.
+    pub(crate) fn pause(&self) {
+        self.inner
+            .set_active(IDLE, self.inner.nanos(Instant::now()));
+    }
+
     pub(crate) fn snapshot(&self) -> RequestIoTimings {
         self.snapshot_at(Instant::now())
     }
 
     pub(crate) fn transition_at(&self, phase: Option<BodyIoPhase>, now: Instant) {
-        let mut state = self.lock_state();
-        if state.stopped {
+        let state = &*self.inner;
+        let now = state.nanos(now);
+        let Some(phase) = phase else {
+            state.set_active(STOPPED, now);
             return;
-        }
-        state.accrue_active(now);
-        if let Some(phase) = phase {
-            state.total_mut(phase).started = true;
-            state.active = Some((phase, now));
-        } else {
-            state.stopped = true;
+        };
+        if state.set_active(pack_active(phase, now), now) {
+            state.totals[phase as usize].started.store(true, Relaxed);
         }
     }
 
@@ -70,82 +150,139 @@ impl BodyIoTiming {
         self.transition_at(None, now);
     }
 
-    fn snapshot_at(&self, now: Instant) -> RequestIoTimings {
-        let state = self.lock_state();
-        let mut wait = state.wait;
-        let mut process = state.process;
-        let mut downstream_poll_gap = state.downstream_poll_gap;
-        if let Some((phase, started_at)) = state.active {
-            let elapsed = now.saturating_duration_since(started_at);
-            match phase {
-                BodyIoPhase::Wait => wait.elapsed = wait.elapsed.saturating_add(elapsed),
-                BodyIoPhase::Process => {
-                    process.elapsed = process.elapsed.saturating_add(elapsed);
-                }
-                BodyIoPhase::DownstreamPollGap => {
-                    downstream_poll_gap.elapsed =
-                        downstream_poll_gap.elapsed.saturating_add(elapsed);
-                }
+    pub(crate) fn snapshot_at(&self, now: Instant) -> RequestIoTimings {
+        let state = &*self.inner;
+        let active = unpack_active(state.active.load(Relaxed));
+        let now = state.nanos(now);
+        let phase_ms = |phase: BodyIoPhase| {
+            let total = &state.totals[phase as usize];
+            if !total.started.load(Relaxed) {
+                return None;
             }
-        }
+            let running = active
+                .filter(|(running, _)| *running == phase as usize)
+                .map_or(0, |(_, started)| now.saturating_sub(started));
+            let nanos = total.elapsed_nanos.load(Relaxed).saturating_add(running);
+            Some(Duration::from_nanos(nanos).as_secs_f64() * 1_000.0)
+        };
         RequestIoTimings {
-            response_body_wait_ms: phase_ms(wait),
-            response_body_process_ms: phase_ms(process),
-            response_body_downstream_poll_gap_ms: phase_ms(downstream_poll_gap),
+            response_body_wait_ms: phase_ms(BodyIoPhase::Wait),
+            response_body_process_ms: phase_ms(BodyIoPhase::Process),
+            response_body_downstream_poll_gap_ms: phase_ms(BodyIoPhase::DownstreamPollGap),
             ..Default::default()
         }
-    }
-
-    fn lock_state(&self) -> MutexGuard<'_, BodyIoTimingState> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
 impl BodyIoTimingState {
-    fn accrue_active(&mut self, now: Instant) {
-        let Some((phase, started_at)) = self.active.take() else {
-            return;
-        };
-        let elapsed = now.saturating_duration_since(started_at);
-        let total = self.total_mut(phase);
-        total.elapsed = total.elapsed.saturating_add(elapsed);
+    fn nanos(&self, at: Instant) -> u64 {
+        at.saturating_duration_since(self.base).as_nanos() as u64
     }
 
-    fn total_mut(&mut self, phase: BodyIoPhase) -> &mut PhaseTotal {
-        match phase {
-            BodyIoPhase::Wait => &mut self.wait,
-            BodyIoPhase::Process => &mut self.process,
-            BodyIoPhase::DownstreamPollGap => &mut self.downstream_poll_gap,
+    fn instant(&self, nanos: &AtomicU64) -> Option<Instant> {
+        let nanos = nanos.load(Relaxed);
+        (nanos != UNSET).then(|| self.base + Duration::from_nanos(nanos))
+    }
+
+    /// Close the running phase at `now` and switch to `next`. Returns `false`
+    /// once the interval has stopped.
+    fn set_active(&self, next: u64, now: u64) -> bool {
+        let Ok(previous) = self.active.try_update(Relaxed, Relaxed, |active| {
+            (active != STOPPED).then_some(next)
+        }) else {
+            return false;
+        };
+        if let Some((phase, started)) = unpack_active(previous) {
+            self.totals[phase]
+                .elapsed_nanos
+                .fetch_add(now.saturating_sub(started), Relaxed);
+        }
+        true
+    }
+}
+
+/// An upstream response body that records its own reads.
+pub(crate) struct TimedBody {
+    inner: axum::body::Body,
+    timing: BodyIoTiming,
+    read_pending: bool,
+}
+
+impl TimedBody {
+    pub(crate) fn new(inner: axum::body::Body, timing: BodyIoTiming) -> Self {
+        Self {
+            inner,
+            timing,
+            read_pending: false,
+        }
+    }
+
+    fn start_read(&mut self) {
+        if !self.read_pending {
+            self.read_pending = true;
+            self.timing.inner.pending_reads.fetch_add(1, Relaxed);
+        }
+        self.timing.transition(Some(BodyIoPhase::Wait));
+    }
+
+    fn finish_read(&mut self, is_data: bool) {
+        self.read_pending = false;
+        let state = &*self.timing.inner;
+        let now = Instant::now();
+        if is_data {
+            let _ =
+                state
+                    .first_chunk_at
+                    .compare_exchange(UNSET, state.nanos(now), Relaxed, Relaxed);
+            state.chunk_count.fetch_add(1, Relaxed);
+        }
+        // Fan-out branches share one interval: it stays a wait while any of
+        // them is still waiting for the upstream.
+        let phase = if state.pending_reads.fetch_sub(1, Relaxed) == 1 {
+            BodyIoPhase::Process
+        } else {
+            BodyIoPhase::Wait
+        };
+        self.timing.transition_at(Some(phase), now);
+    }
+}
+
+impl Drop for TimedBody {
+    fn drop(&mut self) {
+        if self.read_pending {
+            self.finish_read(false);
         }
     }
 }
 
-fn phase_ms(total: PhaseTotal) -> Option<f64> {
-    total
-        .started
-        .then_some(total.elapsed.as_secs_f64() * 1_000.0)
-}
+impl Body for TimedBody {
+    type Data = bytes::Bytes;
+    // The unwrapped source: `axum::body::Body::new` adds the `axum::Error`
+    // layer back, so readers see the same error chain as without this wrapper.
+    type Error = axum::BoxError;
 
-pub(crate) async fn timed_body_frame<B>(
-    body: &mut B,
-    timing: &BodyIoTiming,
-) -> Option<Result<Frame<B::Data>, B::Error>>
-where
-    B: Body + Unpin,
-{
-    poll_fn(|cx| {
-        timing.transition(Some(BodyIoPhase::Wait));
-        match Pin::new(&mut *body).poll_frame(cx) {
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        this.start_read();
+        match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(frame) => {
-                timing.transition(Some(BodyIoPhase::Process));
-                Poll::Ready(frame)
+                this.finish_read(matches!(&frame, Some(Ok(frame)) if frame.is_data()));
+                Poll::Ready(frame.map(|frame| frame.map_err(axum::Error::into_inner)))
             }
             Poll::Pending => Poll::Pending,
         }
-    })
-    .await
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 pub(crate) struct TimedResponseStream<S> {
@@ -182,29 +319,6 @@ where
             }
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-pub(crate) struct BodyIoTimingObserverGuard {
-    observer: Option<LifecycleContext>,
-    timing: BodyIoTiming,
-}
-
-impl BodyIoTimingObserverGuard {
-    pub(crate) fn new(observer: Option<LifecycleContext>, timing: BodyIoTiming) -> Self {
-        Self { observer, timing }
-    }
-
-    pub(crate) fn record(&mut self) {
-        if let Some(observer) = self.observer.take() {
-            observer.set_io_timings(self.timing.snapshot());
-        }
-    }
-}
-
-impl Drop for BodyIoTimingObserverGuard {
-    fn drop(&mut self) {
-        self.record();
     }
 }
 
