@@ -133,6 +133,7 @@ async fn muse_poll_publishes_quota_and_plan_then_routes_around_exhaustion() {
             .filter(
                 &RoutingContext {
                     request_id: "req-1".to_owned(),
+                    now_unix_millis: now * 1_000,
                     thread_id: None,
                     requested_service_tier: None,
                     downstream_headers: http::HeaderMap::new(),
