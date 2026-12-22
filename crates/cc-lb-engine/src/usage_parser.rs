@@ -58,6 +58,9 @@ pub(crate) struct UsageCounts {
     pub(crate) gross_input_tokens: Option<u64>,
     /// A usage-only frame does not prove the generation finished.
     pub(crate) gemini_finished: bool,
+    /// A complete native usage snapshot, distinct from a prompt-only frame.
+    pub(crate) gemini_usage_reconciled: bool,
+    pub(crate) gemini_partial_details: bool,
     pub(crate) input_includes_cached: bool,
     pub(crate) output_tokens: u64,
     pub(crate) cache_creation_input_tokens: u64,
@@ -1070,6 +1073,13 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         }
     }
     if shape == Some(UsageShape::GeminiGenerateContent) {
+        usage.gemini_partial_details |= reported.get("cacheTokensDetails").is_some()
+            || reported.get("toolUsePromptTokenCount").is_some();
+        usage.gemini_usage_reconciled = !usage.gemini_partial_details
+            && usage.cache_read_evidence == CacheTokenEvidence::Unreported
+            && reported.get("cachedContentTokenCount").is_none()
+            && (usage.thinking_tokens == 0 || reported.get("thoughtsTokenCount").is_some())
+            && reconciled_gemini_usage(reported);
         if let Some(tokens) = gemini_image_tokens(reported.get("promptTokensDetails")) {
             // Prompt modality counts include cached content; the regular image
             // input rate applies only to uncached image tokens.
@@ -1264,6 +1274,31 @@ fn gemini_candidates(value: &Value) -> Option<&[Value]> {
         .or_else(|| value.get("response")?.get("candidates"))?
         .as_array()
         .map(Vec::as_slice)
+}
+
+fn reconciled_gemini_usage(reported: &Value) -> bool {
+    let count = |name: &str| reported.get(name).and_then(Value::as_u64);
+    let (Some(prompt), Some(candidates), Some(total)) = (
+        count("promptTokenCount"),
+        count("candidatesTokenCount"),
+        count("totalTokenCount"),
+    ) else {
+        return false;
+    };
+    if prompt == 0
+        || candidates == 0
+        || reported.get("cacheTokensDetails").is_some()
+        || reported.get("toolUsePromptTokenCount").is_some()
+    {
+        return false;
+    }
+    let thoughts = reported
+        .get("thoughtsTokenCount")
+        .map_or(Some(0), Value::as_u64);
+    prompt
+        .checked_add(candidates)
+        .and_then(|n| n.checked_add(thoughts?))
+        == Some(total)
 }
 
 fn merge_gemini_grounding(usage: &mut UsageCounts, value: &Value) {
@@ -1778,6 +1813,53 @@ mod tests {
     fn detect_raw_mid_stream_error(raw: &[u8]) -> Option<UpstreamStreamError> {
         let event = parse_sse_event(raw);
         detect_mid_stream_error_with(&event, None)
+    }
+
+    #[test]
+    fn gemini_total_requires_a_complete_consistent_snapshot() {
+        use serde_json::json;
+        let mut usage =
+            json!({"promptTokenCount":100,"candidatesTokenCount":7,"totalTokenCount":107});
+        assert!(reconciled_gemini_usage(&usage));
+        for (field, value) in [
+            ("thoughtsTokenCount", json!("bad")),
+            ("cacheTokensDetails", json!([{"tokenCount":40}])),
+            ("toolUsePromptTokenCount", json!(2)),
+            ("totalTokenCount", json!(109)),
+            ("candidatesTokenCount", json!(null)),
+            ("promptTokenCount", json!(u64::MAX)),
+        ] {
+            let mut bad = usage.clone();
+            bad[field] = value;
+            assert!(!reconciled_gemini_usage(&bad));
+        }
+        usage["thoughtsTokenCount"] = json!(2);
+        usage["totalTokenCount"] = json!(109);
+        assert!(reconciled_gemini_usage(&usage));
+    }
+
+    #[test]
+    fn gemini_split_snapshots_do_not_imply_full_price_from_inconsistent_totals() {
+        for (prior, expected) in [
+            (r#"{"thoughtsTokenCount":5}"#, false),
+            (r#"{"cacheTokensDetails":[{"tokenCount":50}]}"#, false),
+            (r#"{"toolUsePromptTokenCount":10}"#, false),
+            (r#"{"promptTokenCount":10000}"#, true),
+        ] {
+            let mut usage = UsageCounts::default();
+            for reported in [
+                prior,
+                r#"{"promptTokenCount":10000,"candidatesTokenCount":7,"totalTokenCount":10007}"#,
+            ] {
+                let data = format!("data: {{\"usageMetadata\":{reported}}}\n\n");
+                accumulate_sse_usage_for_shape(
+                    &parse_sse_event(data.as_bytes()),
+                    &mut usage,
+                    UsageShape::GeminiGenerateContent,
+                );
+            }
+            assert_eq!(usage.gemini_usage_reconciled, expected, "{prior}");
+        }
     }
 
     #[test]

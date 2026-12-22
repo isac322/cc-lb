@@ -183,6 +183,46 @@ async fn gemini_selected_completion_trains_only_its_own_evidence_class() {
 }
 
 #[tokio::test]
+async fn gemini_aged_hit_learns_no_discount_only_from_reconciled_native_totals() {
+    for (total, expect_less) in [(None, false), (Some(10000), false), (Some(10003), true)] {
+        let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+        let sink = Arc::new(GeminiSink::default());
+        let mut final_usage =
+            json!({"promptTokenCount":10000,"candidatesTokenCount":2,"thoughtsTokenCount":1});
+        if let Some(total) = total {
+            final_usage["totalTokenCount"] = json!(total);
+        }
+        let dispatch = RecordingDispatch::with_responses(vec![
+            ResponseSpec::Json(
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10000,"cachedContentTokenCount":7950}}),
+            ),
+            ResponseSpec::Json(
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":final_usage}),
+            ),
+        ]);
+        let proxy = gemini_replica(
+            clock.clone(),
+            sink.clone(),
+            dispatch,
+            cc_lb_domain::TerminalStrategy::FirstPick,
+        );
+        let body = json!({"contents":[{"role":"user","parts":[{"text":" hello".repeat(10000)}]}]});
+        generate_at(&proxy, PATH, &body).await;
+        let hint = sink.hints.lock().unwrap()[0].clone();
+        let retention = || sink.index.estimate(&hint, hint.observed_at_ms + 600_000).1;
+        let before = retention();
+        clock.advance_secs(600);
+        generate_at(&proxy, PATH, &body).await;
+        if expect_less {
+            assert!(retention() < before);
+        } else {
+            assert_eq!(retention(), before, "total {total:?}");
+        }
+        assert_eq!(sink.hints.lock().unwrap()[1].read_tokens, None);
+    }
+}
+
+#[tokio::test]
 async fn gemini_split_stream_trains_only_final_destination_after_429() {
     let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
     let sink = Arc::new(GeminiSink::default());
