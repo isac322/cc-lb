@@ -13,7 +13,7 @@ use axum::{
 };
 use cc_lb_storage_api::{
     PrincipalUsageScope, PrincipalUsageTotal, Storage, StorageError, UsageRollup,
-    UsageRollupResolution, UsageRollupStore,
+    UsageRollupGrouping, UsageRollupResolution, UsageRollupStore,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -88,6 +88,7 @@ pub(crate) async fn handle_dashboard_summary(
         provider_scope.upstream_ids.as_deref(),
         None,
         revision,
+        Some(UsageRollupGrouping::Bucket),
     );
     let rollup_store: RollupStore = storage.clone();
     let rollups = match read_rollups(&rollup_store, read).await {
@@ -134,6 +135,8 @@ struct RollupRead {
     upstream_ids: Option<Vec<Uuid>>,
     principal_id: Option<String>,
     revision: Option<Arc<str>>,
+    /// The only dimension the projection needs, when it does not need raw rows.
+    grouping: Option<UsageRollupGrouping>,
 }
 
 impl RollupRead {
@@ -143,6 +146,7 @@ impl RollupRead {
         upstream_ids: Option<&[Uuid]>,
         principal_id: Option<String>,
         revision: Option<Arc<str>>,
+        grouping: Option<UsageRollupGrouping>,
     ) -> Arc<Self> {
         let upstream_ids = upstream_ids.map(|ids| {
             let mut ids = ids.to_vec();
@@ -155,6 +159,7 @@ impl RollupRead {
             upstream_ids,
             principal_id,
             revision,
+            grouping,
         })
     }
 }
@@ -178,6 +183,19 @@ async fn read_rollups(
     let owner = Arc::clone(storage);
     ROLLUP_FLIGHTS
         .get_or_build(storage, Arc::clone(&read), async move {
+            if let Some(grouping) = read.grouping
+                && let Some(rows) = owner
+                    .query_collapsed_usage_rollups(
+                        read.step,
+                        read.window,
+                        read.upstream_ids.as_deref(),
+                        read.principal_id.as_deref(),
+                        grouping,
+                    )
+                    .await?
+            {
+                return Ok(rows);
+            }
             owner
                 .query_usage_rollups_filtered(
                     read.step,
@@ -422,12 +440,21 @@ fn read_for_usage(
     revision: Option<Arc<str>>,
     filter: &UsageFilter,
 ) -> Arc<RollupRead> {
+    let grouping = match (filter.group_by, filter.projection) {
+        (UsageGroupBy::None, UsageProjection::Full) => Some(UsageRollupGrouping::Bucket),
+        (
+            UsageGroupBy::None | UsageGroupBy::Upstream | UsageGroupBy::Provider,
+            UsageProjection::Totals,
+        ) => Some(UsageRollupGrouping::Upstream),
+        _ => None,
+    };
     RollupRead::new(
         step,
         window,
         filter.upstream_ids(),
         filter.principal_id.clone(),
         revision,
+        grouping,
     )
 }
 
@@ -958,6 +985,7 @@ mod tests {
                 UsageRollupResolution::Hour,
                 (0, 3600),
                 Some(ids),
+                None,
                 None,
                 None,
             ),

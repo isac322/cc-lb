@@ -62,7 +62,7 @@ Remediation:
 
 ## Storage Tail Poll Interval
 
-The default storage tail poll interval is 250 ms. Lower values reduce cross-instance final visibility latency but increase storage read load. Higher values reduce database load but widen the reconnect and cross-instance visibility window.
+The default storage tail poll interval is 250 ms while a live-tail client is connected. Without one, cc-lb refreshes the cursor about every 5 seconds. Lower values reduce cross-instance final visibility latency but increase storage read load. Higher values reduce database load but widen the reconnect and cross-instance visibility window.
 
 Keep p95 `sse_storage_tail_lag_ms` below 1000 ms. If lag is high while storage CPU is healthy, lower the interval. If database load is high and lag is still acceptable, raise it gradually.
 

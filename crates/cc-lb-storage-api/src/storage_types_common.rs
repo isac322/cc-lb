@@ -329,6 +329,13 @@ pub fn derive_pricing_completeness(input: PricingCompletenessInput) -> Option<Pr
     }
 }
 
+/// The one dimension a collapsed rollup read keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsageRollupGrouping {
+    Bucket,
+    Upstream,
+}
+
 /// Upstream selection for a principal totals projection.
 #[derive(Debug, Clone, Copy)]
 pub enum PrincipalUsageScope<'a> {
