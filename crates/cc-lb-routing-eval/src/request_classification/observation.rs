@@ -3,7 +3,7 @@ use serde_json::Value;
 
 use super::{
     ClientRequestKind, OMP_BILLING_ENTRYPOINT, RequestView, aside, classify_explicit_request_class,
-    classify_legacy, claude_code, codex, hermes, omp, opencode, senpi,
+    classify_legacy, claude_code, codex, hermes, muse, omp, opencode, senpi,
 };
 
 /// Product and request-kind evidence, independent of the legacy policy classification.
@@ -28,8 +28,9 @@ fn observe_harness(
     observe(view.as_ref(), headers, false)
 }
 
-/// Return the unchanged policy classification and a separate harness observation.
+/// Return the policy classification and a separate harness observation.
 /// Both results share the request view and its lazily evaluated family markers.
+/// Muse Code is classified from its headers alone, so both results agree.
 #[allow(clippy::too_many_arguments)]
 pub fn classify_and_observe_harness(
     value: Option<&Value>,
@@ -43,6 +44,13 @@ pub fn classify_and_observe_harness(
 ) -> (Option<&'static str>, HarnessObservation) {
     let view = value.map(|value| RequestView::new(value, session_id, parent_session_id));
     let view = view.as_ref();
+    let observation = observe(view, headers, is_compact_endpoint);
+    if observation.harness == Some(Harness::MuseCode.name()) {
+        let kind = observation
+            .kind
+            .or_else(|| view.map(|_| ClientRequestKind::Unknown.as_str()));
+        return (kind, observation);
+    }
     let legacy = classify_legacy(
         || view,
         has_claude_agent,
@@ -50,7 +58,6 @@ pub fn classify_and_observe_harness(
         is_compact_endpoint,
         codex_signals,
     );
-    let observation = observe(view, headers, is_compact_endpoint);
     (legacy, observation)
 }
 
@@ -63,10 +70,11 @@ enum Harness {
     Hermes,
     Aside,
     Senpi,
+    MuseCode,
 }
 
 impl Harness {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::ClaudeCode,
         Self::Codex,
         Self::Omp,
@@ -74,6 +82,7 @@ impl Harness {
         Self::Hermes,
         Self::Aside,
         Self::Senpi,
+        Self::MuseCode,
     ];
 
     const fn name(self) -> &'static str {
@@ -85,6 +94,7 @@ impl Harness {
             Self::Hermes => "hermes",
             Self::Aside => "aside",
             Self::Senpi => "senpi",
+            Self::MuseCode => "muse_code",
         }
     }
 
@@ -97,6 +107,8 @@ impl Harness {
             Self::Hermes => hermes::has_signature(view),
             Self::Aside => aside::has_signature(view),
             Self::Senpi => senpi::has_signature(view),
+            // Identified by headers only.
+            Self::MuseCode => false,
         };
         if system {
             return Some("request_signature");
@@ -123,6 +135,7 @@ impl Harness {
             Self::Hermes => hermes::auxiliary_kind(view).or_else(|| hermes::main_kind(view)),
             Self::Aside => aside::auxiliary_kind(view).or_else(|| aside::classify_main(view)),
             Self::Senpi => senpi::auxiliary_kind(view).or_else(|| senpi::classify_main(view)),
+            Self::MuseCode => None,
         }
         .filter(|kind| *kind != ClientRequestKind::Unknown)
     }
@@ -187,6 +200,9 @@ fn observe_kind(
     }
     if is_compact_endpoint {
         return Some((ClientRequestKind::Compaction, "endpoint"));
+    }
+    if harness == Harness::MuseCode {
+        return muse::header_kind(headers);
     }
     if harness == Harness::ClaudeCode
         && let Some(view) = view
@@ -297,6 +313,15 @@ impl<'a> Evidence<'a> {
 
 fn explicit_products<'a>(view: Option<&RequestView<'_>>, headers: &'a HeaderMap) -> Evidence<'a> {
     let mut evidence = Evidence::default();
+    if muse::is_muse_code_client(headers) {
+        let version = headers
+            .get(http::header::USER_AGENT)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_ascii_whitespace().next())
+            .and_then(|product| product.split_once('/'))
+            .and_then(|(_, version)| verified_version(version));
+        evidence.add(Harness::MuseCode, "user_agent", version);
+    }
     for value in headers.get_all(http::header::USER_AGENT) {
         let Some(product) = value
             .to_str()

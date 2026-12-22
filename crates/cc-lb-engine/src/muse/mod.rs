@@ -9,6 +9,8 @@ pub(crate) mod settlement;
 pub(crate) mod stream;
 pub(crate) mod subscription;
 
+/// Limits subscription credentials to the client their terms cover.
+pub use crate::request_classification::muse::is_muse_code_client;
 use axum::body::Body;
 use cc_lb_domain::{Provider, UpstreamCandidate, UpstreamKind};
 use http::header::CONTENT_TYPE;
@@ -21,19 +23,6 @@ use crate::provider_capability::{ProviderCapability, classify};
 /// request that did not come from Muse Code.
 pub const SUBSCRIPTION_CLIENT_ERROR_CODE: &str = "muse_subscription_requires_muse_code";
 pub const SUBSCRIPTION_CLIENT_ERROR_MESSAGE: &str = "Muse Code subscriptions only serve the Muse Code client; add a pay-as-you-go Muse API key upstream to serve this client";
-
-/// Whether the request identifies itself as Muse Code.
-///
-/// This limits subscription credentials to the client their terms cover. It is
-/// not proof of a genuine client; Meta makes that decision.
-pub fn is_muse_code_client(headers: &HeaderMap) -> bool {
-    let starts_with = |name: &str, prefix: &str| {
-        headers
-            .get(name)
-            .is_some_and(|value| value.as_bytes().starts_with(prefix.as_bytes()))
-    };
-    starts_with("x-client-id", "tbh:") && starts_with("user-agent", "muse-")
-}
 
 /// Whether a path relative to the `/muse` scope supports this method.
 pub fn is_muse_http_route(method: &Method, path: &str) -> bool {

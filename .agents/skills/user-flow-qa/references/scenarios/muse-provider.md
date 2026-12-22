@@ -21,7 +21,8 @@ You need:
 
 - two principals with one proxy key each (`alice`, `bob`)
 - a Muse Code subscription account for `muse_oauth`
-- a pay-as-you-go Meta Model API key for `muse_api_key`
+- a pay-as-you-go Meta Model API key for `muse_api_key`; without one, paste the
+  subscription's exchanged key and expect the refusals below
 - the official Muse Code client, run with its own `HOME` and `XDG_*` directories
 
 Never send Muse Code headers from another client. Meta limits a subscription to
@@ -43,6 +44,11 @@ A subscription key pasted as an API key serves only some operations. On
 | SAM segmentation | `429`, service temporarily unavailable |
 
 Record such rows as BLOCKED, not PASS, and compare with a direct call to Meta.
+Only fake-upstream tests cover them until a pay-as-you-go key is available.
+
+Meta also answers `403` when a client other than Muse Code calls
+`/muse-code/search`. Send `max_tokens` of at least 16 to Messages; Meta answers
+a smaller value with `400` before it checks the client.
 
 ## §1 Point-in-time cases
 
@@ -56,18 +62,20 @@ Record such rows as BLOCKED, not PASS, and compare with a direct call to Meta.
 | P6 | `bob` lists files, containers and videos | Empty `data`, no foreign ID in the pagination fields |
 | P7 | Image, then 4 seconds of transcription | Event costs of 10000 and 200 micro-USD |
 | P8 | ASR socket: normal, binary first frame, second `authorization` | Close `1000`, `1008 invalid_handshake`, `1008 authorization_not_allowed` |
-| P9 | Muse Code through the subscription: tool loop, web search, image, 3D download | Task completes; every event names the subscription upstream |
+| P9 | Muse Code with the subscription and an API key both enabled: tool loop, web search, image, 3D download | Task completes; every event names the subscription upstream; later turns report cached tokens |
 | P10 | Another client when only a subscription is enabled | `403 muse_subscription_requires_muse_code`, no upstream call |
+| P11 | Device sign-in, then cancel a second sign-in | First creates the upstream; the cancelled one creates nothing |
 
 ## §2 State transitions
 
 | # | When | Then |
 |---|---|---|
-| T1 | Poll a completed video three times | One event has the cost, and `async_job_settlements_v1.settled_at` is set once |
+| T1 | Poll a completed 4-second video three times | One event has the cost (320000 micro-USD), and `async_job_settlements_v1.settled_at` is set once |
 | T2 | Meta answers `client_attestation_denied` to an API key | Access state becomes `subscription_only`; the key stays enabled |
 | T3 | Muse Code streams a response | Quota moves without waiting for the scheduled poll |
 | T4 | Disable the API-key upstream, then enable it | Other clients get `403`, then work again |
 | T5 | Reconnect with a different Meta account | `account_mismatch`; the old credential still works |
+| T6 | Reconnect with the same Meta account | Sign-in succeeds; Meta returns the same key |
 
 ## §3 Commands
 
@@ -97,5 +105,5 @@ Manual only: real Meta answers, genuine Muse Code, and browser pixels at
 
 | Case | PASS / FAIL / BLOCKED | Evidence |
 |---|---|---|
-| P1–P10 | | |
-| T1–T5 | | |
+| P1–P11 | | |
+| T1–T6 | | |

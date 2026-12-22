@@ -196,6 +196,16 @@ pub(super) fn resolve(
             }
             return result;
         }
+        "muse_code" => {
+            result.session_id = crate::muse::session::root_session(headers).map(|(id, _)| id);
+            result.thread_id = header("x-tbh-thread-id");
+            result.parent_thread_id = header("x-tbh-parent-thread-id");
+            result.session_role = result
+                .kind
+                .clone()
+                .filter(|kind| matches!(kind.as_str(), "side" | "subagent"));
+            return result;
+        }
         "hermes" => {
             result.session_id = header("x-hermes-session-id").or_else(|| {
                 body.and_then(hermes_body_session_identity)
@@ -269,6 +279,58 @@ mod tests {
         assert_eq!(info.session_id.as_deref(), Some("logical"));
         assert_eq!(info.thread_id.as_deref(), Some("thread"));
         assert_eq!(info.parent_thread_id.as_deref(), Some("parent"));
+    }
+
+    #[test]
+    fn muse_code_agents_share_the_root_session_and_keep_their_threads() {
+        for (role, parent, kind, session_role) in [
+            ("main", None, Some("main"), None),
+            (
+                "reminder:goal-reminder",
+                Some("main-thread"),
+                Some("side"),
+                Some("side"),
+            ),
+            (
+                "explorer",
+                Some("main-thread"),
+                Some("subagent"),
+                Some("subagent"),
+            ),
+            ("explorer", None, None, None),
+        ] {
+            let mut headers = HeaderMap::new();
+            for (name, value) in [
+                ("x-client-id", "tbh:exec"),
+                ("user-agent", "muse-build/1.5.1 (non-interactive)"),
+                ("x-tbh-root-session-id", "root"),
+                ("x-tbh-thread-id", "own-thread"),
+                ("x-tbh-agent-role", role),
+            ] {
+                headers.insert(name, value.parse().unwrap());
+            }
+            if let Some(parent) = parent {
+                headers.insert("x-tbh-parent-thread-id", parent.parse().unwrap());
+            }
+            let result = request_identity_metadata(
+                &headers,
+                Some(&json!({"input": "hello"})),
+                Some(ProviderCapability::MuseResponses),
+            );
+            assert_eq!(
+                result.request_kind.as_deref(),
+                kind.or(Some("unknown")),
+                "{role}"
+            );
+            let info = result.harness_identity.unwrap();
+            assert_eq!(info.harness.as_deref(), Some("muse_code"), "{role}");
+            assert_eq!(info.version.as_deref(), Some("1.5.1"), "{role}");
+            assert_eq!(info.kind.as_deref(), kind, "{role}");
+            assert_eq!(info.session_id.as_deref(), Some("root"), "{role}");
+            assert_eq!(info.thread_id.as_deref(), Some("own-thread"), "{role}");
+            assert_eq!(info.parent_thread_id.as_deref(), parent, "{role}");
+            assert_eq!(info.session_role.as_deref(), session_role, "{role}");
+        }
     }
 
     #[test]

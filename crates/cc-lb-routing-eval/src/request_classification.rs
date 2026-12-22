@@ -7,6 +7,7 @@ pub(crate) mod aside;
 pub(crate) mod claude_code;
 pub mod codex;
 pub(crate) mod hermes;
+pub mod muse;
 mod observation;
 pub mod omp;
 pub(crate) mod opencode;

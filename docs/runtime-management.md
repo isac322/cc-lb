@@ -305,9 +305,9 @@ Use `https://<cc-lb>/muse/v1` as the base URL for Muse Code and OpenAI SDKs. Use
 | GET | `/muse/v1/3d` | Forwarded; subscription-only at Meta | Muse Code |
 | GET | `/muse/v1/3d/{id}`, `/muse/v1/3d/{id}/artifacts/{artifact_id}/content` | Owner | Owner, Muse Code |
 | GET | `/muse-code/models` (also under `/muse`) | Yes | Muse Code |
-| POST | `/muse-code/search`, `/muse-code/browser_open` (also under `/muse`) | Yes | Muse Code |
+| POST | `/muse-code/search`, `/muse-code/browser_open` (also under `/muse`) | Forwarded; Meta refuses search from other clients with `403` | Muse Code |
 
-"Owner" means that the upstream which created the resource must serve the request. "Muse Code" means that a subscription can serve the route only when the request comes from Muse Code. The table shows what cc-lb can route. Meta decides whether a key or plan may use an operation.
+"Owner" means that the upstream which created the resource must serve the request. "Muse Code" means that a subscription can serve the route only when the request comes from Muse Code. The table shows what cc-lb can route. Meta decides whether a key or plan may use an operation. Meta rejects a Messages request with `max_tokens` below 16, although its documentation gives a minimum of 1.
 
 All of these routes require proxy authentication, including `/muse/v1/status` and the root `/muse-code/*` routes. Muse Code drops the `/muse` prefix when it calls `/muse-code/*`, so a reverse proxy in front of cc-lb must allow both. Other `/muse/*` operations return `404`, including `/muse/v1/responses/compact` and a WebSocket upgrade on `/muse/v1/responses`. Local errors use the Anthropic format under `/muse/v1/messages` and the OpenAI format elsewhere. Unscoped `/v1/*` routes never select a Muse upstream.
 
@@ -324,6 +324,8 @@ No setting disables this rule. Do not add Muse Code headers to another client or
 cc-lb passes `user-agent`, `x-client-id`, `x-tbh-*`, `x-meta-ai-gateway-session-id`, `traceparent`, `x-fb-routing-control` and `x-api-version` through as received. It does not add a missing header. If Meta answers `403` with code `client_attestation_denied`, the client receives that response unchanged. cc-lb does not retry it, fail over, or mark the credential as rejected.
 
 A key copied from Muse Code can be a subscription key. It has the same format as a pay-as-you-go key, so cc-lb accepts it for `muse_api_key`. After Meta refuses it for attestation, the key's access state shows `subscription_only`. Create a separate key in the Model API dashboard for other clients.
+
+In our tests on December 22, 2026, Meta refused these operations for a subscription key, both through cc-lb and directly: Messages and Chat Completions generation (`403 client_attestation_denied`), background Responses (`400`), realtime voice (close `1011`) and SAM segmentation (`429`). We had no pay-as-you-go key, so only tests against a fake upstream cover them.
 
 Subscriptions default to Meta's [Contributor mode](https://dev.meta.ai/docs/muse-code/subscriptions#contributor-mode), which lets Meta use content for training. Review this setting before you connect an account. We have not verified which account's setting applies when a pooled subscription serves another user's Muse Code session.
 
@@ -1530,7 +1532,7 @@ All mutating federation routes use `If-Match` / `expected_revision` optimistic c
 
 The walkthrough below covers Anthropic PKCE. For Grok subscription sign-in, call `POST /admin/v1/oauth/draft/start` with `{"provider":"xai","flow":"device_code"}`. Open the returned `verification_url` and enter the `user_code` if prompted. Poll `POST /admin/v1/oauth/draft/complete` with the returned `state_token`, observing `poll_interval_secs` and `expires_at_unix_secs`. The completed draft creates an `xai_oauth` upstream through the normal draft-create endpoint. Reconnect through the upstream's `/oauth/start` and `/oauth/complete` endpoints. cc-lb saves rotated refresh tokens; terminal refresh failures require reconnecting.
 
-For a Muse Code subscription, send `{"provider":"muse","flow":"device_code"}` to the same start endpoint and complete the draft the same way. cc-lb exchanges the approved OAuth token for a Muse Code key. It uses the OAuth token only for that exchange and the usage poll, and uses the key only for proxied requests. Meta returned no expiry or refresh token in our test, so cc-lb shows the expiry as unknown and does not run a token refresh. Reconnect must use the same Meta account email. The resulting `muse_oauth` upstream serves [Muse Code only](#muse-code-subscriptions).
+For a Muse Code subscription, send `{"provider":"muse","flow":"device_code"}` to the same start endpoint and complete the draft the same way. cc-lb exchanges the approved OAuth token for a Muse Code key. It uses the OAuth token only for that exchange and the usage poll, and uses the key only for proxied requests. Meta's token response contains only `access_token` and `token_type`, so cc-lb shows the expiry as unknown and does not run a token refresh. Reconnect must use the same Meta account email. The resulting `muse_oauth` upstream serves [Muse Code only](#muse-code-subscriptions).
 
 ### Step-by-Step Walkthrough
 

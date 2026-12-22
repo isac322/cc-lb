@@ -11,23 +11,47 @@ Meta serves its Muse models through the Meta Model API at `https://api.meta.ai`.
 Meta sells access in two ways:
 
 - A pay-as-you-go API key. Any client may use it.
-- A Muse Code subscription. Meta's documentation says its credential ["is for use with Muse Code only"](https://dev.meta.ai/docs/muse-code/subscriptions#about) and that a subscription ["works only through the Muse Code CLI"](https://dev.meta.ai/docs/muse-code/subscriptions). Meta rejects other clients with HTTP `403`, type `permission_error`, code `client_attestation_denied`.
+- A Muse Code subscription. Meta's documentation says its credential ["is for use with Muse Code only"](https://dev.meta.ai/docs/muse-code/subscriptions#about) and that a subscription ["works only through the Muse Code CLI"](https://dev.meta.ai/docs/muse-code/subscriptions). Meta rejects some requests from other clients with HTTP `403`, type `permission_error`, code `client_attestation_denied`.
 
 ### Live observations
 
-We observed these facts against Meta's servers on December 22, 2026.
+We observed these facts against Meta's servers on December 22, 2026, with one Muse Code subscription account.
 
 | Subject | Observation |
 | --- | --- |
 | Device token response | A real account received only `access_token` and `token_type`. There was no expiry and no refresh token. |
 | Key exchange | `POST https://api.meta.ai/muse-code/key` with the OAuth token returned an API key, `base_url`, account name and email, subscription state, tier, and usage for a 300-minute window and a weekly window. |
-| Repeated exchange | Repeating the exchange returned the same key. |
+| Repeated exchange | The exchange is idempotent. It returned the same key each time. |
+| Device calls | Meta redirects a device request that has no `User-Agent`. |
 | Refresh | No refresh endpoint was found. A refresh grant with an invalid token returned `404` on the endpoints we tried. |
 | Completed video | `usage` contained `output_video_seconds`, `input_video_seconds` and `input_images`. `seconds` was a string, and `data.url` could be `null`. |
 | Video content | The content route returned `200` with a `video/mp4` body, without a redirect. |
-| 3D | `GET /v1/3d` and `GET /v1/3d/{id}` exist. `GET /v1/3d/generation/{id}` does not. |
+| 3D | `GET /v1/3d` and `GET /v1/3d/{id}` exist. `GET /v1/3d/generation/{id}` does not. An artifact downloads from `GET /v1/3d/{id}/artifacts/{artifact_id}/content`. |
+| Messages `max_tokens` | Meta rejects a value below 16, although its documentation gives a minimum of 1. |
 
-We also ran the unmodified Muse Code 1.5.1 client against a local mock server. It used Responses for inference, sent the exchanged key as the bearer, and requested `/muse-code/models` at the origin root even when its base URL had a path prefix. These runs show what the client sends. They do not show what Meta accepts.
+The unmodified Muse Code 1.5.1 client uses Responses for inference, sends the exchanged key as the bearer, and requests `/muse-code/models` at the origin root even when its base URL has a path prefix.
+
+### Live verification through cc-lb
+
+On the same day we sent requests to Meta through cc-lb with that account. We used it as a `muse_oauth` upstream with genuine Muse Code 1.5.1, and pasted its exchanged key into a `muse_api_key` upstream for other clients. We had no pay-as-you-go key.
+
+| Credential | Worked |
+| --- | --- |
+| Exchanged key as `muse_api_key` | Models, status and `/muse-code/models`; Responses (body, stream, `previous_response_id`, get, delete, `input_tokens`); `count_tokens`; image generation and multipart edit; files; code interpreter and container files; transcription over HTTP (JSON, text, SSE) and WebSocket; web search; video create, poll and download; 3D list |
+| `muse_oauth` with Muse Code | A multi-turn tool loop that fixed and ran code; web search through `/muse-code/search`; image generation; 3D generation and artifact download; prompt-cache reads; quota updates from `response.subscription_usage`; preference for the subscription over the key |
+
+cc-lb recorded the cost of a 4-second video once, at $0.32. Device sign-in, reconnect with the same account, cancel and `auth.json` import also worked.
+
+Meta refused these operations for the exchanged key, and gave the same answer when we called it directly:
+
+| Operation | Meta's answer |
+| --- | --- |
+| Messages and Chat Completions generation | `403 client_attestation_denied` |
+| Background Responses | `400` |
+| Realtime voice | Close `1011`, "Authentication is temporarily unavailable" |
+| SAM segmentation | `429` |
+
+Only tests against a fake upstream cover these four. Meta also answers `403` when a client other than Muse Code calls `/muse-code/search`.
 
 ## Decision
 
@@ -47,13 +71,13 @@ A Muse Code subscription is for the Muse Code client only. Every other client ne
 - `client_attestation_denied` goes back to the client unchanged. cc-lb does not retry it, fail over, open a circuit, or mark the credential as rejected.
 - cc-lb never sends Muse inference that it created itself, with either credential kind.
 
-The key exchange returns an API key that a user could also paste into a `muse_api_key` upstream. cc-lb cannot recognize such a key from its format. It forwards requests, relays Meta's decision, and shows `subscription_only` in the key's access state after it observes an attestation refusal.
+The key exchange returns an API key that a user could also paste into a `muse_api_key` upstream. cc-lb cannot recognize such a key from its format. Meta accepts some operations with such a key from any client and refuses others. cc-lb forwards requests, relays Meta's decision, and shows `subscription_only` in the key's access state after it observes an attestation refusal.
 
 The operator remains responsible for Meta's terms. Meta's documentation does not say whether a genuine Muse Code client may use a subscription that belongs to another account in a pool.
 
 ### Sign-in and key exchange
 
-Sign-in uses the OAuth device flow at `auth.meta.com`. cc-lb then exchanges the OAuth token for a Muse Code key. The OAuth token authenticates only the exchange, and the exchanged key authenticates only proxied requests. cc-lb sends its own default user agent on the exchange.
+Sign-in uses the OAuth device flow at `auth.meta.com`. cc-lb then exchanges the OAuth token for a Muse Code key. The OAuth token authenticates only the exchange, and the exchanged key authenticates only proxied requests. cc-lb identifies itself as `cc-lb/<version>` in the `User-Agent` of the device calls and the exchange.
 
 cc-lb stores a missing expiry as unknown and does not treat it as expired. It does not call a refresh endpoint. After an inference `401`, it repeats the exchange once under the existing refresh lease and generation fence, then retries the request once with the returned key. If the exchange or the retry returns `401`, the upstream needs a reconnect. A `base_url` outside `https://*.meta.ai` rejects the exchange. Reconnect requires the same account email, compared without case, and fails if either email is unknown.
 
@@ -76,7 +100,8 @@ Import accepts a cc-lb token bundle or Muse Code's `auth.json` when it contains 
 | `GET /models`, `/models/{id}`, `/status` | Yes | Muse Code |
 | `POST /asr/transcribe`; WebSocket `/asr/realtime`, `/voice/realtime` | Yes | Muse Code |
 | `POST /3d/generation`; `GET /3d`, `/3d/{id}`, `/3d/{id}/artifacts/{artifact_id}/content` | Forwarded; Meta documents 3D as subscription-only | Muse Code |
-| `GET /muse-code/models`; `POST /muse-code/search`, `/muse-code/browser_open` | Yes | Muse Code |
+| `GET /muse-code/models` | Yes | Muse Code |
+| `POST /muse-code/search`, `/muse-code/browser_open` | Forwarded; Meta refuses search from other clients | Muse Code |
 
 ### State ownership
 
@@ -125,11 +150,12 @@ Recovery from a billing stop creates no inference either, because a subscription
 
 ## Unverified
 
-- Whether Meta accepts genuine Muse Code traffic through cc-lb, and what its attestation checks.
-- Which endpoints accept a subscription key. The mock runs observed only the client's Responses and model-list requests.
+- How any operation behaves with a pay-as-you-go key. This includes the four that Meta refused for the subscription key: Messages and Chat Completions generation, background Responses, realtime voice and SAM segmentation.
+- What Meta's attestation checks.
+- Whether Meta accepts `/muse-code/browser_open` through cc-lb.
 - Whether cached tokens in Messages usage are part of `input_tokens`. Meta's pricing page describes cached input as a discounted part of input, so cc-lb treats them that way. If the cached count exceeds `input_tokens`, cc-lb treats the two counts as separate.
 - How Meta reports an exhausted subscription window on an inference request.
-- When Meta sends `response.subscription_usage`.
+- Whether Meta sends `response.subscription_usage` in every subscription stream.
 - How long the OAuth token and the exchanged key remain valid.
 - How [Contributor mode](https://dev.meta.ai/docs/muse-code/subscriptions#contributor-mode) applies when a Muse Code client and the pooled subscription belong to different accounts.
 
