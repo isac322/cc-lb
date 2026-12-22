@@ -49,7 +49,7 @@ It also carries these self-contained outcome and session-correlation fields:
 | `cache_read_input_tokens` | integer or null | Cache-read input token count. |
 | `cache_creation_input_tokens` | integer or null | Cache-creation input token count. |
 | `duration_ms` | integer | Event duration in milliseconds. |
-| `upstream_ttfb_ms` | integer or null | Upstream time to first byte in milliseconds. |
+| `upstream_ttfb_ms` | integer or null | Upstream time to first byte in milliseconds, or the time spent waiting when the request ended before response headers arrived. |
 | `cache_write_input_tokens` | integer, optional | Cache-write input token count. Omitted when unreported or when the write component is invalid; a valid reported `0` is retained. |
 | `cache_write_input_tokens_30m` | integer, optional | Cache-write input token count for the 30-minute TTL. Omitted when unreported or when the write component is invalid; a valid reported `0` is retained. |
 | `cache_write_input_tokens_12h` | integer, optional | Cache-write input token count for the 12-hour TTL. Omitted when unreported or when the write component is invalid; a valid reported `0` is retained. |

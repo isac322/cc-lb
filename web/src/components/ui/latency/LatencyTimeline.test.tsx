@@ -151,6 +151,7 @@ describe('buildStageDetails', () => {
     );
 
     expect(internalPre.map((stage) => stage.key)).toEqual([
+      'auth',
       'json_parse_ms',
       'cache_tokenizer_queue_ms',
       'cache_structure_ms',
@@ -158,7 +159,6 @@ describe('buildStageDetails', () => {
       'cache_token_key_ms',
       'cache_count_lookup_ms',
       'cache_tokenize_ms',
-      'auth',
       'route',
       'limit_reserve',
       'prepare_signer_ms',
@@ -167,7 +167,7 @@ describe('buildStageDetails', () => {
     expect(stages.find((stage) => stage.key === 'cache_tokenize_ms')?.ms).toBe(
       0,
     );
-    expect(stages.find((stage) => stage.key === 'other_setup')?.ms).toBe(7.625);
+    expect(stages.find((stage) => stage.key === 'other_setup')?.ms).toBe(9.625);
     expect(stages.map((stage) => stage.key)).not.toContain('setup_overhead');
   });
 
@@ -381,7 +381,7 @@ describe('buildSseMarkers', () => {
       }),
     );
     const first = markers.find((marker) => marker.key === 'first_delta');
-    expect(first?.absMs).toBe(20 + 500 + 20);
+    expect(first?.absMs).toBe(2 + 20 + 500 + 20);
   });
 });
 
@@ -641,7 +641,7 @@ describe('LatencyTimeline', () => {
           request_body_read_ms: 100,
           request_body_wait_ms: 30,
           request_body_process_ms: 20,
-          proxy_setup_ms: 200,
+          proxy_setup_ms: 150,
           auth_ms: 50,
           route_ms: 20,
           limit_reserve_ms: 10,
@@ -842,7 +842,7 @@ describe('LatencyTimeline', () => {
     expect(
       screen.getByTestId('latency-segment-prepare_signer_ms'),
     ).toBeTruthy();
-    expect(screen.getByText('20 ms · 2%')).toBeTruthy();
+    expect(screen.getByText('22 ms · 2%')).toBeTruthy();
   });
 
   it('keeps the latency region height reserved while detail hydrates', () => {

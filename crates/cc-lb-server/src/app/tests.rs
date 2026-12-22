@@ -3000,12 +3000,12 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
                 LifecycleEvent::RequestTerminated {
                     event_id,
                     reason,
-                    connection_reused,
+                    attempt_timings,
                     ..
                 } if event_id != first_event => {
                     assert_eq!(continuation.as_ref(), Some(&event_id));
                     assert_eq!(reason, cc_lb_lifecycle::TerminationReason::Success);
-                    assert_eq!(connection_reused, Some(true));
+                    assert_eq!(attempt_timings.connection_reused, Some(true));
                     break;
                 }
                 _ => {}

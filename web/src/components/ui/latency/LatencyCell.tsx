@@ -154,13 +154,13 @@ export function LatencyCell({
   const hasSetupBreakdown = hasSetupTimingBreakdown(e);
   const internalPreItems: SectionItem[] = hasSetupBreakdown
     ? [
+        { label: 'Auth', value: e.auth_ms },
         ...CACHE_SETUP_TIMING_STAGES.map(([field, label]) => ({
           label,
           value: e[field],
           showZero: true,
           setupTiming: true,
         })),
-        { label: 'Auth', value: e.auth_ms },
         { label: 'Route', value: e.route_ms },
         { label: 'Limit reserve', value: e.limit_reserve_ms },
         {

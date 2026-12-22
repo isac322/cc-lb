@@ -33,11 +33,11 @@ These fields are observations at the proxy's visible boundaries. They do not mea
 | `response_body_wait_ms` | Sum of time awaiting upstream response-body frames. It combines provider generation, upstream transit, and runtime scheduling; it cannot be assigned wholly to provider processing or network transit. |
 | `response_body_process_ms` | Elapsed local relay or buffered-body work inside the existing response-body parent. Work that begins after that parent, including later finalization or decode work, is not added to this field. |
 | `response_body_downstream_poll_gap_ms` | For streamed responses, the observed gaps from yielding an item until the downstream consumer polls for the next item. It combines consumer pacing, backpressure, and runtime scheduling. It is not a TCP acknowledgement, wire-delivery time, or RTT. Buffered non-stream responses leave it missing because delivery after finalization is not observed. |
-| `retry_overhead_ms` | Recorded only when a retry actually starts, including a truncation-emulation retry whose response headers arrive. It covers the earlier attempt path from its dispatch start through the retry boundary and is disjoint from the final attempt's reset stage timings. It is a mixed cc-lb/upstream interval, not a pure local or provider value. |
+| `retry_overhead_ms` | Recorded only when a retry actually starts, including a truncation-emulation retry whose response headers arrive. Runs from the first dispatch until the reported attempt starts shaping its request, so it includes choosing and preparing a replacement upstream. It covers the earlier attempt path from its dispatch start through the retry boundary and is disjoint from the final attempt's reset stage timings. It is a mixed cc-lb/upstream interval, not a pure local or provider value. |
 
 The existing `request_body_read_ms` remains the parent from handler-side body-read start to collection completion. `request_body_first_chunk_ms` and `request_body_receive_ms` are overlapping markers within that parent. `request_body_wait_ms` and `request_body_process_ms` form the non-overlapping diagnostic split used for attribution. A size cap rejected from `Content-Length` can therefore have a measured zero-frame/zero-wait result without a first-chunk or receive marker.
 
-The response-body parent starts when the upstream response headers arrive, the same instant that ends `upstream_ttfb_ms`. It therefore includes every read cc-lb makes before it starts relaying: holding a translated Chat stream until its first output, scanning for a pre-output overload, collecting fan-out branches, or reading an error body. The upstream body records its own reads, so these steps are measured without separate timers. Concurrent Chat fan-out (`n > 1`) is one interval that starts at the last branch's headers and counts as wait while any branch is still waiting. If the request ends before the relay starts, the terminal event keeps the partial interval in `upstream_body_ms`.
+The response-body parent starts when the upstream response headers arrive, the same instant that ends `upstream_ttfb_ms`. It therefore includes every read cc-lb makes before it starts relaying: holding a translated Chat stream until its first output, scanning for a pre-output overload, collecting fan-out branches, or reading an error body. The upstream body records its own reads, so these steps are measured without separate timers. Concurrent Chat fan-out (`n > 1`) is one interval that starts at the last branch's headers and counts as wait while any branch is still waiting. If such a request ends while a branch still waits for headers, the interval starts at the latest headers received. If the request ends before the relay starts, the terminal event keeps the partial interval in `upstream_body_ms`.
 
 The selected response-body parent remains `stream_total_ms` for a completed stream, `upstream_body_ms` for a buffered response, or the partial `upstream_body_ms` for a client-cancelled `499`. Response wait, local process, and downstream poll-gap values are children of that parent. Any positive parent remainder stays unattributed rather than being assigned to provider or network time.
 
@@ -51,9 +51,12 @@ The request path records setup stages in this order:
 4. Materialize exact token-prefix bytes and record `cache_serialize_ms`.
 5. Compute credential-scoped token keys and record `cache_token_key_ms`.
 6. Claim or retrieve cached prefix sizes and record `cache_count_lookup_ms`. Hybrid threshold evaluation runs afterward; only ambiguous prefixes are tokenized and timed as `cache_tokenize_ms`.
-7. Authenticate, route, and reserve limits using their existing timing fields.
+7. Route and reserve limits using their existing timing fields.
 8. Build the selected upstream signer and record `prepare_signer_ms`.
 9. Shape and sign the outbound request using the existing `shape_ms` and `sign_ms` stages.
+10. Register the request with cache keep-alive when the principal and request kind are eligible. This write runs after signing, just before dispatch. Its time is part of `proxy_setup_ms` and shows in `Other setup`; traces carry it as the `proxy.register_keepalive` span.
+
+Authentication is not a setup stage. It finishes before cc-lb reads the request body, and `auth_ms` is its own parent stage. For a WebSocket turn, `duration_ms` starts with the authentication of the frame that opened the turn.
 
 The terminal lifecycle context merges completed I/O snapshots field by field: a missing value in a later ingress, response, cancellation, or retry snapshot does not erase an earlier observation. Normal completion and terminal error/cancellation paths publish the values available at termination.
 
@@ -65,7 +68,6 @@ For a final row with at least one setup timing field, setup details replace the 
 Other setup = max(
   0,
   proxy_setup_ms
-    - auth_ms
     - route_ms
     - limit_reserve_ms
     - json_parse_ms
@@ -84,15 +86,20 @@ Missing optional values contribute zero only to this residual calculation. A pre
 When all eight setup fields are absent, the UI keeps the legacy fallback:
 
 ```text
-Setup overhead = max(0, proxy_setup_ms - auth_ms - route_ms - limit_reserve_ms)
+Setup overhead = max(0, proxy_setup_ms - route_ms - limit_reserve_ms)
 ```
 
-The chronological timeline continues to use parent intervals. Its pre-upstream parent grouping is `request_body_read_ms + proxy_setup_ms + shape_ms + sign_ms`; the setup children explain `proxy_setup_ms` but do not enlarge it. The upstream chronology derives its header-wait residual from the `upstream_ttfb_ms` parent and retains the selected response-body parent. The SSE marker origin therefore remains based on the parent chronology, not on a sum of child diagnostics.
+The chronological timeline continues to use parent intervals. Its pre-upstream parent grouping is `auth_ms + request_body_read_ms + proxy_setup_ms + shape_ms + sign_ms`; the setup children explain `proxy_setup_ms` but do not enlarge it. The upstream chronology derives its header-wait residual from the `upstream_ttfb_ms` parent and retains the selected response-body parent. The SSE marker origin therefore remains based on the parent chronology, not on a sum of child diagnostics.
+
+`proxy_setup_ms` runs from the start of request handling to the first dispatch, plus the keep-alive registration of the reported attempt. It excludes authentication, shape, and sign.
+
+`upstream_ttfb_ms` runs from dispatch to response headers. If the client disconnects or the dispatch fails before headers arrive, the field holds the time spent waiting for them, and shape, sign, bulkhead, DNS, and connect keep what was measured. Such a row has no response-body parent. TTFB averages in usage rollups and the `upstream_ttfb` metric stage exclude it.
 
 Parent accounting subtracts each of these at most once from total request duration:
 
 ```text
-request_body_read
+auth
++ request_body_read
 + proxy_setup
 + shape
 + sign
@@ -111,7 +118,7 @@ The Logs latency cell and Request Detail Sheet use one shared calculation and pr
 | Group | Included measured values | Important limitation |
 | --- | --- | --- |
 | **Downstream** | `request_body_wait_ms` plus streamed `response_body_downstream_poll_gap_ms` when present. | These observations combine client/consumer pacing, downstream transit, backpressure, and runtime scheduling. They are not network RTT measurements. Downstream TLS and request headers before handler entry, and buffered response delivery after finalization, are not observed. |
-| **cc-lb** | The setup parent (or measured setup children if the parent is absent), `shape_ms`, `sign_ms`, `bulkhead_wait_ms`, request/response local process observations, and the finalize parent. | This is elapsed local work and local waiting, not CPU time. Parent values replace their children when both exist. |
+| **cc-lb** | `auth_ms`, the setup parent (or measured setup children if the parent is absent), `shape_ms`, `sign_ms`, `bulkhead_wait_ms`, request/response local process observations, and the finalize parent. | This is elapsed local work and local waiting, not CPU time. Parent values replace their children when both exist. |
 | **Upstream net** | Recorded `dns_ms` plus `connect_ms`. | `connect_ms` combines TCP and TLS connection work. A reused connection can legitimately show zero with a `Warm pool` marker. |
 | **Upstream wait** | The non-negative header residual `upstream_ttfb_ms - bulkhead_wait_ms - dns_ms - connect_ms`, plus measured `response_body_wait_ms`. | These waits combine provider generation, upstream transit, and runtime scheduling. The available timestamps cannot separate those components. |
 | **Unattributed** | `retry_overhead_ms`, request/response parent remainders, and positive time outside the additive parent accounting. | Retry overhead is one aggregate for completed prior attempts, so its cc-lb, network, and upstream portions cannot be reconstructed. Other residuals have no finer timing witness. |
@@ -140,7 +147,7 @@ Its labels use fixed vocabularies:
 
 - `source_kind`: `proxy`, `renewal`, or `unknown`
 - `outcome`: `success`, `client_cancelled`, `error`, or `timeout`
-- parent `stage`: `request_body_read`, `proxy_setup`, `shape`, `sign`, `upstream_ttfb`, `response_body`, `finalize`, or `renewal_cycle`
+- parent `stage`: `auth`, `request_body_read`, `proxy_setup`, `shape`, `sign`, `upstream_ttfb`, `response_body`, `finalize`, or `renewal_cycle`
 - diagnostic I/O `stage`: `request_body_first_chunk_marker`, `request_body_receive_marker`, `request_body_wait_mixed`, `request_body_process`, `response_body_wait_mixed`, `response_body_process`, `downstream_poll_gap_mixed`, or `retry_overhead_mixed`
 
 The logger records fractional I/O values without converting a measured zero to missing. It does not expose request IDs, principals, models, raw body sizes, or other unbounded values as labels.

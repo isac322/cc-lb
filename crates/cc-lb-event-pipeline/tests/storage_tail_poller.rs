@@ -242,9 +242,6 @@ async fn local_final_and_cross_replica_tail_carry_the_same_relational_row() {
         finalize_ms: None,
         first_body_chunk_ms: None,
         first_content_delta_ms: None,
-        dns_ms: None,
-        connect_ms: None,
-        connection_reused: None,
         internal_errors: vec![InternalError {
             message: Some("upstream refused".to_owned()),
             ..InternalError::default()
@@ -259,7 +256,7 @@ async fn local_final_and_cross_replica_tail_carry_the_same_relational_row() {
         funding: None,
         funding_response_id: None,
         upstream_kind: None,
-        upstream_ttfb_ms: None,
+        attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
         protocol: None,
     })
     .await

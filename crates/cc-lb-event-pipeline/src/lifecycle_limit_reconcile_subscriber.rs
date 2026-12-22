@@ -844,9 +844,6 @@ mod tests {
                 duration_ms: 20,
                 first_body_chunk_ms: None,
                 first_content_delta_ms: None,
-                dns_ms: None,
-                connect_ms: None,
-                connection_reused: None,
                 internal_errors: Vec::new(),
                 proxy_setup_ms: None,
                 setup_timings: Default::default(),
@@ -861,7 +858,7 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                upstream_ttfb_ms: None,
+                attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
                 protocol: None,
             },
         );
@@ -920,9 +917,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -937,7 +931,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -969,9 +963,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -986,7 +977,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -1008,9 +999,6 @@ mod tests {
             duration_ms: 1,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -1025,7 +1013,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         })
         .await
@@ -1075,9 +1063,6 @@ mod tests {
             duration_ms: 20,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             setup_timings: Default::default(),
@@ -1092,7 +1077,7 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            upstream_ttfb_ms: None,
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             protocol: None,
         }
     }

@@ -11,7 +11,8 @@ impl Lifecycle {
         auth: &crate::Authenticated,
         path: &str,
     ) -> RealtimeWebSocketObservation {
-        let (observer, request_id) = self.websocket_observer(path);
+        let (observer, request_id) =
+            self.websocket_observer_started_at(path, auth.request_started(Instant::now()));
         if let Some(observer) = observer.as_ref() {
             observer.mark_authn_reached();
             observer.set_protocol(cc_lb_request_log::RequestProtocol::Websocket);
@@ -692,7 +693,10 @@ impl Lifecycle {
                 path: path.to_owned(),
                 dialect: routed.route.dialect.clone(),
                 provider_request_id: None,
-                proxy_setup_ms: Some(duration_to_ms(setup_started.elapsed())),
+                // Signing is its own stage.
+                proxy_setup_ms: Some(
+                    duration_to_ms(setup_started.elapsed()).saturating_sub(sign_ms),
+                ),
                 setup_timings: cc_lb_lifecycle::RequestSetupTimings {
                     prepare_signer_ms: Some(prepare_signer_ms),
                     ..Default::default()
