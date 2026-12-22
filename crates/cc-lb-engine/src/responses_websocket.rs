@@ -748,6 +748,7 @@ impl ResponsesStreamMetrics {
         if let Some(first) = self.first_attempt {
             self.retry_overhead = Some(now.saturating_duration_since(first));
             self.proxy_setup_ms = None;
+            self.setup_timings.prepare_signer_ms = None;
             self.shape_ms = None;
             self.sign_ms = None;
             self.bulkhead_wait_ms = None;
@@ -9788,6 +9789,7 @@ pub(crate) mod tests {
     fn using_an_open_connection_after_a_failed_dial_is_a_retry() {
         let (mut metrics, at) = turn_at_zero();
         metrics.begin_dial(at(30));
+        metrics.setup_timings.prepare_signer_ms = Some(9.0);
         metrics.shape_ms = Some(5);
         metrics.record_dispatch_timings(ResponsesDispatchTimings::reused());
         metrics.begin_send(at(330));
@@ -9798,6 +9800,7 @@ pub(crate) mod tests {
             [Some(40), None, None, Some(300), Some(60)]
         );
         assert_eq!(metrics.connection_reused, Some(true));
+        assert_eq!(metrics.setup_timings.prepare_signer_ms, None);
     }
 
     #[test]
