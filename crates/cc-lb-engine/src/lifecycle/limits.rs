@@ -125,6 +125,9 @@ pub(super) struct LimitRequest {
     pub(super) xai_image_resolution: Option<String>,
     pub(super) xai_image_size: Option<String>,
     pub(super) xai_unbounded_server_side_tools: bool,
+    /// A Muse background Response that the request does not bound. Its creation
+    /// is charged by estimate alone, so none is possible.
+    pub(super) muse_unbounded_background: bool,
     /// Largest media quantity a Muse request can be billed for.
     pub(super) muse_media: Option<crate::muse::admission::MediaAdmission>,
 }
@@ -230,6 +233,8 @@ impl LimitRequest {
         let muse_media = capability.and_then(|capability| {
             crate::muse::admission::MediaAdmission::from_request(capability, model.as_ref(), value)
         });
+        let muse_unbounded_background = capability == Some(ProviderCapability::MuseResponses)
+            && value.is_some_and(crate::muse::admission::is_unbounded_background);
         let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
             crate::xai::request::requests_unbounded_server_side_tools(cap, value)
         });
@@ -270,6 +275,7 @@ impl LimitRequest {
                 .as_ref()
                 .and_then(|facts| facts.size.clone()),
             xai_unbounded_server_side_tools,
+            muse_unbounded_background,
             muse_media,
         }
     }

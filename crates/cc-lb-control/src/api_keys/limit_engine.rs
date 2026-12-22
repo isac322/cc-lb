@@ -285,6 +285,8 @@ struct ReservationRecord {
     /// Held until refund/reconcile removes the record, or an explicit response
     /// handoff releases concurrency while retaining token/cost liability.
     concurrent_guards: Vec<ConcurrentSlot>,
+    /// See [`LimitEngine::keep_estimate_by_id`].
+    keep_estimate: bool,
     created_at: Instant,
     last_activity_at: Instant,
 }
@@ -1025,6 +1027,7 @@ impl LimitEngine {
                     admitted_cost_estimate_micros: cost_estimate_micros,
                     durable_bucket_widths,
                     concurrent_guards,
+                    keep_estimate: false,
                     created_at: now,
                     last_activity_at: now,
                 },
@@ -1325,89 +1328,53 @@ impl LimitEngine {
     /// usage event or an expired hold was skipped across handoff). Releases
     /// concurrency guards and records durable usage.
     pub fn commit_reserved_by_id(&self, id: &str) -> bool {
-        let durable_usage = self.inner.durable_usage.read().clone();
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    if amount.kind != LimitKind::Concurrent
-                        && !amount.is_live_at(now_sec)
-                        && amount.amount != 0
-                    {
-                        record_amount_locked(
-                            &mut rolling,
-                            &record.key_id,
-                            amount.kind,
-                            amount.window_sec,
-                            amount.amount,
-                            now_sec,
-                        );
-                    }
-                }
-            }
-            if let Some(state) = durable_usage.as_ref()
-                && !record.durable_bucket_widths.is_empty()
-            {
-                state.record(
-                    &record.key_id,
-                    &record.durable_bucket_widths,
-                    ApiKeyUsage {
-                        requests: 1,
-                        input_tokens: record.admitted_input_estimate,
-                        output_tokens: record.admitted_output_estimate,
-                        cost_usd_micros: 0,
-                    },
-                    record.admitted_cost_estimate_micros,
-                    now_sec,
-                );
-            }
-            concurrent_guards
+            self.inner.commit(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    /// Refund a reservation in full by ID.
+    /// Whether a reservation that would be refunded is committed instead.
+    ///
+    /// Set for work the provider accepted but bills after this request ends.
+    /// Reconciling with measured usage still replaces the estimate. Returns
+    /// `false` if the ID is unknown.
+    pub fn keep_estimate_by_id(&self, id: &str, keep: bool) -> bool {
+        let mut reservations = self.inner.reservations.lock();
+        let Some(record) = reservations.get_mut(id) else {
+            return false;
+        };
+        record.keep_estimate = keep;
+        true
+    }
+
+    /// Refund a reservation in full by ID, unless its estimate is kept.
     ///
     /// Used by the TTL sweeper and by out-of-band callers that know a
     /// request will never reconcile (e.g. client hang-up before response).
-    /// Returns `true` if the reservation was found and refunded.
+    /// Returns `true` if the reservation was found.
     pub fn refund_by_id(&self, id: &str) -> bool {
         let concurrent_guards = {
             let mut reservations = self.inner.reservations.lock();
             let Some(mut record) = reservations.remove(id) else {
                 return false;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(self.inner.clock.now());
-            {
-                let mut rolling = self.inner.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            self.inner.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
         true
     }
 
-    fn refund_record(&self, mut record: ReservationRecord) {
-        let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-        let now_sec = unix_secs(self.inner.clock.now());
-        {
-            let mut rolling = self.inner.rolling.write();
-            for amount in &record.reserved {
-                remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-            }
-        }
-        drop(concurrent_guards);
+    fn refund_record(&self, record: ReservationRecord) {
+        self.inner.release(&record);
+        drop(record);
     }
 
     /// Format the local request/token windows for a provider's response.
@@ -2427,6 +2394,60 @@ async fn refresh_remote_api_key_usage(
     Ok(())
 }
 
+impl LimitEngineInner {
+    /// Ends a reservation that no measured usage settled.
+    fn release(&self, record: &ReservationRecord) {
+        if record.keep_estimate {
+            self.commit(record);
+            return;
+        }
+        let now_sec = unix_secs(self.clock.now());
+        let mut rolling = self.rolling.write();
+        for amount in &record.reserved {
+            remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
+        }
+    }
+
+    fn commit(&self, record: &ReservationRecord) {
+        let durable_usage = self.durable_usage.read().clone();
+        let now_sec = unix_secs(self.clock.now());
+        {
+            let mut rolling = self.rolling.write();
+            for amount in &record.reserved {
+                if amount.kind != LimitKind::Concurrent
+                    && !amount.is_live_at(now_sec)
+                    && amount.amount != 0
+                {
+                    record_amount_locked(
+                        &mut rolling,
+                        &record.key_id,
+                        amount.kind,
+                        amount.window_sec,
+                        amount.amount,
+                        now_sec,
+                    );
+                }
+            }
+        }
+        if let Some(state) = durable_usage.as_ref()
+            && !record.durable_bucket_widths.is_empty()
+        {
+            state.record(
+                &record.key_id,
+                &record.durable_bucket_widths,
+                ApiKeyUsage {
+                    requests: 1,
+                    input_tokens: record.admitted_input_estimate,
+                    output_tokens: record.admitted_output_estimate,
+                    cost_usd_micros: 0,
+                },
+                record.admitted_cost_estimate_micros,
+                now_sec,
+            );
+        }
+    }
+}
+
 impl Drop for Reservation {
     fn drop(&mut self) {
         // RAII refund: if the engine still holds our record (nobody called
@@ -2443,15 +2464,8 @@ impl Drop for Reservation {
             let Some(mut record) = reservations.remove(&self.id) else {
                 return;
             };
-            let concurrent_guards = std::mem::take(&mut record.concurrent_guards);
-            let now_sec = unix_secs(engine.clock.now());
-            {
-                let mut rolling = engine.rolling.write();
-                for amount in &record.reserved {
-                    remove_reserved_bucket_locked(&mut rolling, &record.key_id, amount, now_sec);
-                }
-            }
-            concurrent_guards
+            engine.release(&record);
+            std::mem::take(&mut record.concurrent_guards)
         };
         drop(concurrent_guards);
     }
@@ -3464,6 +3478,46 @@ mod tests {
             0,
         );
         assert!(!engine.refund_by_id(&id));
+    }
+
+    #[test]
+    fn kept_estimate_survives_every_refund_but_yields_to_measured_usage() {
+        let (engine, view, record) = engine_with_output_token_limit(1_000_000);
+        let key_id = key_id_for(&record);
+        let now_sec = unix_secs(engine.inner.clock.now());
+        let total = || engine.current_total(&key_id, LimitKind::OutputTokens, 60, now_sec);
+        let reserve = || {
+            let model = "claude-3-opus";
+            let reservation = engine
+                .reserve(&view, &record, "principal-a", model, Some(55), 0, None)
+                .expect("reserve");
+            assert!(engine.keep_estimate_by_id(reservation.id(), true));
+            reservation
+        };
+
+        drop(reserve());
+        assert_eq!(total(), 55, "dropped");
+
+        let subscriber_owned = reserve();
+        let id = subscriber_owned.id().to_owned();
+        subscriber_owned.forget();
+        assert!(engine.refund_by_id(&id));
+        assert_eq!(total(), 110, "refunded by the subscriber");
+
+        reserve().forget();
+        sweep_expired(&engine, Duration::ZERO, Duration::ZERO);
+        assert_eq!(total(), 165, "swept");
+
+        let measured = reserve();
+        let id = measured.id().to_owned();
+        measured.forget();
+        assert!(engine.reconcile_by_id(&id, 0, 5, None));
+        assert_eq!(total(), 170, "reconciled");
+
+        let withdrawn = reserve();
+        assert!(engine.keep_estimate_by_id(withdrawn.id(), false));
+        drop(withdrawn);
+        assert_eq!(total(), 170, "refunded once the estimate is not kept");
     }
 
     #[test]
@@ -4617,6 +4671,7 @@ mod tests {
                     live_hold_id,
                     "key-long".to_owned(),
                 ))],
+                keep_estimate: false,
                 created_at: mono_now,
                 last_activity_at: mono_now,
             },

@@ -122,6 +122,29 @@ impl MediaAdmission {
     }
 }
 
+/// Whether a background Response can cost more than its body shows.
+///
+/// Tools that Meta runs feed their results back to the model and can add their
+/// own fees, as often as the model decides.
+pub(crate) fn is_unbounded_background(body: &Value) -> bool {
+    body.get("background").and_then(Value::as_bool) == Some(true)
+        && (body
+            .get("max_output_tokens")
+            .and_then(Value::as_u64)
+            .is_none()
+            || body
+                .get("tools")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|tool| {
+                    !matches!(
+                        tool.get("type").and_then(Value::as_str),
+                        Some("function" | "custom" | "computer" | "tool_search")
+                    )
+                }))
+}
+
 fn has_items(body: &Value, name: &str) -> bool {
     body.get(name)
         .and_then(Value::as_array)
@@ -142,6 +165,29 @@ fn contains_input_video(body: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn background_estimate_needs_an_output_cap_and_client_run_tools() {
+        for (extra, unbounded) in [
+            (json!({}), true),
+            (json!({"max_output_tokens": 100}), false),
+            (
+                json!({"max_output_tokens": 100, "tools": [{"type": "function"}]}),
+                false,
+            ),
+            (
+                json!({"max_output_tokens": 100, "tools": [{"type": "web_search"}]}),
+                true,
+            ),
+            (json!({"background": false}), false),
+        ] {
+            let mut body = json!({"model": "muse-spark-1.3", "background": true});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(is_unbounded_background(&body), unbounded, "{body}");
+        }
+    }
 
     #[test]
     fn media_admission_bounds_each_billing_unit() {

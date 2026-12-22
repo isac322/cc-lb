@@ -119,7 +119,7 @@ Meta reads the credential from the first JSON frame. The client authenticates to
 
 Text models use the catalog's `meta/<model>` rates. Images, video, transcription, realtime voice, segmentation and web search use Meta's published unit prices. Subscription requests show an API-equivalent cost, as they do for other providers; this is not a charge.
 
-Videos and background Responses finish after the create request. cc-lb records no cost at creation. The first request that observes the final usage records it once and attributes it to the principal that created the job. See the [consistency contract](../consistency-contract.md#asynchronous-muse-jobs).
+Videos and background Responses finish after the create request. cc-lb records no cost at creation. The first request that observes the final usage, including the creating stream, records it once and attributes it to the principal that created the job. See the [consistency contract](../consistency-contract.md#asynchronous-muse-jobs).
 
 cc-lb leaves cost unknown when Meta reports too little to calculate it:
 
@@ -165,4 +165,6 @@ Operators can pool Muse API keys for any client and Muse Code subscriptions for 
 
 A Muse Code release that changes its `x-client-id` or `user-agent` prefix makes subscriptions ineligible until cc-lb follows. Requests then use an API-key upstream or receive the local `403`.
 
-An unpolled video or background Response has no recorded cost. Principal cost limits therefore cannot count it until someone reads its final state.
+An unpolled video or background Response has no recorded cost. Limits still count it: the creating key keeps the estimate made at admission, and a later read adds nothing to the reader's limits. The estimate is not corrected when the job finishes, except when the creating stream delivers the final usage. A creation that Meta rejects is refunded.
+
+A video estimate uses the requested duration, or 30 seconds without one. A background Response under a cost limit needs `max_output_tokens` and may not use tools that Meta runs, such as `web_search`; otherwise cc-lb rejects it because it cannot bound the cost. The estimate covers only input in the request body, not history behind `previous_response_id`.

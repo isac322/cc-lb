@@ -9085,6 +9085,8 @@ impl Lifecycle {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 estimator.estimate_muse_media(&limit_request.model, &media.usage())
             })
+        } else if limit_request.muse_unbounded_background {
+            None
         } else if capability == Some(ProviderCapability::XaiImages) {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 estimator.estimate_xai_image_generation(
@@ -9835,6 +9837,14 @@ impl Lifecycle {
             .as_ref()
             .and_then(usage_parser::detect_abnormal_stop_non_stream);
         let mut usage = observation.usage;
+        let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
+            .then(|| {
+                crate::muse::settlement::LimitHold::new(
+                    self.limit_engine.as_ref(),
+                    response_accounting_guard.as_ref(),
+                )
+            })
+            .flatten();
         let created_muse_job = response_body_json
             .as_ref()
             .filter(|_| status.is_success())
@@ -9846,6 +9856,10 @@ impl Lifecycle {
             });
         if created_muse_job.is_some() {
             usage = UsageCounts::default();
+            // Nothing else charges the creating key if nobody reads the job.
+            if let Some(limit) = muse_limit.as_ref() {
+                limit.keep_estimate(true);
+            }
         }
         let muse_settlement =
             if crate::muse::settlement::defers_usage(response_affinity_context.capability) {
@@ -9871,6 +9885,8 @@ impl Lifecycle {
                             .unwrap_or(i64::MAX),
                         usage: observed,
                         parse: response_affinity_context.settlement_parse.take(),
+                        settler: crate::muse::settlement::Settler::Poll,
+                        limit: muse_limit,
                     })
             } else {
                 None
@@ -10692,6 +10708,7 @@ impl Lifecycle {
                     body_chunk_count,
                     sse_event_count: 0,
                     first_body_chunk_ms,
+                    first_content_delta_ms: None,
                     proxy_setup_ms: event_ctx.proxy_setup_ms,
                     body_ms: body_collect_ms,
                     failure: non_error_status_response_failed.then(|| {
@@ -11931,6 +11948,14 @@ impl Lifecycle {
             tracing::Level::DEBUG
         )
         .then(|| tracing::dispatcher::get_default(|dispatch| dispatch.clone()));
+        let muse_limit = (response_affinity_context.capability.provider() == Provider::Muse)
+            .then(|| {
+                crate::muse::settlement::LimitHold::new(
+                    self.limit_engine.as_ref(),
+                    response_accounting_guard.as_ref(),
+                )
+            })
+            .flatten();
         let downstream_drop_guard = DownstreamStreamDropGuard::armed(
             observer.clone(),
             stream_span.clone(),
@@ -11988,14 +12013,23 @@ impl Lifecycle {
         let has_retry_after_header = parts.headers.get(RETRY_AFTER).is_some();
         let muse_usage_deferred =
             crate::muse::settlement::defers_usage(response_affinity_context.capability);
+        let muse_creation = (status.is_success()
+            && response_affinity_context.capability == ProviderCapability::MuseResponses)
+            .then(|| crate::muse::stream::Creation {
+                principal_id: response_affinity_context.principal_id.clone(),
+                model: Some(event_ctx.canonical_model_id.clone()).filter(|model| !model.is_empty()),
+                request_id: event_ctx.request_id.clone(),
+                recorded: false,
+            });
         let muse_accounting = crate::muse::stream::StreamAccounting {
+            limit: muse_limit,
             capability: response_affinity_context.capability,
             upstream_id: response_affinity_context.upstream_id,
             clock: self.clock.clone(),
             settlement_store: self
                 .async_job_settlement_store
                 .clone()
-                .filter(|_| muse_usage_deferred),
+                .filter(|_| muse_usage_deferred || muse_creation.is_some()),
             usage_publisher: (response_affinity_context.capability
                 == ProviderCapability::MuseResponses)
                 .then_some(event_ctx.stage_timings.oauth_token_generation)
@@ -12008,6 +12042,7 @@ impl Lifecycle {
                         oauth_token_generation,
                     },
                 ),
+            creation: muse_creation,
         };
         let protocol_codec = Box::new(protocol_codec::ProtocolCodec::from_compat_plan(
             compat_response_plan.as_ref(),
@@ -12614,6 +12649,9 @@ impl Lifecycle {
                                         body_chunk_count: batch_index.saturating_add(1),
                                         sse_event_count: sse_event_count.saturating_add(1),
                                         first_body_chunk_ms: first_chunk_at.map(|at| {
+                                            duration_to_ms(at.saturating_duration_since(relay_start))
+                                        }),
+                                        first_content_delta_ms: first_content_delta_at.map(|at| {
                                             duration_to_ms(at.saturating_duration_since(relay_start))
                                         }),
                                         proxy_setup_ms: event_ctx.proxy_setup_ms,
@@ -13803,6 +13841,9 @@ impl Lifecycle {
                                     body_chunk_count: batch_index.saturating_add(1),
                                     sse_event_count: sse_event_count.saturating_add(1),
                                     first_body_chunk_ms: first_chunk_at.map(|at| {
+                                        duration_to_ms(at.saturating_duration_since(relay_start))
+                                    }),
+                                    first_content_delta_ms: first_content_delta_at.map(|at| {
                                         duration_to_ms(at.saturating_duration_since(relay_start))
                                     }),
                                     proxy_setup_ms: event_ctx.proxy_setup_ms,

@@ -10,6 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cc_lb_control::api_keys::limit_engine::LimitEngine;
 use cc_lb_domain::Provider;
 use cc_lb_lifecycle::{LifecycleEvent, ParseInfo, StreamError, StreamSuccess, UsageSource};
 use cc_lb_storage_api::{
@@ -19,6 +20,7 @@ use http::StatusCode;
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::attempt_rail::ResponseAccountingGuard;
 use crate::lifecycle::to_usage_snapshot;
 use crate::provider_capability::ProviderCapability;
 use crate::terminal_observer::{LifecycleContext, UpstreamErrorCode};
@@ -80,18 +82,6 @@ pub(crate) fn finished_job(
     job_id(body).map(|id| (kind, id))
 }
 
-/// The final response carried by a resumed background stream event.
-pub(crate) fn finished_stream_response(
-    capability: ProviderCapability,
-    event: &Value,
-) -> Option<&Value> {
-    if capability != ProviderCapability::MuseStoredResponse {
-        return None;
-    }
-    let response = event.get("response")?;
-    finished_job(capability, response).map(|_| response)
-}
-
 fn job_id(body: &Value) -> Option<&str> {
     body.get("id")
         .and_then(Value::as_str)
@@ -130,20 +120,31 @@ pub(crate) fn spawn_record_created(
     });
 }
 
+enum Claim {
+    Won(AsyncJobRecord),
+    /// Another request reported the usage, or may still do so.
+    Lost,
+    /// The creation was never recorded, so no other request can win.
+    Unrecorded,
+}
+
 /// Claims the job's cost, waiting for a creation that is still being recorded.
 /// Without one, the job stays claimable by a later poll.
 async fn claim(
     store: &dyn AsyncJobSettlementStore,
     key: &AsyncJobKey,
     settled_at_unix_secs: i64,
-) -> Option<AsyncJobRecord> {
+) -> Claim {
     let mut last_error = None;
+    let mut unrecorded = false;
     let claimed = tokio::time::timeout(SETTLE_TIMEOUT, async {
         let mut delay = MIN_RETRY_DELAY;
         loop {
-            match store.try_settle(key, settled_at_unix_secs).await {
-                Ok(AsyncJobSettlement::Claimed(record)) => return Some(record),
-                Ok(AsyncJobSettlement::AlreadySettled) => return None,
+            let settled = store.try_settle(key, settled_at_unix_secs).await;
+            unrecorded = matches!(settled, Ok(AsyncJobSettlement::NotRecorded));
+            match settled {
+                Ok(AsyncJobSettlement::Claimed(record)) => return Claim::Won(record),
+                Ok(AsyncJobSettlement::AlreadySettled) => return Claim::Lost,
                 Ok(AsyncJobSettlement::NotRecorded) => {}
                 Err(error) => last_error = Some(error),
             }
@@ -159,8 +160,45 @@ async fn claim(
             kind = key.kind.as_str(),
             "Muse job was not settled; a later poll can still settle it"
         );
-        None
+        if unrecorded {
+            Claim::Unrecorded
+        } else {
+            Claim::Lost
+        }
     })
+}
+
+/// A request's limiter reservation. The key that creates a job pays for it: it
+/// keeps its estimate unless its own request reports the final usage.
+#[derive(Clone)]
+pub(crate) struct LimitHold {
+    engine: Arc<LimitEngine>,
+    id: String,
+}
+
+impl LimitHold {
+    pub(crate) fn new(
+        engine: Option<&Arc<LimitEngine>>,
+        guard: Option<&ResponseAccountingGuard>,
+    ) -> Option<Self> {
+        Some(Self {
+            engine: Arc::clone(engine?),
+            id: guard?.reservation_id()?.to_owned(),
+        })
+    }
+
+    pub(crate) fn keep_estimate(&self, keep: bool) {
+        self.engine.keep_estimate_by_id(&self.id, keep);
+    }
+}
+
+/// Which request observed a job's final usage.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Settler {
+    /// The stream that created the job.
+    Creation,
+    /// A later request that reads the job.
+    Poll,
 }
 
 pub(crate) struct Settlement {
@@ -171,6 +209,8 @@ pub(crate) struct Settlement {
     /// The polling request's parse facts. A poll names no model, so the
     /// settled event takes the model of the creating request.
     pub(crate) parse: Option<ParseInfo>,
+    pub(crate) settler: Settler,
+    pub(crate) limit: Option<LimitHold>,
 }
 
 pub(crate) struct Completion {
@@ -179,12 +219,13 @@ pub(crate) struct Completion {
     pub(crate) body_chunk_count: u64,
     pub(crate) sse_event_count: u64,
     pub(crate) first_body_chunk_ms: Option<u64>,
+    pub(crate) first_content_delta_ms: Option<u64>,
     pub(crate) proxy_setup_ms: Option<u64>,
     pub(crate) body_ms: u64,
     pub(crate) failure: Option<StreamError>,
 }
 
-/// Completes the polling request's event once the ledger answers.
+/// Completes the observing request's event once the ledger answers.
 pub(crate) fn spawn_finish(
     observer: LifecycleContext,
     settlement: Settlement,
@@ -198,10 +239,25 @@ pub(crate) fn spawn_finish(
             settlement.settled_at_unix_secs,
         )
         .await;
-        let usage = match settled {
-            Some(record) => {
+        let record = match (settled, settlement.settler) {
+            (Claim::Won(record), _) => Some(record.model),
+            (Claim::Unrecorded, Settler::Creation) => Some(None),
+            (Claim::Lost, _) | (Claim::Unrecorded, Settler::Poll) => None,
+        };
+        let usage = match record {
+            Some(model) => {
+                // Before the usage is published, so the limiter sees it in time.
+                if let Some(limit) = settlement.limit {
+                    match settlement.settler {
+                        Settler::Creation => limit.keep_estimate(false),
+                        // The creating key already paid; reading a job is free.
+                        Settler::Poll => {
+                            limit.engine.refund_by_id(&limit.id);
+                        }
+                    }
+                }
                 if let Some(mut parse) = settlement.parse {
-                    parse.model = record.model.or(parse.model);
+                    parse.model = model.or(parse.model);
                     observer.emit_lifecycle(LifecycleEvent::ParseCompleted {
                         event_id: observer.event_id().to_owned(),
                         result: Ok(parse),
@@ -226,9 +282,13 @@ pub(crate) fn spawn_finish(
                 body_bytes: Some(completion.body_bytes),
                 body_chunk_count: Some(completion.body_chunk_count),
                 first_body_chunk_ms: completion.first_body_chunk_ms,
+                stream_first_content_delta_ms: completion.first_content_delta_ms,
                 ..Default::default()
             }),
         };
+        if let Some(first_content_delta_ms) = completion.first_content_delta_ms {
+            observer.set_first_content_delta_ms(first_content_delta_ms);
+        }
         observer.emit_lifecycle(LifecycleEvent::StreamCompleted {
             event_id: observer.event_id().to_owned(),
             result,

@@ -5,6 +5,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use bytes::Bytes;
+use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+use cc_lb_control::api_keys::limit_engine::LimitEngine;
 use cc_lb_control::api_keys::principal_view::{DialectCache, PrincipalView, RouterPipelineCache};
 use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, RequestEventBus};
 use cc_lb_domain::{Provider, TerminalStrategy, Upstream};
@@ -13,6 +15,7 @@ use cc_lb_engine::{
     UpstreamDispatch,
 };
 use cc_lb_lifecycle::LifecycleEvent;
+use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
     AsyncJobKey, AsyncJobRecord, AsyncJobSettlement, AsyncJobSettlementStore, StorageError,
@@ -317,6 +320,10 @@ fn fixture(kinds: &[UpstreamKind]) -> Fixture {
 }
 
 fn fixture_at_epoch(kinds: &[UpstreamKind], owner_epoch: u64) -> Fixture {
+    fixture_with(kinds, owner_epoch, Vec::new())
+}
+
+fn fixture_with(kinds: &[UpstreamKind], owner_epoch: u64, limits: Vec<Limit>) -> Fixture {
     let records = kinds
         .iter()
         .enumerate()
@@ -339,7 +346,7 @@ fn fixture_at_epoch(kinds: &[UpstreamKind], owner_epoch: u64) -> Fixture {
         PRINCIPAL,
         true,
         vec!["*".to_owned()],
-        Vec::new(),
+        limits,
         HashMap::from([(
             PRINCIPAL.to_owned(),
             (
@@ -1388,6 +1395,277 @@ async fn background_and_video_usage_is_recorded_by_one_poll() {
         .send(Method::GET, "/v1/responses/resp_bg", Value::Null)
         .await;
     assert!(!observed_usage(&mut events, &mut Vec::new()).await);
+}
+
+/// Prices videos with the published rate and tokens at one micro-dollar.
+struct MuseEstimator;
+
+impl cc_lb_engine::LimitCostEstimator for MuseEstimator {
+    fn estimate_max(
+        &self,
+        _model: &str,
+        max_input: u64,
+        max_output: u64,
+        _service_tier: Option<&str>,
+    ) -> Option<i64> {
+        i64::try_from(max_input + max_output).ok()
+    }
+
+    fn estimate_max_with_local_cache(
+        &self,
+        model: &str,
+        input: cc_lb_pricing::LocalCacheInputEstimate,
+        max_output: u64,
+        service_tier: Option<&str>,
+    ) -> Option<i64> {
+        self.estimate_max(model, input.uncached_input_tokens, max_output, service_tier)
+    }
+
+    fn estimate_max_with_cache(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        _estimated_cache_tokens: u64,
+        _can_cross_cache_cliff: bool,
+        service_tier: Option<&str>,
+    ) -> Option<i64> {
+        self.estimate_max(model, max_input, max_output, service_tier)
+    }
+
+    fn estimate_muse_media(&self, model: &str, usage: &cc_lb_lifecycle::MediaUsage) -> Option<i64> {
+        cc_lb_pricing::estimate_muse_media_cost(model, usage)?
+            .try_into()
+            .ok()
+    }
+}
+
+/// A fixture whose one key has a limit, settled by the real subscriber.
+struct Limited {
+    fixture: Fixture,
+    engine: Arc<LimitEngine>,
+    settlements: tokio::sync::mpsc::Receiver<LifecycleEvent>,
+}
+
+impl Limited {
+    fn new(kind: LimitKind, cap_micros: i64) -> Self {
+        let limit = Limit {
+            kind,
+            window_secs: 3_600,
+            cap_micros,
+        };
+        let mut fixture = fixture_with(&[API], 0, vec![limit]);
+        let engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW)),
+        );
+        fixture.lifecycle = crate::common::with_static_limit_subject(
+            fixture.lifecycle,
+            engine.clone(),
+            PRINCIPAL.to_owned(),
+            "key-test".to_owned(),
+            cc_lb_storage_api::StoredApiKeyRecord {
+                key_hash_b64: "key-test".to_owned(),
+                ..Default::default()
+            },
+        )
+        .with_limit_cost_estimator(Arc::new(MuseEstimator));
+        let settlements = fixture.bus.bus.attach_lifecycle_limit_reconcile(256);
+        Self {
+            fixture,
+            engine,
+            settlements,
+        }
+    }
+
+    /// Drains the published events; shutdown flushes every finished request.
+    async fn settle(&mut self) {
+        let next = self.fixture.bus.bus.attach_lifecycle_limit_reconcile(256);
+        let events = std::mem::replace(&mut self.settlements, next);
+        cc_lb_event_pipeline::spawn_lifecycle_limit_reconcile_subscriber(
+            events,
+            self.engine.clone(),
+        )
+        .shutdown()
+        .await;
+    }
+
+    async fn send(&mut self, method: Method, path: &str, body: Value) -> StatusCode {
+        let mut events = self.fixture.bus.bus.subscribe_lifecycle();
+        let (status, _) = self.fixture.send(method, path, body).await;
+        observed_usage(&mut events, &mut Vec::new()).await;
+        self.settle().await;
+        status
+    }
+}
+
+#[tokio::test]
+async fn unpolled_jobs_count_against_the_creating_key() {
+    // Three four-second videos, or three background Responses of 100 output tokens.
+    for (kind, cap, path, poll_path, create, created, done) in [
+        (
+            LimitKind::CostUsd,
+            3 * 320_000,
+            "/v1/videos",
+            "/v1/videos/job_1",
+            json!({"model": "muse-video-2.0", "prompt": "a", "duration": 4}),
+            json!({"id": "job_1", "status": "queued"}),
+            json!({
+                "id": "job_1", "object": "video", "status": "completed",
+                "usage": {"output_video_seconds": 4, "input_video_seconds": 0}
+            }),
+        ),
+        (
+            LimitKind::OutputTokens,
+            300,
+            "/v1/responses",
+            "/v1/responses/job_1",
+            json!({
+                "model": "muse-spark-1.3", "input": "hi",
+                "background": true, "max_output_tokens": 100
+            }),
+            json!({"id": "job_1", "status": "queued", "background": true}),
+            json!({
+                "id": "job_1", "object": "response", "status": "completed", "background": true,
+                "usage": {"input_tokens": 10, "output_tokens": 90}
+            }),
+        ),
+    ] {
+        let mut limited = Limited::new(kind, cap);
+        limited.fixture.meta.script(
+            "meta-1.test",
+            [
+                reply(400, error_body("invalid_request_error", "invalid")),
+                reply(200, created.clone()),
+                reply(200, created.clone()),
+                reply(200, done),
+                reply(200, created),
+            ],
+        );
+        let rejected = limited.send(Method::POST, path, create.clone()).await;
+        assert_eq!(rejected, StatusCode::BAD_REQUEST, "{path}");
+        for _ in 0..2 {
+            let status = limited.send(Method::POST, path, create.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+        }
+        // Reading the job charges nothing, so exactly one more creation fits.
+        let polled = limited.send(Method::GET, poll_path, Value::Null).await;
+        assert_eq!(polled, StatusCode::OK, "{path}");
+        let third = limited.send(Method::POST, path, create.clone()).await;
+        assert_eq!(third, StatusCode::OK, "{path}");
+        let fourth = limited.send(Method::POST, path, create).await;
+        assert_eq!(fourth, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert_eq!(limited.fixture.meta.hosts().len(), 5, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn unbounded_background_responses_fail_closed_under_a_cost_limit() {
+    let mut limited = Limited::new(LimitKind::CostUsd, 1_000_000_000);
+    for extra in [
+        json!({}),
+        json!({"max_output_tokens": 100, "tools": [{"type": "web_search"}]}),
+    ] {
+        let mut body = json!({"model": "muse-spark-1.3", "input": "hi", "background": true});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let status = limited.send(Method::POST, "/v1/responses", body).await;
+        assert!(!status.is_success(), "{extra}: {status}");
+    }
+    assert!(limited.fixture.meta.hosts().is_empty());
+}
+
+#[tokio::test]
+async fn a_background_creation_stream_and_a_later_read_count_once() {
+    use http_body_util::BodyExt;
+
+    let response = |status: &str, usage: Value| {
+        json!({
+            "id": "resp_bg", "object": "response", "status": status,
+            "background": true, "usage": usage
+        })
+    };
+    let done = response(
+        "completed",
+        json!({"input_tokens": 10, "output_tokens": 40}),
+    );
+    // A second creation fits only if the first is charged by its measured 40
+    // tokens instead of its estimated 100.
+    for (disconnect, second_creation) in [
+        (true, StatusCode::TOO_MANY_REQUESTS),
+        (false, StatusCode::OK),
+    ] {
+        let mut limited = Limited::new(LimitKind::OutputTokens, 150);
+        let create = json!({
+            "model": "muse-spark-1.3", "input": "hi", "stream": true,
+            "background": true, "max_output_tokens": 100
+        });
+        let mut stream = reply(200, Value::Null);
+        stream.content_type = "text/event-stream";
+        stream.body = Bytes::from(format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"type": "response.created", "response": response("in_progress", Value::Null)}),
+            json!({"type": "response.completed", "response": done}),
+        ));
+        limited.fixture.meta.script(
+            "meta-1.test",
+            [
+                stream,
+                reply(200, done.clone()),
+                reply(200, done.clone()),
+                reply(200, response("queued", Value::Null)),
+            ],
+        );
+        let mut events = limited.fixture.bus.bus.subscribe_lifecycle();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from(create.to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ProviderScope(Provider::Muse));
+        let lifecycle = &limited.fixture.lifecycle;
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("fixture key authenticates");
+        let mut body = lifecycle
+            .handle(request, &auth)
+            .await
+            .expect("lifecycle answers")
+            .into_body();
+        if disconnect {
+            body.frame()
+                .await
+                .expect("first event arrives")
+                .expect("body stays readable");
+            drop(body);
+        } else {
+            body.collect().await.expect("body ends");
+        }
+        let mut models = Vec::new();
+        let mut counted = vec![observed_usage(&mut events, &mut models).await];
+        limited.settle().await;
+        for _ in 0..2 {
+            let (status, _) = limited
+                .fixture
+                .send(Method::GET, "/v1/responses/resp_bg", Value::Null)
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            counted.push(observed_usage(&mut events, &mut models).await);
+            limited.settle().await;
+        }
+        assert_eq!(counted, [!disconnect, disconnect, false]);
+        assert_eq!(models, ["muse-spark-1.3"]);
+
+        let mut again = create;
+        again["stream"] = json!(false);
+        let status = limited.send(Method::POST, "/v1/responses", again).await;
+        assert_eq!(status, second_creation, "disconnect: {disconnect}");
+    }
 }
 
 #[tokio::test]

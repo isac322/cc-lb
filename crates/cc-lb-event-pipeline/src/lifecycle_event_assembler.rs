@@ -8554,9 +8554,6 @@ mod tests {
             duration_ms: 120,
             first_body_chunk_ms: None,
             first_content_delta_ms: None,
-            dns_ms: None,
-            connect_ms: None,
-            connection_reused: None,
             internal_errors: Vec::new(),
             proxy_setup_ms: None,
             request_body_read_ms: None,
@@ -8564,6 +8561,7 @@ mod tests {
             finalize_ms: None,
             setup_timings: Default::default(),
             io_timings: Default::default(),
+            attempt_timings: cc_lb_lifecycle::AttemptStageTimings::default(),
             upstream_body_ms: None,
             ingress_provider: None,
             event_kind: None,
@@ -8572,7 +8570,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: Some("muse_api_key".into()),
-            upstream_ttfb_ms: None,
             protocol: None,
         })
         .await

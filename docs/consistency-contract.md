@@ -308,8 +308,9 @@ configured overview error categories.
 **Async best-effort, at most once.** Muse videos and background Responses finish
 after the request that creates them. The create request records the job, not a
 cost. The first `GET`, resumed stream or cancellation that observes final usage
-claims the settlement and records the cost. The cost belongs to the principal
-that created the job, even though the later request carries it.
+claims the settlement and records the cost. A creating stream that stays open
+until the final usage claims it the same way. The cost belongs to the principal
+that created the job, even when a later request carries it.
 
 - The claim is atomic in the shared database. Concurrent polls on several
   replicas settle a job once, and later polls add no cost.
@@ -317,6 +318,10 @@ that created the job, even though the later request carries it.
   response does not prove that the job or its cost has been stored.
 - A job that nobody polls keeps its cost unrecorded. cc-lb does not poll Meta
   for it.
+- The creating key's limits keep the admission estimate, whether or not anyone
+  polls. A poll records usage without charging the polling key's limits. If the
+  creating stream itself reports the final usage, that usage replaces the
+  estimate.
 - `UsagePruneJob` deletes job records 37 days after creation, settled or not and
   regardless of request-log retention. A poll after that records no cost.
 - Losing the create record, or stopping cc-lb after the claim and before the
