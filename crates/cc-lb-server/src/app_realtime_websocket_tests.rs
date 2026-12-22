@@ -3566,6 +3566,7 @@ async fn muse_sockets_reject_invalid_first_frames_natively() {
                 muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
             let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
             let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
+            let sent_bytes = first.len() as u64;
             client.send(first).await.unwrap();
             // Audio already in flight must not reset the connection before the close.
             let _ = client
@@ -3581,11 +3582,13 @@ async fn muse_sockets_reject_invalid_first_frames_natively() {
                     if let LifecycleEvent::RequestTerminated {
                         client_status,
                         request_body_read_ms,
+                        request_body_bytes,
                         proxy_setup_ms,
                         ..
                     } = events.recv().await.unwrap()
                     {
                         assert!(request_body_read_ms.is_some() && proxy_setup_ms.is_some());
+                        assert_eq!(request_body_bytes, Some(sent_bytes));
                         break assert_eq!(client_status, 400);
                     }
                 }
@@ -3667,7 +3670,9 @@ async fn muse_sockets_record_media_usage_on_the_request_event() {
         let state = muse_state(muse_upstream(address, UpstreamKind::MuseApiKey), bus, None).await;
         let (proxy, task) = spawn_proxy_router(proxy_router(state, 30)).await;
         let (mut client, _) = connect_async(realtime_request(proxy, path)).await.unwrap();
-        client.send(muse_handshake(path)).await.unwrap();
+        let handshake = muse_handshake(path);
+        let sent_bytes = handshake.len() as u64;
+        client.send(handshake).await.unwrap();
         for frame in frames {
             assert_eq!(next_frame(&mut client).await.to_text().unwrap(), frame);
         }
@@ -3687,7 +3692,8 @@ async fn muse_sockets_record_media_usage_on_the_request_event() {
                         request_body_bytes,
                         ..
                     } => {
-                        assert!(request_body_read_ms.is_some() && request_body_bytes.is_some());
+                        assert!(request_body_read_ms.is_some());
+                        assert_eq!(request_body_bytes, Some(sent_bytes));
                         break;
                     }
                     _ => {}

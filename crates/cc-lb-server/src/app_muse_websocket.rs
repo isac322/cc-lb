@@ -29,28 +29,17 @@ enum HandshakeFailure {
 }
 
 /// Reads the first data frame. Control frames do not extend the deadline.
-async fn read_handshake<S>(
-    auth: &cc_lb_engine::Authenticated,
+async fn read_first_frame<S>(
     downstream: &mut S,
     timeout: Duration,
-) -> Result<MuseHandshake, HandshakeFailure>
+) -> Result<Message, HandshakeFailure>
 where
     S: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
     let first = async {
         loop {
             match downstream.next().await {
-                Some(Ok(Message::Text(frame))) => {
-                    return sanitize_handshake(auth, frame.as_bytes())
-                        .map_err(HandshakeFailure::Rejected);
-                }
-                Some(Ok(Message::Binary(_))) => {
-                    return Err(HandshakeFailure::Rejected(WebSocketError::new(
-                        400,
-                        "invalid_handshake",
-                        "the first frame must be a JSON object text frame",
-                    )));
-                }
+                Some(Ok(frame @ (Message::Text(_) | Message::Binary(_)))) => return Ok(frame),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 Some(Ok(Message::Close(_)) | Err(_)) | None => {
                     return Err(HandshakeFailure::ClientClosed);
@@ -67,6 +56,21 @@ where
                 "the handshake frame did not arrive in time",
             )))
         })
+}
+
+fn parse_handshake(
+    auth: &cc_lb_engine::Authenticated,
+    frame: &Message,
+) -> Result<MuseHandshake, HandshakeFailure> {
+    match frame {
+        Message::Text(frame) => sanitize_handshake(auth, frame.as_bytes()),
+        _ => Err(WebSocketError::new(
+            400,
+            "invalid_handshake",
+            "the first frame must be a JSON object text frame",
+        )),
+    }
+    .map_err(HandshakeFailure::Rejected)
 }
 
 /// Sends the socket's native error event, then the matching close code.
@@ -165,7 +169,7 @@ pub(super) async fn muse_websocket_handler(
                         .map(|(_, value)| value.into_owned())
                 });
                 let session_id = session_id.as_deref();
-                let handshake = tokio::select! {
+                let first = tokio::select! {
                     biased;
                     _ = state.drain_controller.wait_for_draining() => {
                         observation.record_setup_frame_wait(None);
@@ -173,12 +177,15 @@ pub(super) async fn muse_websocket_handler(
                         close_with_error(&mut downstream, kind, session_id, &draining()).await;
                         return;
                     }
-                    result = read_handshake(&auth, &mut downstream, handshake_timeout(kind)) => result,
+                    result = read_first_frame(&mut downstream, handshake_timeout(kind)) => result,
                 };
-                observation.record_setup_frame_wait(
-                    handshake.as_ref().ok().map(|handshake| handshake.frame().len()),
-                );
-                let handshake = match handshake {
+                // Measured before parsing: what the client sent, not what is left of it.
+                observation.record_setup_frame_wait(first.as_ref().ok().map(|frame| match frame {
+                    Message::Text(frame) => frame.len(),
+                    Message::Binary(frame) => frame.len(),
+                    _ => 0,
+                }));
+                let handshake = match first.and_then(|frame| parse_handshake(&auth, &frame)) {
                     Ok(handshake) => handshake,
                     Err(HandshakeFailure::ClientClosed) => {
                         observation.finish_client_closed();
@@ -326,7 +333,9 @@ mod tests {
             let auth = &auth;
             async move {
                 let mut stream = futures_util::stream::iter(frames.into_iter().map(Ok));
-                read_handshake(auth, &mut stream, Duration::from_secs(10)).await
+                read_first_frame(&mut stream, Duration::from_secs(10))
+                    .await
+                    .and_then(|frame| parse_handshake(auth, &frame))
             }
         };
         let frame = read(vec![
@@ -355,7 +364,6 @@ mod tests {
 
     #[tokio::test]
     async fn late_handshake_is_rejected_at_the_provider_deadline() {
-        let auth = authenticated().await;
         tokio::time::pause();
         for (kind, seconds) in [
             (RealtimeWebSocketKind::MuseAsr, 10),
@@ -365,7 +373,7 @@ mod tests {
             let mut idle = futures_util::stream::iter([Ok(Message::Ping(Bytes::new()))])
                 .chain(futures_util::stream::pending());
             let Err(HandshakeFailure::Rejected(error)) =
-                read_handshake(&auth, &mut idle, handshake_timeout(kind)).await
+                read_first_frame(&mut idle, handshake_timeout(kind)).await
             else {
                 panic!("a silent client must time out");
             };
